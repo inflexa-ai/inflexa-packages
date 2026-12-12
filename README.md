@@ -6,6 +6,31 @@
 
 This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an open-source AI agent for omics data. Inflexa, Inc. develops it in the open.
 
+## Repository layout
+
+- `ARCHITECTURE.md`: settled architecture decisions, shared interface contracts, and traps.
+- `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
+- `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
+- `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `tools` R-package ban check (`check-lock`).
+- `crates/inflexa-pkg`: workspace target for the static `rattler` orchestrator binary.
+- `crates/inflexa-r-recipes`: workspace target for the R-to-conda recipe generator.
+
+## Update the catalog and lockfile
+
+Edit `pixi.toml` directly (or use `pixi add` / `pixi update`) and edit `r-sources.toml` for upstream R sources. Then run these steps before you open or update a pull request:
+
+```bash
+cargo run -p inflexa-catalog -- check-r-sources --path r-sources.toml
+pixi lock
+cargo run -p inflexa-catalog -- check-lock --path pixi.lock
+```
+
+On macOS, run `pixi lock` inside the Linux `pixi` container so PyPI source distributions resolve against Linux platforms:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work ghcr.io/prefix-dev/pixi:0.86.0 pixi lock
+```
+
 ## Contribute
 
 Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before you open a pull request. Each commit must have a sign-off for the Developer Certificate of Origin (DCO). The project obeys the [Code of Conduct](./CODE_OF_CONDUCT.md) and the [governance model of Inflexa](https://github.com/inflexa-ai/inflexa/blob/main/GOVERNANCE.md).

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/inflexa-catalog",
+    "crates/inflexa-pkg",
+    "crates/inflexa-r-recipes",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/inflexa-ai/inflexa-packages"
+
+[workspace.dependencies]
+rattler_lock = "0.35"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3"
+toml = "1.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+wildcard_enum_match_arm = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "deny"
+let_underscore_must_use = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"

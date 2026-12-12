@@ -1,0 +1,255 @@
+# Base package catalog manifest for Inflexa.
+#
+# Edit this file directly (or use `pixi add` / `pixi update`), then run
+# `pixi lock` before opening or updating a pull request.
+# Upstream R build inputs live in `r-sources.toml`; R `.conda` entries join
+# this manifest in #7 once `https://packages.inflexa.ai` exists.
+
+[workspace]
+name = "inflexa-catalog"
+# Keep `bioconda` out of workspace channels so stale `bioconda` R packages can
+# never enter `/opt/env` (`default`). Attach `bioconda` only to `feature.tools`.
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+channel-priority = "strict"
+
+# Default `/opt/env` sysroot: `r-base` 4.6.2, `python` 3.12, and native C, C++,
+# and Fortran shared libraries from `conda-forge`.
+#
+# Deliberate omissions:
+# - `libv8`: abandoned on `conda-forge` at 8.9.83 (`icu 73.2`), which conflicts
+#   with `r-base` 4.6.2 (`icu >=78.3`). `r-v8` builds with static V8 in #6.
+# - Chromium for `kaleido`: official Debian `chromium-headless-shell` lives in
+#   `ghcr.io/inflexa-ai/sandbox`, not `/opt/env` or `runtime`.
+[dependencies]
+r-base = "==4.6.2"
+python = "3.12.*"
+
+# Arrow, geospatial, scientific IO, linear programming, and Bayesian libraries
+libarrow = "*"
+libgdal-core = "*"
+hdf5 = "*"
+jags = "*"
+coin-or-cbc = "*"
+openblas = "*"
+glpk = "*"
+gsl = "*"
+fftw = "*"
+libnetcdf = "*"
+udunits2 = "*"
+geos = "*"
+proj = "*"
+eigen = "*"
+gmp = "*"
+mpfr = "*"
+
+# Graphics, OpenGL, and text rendering (R devices, rgl, magick, weasyprint)
+cairo = "*"
+pango = "*"
+harfbuzz = "*"
+fribidi = "*"
+fontconfig = "*"
+freetype = "*"
+gdk-pixbuf = "*"
+imagemagick = "*"
+libglu = "*"
+libgl = "*"
+glib = "*"
+libtiff = "*"
+libjpeg-turbo = "*"
+libpng = "*"
+
+# Core C/C++ runtime, XML, SSL, git, compression, and archive utilities
+libxml2 = "*"
+libgit2 = "*"
+libuv = "*"
+libprotobuf = "*"
+libcurl = "*"
+openssl = "*"
+sqlite = "*"
+bzip2 = "*"
+xz = "*"
+zlib = "*"
+zstd = "*"
+libffi = "*"
+pigz = "*"
+parallel = "*"
+p7zip = "*"
+
+# Python analysis packages resolved from PyPI into `/opt/env`.
+[pypi-dependencies]
+# Core scientific / storage layer
+numpy = "*"
+pandas = "*"
+scipy = "*"
+# Pin JAX <0.10: 0.10.0 removed xla_pmap_p while numpyro still imports it.
+jax = "<0.10"
+pydantic = "*"
+pyyaml = "*"
+pyarrow = "*"
+h5py = "*"
+zarr = "*"
+dask = { version = "*", extras = ["array", "dataframe"] }
+fsspec = "*"
+joblib = "*"
+rpy2 = "*"
+# Floor grpcio-tools >=1.60: avoids 1.30.0 whose setup.py imports pkg_resources.
+grpcio-tools = ">=1.60"
+
+# Visualization
+matplotlib = "*"
+seaborn = "*"
+plotly = "*"
+# Required so itables_for_dash (via pharmpy-core) imports cleanly.
+dash = "*"
+# kaleido 1.x drives an external browser over CDP (`BROWSER_PATH` in sandbox).
+kaleido = "*"
+nbformat = "*"
+# Floor Pillow >=13 for security fixes absent from 12.x.
+Pillow = ">=13"
+
+# ML / statistics
+scikit-learn = "*"
+statsmodels = ">=0.14.5"
+formulaic = "*"
+pingouin = "*"
+lifelines = "*"
+scikit-survival = "*"
+scikit-posthocs = "*"
+xgboost = "*"
+shap = "*"
+optuna = "*"
+networkx = "*"
+PyWGCNA = "*"
+
+# Single-cell
+# Cap anndata <0.13.3: 0.13.3.post0 removed H5Group/ZarrGroup used by cellrank 2.3.2.
+anndata = "<0.13.3"
+mudata = "*"
+scanpy = "*"
+scvi-tools = "*"
+muon = "*"
+decoupler = { version = ">=2.1.2", extras = ["full"] }
+pydeseq2 = ">=0.5.3"
+gseapy = ">=1.1.11"
+leidenalg = "*"
+igraph = "*"
+umap-learn = "*"
+scikit-misc = "*"
+pertpy = "*"
+palantir = "*"
+scvelo = "*"
+harmonypy = "*"
+scanorama = "*"
+celltypist = "*"
+symphonypy = "*"
+cellrank = ">=2"
+# Pin pyro-ppl <1.9.2: 1.9.2 removed deep_getattr imported by cell2location 0.1.5.
+pyro-ppl = "<1.9.2"
+cell2location = "*"
+rpds-py = "*"
+scglue = "*"
+
+# Spatial
+spatialdata = "*"
+spatialdata-io = "*"
+spatialdata-plot = "*"
+squidpy = "*"
+xarray = "*"
+shapely = "*"
+geopandas = "*"
+rasterio = "*"
+libpysal = "*"
+esda = "*"
+
+# Genomics
+biopython = "*"
+cyvcf2 = "*"
+pyfaidx = "*"
+pyranges = "*"
+pybedtools = "*"
+pyBigWig = "*"
+pysam = "*"
+# siRNA seed-match analysis in Python matching SeedMatchR core paths.
+seedmatch = ">=0.1,<0.2"
+
+# Immune / flow / mass-spec
+scirpy = "*"
+pytometry = "*"
+pyteomics = "*"
+pymzml = "*"
+matchms = "*"
+# Floor spectrum-utils >=0.5: 0.4.2 requires numba 0.53.1 (rejects Python >=3.10).
+spectrum-utils = ">=0.5"
+ms-deisotope = "*"
+
+# Microbiome
+scikit-bio = "*"
+biom-format = "*"
+
+# 3D genomics
+cooler = "*"
+cooltools = "*"
+bioframe = "*"
+
+# Cheminformatics
+rdkit = "*"
+datamol = "*"
+# Community fork providing the `mordred` module compatible with NumPy 2.
+mordredcommunity = "*"
+deepchem = { version = "*", extras = ["jax"] }
+
+# Reporting / export
+weasyprint = "*"
+Jinja2 = "*"
+python-pptx = "*"
+orjson = "*"
+rnanorm = "*"
+matplotlib-venn = "*"
+adjustText = "*"
+openpyxl = "*"
+
+# Tools, multi-omics, CCC, and pharmacokinetics
+jupytext = "*"
+pypdf = "*"
+python-docx = "*"
+mofapy2 = "*"
+cell2cell = "*"
+pharmpy-core = "*"
+
+# Arch splits: liana[extras] pulls pyscipopt/SCIP (no linux-aarch64 wheel);
+# snapatac2 publishes manylinux x86_64 wheels only.
+[target.linux-64.pypi-dependencies]
+liana = { version = "*", extras = ["extras"] }
+snapatac2 = ">=2.7"
+
+[target.linux-aarch64.pypi-dependencies]
+liana = "*"
+
+# Bioinformatics command-line tools isolated into `/opt/tools` (last on `PATH`).
+# Never pull `bioconductor-*` or `r-*` packages here.
+[feature.tools]
+channels = ["conda-forge", "bioconda"]
+
+[feature.tools.dependencies]
+# Pin Python 3.12 so `mageck` selects build `_8` (py312) instead of build `_9`
+# (py310), which pulls `bioconductor-depmap`, `r-base`, and `texlive-core`.
+python = { version = "3.12.*", channel = "conda-forge" }
+# Pin samtools (1.22.1) and bcftools (1.22) so both Linux arches ship identical
+# versions under the `linux-aarch64` `cellsnp-lite` `htslib (<1.23)` cap.
+samtools = { version = "==1.22.1", channel = "bioconda" }
+bcftools = { version = "==1.22", channel = "bioconda" }
+bedtools = { version = "*", channel = "bioconda" }
+vcftools = { version = "*", channel = "bioconda" }
+tabix = { version = "*", channel = "bioconda" }
+mageck = { version = "*", channel = "bioconda" }
+cellsnp-lite = { version = "*", channel = "bioconda" }
+plink2 = { version = "*", channel = "bioconda" }
+
+[feature.tools.target.linux-64.dependencies]
+# Haplotype phasing for numbat CNV calling (`bioconda` ships `linux-64` only;
+# installs executable as `eagle`).
+eagle2 = { version = "*", channel = "bioconda" }
+
+[environments]
+tools = { features = ["tools"], no-default-feature = true }

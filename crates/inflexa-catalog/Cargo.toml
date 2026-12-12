@@ -1,0 +1,19 @@
+[package]
+name = "inflexa-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "R source pin validation and the tools environment R-package ban in pixi.lock"
+
+[dependencies]
+rattler_lock.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

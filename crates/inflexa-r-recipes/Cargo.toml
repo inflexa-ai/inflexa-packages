@@ -1,0 +1,11 @@
+[package]
+name = "inflexa-r-recipes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CRAN, Bioconductor, GitHub, and git R-to-conda recipe generator"
+
+[lints]
+workspace = true

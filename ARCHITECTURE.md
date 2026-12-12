@@ -1,0 +1,127 @@
+# Architecture
+
+This document gives the settled architecture decisions, shared interface contracts, and critical traps for `inflexa-ai/inflexa-packages` and its downstream consumers.
+
+## Settled architecture decisions
+
+- **Orchestrator binary:** One static Rust binary, `inflexa-pkg`, embeds the `conda/rattler` crates natively. Linux release binaries build statically (for example with `musl`) so they run on a barebone glibc container with no glibc mismatch.
+- **Public package channel:** Cloudflare R2 at `https://packages.inflexa.ai` serves `.conda` archives publicly. CI publishes archives with `rattler-build publish --to s3://...` and updates repodata with `rattler-index s3` (CEP-16 sharded repodata).
+- **Base OS and image ownership:**
+  - `ghcr.io/inflexa-ai/runtime` (`inflexa-packages`, under 100 MB): digest-pinned barebone glibc Linux (`debian:trixie-slim` or `debian:bookworm-slim`), non-root `uid 1000`, `/opt/env` and `/opt/tools` environment contracts, and `inflexa-pkg`. It contains zero compilers, zero `rocker/r-ver`, zero apt science libraries, zero browser, and zero Node, Java, Tailwind, `uv`, `ruff`, or fonts.
+  - `ghcr.io/inflexa-ai/provisioner` (`inflexa-packages`): built `FROM ghcr.io/inflexa-ai/runtime` with `rattler-build`, conda GCC, G++, `gfortran`, and `cmake` pinned to `base.lock`, `uv`, and `inflexa-r-recipes`.
+  - `ghcr.io/inflexa-ai/sandbox` (`inflexa`): built `FROM ghcr.io/inflexa-ai/runtime@sha256:...` with the static Go `sandbox-server`, `provtrack.so`, `sitecustomize.py`, `Rprofile.site`, `inflexa-seed-caches.sh`, `sandbox-entrypoint.sh`, and official signed Debian `chromium-headless-shell` (or `chromium`) for `kaleido` static Plotly export.
+- **Package sources:**
+
+| Layer | Source | Rule |
+| --- | --- | --- |
+| `r-base 4.6.2`, `python 3.12`, native C, C++, and Fortran shared libraries | `conda-forge` | Native ABI floor for `linux-64` and `linux-aarch64` in `/opt/env` |
+| Bioinformatics command-line tools (`samtools`, `bcftools`, `bedtools`, `vcftools`, `tabix`, `mageck`, `cellsnp-lite`, `plink2`, and `linux-64` `eagle2`) | `bioconda` | Isolated in the `tools` environment (`/opt/tools`). Never pull `bioconductor-*` or `r-*` packages from `bioconda`. |
+| Python analysis libraries | PyPI (through `rattler` and `uv`) | Full PEP 508 constraints in the lockfile |
+| R packages (CRAN, Bioconductor `3.24`, pinned GitHub, pinned git) | Upstream CRAN, `bioconductor.org` (`3.24`), and pinned git repositories | Compile once with `rattler-build` against `conda-forge` `r-base 4.6.2` into `https://packages.inflexa.ai` |
+
+- **Per-project isolation:** The base catalog stays immutable and read-only. Each project owns `project.toml`, `project.lock`, and `custom-pkgs/`. There is no shared dynamic binary cache across projects, no `deps.json`, and no persistent symlink farm.
+- **Dynamic linking for R and Python:** R and bioinformatics libraries use `gfortran` and GNU `libstdc++`. Compile R, C, C++, and Fortran extensions dynamically against the `conda-forge` sysroot with GCC and `gfortran`. Do not use static linking or `zig cc` for R or Python extensions.
+- **Cloud base delivery:** Pack the base catalog into one deterministic read-only SquashFS image (`base-catalog-<version>-<arch>.sqfs`). Hydrate the image onto compute nodes and expose it read-only through a thin CSI driver under Pod Security Standards `restricted` and gVisor.
+
+## Shared interface contracts
+
+Keep these contracts identical across repositories.
+
+### Container prefixes and `tools` isolation invariants
+
+- `/opt/env` is always one flat, self-consistent, read-only prefix for R and Python inside `runtime` and `sandbox`. Never stack `/project` on top of `/base` in `PYTHONPATH` or `R_LIBS_SITE`.
+- `/opt/tools` holds the isolated `bioconda` command-line tools environment (`tools` in `pixi.lock`).
+- Obey these invariants across the catalog, orchestrator, images, SquashFS archive, and harness:
+  - Remove `bioconda` from `/opt/env` (`default`) completely, and attach `bioconda` only to the `tools` environment. This makes stale `bioconda` R packages impossible in `/opt/env`.
+  - Put `/opt/tools/bin` last on `PATH`. Then the Python bundled by a `bioconda` tool (for example `mageck`) never shadows `/opt/env/bin/python`.
+  - Never set `LD_LIBRARY_PATH` globally across `/opt/env` and `/opt/tools`. Each prefix resolves its own `icu` and `libdeflate` through RPATH.
+  - Ship `/base-tools/` beside `/base-env/` inside the SquashFS base image and mount `/base-tools/` read-only at `/opt/tools`.
+
+### Environment variables in `runtime`
+
+- `PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin`
+- `R_LIBS_SITE=/opt/env/lib/R/library`
+- `HOME=/home/sandbox` (mode `1777`, uid `1000`)
+- `RGL_USE_NULL=TRUE`
+- `NUMBA_CPU_NAME=generic` on `arm64`
+- Omit `PYTHONPATH`. `/opt/env/bin/python` is the conda Python interpreter, thus `/opt/env/lib/python3.12/site-packages` is its native `site-packages` and `.pth` files execute automatically.
+
+### SquashFS internal layout
+
+`base-catalog-<version>-<arch>.sqfs` holds these paths:
+
+- `/pkg-cache/<name>-<version>-<build>/`: unpacked immutable content-addressed packages.
+- `/base-env/`: pre-materialized `/opt/env` for instant unmodified project startup.
+- `/base-tools/`: pre-materialized `/opt/tools` mounted read-only for bioinformatics CLI binaries.
+- `/warm-cache/numba-cache/` and `/warm-cache/matplotlib_config/`: proven warm caches.
+- `/base.lock`, `/manifest.json`, and `/sbom.cdx.json`.
+
+### Per-project storage layout
+
+Each project environment directory holds immutable generations:
+
+- `gen-<N>/project.toml`: packages requested for that project.
+- `gen-<N>/project.lock`: full SAT-solved lockfile for that project.
+- `gen-<N>/envs/<name>.lock`: optional named per-project environments (Tier 3).
+- `gen-<N>/custom-pkgs/`: private `.conda` or wheel archives built or fetched for that project only.
+- An atomic pointer swap promotes `gen-<N>`. Active sandboxes on `gen-<N-1>` never change while a provisioner writes `gen-<N>`.
+
+### Conflict resolution ladder in `inflexa-pkg solve`
+
+- **Tier 1:** Soft-prefer `base.lock` versions so compatible additions keep base pins intact.
+- **Tier 2:** If a requested package conflicts with an unused catalog package, drop that unused catalog package, report its name, and solve an ABI-consistent `project.lock`.
+- **Tier 3:** Put active packages that conflict into a named lockfile (`envs/<name>.lock`).
+- **Tier 4:** If a single-process request is impossible, print the PubGrub conflict chain before download or compile.
+
+## Workspace lint policy
+
+Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] workspace = true`. CI runs `cargo clippy --locked --workspace --all-targets -- -D warnings`. Each lint below is explicit instead of a broad lint group:
+
+- `unsafe_code = "forbid"`: keeps the workspace in safe Rust and blocks unchecked memory operations.
+- `clippy::wildcard_enum_match_arm = "deny"`: makes every enum match exhaustive so a new variant breaks the build until each match handles it.
+- `clippy::allow_attributes_without_reason = "deny"`: forces every lint override to state the invariant that makes the exception safe.
+- `clippy::unwrap_used = "deny"`: prevents bare panics on absent or error values. Use `expect` with the invariant in its message where a value cannot be absent.
+- `clippy::let_underscore_must_use = "deny"`: prevents silent drops of `#[must_use]` results, for example `Result` or write errors.
+- `clippy::cast_possible_truncation = "deny"`: blocks silent integer narrowing across 64-bit and 32-bit targets.
+- `clippy::cast_sign_loss = "deny"`: blocks silent conversion of negative signed integers into large unsigned values.
+- `clippy::cast_possible_wrap = "deny"`: blocks silent wrap of large unsigned integers into negative signed values.
+
+## Catalog and lockfile workflow
+
+- `pixi.toml` is the direct human-edited manifest for `conda-forge` packages, isolated `bioconda` command-line tools, and PyPI packages. Contributors run `pixi add`, `pixi update`, and `pixi lock` directly.
+- `r-sources.toml` holds the upstream R build inputs for `inflexa-r-recipes` (`bioconductor = "3.24"`, CRAN and Bioconductor package lists, pinned GitHub sources, and pinned git sources).
+- Every `[[github]]` entry in `r-sources.toml` carries a 40-character lowercase `commit` SHA. An optional `tag` label lets `inflexa-r-recipes` make sure that `refs/tags/<tag>` resolves to that `commit`. Every `[[git]]` entry uses an allowlisted HTTPS git host (`git.bioconductor.org`) and carries a 40-character lowercase `commit` SHA. `inflexa-r-recipes` enforces resolved-IP and redirect controls at fetch time.
+- Pull requests update `pixi.toml`, `r-sources.toml`, and `pixi.lock` together before merge. CI runs `inflexa-catalog check-r-sources`, `pixi lock --check`, and `inflexa-catalog check-lock` with no post-publish bot commits.
+- **Lockfile threat model:** `pixi` generates `pixi.lock`, `pixi lock --check` keeps it aligned with `pixi.toml`, and a maintainer approves each pull request. This repository does not validate the artifact integrity of `pixi.lock`. `pixi.toml` isolates `default` to `conda-forge`, and `inflexa-catalog check-lock` reads `pixi.lock` with `rattler_lock` to ban `r`, `r-*`, `_r-*`, and `bioconductor-*` packages from `tools` across all platforms.
+- **Known gap on `pixi.lock` URL hosts:** `pixi lock --check` passes when a pull request edits the host of a conda package URL in `pixi.lock` and keeps package identity the same. Maintainer review of the `pixi.lock` diff is the only guard against an edited URL host.
+- R `.conda` records join `pixi.toml` and `pixi.lock` once `https://packages.inflexa.ai` publishes them.
+
+## Critical traps and invariants
+
+### Public repository hygiene
+
+- `inflexa-ai/inflexa-packages` and `inflexa-ai/inflexa` are public repositories.
+- Never commit cloud account IDs, network filesystem IDs, internal bucket names, VPC CIDRs, or private repository internals into public code, workflows, issues, or pull requests.
+
+### R, `rattler-build`, and R2 channel traps
+
+- **Never pull R packages from `bioconda`:** `bioconda` serves stale Bioconductor and R builds. Keep `bioconda` isolated in `tools` through `pixi.toml`. Reject `r`, `r-*`, `_r-*`, and `bioconductor-*` packages in `tools` with `inflexa-catalog check-lock`.
+- **Conda `r-base` `Makeconf` compiler wrappers:** `conda-forge` `r-base 4.6.2` bakes prefixed compiler names (for example `x86_64-conda-linux-gnu-gcc`) into `lib/R/etc/Makeconf`. Dynamic `provisioner` builds must activate the conda compiler environment (`CC`, `CXX`, `FC`, `CONDA_PREFIX`) so `R CMD INSTALL` finds GCC and `gfortran`.
+- **`LinkingTo` is build-time only:** Put R `LinkingTo` packages (`RcppEigen`, `RcppNumerical`, `BH`) into `requirements.host`, never into `requirements.run`.
+- **`r-arrow` build trap:** `OlinkAnalyze` pulls `arrow` and `duckdb`. Set `ARROW_HOME=$PREFIX` so `r-arrow` links `conda-forge` `libarrow` instead of a slow C++ source build.
+- **`r-v8` static V8 build trap:** `conda-forge` `libv8` is abandoned at `8.9.83` (`icu 73`) and conflicts with `r-base 4.6.2` (`icu >=78.3`). Do not add `libv8` to `pixi.toml`. In `inflexa-r-recipes`, copy the `conda-forge/r-v8-feedstock` pattern: build `V8` with `DOWNLOAD_STATIC_LIBV8=1` and a pinned SHA-256 checksum for the static V8 archive so `r-v8` has zero runtime `libv8` or `icu` conflict.
+- **R version syntax and GitHub subdirectories:** R versions use `-` (`1.18-4`), which conda normalizes to `_` (`1.18_4`). GitHub entries can specify `subdir` (for example `Danko-Lab/BayesPrism` with `subdir = "BayesPrism"`). Each GitHub entry carries a 40-character `commit` SHA, and when `tag` is set, `inflexa-r-recipes` makes sure that `refs/tags/<tag>` resolves to that `commit`.
+- **R load-check DLL cap:** If one `Rscript` process loads hundreds of R namespaces, it hits the DLL cap of R (default 614, maximum 1000) and crashes. Run batches of about 48 packages per `Rscript` process with `R_MAX_NUM_DLLS=1000` and feed package names on stdin (never `-e`, which stops past 10 KB). Call `tryCatch(loadNamespace(p), error = conditionMessage)` without `quietly = TRUE` so exact absent SONAMEs print.
+- **R2 concurrent index writes:** Keep conditional ETag controls on in `rattler-index s3`. Never pass `--disable-precondition-checks`, or concurrent `linux-64` and `linux-aarch64` jobs can overwrite `noarch` repodata.
+
+### Materialization, caches, and Chromium traps
+
+- **Cross-mount hardlinks fail with `EXDEV`:** Hardlinks work only inside one filesystem. `inflexa-pkg materialize` must use symlinks from a read-only CSI SquashFS mount into container scratch storage, and hardlinks or reflinks on one local disk.
+- **Numba cache safety and CPU parity:** Never share a writable Numba cache across analyses because `.nbc` files hold executable machine code. Numba skips read-only cache directories after a write probe, thus seed a writable copy per analysis. Pin `NUMBA_CPU_NAME=generic` on `arm64` across `provisioner`, `runtime`, and `sandbox`.
+- **Chromium for `kaleido`:** `kaleido >= 1.x` ships no browser and drives `BROWSER_PATH` over CDP. Do not repackage Chromium into `/opt/env` or install it in `ghcr.io/inflexa-ai/runtime`. Install official signed Debian `chromium-headless-shell` (or `chromium`) directly in `ghcr.io/inflexa-ai/sandbox` on `amd64` and `arm64`, and set `BROWSER_PATH` there. `import kaleido` passes `load-check` in `runtime` with no browser, and `fig.write_image()` runs in `sandbox` acceptance tests.
+
+### Cloud runtime and concurrency traps
+
+- **Pod Security Standards `restricted` and gVisor:** Sandboxes and provisioner jobs run under Pod Security Standards `restricted` (non-root `uid 1000`, all Linux capabilities dropped, `seccompProfile: RuntimeDefault`). `hostPath`, OCI `volumes[].image`, and `CAP_NET_ADMIN` do not pass admission. Base delivery uses a read-only CSI volume, and provisioner egress uses an HTTP/CONNECT forward proxy with `HTTP_PROXY` and `HTTPS_PROXY`.
+- **Node startup ordering:** If a node runtime installer restarts `containerd` at boot, it kills pods on that node. Gate sandbox scheduling until gVisor, the SquashFS loop mount, and the CSI socket are ready.
+- **Do not use `flock` on shared network filesystems:** Serialize concurrent per-project installs through an external transactional coordinator rather than POSIX file locks.
