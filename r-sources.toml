@@ -1,0 +1,316 @@
+# Upstream R package sources compiled into https://packages.inflexa.ai (#6/#7).
+#
+# R packages join pixi.lock in #7 once the public R2 channel exists.
+# Every [[github]] entry must carry an exact 40-character lowercase commit SHA
+# and may also carry an optional tag verified against refs/tags/<tag> in #6.
+# Every [[git]] entry must carry an https:// URL and a 40-character commit SHA.
+
+bioconductor = "3.24"
+
+cran = [
+  # Core data science / infrastructure
+  "data.table",
+  "jsonlite",
+  "httr2",
+  "yaml",
+  "cli",
+  "glue",
+  "fs",
+  "rlang",
+
+  # Statistics / modeling
+  "survival",
+  "lme4",
+  "glmnet",
+  "nlme",
+  "mgcv",
+  "minpack.lm",
+  "quadprog",
+  "Rfast",
+  "ashr",
+
+  # Visualization
+  "ggplot2",
+  "plotly",
+  "pheatmap",
+  "corrplot",
+  "patchwork",
+  "cowplot",
+  "reshape2",
+  "ComplexUpset",
+
+  # Omics helpers / multivariate / network
+  "remotes",
+  "optparse",
+  "matrixStats",
+  "SNFtool",
+  "Rcpp",
+  "RcppArmadillo",
+  "BiocManager",
+  "devtools",
+  "pak",
+  "ggrepel",
+  "pROC",
+  "vegan",
+  "babelgene",
+  "tibble",
+  "dplyr",
+  "tidyr",
+  "readr",
+  "purrr",
+  "stringr",
+  "igraph",
+  "openxlsx2",
+  "ontologyIndex",
+  "WGCNA", # Weighted gene co-expression network analysis (hosted on CRAN).
+
+  # Explicit CRAN dependencies used by Bioconductor packages
+  "DBI",
+  "RSQLite",
+  "XML",
+  "DescTools",
+  "energy",
+  "emdbook",
+  "RcppEigen",
+  "RcppNumerical",
+  "RcppParallel",
+  "hwriter",
+  "latticeExtra",
+  "rjags",
+  "otelsdk",
+
+  # Translational medicine / biomarker analysis
+  "maxstat",
+  "survminer",
+  "OptimalCutpoints",
+  "timeROC",
+
+  # PK/PD simulation and population modeling
+  "mrgsolve",
+  "nlmixr2",
+  "pksensi",
+
+  # Mendelian randomization
+  "MendelianRandomization",
+
+  # Single-cell (Seurat ecosystem)
+  "Seurat",
+  "SeuratObject",
+  "SoupX",
+
+  # Targeted proteomics panels
+  "OlinkAnalyze",
+  "SomaDataIO",
+
+  # Surrogate variable analysis for methylation
+  "SmartSVA",
+]
+
+bioc = [
+  # Core Bioconductor infrastructure
+  "BiocGenerics",
+  "S4Vectors",
+  "KEGGREST",
+  "IRanges",
+  "BiocParallel",
+  "GenomicRanges",
+  "SummarizedExperiment",
+  "DelayedArray",
+  "HDF5Array",
+
+  # Annotation
+  "AnnotationHub",
+  "AnnotationDbi",
+  "org.Hs.eg.db",
+  "org.Mm.eg.db",
+  "org.Rn.eg.db",
+  "org.Dr.eg.db",
+  "org.Cf.eg.db",
+  "org.Bt.eg.db",
+  "ensembldb",
+  "EnsDb.Hsapiens.v86",
+  "EnsDb.Mmusculus.v79",
+
+  # Differential expression
+  "DESeq2",
+  "apeglm",
+  "edgeR",
+  "limma",
+  "sva",
+  "variancePartition",
+  "tximport", # Summarizes Salmon/kallisto transcript quantifications to gene level for DESeq2.
+
+  # Pathway / enrichment
+  "GSVA",
+  "fgsea",
+  "clusterProfiler",
+  "EnhancedVolcano",
+  "singscore",
+  "rrvgo",
+  "HDO.db", # Disease Ontology data required by DOSE 4 for enrichDO under clusterProfiler.
+
+  # Network
+  "GENIE3", # Tree-based gene-regulatory network inference from expression data.
+
+  # Single-cell
+  "SingleCellExperiment",
+  "scater",
+  "scran",
+  "batchelor",
+  "zellkonverter",
+  "ComplexHeatmap",
+  "infercnv",
+  "glmGamPoi",
+  "UCell",
+
+  # Spatial
+  "BayesSpace",
+
+  # CyTOF / mass cytometry
+  "flowCore",
+  "CATALYST",
+  "FlowSOM",
+  "ConsensusClusterPlus",
+  "diffcyt",
+
+  # Methylation
+  "minfi",
+  "ChAMP",
+  "DMRcate",
+  "missMethyl",
+  "EpiDISH",
+  "dmrseq",
+  "DSS",
+
+  # Genomics
+  "DiffBind",
+  "rtracklayer",
+  "Rsamtools",
+  "Biostrings",
+  "GenomicAlignments",
+  "VariantAnnotation",
+
+  # Methylation clock
+  "methylclock",
+
+  # Proteomics / metabolomics
+  "MSnbase",
+  "Spectra",
+  "xcms",
+  "CAMERA",
+  "MSstats",
+  "MSstatsTMT",
+
+  # Multi-omics
+  "mixOmics",
+  "CARNIVAL",
+
+  # Microbiome
+  "dada2",
+  "ShortRead",
+  "ANCOMBC",
+  "ALDEx2",
+  "Maaslin2",
+  "phyloseq",
+  "mia",
+  "miaViz",
+]
+
+# Cell type deconvolution
+[[github]]
+repo = "AlmogAngel/xCell2"
+commit = "03d0d256e5d43c13ab3882f04a7f7ec32766f60b"
+
+[[github]]
+# R package lives in the BayesPrism subdirectory; repository has no release tag.
+repo = "Danko-Lab/BayesPrism"
+subdir = "BayesPrism"
+commit = "19052052a6f30833b27e2148294459b0ba2f923e"
+
+# Immune deconvolution
+[[github]]
+repo = "omnideconv/immunedeconv"
+commit = "b3fce49bb27b5ae14127e98d94ec95b75b57f94b"
+
+# CyTOF batch correction
+[[github]]
+repo = "saeyslab/CytoNorm"
+commit = "515a4e9106dc166f360ec91c4827dbedee9c0c51"
+
+[[github]]
+repo = "biosurf/cyCombine"
+commit = "fcd42dbbe92bfa6bffa6094bf9b4de536e71c249"
+
+# PK/PD simulation
+[[github]]
+repo = "InsightRX/PKPDsim"
+commit = "9fb7ff90766f83cdfb24af4bd10f98fc8a2ed736"
+
+# Mendelian randomization (pinned to v0.7.10 for ieugwasr 1.1.0 compatibility).
+[[github]]
+repo = "MRCIEU/TwoSampleMR"
+tag = "v0.7.10"
+commit = "a8abe0390bf2460cff17ab2cd126ef78b0bb7ad6"
+
+# Spatial deconvolution
+[[github]]
+repo = "dmcable/spacexr"
+commit = "6be49015228d19aa293c92d615beabe90be56a97"
+
+# Tumor-immune label transfer and classifier substrates
+[[github]]
+# Pinned to 1.16.0 because 1.17.0 removed RunChromVAR while Azimuth still imports it.
+repo = "stuart-lab/signac"
+tag = "1.16.0"
+commit = "f5a84118508d2f0d6b04bd7fd28ad7f3576de461"
+
+[[github]]
+repo = "mojaveazure/seurat-disk"
+commit = "877d4e18ab38c686f5db54f8cd290274ccdbe295"
+
+[[github]]
+repo = "satijalab/seurat-data"
+commit = "3e51f44303069b64f5dc4d68e6a3d4a343f55c39"
+
+[[github]]
+repo = "satijalab/azimuth"
+commit = "ad5929686e005ae91d8452187a3a1d8c0563fdd5"
+
+[[github]]
+repo = "carmonalab/scGate"
+tag = "v1.8.0"
+commit = "9d85fbe49962fd8deb9d7509f37fac203a8be422"
+
+[[github]]
+repo = "carmonalab/STACAS"
+tag = "2.4.1"
+commit = "ea34e824e17df6316823db0a9b6322af0833e501"
+
+[[github]]
+repo = "carmonalab/ProjecTILs"
+tag = "v3.7.0"
+commit = "1159e1778820180fd0233bbfc0d7f296e35bd25f"
+
+# Malignant cell calling
+[[github]]
+repo = "navinlabcode/copykat"
+tag = "v1.2.5"
+commit = "01924c0999bb660064da8d3e1561615ac6efb76f"
+
+[[github]]
+repo = "kharchenkolab/numbat"
+commit = "b444f3c51f1ed38f400b2b8bc435cd40fabe6f4e"
+
+# Pinned non-GitHub git sources
+[[git]]
+# Deprecated and dropped from Bioconductor 3.23; pinned to RELEASE_3_22 (DEP 1.32.0).
+name = "DEP"
+url = "https://git.bioconductor.org/packages/DEP"
+commit = "251eef42dac5d6e648742ab8b79b8322d6218533"
+
+[[git]]
+# Absent from Bioconductor 3.24 Linux PACKAGES due to an upstream build failure;
+# pinned to RELEASE_3_24 (cosmosR 1.22.0).
+name = "cosmosR"
+url = "https://git.bioconductor.org/packages/cosmosR"
+commit = "208168d0e76b3e31f108ae38e08775f32cfececb"
