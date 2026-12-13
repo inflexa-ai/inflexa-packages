@@ -999,7 +999,14 @@ fn scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev() {
         },
     );
     let whl_stem = whl_name.strip_suffix(".whl").expect(".whl suffix");
-    cache_wheel_archive(&whl_path, &source_cache.join(whl_stem));
+    let cached_whl_dir = source_cache.join(whl_stem);
+    cache_wheel_archive(&whl_path, &cached_whl_dir);
+    // Mark wheel metadata read-only (`0o444`) on all platforms to test read-only cache mode bits.
+    fs::set_permissions(
+        cached_whl_dir.join("xfs_wheel-0.3.0.dist-info/RECORD"),
+        fs::Permissions::from_mode(0o444),
+    )
+    .expect("chmod 0444 RECORD");
 
     let pypi_entry = pypi_lock_entry("xfs-wheel", "0.3.0", &whl_name);
     write_lockfile(
