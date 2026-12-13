@@ -23,6 +23,7 @@ filetime = "0.2"
 flate2 = "1"
 fs-err = "3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
 pep440_rs = "0.7"
 pep508_rs = "0.9"
@@ -49,6 +50,7 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "sync"] }
 toml = "1.0"
 url = "2"
+walkdir = "2.5"
 # Exact-pinned internal uv resolver crates: upgrade all uv-* crates together in one PR.
 uv-cache = "=0.0.107"
 uv-client = "=0.0.107"

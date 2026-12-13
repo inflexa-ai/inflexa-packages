@@ -1,6 +1,8 @@
 pub mod cli;
 pub mod config;
+pub mod elf_audit;
 pub mod error;
+pub mod load_check;
 mod lockfile;
 pub mod materialize;
 pub mod project;
@@ -13,9 +15,13 @@ use std::path::Path;
 use clap::Parser;
 use clap::error::ErrorKind;
 
-use crate::cli::{Cli, Commands, MaterializeArgs, SbomArgs, SolveArgs};
+use crate::cli::{
+    Cli, Commands, ElfAuditArgs, LoadCheckArgs, MaterializeArgs, SbomArgs, SolveArgs,
+};
 use crate::config::{ChannelConfig, parse_supported_platform};
+use crate::elf_audit::ElfAuditRequest;
 use crate::error::{PkgError, Result};
+use crate::load_check::LoadCheckRequest;
 use crate::materialize::{MaterializeRequest, MaterializeSummary};
 use crate::project::ProjectManifest;
 use crate::sbom::{SbomRequest, SbomSummary};
@@ -48,14 +54,14 @@ where
             let summary = execute_materialize(materialize_args).await?;
             Ok(Some(summary.format_report()))
         }
-        Commands::LoadCheck => Err(PkgError::NotImplemented {
-            command: "load-check",
-            issue: 14,
-        }),
-        Commands::ElfAudit => Err(PkgError::NotImplemented {
-            command: "elf-audit",
-            issue: 14,
-        }),
+        Commands::LoadCheck(args) => {
+            let summary = execute_load_check(args).await?;
+            Ok(Some(summary.format_report()))
+        }
+        Commands::ElfAudit(args) => {
+            let summary = execute_elf_audit(args)?;
+            Ok(Some(summary.format_report()))
+        }
         Commands::Sbom(sbom_args) => {
             let summary = execute_sbom(sbom_args).await?;
             Ok(Some(summary.format_report()))
@@ -78,6 +84,16 @@ fn parse_cli_platforms(
         }
     }
     Ok(Some(parsed))
+}
+
+async fn execute_load_check(args: LoadCheckArgs) -> Result<load_check::LoadCheckSummary> {
+    let request = LoadCheckRequest::new(args.prefixes, args.r_batch_size, args.jobs)?;
+    load_check::run_load_check(request).await
+}
+
+fn execute_elf_audit(args: ElfAuditArgs) -> Result<elf_audit::ElfAuditSummary> {
+    let request = ElfAuditRequest::new(args.prefixes)?;
+    elf_audit::audit_prefixes(&request)
 }
 
 async fn execute_sbom(args: SbomArgs) -> Result<SbomSummary> {

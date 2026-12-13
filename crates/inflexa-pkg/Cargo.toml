@@ -15,6 +15,7 @@ cyclonedx-bom.workspace = true
 filetime.workspace = true
 fs-err.workspace = true
 futures-util.workspace = true
+goblin.workspace = true
 pep440_rs.workspace = true
 pep508_rs.workspace = true
 purl.workspace = true
@@ -33,9 +34,10 @@ serde_json.workspace = true
 spdx.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "time", "io-util"] }
 toml.workspace = true
 url.workspace = true
+walkdir.workspace = true
 uv-cache.workspace = true
 uv-client.workspace = true
 uv-configuration.workspace = true
@@ -60,7 +62,7 @@ uv-workspace.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["net", "io-util"] }
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

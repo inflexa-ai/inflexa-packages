@@ -1,0 +1,1211 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::{CStr, OsString};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+
+use goblin::container::{Container, Ctx, Endian};
+use goblin::elf::{Dynamic, Elf, ProgramHeader, dynamic, header, program_header};
+use walkdir::WalkDir;
+
+use crate::error::{PkgError, Result, sanitize_single_line};
+
+const MAX_PHDRS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DYNAMIC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STRTAB_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DT_NEEDED_COUNT: usize = 4096;
+const MAX_DT_NEEDED_STR_LEN: usize = 1024;
+const MAX_RPATH_STR_LEN: usize = 16 * 1024;
+const MAX_SEARCH_PATH_SEGMENTS: usize = 256;
+const MAX_INHERITED_RPATH_DIRS: usize = 256;
+
+// Runtime ABI floor shipped in barebone `debian:trixie-slim` / `debian:bookworm-slim` (`runtime`):
+// 64-bit little-endian glibc (`libc6`), Linux dynamic linkers (matched by ELF `e_machine`), and
+// Debian GCC runtime libs (`libgcc-s1`, `libstdc++6`) required by PEP 600 `manylinux` wheels (such
+// as `numpy` and `polars`) that carry empty RPATH/RUNPATH. Conda-managed libs (`libz`, `libssl`,
+// `libsqlite3`, etc.) are excluded so accidental host linkage fails the audit.
+pub const GLIBC_FLOOR_SONAMES: &[&str] = &[
+    "ld-linux-aarch64.so.1",
+    "ld-linux-x86-64.so.2",
+    "libBrokenLocale.so.1",
+    "libanl.so.1",
+    "libc.so.6",
+    "libdl.so.2",
+    "libgcc_s.so.1",
+    "libm.so.6",
+    "libmvec.so.1",
+    "libnsl.so.1",
+    "libpthread.so.0",
+    "libresolv.so.2",
+    "librt.so.1",
+    "libstdc++.so.6",
+    "libutil.so.1",
+];
+
+#[derive(Debug, Clone)]
+pub struct ElfAuditRequest {
+    pub prefixes: Vec<PathBuf>,
+}
+
+impl ElfAuditRequest {
+    pub fn new(prefixes: Vec<PathBuf>) -> Result<Self> {
+        if prefixes.is_empty() {
+            return Err(PkgError::Usage(
+                "at least one `--prefix` path is required".to_string(),
+            ));
+        }
+        Ok(Self { prefixes })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ElfAuditSummary {
+    pub prefixes: Vec<PrefixAuditReport>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefixAuditReport {
+    pub prefix: PathBuf,
+    pub elf_files_audited: usize,
+}
+
+impl ElfAuditSummary {
+    pub fn format_report(&self) -> String {
+        let mut out = String::new();
+        for report in &self.prefixes {
+            out.push_str(&format!(
+                "elf-audit ok: {} ({} ELF files audited)\n",
+                report.prefix.display(),
+                report.elf_files_audited
+            ));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ElfAbi {
+    class: u8,
+    data: u8,
+    machine: u16,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedElf {
+    abi: ElfAbi,
+    is_executable: bool,
+    needed: Vec<String>,
+    has_runpath: bool,
+    own_rpaths: Vec<PathBuf>,
+    own_runpaths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AuditFailure {
+    prefix: PathBuf,
+    file: String,
+    detail: String,
+}
+
+struct PrefixAuditor<'a> {
+    canonical_prefix: &'a Path,
+    parsed_elfs: BTreeMap<PathBuf, ParsedElf>,
+    dir_entries: HashMap<PathBuf, PathBuf>,
+    escaping_entries: HashMap<PathBuf, PathBuf>,
+    failures: BTreeSet<AuditFailure>,
+    visited_any: HashSet<PathBuf>,
+}
+
+enum ResolveOutcome {
+    InPrefix(PathBuf),
+    EscapingSymlink(PathBuf),
+    InvalidElf(PathBuf),
+    AbiMismatch(PathBuf),
+    InvalidNeeded,
+    NotFound,
+}
+
+pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
+    if request.prefixes.is_empty() {
+        return Err(PkgError::Usage(
+            "at least one `--prefix` path is required".to_string(),
+        ));
+    }
+
+    let canonical_prefixes = resolve_prefix_dirs(&request.prefixes)?;
+    let mut reports = Vec::with_capacity(canonical_prefixes.len());
+    let mut all_failures = BTreeSet::new();
+
+    for prefix in &canonical_prefixes {
+        let (audited, failures) = audit_single_prefix(prefix)?;
+        reports.push(PrefixAuditReport {
+            prefix: prefix.clone(),
+            elf_files_audited: audited,
+        });
+        all_failures.extend(failures);
+    }
+
+    if !all_failures.is_empty() {
+        let lines: Vec<String> = all_failures
+            .into_iter()
+            .map(|f| {
+                format!(
+                    "  {} [{}]: {}",
+                    sanitize_single_line(&f.file),
+                    sanitize_single_line(&f.prefix.display().to_string()),
+                    sanitize_single_line(&f.detail)
+                )
+            })
+            .collect();
+        return Err(PkgError::ElfAudit(lines.join("\n")));
+    }
+
+    Ok(ElfAuditSummary { prefixes: reports })
+}
+
+pub(crate) fn resolve_prefix_dirs(prefixes: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut resolved = Vec::with_capacity(prefixes.len());
+    for raw in prefixes {
+        let meta = fs::metadata(raw).map_err(|source| PkgError::Io {
+            path: raw.display().to_string(),
+            source,
+        })?;
+        if !meta.is_dir() {
+            return Err(PkgError::Usage(format!(
+                "--prefix `{}` is not a directory",
+                raw.display()
+            )));
+        }
+        let canonical = fs::canonicalize(raw).map_err(|source| PkgError::Io {
+            path: raw.display().to_string(),
+            source,
+        })?;
+        if !resolved.contains(&canonical) {
+            resolved.push(canonical);
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn display_rel(path: &Path, prefix: &Path) -> String {
+    let rel = path.strip_prefix(prefix).unwrap_or(path);
+    if rel.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        rel.display().to_string()
+    }
+}
+
+fn audit_single_prefix(canonical_prefix: &Path) -> Result<(usize, BTreeSet<AuditFailure>)> {
+    let mut auditor = PrefixAuditor {
+        canonical_prefix,
+        parsed_elfs: BTreeMap::new(),
+        dir_entries: HashMap::new(),
+        escaping_entries: HashMap::new(),
+        failures: BTreeSet::new(),
+        visited_any: HashSet::new(),
+    };
+
+    for entry in WalkDir::new(canonical_prefix)
+        .follow_links(false)
+        .sort_by_file_name()
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                let err_path = err
+                    .path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| canonical_prefix.to_path_buf());
+                auditor.record_failure(&err_path, format!("directory walk failed: {err}"));
+                continue;
+            }
+        };
+
+        let path = entry.path();
+        let file_type = entry.file_type();
+        if file_type.is_dir() {
+            continue;
+        }
+
+        if file_type.is_symlink() {
+            let meta = match fs::metadata(path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    auditor.record_failure(path, format!("unreadable symlink: {err}"));
+                    continue;
+                }
+            };
+            let canonical_target = match fs::canonicalize(path) {
+                Ok(t) => t,
+                Err(err) => {
+                    auditor
+                        .record_failure(path, format!("failed to resolve symlink target: {err}"));
+                    continue;
+                }
+            };
+            if !canonical_target.starts_with(canonical_prefix) {
+                auditor
+                    .escaping_entries
+                    .insert(path.to_path_buf(), canonical_target.clone());
+                if meta.is_file() {
+                    match parse_elf_dynamic_info(path, canonical_prefix) {
+                        Ok((Some(_), _)) => {
+                            auditor.record_failure(
+                                path,
+                                format!(
+                                    "ELF file symlink escapes prefix to `{}`",
+                                    canonical_target.display()
+                                ),
+                            );
+                        }
+                        Ok((None, _)) => {}
+                        Err(msg) => auditor.record_failure(path, msg),
+                    }
+                }
+                continue;
+            }
+            if meta.is_file() {
+                auditor
+                    .dir_entries
+                    .insert(path.to_path_buf(), canonical_target);
+            }
+            continue;
+        }
+
+        if !file_type.is_file() {
+            continue;
+        }
+
+        auditor
+            .dir_entries
+            .insert(path.to_path_buf(), path.to_path_buf());
+        match parse_elf_dynamic_info(path, canonical_prefix) {
+            Ok((Some(elf), rpath_warnings)) => {
+                for warning in rpath_warnings {
+                    auditor.record_failure(path, warning);
+                }
+                auditor.parsed_elfs.insert(path.to_path_buf(), elf);
+            }
+            Ok((None, _)) => {}
+            Err(msg) => auditor.record_failure(path, msg),
+        }
+    }
+
+    auditor.run_graph_audit();
+
+    Ok((auditor.parsed_elfs.len(), auditor.failures))
+}
+
+impl PrefixAuditor<'_> {
+    fn record_failure(&mut self, file: &Path, detail: String) {
+        self.failures.insert(AuditFailure {
+            prefix: self.canonical_prefix.to_path_buf(),
+            file: display_rel(file, self.canonical_prefix),
+            detail,
+        });
+    }
+
+    fn run_graph_audit(&mut self) {
+        // Pass 1: audit from executables first so libraries linked by them inherit DT_RPATH per ld.so(8).
+        let executables: Vec<PathBuf> = self
+            .parsed_elfs
+            .iter()
+            .filter(|(_, elf)| elf.is_executable)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for exe in &executables {
+            self.audit_from_root(exe);
+        }
+
+        // Pass 2: compute transitive DT_RPATH reachability across all remaining unvisited ELFs
+        // before auditing any of them so root selection is completely independent of filename order.
+        let unvisited_providers: Vec<PathBuf> = self
+            .parsed_elfs
+            .iter()
+            .filter(|(path, elf)| {
+                !self.visited_any.contains(*path) && !elf.has_runpath && !elf.own_rpaths.is_empty()
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+
+        let mut reachable_from_other: HashSet<PathBuf> = HashSet::new();
+        for provider in &unvisited_providers {
+            for reached in self.collect_transitive_reachable(provider) {
+                if reached != *provider {
+                    reachable_from_other.insert(reached);
+                }
+            }
+        }
+
+        let standalone_roots: Vec<PathBuf> = self
+            .parsed_elfs
+            .keys()
+            .filter(|path| {
+                !self.visited_any.contains(*path) && !reachable_from_other.contains(*path)
+            })
+            .cloned()
+            .collect();
+        for root in &standalone_roots {
+            if !self.visited_any.contains(root) {
+                self.audit_from_root(root);
+            }
+        }
+
+        // Pass 3: audit isolated mutual-dependency cycles; providers first avoids filename-order sensitivity.
+        let mut remaining: Vec<PathBuf> = self
+            .parsed_elfs
+            .keys()
+            .filter(|path| !self.visited_any.contains(*path))
+            .cloned()
+            .collect();
+        remaining.sort_by_key(|path| {
+            let is_rpath_provider = self
+                .parsed_elfs
+                .get(path)
+                .is_some_and(|elf| !elf.has_runpath && !elf.own_rpaths.is_empty());
+            (!is_rpath_provider, path.clone())
+        });
+        for node in &remaining {
+            if !self.visited_any.contains(node) {
+                self.audit_from_root(node);
+            }
+        }
+    }
+
+    fn collect_transitive_reachable(&self, root: &Path) -> HashSet<PathBuf> {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
+        queue.push_back((root.to_path_buf(), Vec::new()));
+
+        while let Some((elf_path, inherited_rpaths)) = queue.pop_front() {
+            if !seen.insert(elf_path.clone()) {
+                continue;
+            }
+            let Some(elf) = self.parsed_elfs.get(&elf_path) else {
+                continue;
+            };
+            let (search_dirs, child_inherited, _exceeded) =
+                effective_search_dirs(elf, &inherited_rpaths);
+            for needed in &elf.needed {
+                if let ResolveOutcome::InPrefix(dep_key) =
+                    self.resolve_needed_in_prefix(needed, elf.abi, &search_dirs)
+                    && self.parsed_elfs.contains_key(&dep_key)
+                    && !seen.contains(&dep_key)
+                {
+                    queue.push_back((dep_key, child_inherited.clone()));
+                }
+            }
+        }
+        seen
+    }
+
+    fn audit_from_root(&mut self, root: &Path) {
+        // Iterative BFS matching glibc ld.so load-once-per-process semantics: each ELF is visited
+        // at most once per root, preventing stack overflow and exponential state blowup on DAGs/cycles.
+        let mut visited_in_root: HashSet<PathBuf> = HashSet::new();
+        let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
+
+        queue.push_back((root.to_path_buf(), Vec::new()));
+
+        while let Some((elf_path, inherited_rpaths)) = queue.pop_front() {
+            if !visited_in_root.insert(elf_path.clone()) {
+                continue;
+            }
+            self.visited_any.insert(elf_path.clone());
+
+            let Some(elf) = self.parsed_elfs.get(&elf_path).cloned() else {
+                continue;
+            };
+
+            let (search_dirs, child_inherited, rpath_cap_exceeded) =
+                effective_search_dirs(&elf, &inherited_rpaths);
+            if rpath_cap_exceeded {
+                self.record_failure(
+                    &elf_path,
+                    format!(
+                        "effective DT_RPATH search list exceeds limit of {MAX_INHERITED_RPATH_DIRS} unique directories"
+                    ),
+                );
+            }
+
+            for needed in &elf.needed {
+                match self.resolve_needed_in_prefix(needed, elf.abi, &search_dirs) {
+                    ResolveOutcome::InPrefix(dep_key) => {
+                        if self.parsed_elfs.contains_key(&dep_key)
+                            && !visited_in_root.contains(&dep_key)
+                        {
+                            queue.push_back((dep_key, child_inherited.clone()));
+                        }
+                    }
+                    ResolveOutcome::EscapingSymlink(target) => {
+                        self.record_failure(
+                            &elf_path,
+                            format!(
+                                "DT_NEEDED `{needed}` resolves to symlink escaping prefix (`{}`)",
+                                target.display()
+                            ),
+                        );
+                    }
+                    ResolveOutcome::InvalidElf(target) => {
+                        self.record_failure(
+                            &elf_path,
+                            format!(
+                                "DT_NEEDED `{needed}` matched non-ELF or corrupt file `{}` (ld.so stops with invalid ELF header)",
+                                display_rel(&target, self.canonical_prefix)
+                            ),
+                        );
+                    }
+                    ResolveOutcome::AbiMismatch(target) => {
+                        if !needed.contains('/') && is_in_glibc_floor(needed, elf.abi) {
+                            continue;
+                        }
+                        self.record_failure(
+                            &elf_path,
+                            format!(
+                                "DT_NEEDED `{needed}` matched incompatible ELF ABI `{}` and no compatible library was found",
+                                display_rel(&target, self.canonical_prefix)
+                            ),
+                        );
+                    }
+                    ResolveOutcome::InvalidNeeded => {
+                        self.record_failure(
+                            &elf_path,
+                            format!(
+                                "invalid bare DT_NEEDED `{needed}` (must be a single filename)"
+                            ),
+                        );
+                    }
+                    ResolveOutcome::NotFound => {
+                        if !needed.contains('/') && is_in_glibc_floor(needed, elf.abi) {
+                            continue;
+                        }
+                        self.record_failure(
+                            &elf_path,
+                            format!(
+                                "unresolved DT_NEEDED `{needed}` (not found in prefix RPATH/RUNPATH or glibc floor)"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_needed_in_prefix(
+        &self,
+        needed: &str,
+        expected_abi: ElfAbi,
+        search_dirs: &[PathBuf],
+    ) -> ResolveOutcome {
+        if needed.contains('/') {
+            if needed.ends_with('/') || needed.ends_with("/.") {
+                return ResolveOutcome::NotFound;
+            }
+            let path = Path::new(needed);
+            if !path.is_absolute() {
+                return ResolveOutcome::NotFound;
+            }
+            let Some(Component::Normal(file_name)) = path.components().next_back() else {
+                return ResolveOutcome::NotFound;
+            };
+            let Some(parent) = path.parent() else {
+                return ResolveOutcome::NotFound;
+            };
+            let Ok(canon_parent) = fs::canonicalize(parent) else {
+                return ResolveOutcome::NotFound;
+            };
+            if !canon_parent.starts_with(self.canonical_prefix) {
+                return ResolveOutcome::NotFound;
+            }
+            let candidate = canon_parent.join(file_name);
+            return self.lookup_candidate(&candidate, expected_abi);
+        }
+
+        let mut comps = Path::new(needed).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            return ResolveOutcome::InvalidNeeded;
+        }
+
+        // Glibc ld.so (`open_verify`) skips wrong ELF class/machine candidates and continues
+        // searching later RPATH dirs (multilib), but stops immediately with "invalid ELF header"
+        // when a name match is a non-ELF or corrupt file.
+        let mut first_abi_mismatch: Option<PathBuf> = None;
+        for dir in search_dirs {
+            let candidate = dir.join(needed);
+            match self.lookup_candidate(&candidate, expected_abi) {
+                ResolveOutcome::NotFound => continue,
+                ResolveOutcome::AbiMismatch(target) => {
+                    if first_abi_mismatch.is_none() {
+                        first_abi_mismatch = Some(target);
+                    }
+                }
+                outcome @ (ResolveOutcome::InPrefix(_)
+                | ResolveOutcome::EscapingSymlink(_)
+                | ResolveOutcome::InvalidElf(_)
+                | ResolveOutcome::InvalidNeeded) => {
+                    return outcome;
+                }
+            }
+        }
+
+        match first_abi_mismatch {
+            Some(target) => ResolveOutcome::AbiMismatch(target),
+            None => ResolveOutcome::NotFound,
+        }
+    }
+
+    fn lookup_candidate(&self, candidate: &Path, expected_abi: ElfAbi) -> ResolveOutcome {
+        if let Some(target) = self.dir_entries.get(candidate) {
+            return match self.parsed_elfs.get(target) {
+                Some(elf) if elf.abi == expected_abi => ResolveOutcome::InPrefix(target.clone()),
+                Some(_) => ResolveOutcome::AbiMismatch(target.clone()),
+                None => ResolveOutcome::InvalidElf(target.clone()),
+            };
+        }
+        if let Some(escaped) = self.escaping_entries.get(candidate) {
+            return ResolveOutcome::EscapingSymlink(escaped.clone());
+        }
+        ResolveOutcome::NotFound
+    }
+}
+
+fn effective_search_dirs(
+    elf: &ParsedElf,
+    inherited_rpaths: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
+    if elf.has_runpath {
+        // Per ld.so(8), DT_RUNPATH supersedes both own and inherited DT_RPATH and is not inherited.
+        (elf.own_runpaths.clone(), Vec::new(), false)
+    } else {
+        let (combined, exceeded) = merge_unique_paths(&elf.own_rpaths, inherited_rpaths);
+        let inherited = combined.clone();
+        (combined, inherited, exceeded)
+    }
+}
+
+fn parse_elf_dynamic_info(
+    path: &Path,
+    canonical_prefix: &Path,
+) -> std::result::Result<(Option<ParsedElf>, Vec<String>), String> {
+    let mut file = File::open(path).map_err(|err| format!("failed to open ELF file: {err}"))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat ELF file: {err}"))?;
+    if !file_meta.is_file() {
+        return Ok((None, Vec::new()));
+    }
+    let file_len = file_meta.len();
+
+    let hdr_buf =
+        read_at_most(&mut file, 64).map_err(|err| format!("failed to read ELF header: {err}"))?;
+
+    if hdr_buf.len() < 4 || &hdr_buf[..4] != header::ELFMAG {
+        return Ok((None, Vec::new()));
+    }
+    if hdr_buf.len() < 52 {
+        return Err("truncated ELF header".to_string());
+    }
+
+    let class = hdr_buf[header::EI_CLASS];
+    let container = match class {
+        header::ELFCLASS32 => Container::Little,
+        header::ELFCLASS64 => {
+            if hdr_buf.len() < 64 {
+                return Err("truncated 64-bit ELF header".to_string());
+            }
+            Container::Big
+        }
+        other => return Err(format!("unsupported ELF class {other}")),
+    };
+
+    let data = hdr_buf[header::EI_DATA];
+    let endian = match data {
+        header::ELFDATA2LSB => Endian::Little,
+        header::ELFDATA2MSB => Endian::Big,
+        other => return Err(format!("unsupported ELF endianness {other}")),
+    };
+
+    let ctx = Ctx::new(container, endian);
+    let hdr = Elf::parse_header(&hdr_buf).map_err(|err| format!("invalid ELF header: {err}"))?;
+
+    if hdr.e_type != header::ET_EXEC && hdr.e_type != header::ET_DYN {
+        return Ok((None, Vec::new()));
+    }
+
+    let abi = ElfAbi {
+        class,
+        data,
+        machine: hdr.e_machine,
+    };
+
+    if hdr.e_phnum == 0 {
+        return Ok((
+            Some(ParsedElf {
+                abi,
+                is_executable: hdr.e_type == header::ET_EXEC,
+                needed: Vec::new(),
+                has_runpath: false,
+                own_rpaths: Vec::new(),
+                own_runpaths: Vec::new(),
+            }),
+            Vec::new(),
+        ));
+    }
+
+    let expected_phentsize = ProgramHeader::size(ctx);
+    if usize::from(hdr.e_phentsize) != expected_phentsize {
+        return Err(format!(
+            "invalid ELF program header entry size {} (expected {expected_phentsize})",
+            hdr.e_phentsize
+        ));
+    }
+
+    let phnum = usize::from(hdr.e_phnum);
+    let phdr_total = phnum
+        .checked_mul(expected_phentsize)
+        .ok_or_else(|| "ELF program header table size overflow".to_string())?;
+    if phdr_total > MAX_PHDRS_BYTES {
+        return Err(format!(
+            "ELF program header table ({phdr_total} bytes) exceeds limit of {MAX_PHDRS_BYTES} bytes"
+        ));
+    }
+
+    let phdr_bytes = read_exact_at(&mut file, file_len, hdr.e_phoff, phdr_total)
+        .map_err(|err| format!("failed to read ELF program headers: {err}"))?;
+    let phdrs = ProgramHeader::parse(&phdr_bytes, 0, phnum, ctx)
+        .map_err(|err| format!("invalid ELF program headers: {err}"))?;
+
+    let has_interp = phdrs
+        .iter()
+        .any(|ph| ph.p_type == program_header::PT_INTERP);
+
+    let Some((dyn_idx, dyn_phdr)) = phdrs
+        .iter()
+        .enumerate()
+        .find(|(_, ph)| ph.p_type == program_header::PT_DYNAMIC)
+    else {
+        return Ok((
+            Some(ParsedElf {
+                abi,
+                is_executable: hdr.e_type == header::ET_EXEC || has_interp,
+                needed: Vec::new(),
+                has_runpath: false,
+                own_rpaths: Vec::new(),
+                own_runpaths: Vec::new(),
+            }),
+            Vec::new(),
+        ));
+    };
+
+    if dyn_phdr.p_filesz == 0 {
+        return Ok((
+            Some(ParsedElf {
+                abi,
+                is_executable: hdr.e_type == header::ET_EXEC || has_interp,
+                needed: Vec::new(),
+                has_runpath: false,
+                own_rpaths: Vec::new(),
+                own_runpaths: Vec::new(),
+            }),
+            Vec::new(),
+        ));
+    }
+
+    let dyn_size = usize::try_from(dyn_phdr.p_filesz)
+        .map_err(|_| "ELF PT_DYNAMIC segment size exceeds address space".to_string())?;
+    if dyn_size > MAX_DYNAMIC_BYTES {
+        return Err(format!(
+            "ELF PT_DYNAMIC segment ({dyn_size} bytes) exceeds limit of {MAX_DYNAMIC_BYTES} bytes"
+        ));
+    }
+
+    let dyn_bytes = read_exact_at(&mut file, file_len, dyn_phdr.p_offset, dyn_size)
+        .map_err(|err| format!("failed to read ELF PT_DYNAMIC segment: {err}"))?;
+
+    let mut adjusted_phdrs = phdrs.clone();
+    adjusted_phdrs[dyn_idx].p_offset = 0;
+
+    let Some(dyn_section) = Dynamic::parse(&dyn_bytes, &adjusted_phdrs, ctx)
+        .map_err(|err| format!("invalid ELF PT_DYNAMIC section: {err}"))?
+    else {
+        return Ok((
+            Some(ParsedElf {
+                abi,
+                is_executable: hdr.e_type == header::ET_EXEC || has_interp,
+                needed: Vec::new(),
+                has_runpath: false,
+                own_rpaths: Vec::new(),
+                own_runpaths: Vec::new(),
+            }),
+            Vec::new(),
+        ));
+    };
+
+    let is_pie = (dyn_section.info.flags_1 & dynamic::DF_1_PIE) != 0;
+    let is_executable = hdr.e_type == header::ET_EXEC || has_interp || is_pie;
+
+    let mut needed_offsets = Vec::new();
+    let mut seen_needed_offsets = HashSet::new();
+    let mut rpath_offsets = Vec::new();
+    let mut seen_rpath_offsets = HashSet::new();
+    let mut runpath_offsets = Vec::new();
+    let mut seen_runpath_offsets = HashSet::new();
+    let mut strtab_vaddr: Option<u64> = None;
+    let mut strtab_size: Option<u64> = None;
+
+    for entry in &dyn_section.dyns {
+        match entry.d_tag {
+            dynamic::DT_NEEDED => {
+                if seen_needed_offsets.insert(entry.d_val) {
+                    if needed_offsets.len() >= MAX_DT_NEEDED_COUNT {
+                        return Err(format!(
+                            "ELF exceeds maximum DT_NEEDED entry limit ({MAX_DT_NEEDED_COUNT})"
+                        ));
+                    }
+                    needed_offsets.push(entry.d_val);
+                }
+            }
+            dynamic::DT_RPATH => {
+                if seen_rpath_offsets.insert(entry.d_val) {
+                    if rpath_offsets.len() >= MAX_SEARCH_PATH_SEGMENTS {
+                        return Err(format!(
+                            "ELF exceeds maximum DT_RPATH entry limit ({MAX_SEARCH_PATH_SEGMENTS})"
+                        ));
+                    }
+                    rpath_offsets.push(entry.d_val);
+                }
+            }
+            dynamic::DT_RUNPATH => {
+                if seen_runpath_offsets.insert(entry.d_val) {
+                    if runpath_offsets.len() >= MAX_SEARCH_PATH_SEGMENTS {
+                        return Err(format!(
+                            "ELF exceeds maximum DT_RUNPATH entry limit ({MAX_SEARCH_PATH_SEGMENTS})"
+                        ));
+                    }
+                    runpath_offsets.push(entry.d_val);
+                }
+            }
+            dynamic::DT_STRTAB => strtab_vaddr = Some(entry.d_val),
+            dynamic::DT_STRSZ => strtab_size = Some(entry.d_val),
+            _ => {}
+        }
+    }
+
+    if needed_offsets.is_empty() && rpath_offsets.is_empty() && runpath_offsets.is_empty() {
+        return Ok((
+            Some(ParsedElf {
+                abi,
+                is_executable,
+                needed: Vec::new(),
+                has_runpath: false,
+                own_rpaths: Vec::new(),
+                own_runpaths: Vec::new(),
+            }),
+            Vec::new(),
+        ));
+    }
+
+    let vaddr = strtab_vaddr.ok_or_else(|| "ELF PT_DYNAMIC missing DT_STRTAB".to_string())?;
+    let strsz_u64 = strtab_size.ok_or_else(|| "ELF PT_DYNAMIC missing DT_STRSZ".to_string())?;
+    let strsz =
+        usize::try_from(strsz_u64).map_err(|_| "ELF DT_STRSZ exceeds address space".to_string())?;
+    if strsz == 0 || strsz > MAX_STRTAB_BYTES {
+        return Err(format!(
+            "ELF DT_STRSZ ({strsz} bytes) is outside valid range 1..={MAX_STRTAB_BYTES}"
+        ));
+    }
+
+    let strtab_file_offset = vm_to_file_offset(&phdrs, vaddr, strsz_u64)
+        .ok_or_else(|| format!("ELF DT_STRTAB virtual address {vaddr:#x} is not file-backed"))?;
+    let strtab_bytes = read_exact_at(&mut file, file_len, strtab_file_offset, strsz)
+        .map_err(|err| format!("failed to read ELF DT_STRTAB: {err}"))?;
+
+    let mut needed = Vec::with_capacity(needed_offsets.len());
+    let mut seen_needed = HashSet::with_capacity(needed_offsets.len());
+    for off in needed_offsets {
+        let s = read_dynstr(&strtab_bytes, off, "DT_NEEDED", MAX_DT_NEEDED_STR_LEN)?;
+        if s.is_empty() {
+            return Err("ELF contains empty DT_NEEDED entry".to_string());
+        }
+        if seen_needed.insert(s) {
+            needed.push(s.to_string());
+        }
+    }
+
+    let origin_dir = path
+        .parent()
+        .ok_or_else(|| "ELF path has no parent directory".to_string())?;
+
+    let has_runpath = !runpath_offsets.is_empty();
+    let mut own_rpaths = Vec::new();
+    let mut own_runpaths = Vec::new();
+    let mut rpath_errors = Vec::new();
+
+    if has_runpath {
+        let mut total_segments = 0usize;
+        for off in runpath_offsets {
+            let raw = read_dynstr(&strtab_bytes, off, "DT_RUNPATH", MAX_RPATH_STR_LEN)?;
+            collect_search_dirs(
+                raw,
+                "DT_RUNPATH",
+                origin_dir,
+                canonical_prefix,
+                &mut total_segments,
+                &mut own_runpaths,
+                &mut rpath_errors,
+            );
+        }
+    } else {
+        let mut total_segments = 0usize;
+        for off in rpath_offsets {
+            let raw = read_dynstr(&strtab_bytes, off, "DT_RPATH", MAX_RPATH_STR_LEN)?;
+            collect_search_dirs(
+                raw,
+                "DT_RPATH",
+                origin_dir,
+                canonical_prefix,
+                &mut total_segments,
+                &mut own_rpaths,
+                &mut rpath_errors,
+            );
+        }
+    }
+
+    Ok((
+        Some(ParsedElf {
+            abi,
+            is_executable,
+            needed,
+            has_runpath,
+            own_rpaths,
+            own_runpaths,
+        }),
+        rpath_errors,
+    ))
+}
+
+fn vm_to_file_offset(phdrs: &[ProgramHeader], vaddr: u64, size: u64) -> Option<u64> {
+    for ph in phdrs {
+        if ph.p_type == program_header::PT_LOAD && vaddr >= ph.p_vaddr {
+            let delta = vaddr - ph.p_vaddr;
+            if delta
+                .checked_add(size)
+                .is_some_and(|end| end <= ph.p_filesz)
+            {
+                return ph.p_offset.checked_add(delta);
+            }
+        }
+    }
+    None
+}
+
+fn read_dynstr<'a>(
+    strtab: &'a [u8],
+    offset: u64,
+    tag_name: &str,
+    max_len: usize,
+) -> std::result::Result<&'a str, String> {
+    let idx = usize::try_from(offset)
+        .map_err(|_| format!("ELF {tag_name} string offset {offset} exceeds address space"))?;
+    let tail = strtab.get(idx..).ok_or_else(|| {
+        format!(
+            "ELF {tag_name} string offset {idx} is out of bounds for DT_STRTAB ({} bytes)",
+            strtab.len()
+        )
+    })?;
+    let bounded = &tail[..tail.len().min(max_len.saturating_add(1))];
+    let cstr = CStr::from_bytes_until_nul(bounded).map_err(|_| {
+        format!("ELF {tag_name} string at offset {idx} is unterminated or exceeds {max_len} bytes")
+    })?;
+    cstr.to_str()
+        .map_err(|err| format!("ELF {tag_name} string at offset {idx} is not valid UTF-8: {err}"))
+}
+
+fn collect_search_dirs(
+    raw_list: &str,
+    tag_name: &str,
+    origin_dir: &Path,
+    canonical_prefix: &Path,
+    total_segments: &mut usize,
+    out: &mut Vec<PathBuf>,
+    errors: &mut Vec<String>,
+) {
+    if raw_list.is_empty() {
+        return;
+    }
+    for segment in raw_list.split(':') {
+        *total_segments += 1;
+        if *total_segments > MAX_SEARCH_PATH_SEGMENTS {
+            errors.push(format!(
+                "{tag_name} exceeds maximum search path segment limit ({MAX_SEARCH_PATH_SEGMENTS})"
+            ));
+            return;
+        }
+        if segment.is_empty() {
+            errors.push(format!(
+                "unsafe empty token in {tag_name} `{raw_list}` (ld.so searches CWD)"
+            ));
+            continue;
+        }
+        let expanded = expand_origin(segment, origin_dir);
+        if !expanded.is_absolute() {
+            errors.push(format!("unsafe CWD-relative {tag_name} entry `{segment}`"));
+            continue;
+        }
+        match fs::canonicalize(&expanded) {
+            Ok(canonical) => {
+                if !canonical.starts_with(canonical_prefix) {
+                    errors.push(format!(
+                        "unsafe {tag_name} entry `{segment}` resolves outside prefix to `{}`",
+                        canonical.display()
+                    ));
+                    continue;
+                }
+                if canonical.is_dir() && !out.contains(&canonical) {
+                    out.push(canonical);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if !nearest_existing_ancestor_in_prefix(&expanded, canonical_prefix) {
+                    errors.push(format!(
+                        "unsafe {tag_name} entry `{segment}` points outside prefix"
+                    ));
+                }
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "failed to resolve {tag_name} entry `{segment}`: {err}"
+                ));
+            }
+        }
+    }
+}
+
+fn nearest_existing_ancestor_in_prefix(path: &Path, canonical_prefix: &Path) -> bool {
+    let mut cur = path;
+    while let Some(last) = cur.components().next_back() {
+        if matches!(last, Component::ParentDir) {
+            return false;
+        }
+        let Some(ancestor) = cur.parent() else {
+            return false;
+        };
+        match fs::canonicalize(ancestor) {
+            Ok(canon) => return canon.starts_with(canonical_prefix),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                cur = ancestor;
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn expand_origin(segment: &str, origin_dir: &Path) -> PathBuf {
+    let mut out = OsString::with_capacity(segment.len() + origin_dir.as_os_str().len());
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &segment[i..];
+        if rest.starts_with("${ORIGIN}") {
+            out.push(origin_dir.as_os_str());
+            i += "${ORIGIN}".len();
+        } else if rest.starts_with("$ORIGIN") {
+            let next = bytes.get(i + "$ORIGIN".len());
+            if next.is_none() || next == Some(&b'/') {
+                out.push(origin_dir.as_os_str());
+                i += "$ORIGIN".len();
+            } else {
+                out.push("$");
+                i += 1;
+            }
+        } else if let Some(ch) = rest.chars().next() {
+            let mut buf = [0u8; 4];
+            out.push(ch.encode_utf8(&mut buf));
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    PathBuf::from(out)
+}
+
+fn merge_unique_paths(own: &[PathBuf], inherited: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+    let mut merged = Vec::with_capacity(
+        own.len()
+            .saturating_add(inherited.len())
+            .min(MAX_INHERITED_RPATH_DIRS),
+    );
+    let mut exceeded = false;
+    for p in own.iter().chain(inherited.iter()) {
+        if !merged.contains(p) {
+            if merged.len() >= MAX_INHERITED_RPATH_DIRS {
+                exceeded = true;
+                break;
+            }
+            merged.push(p.clone());
+        }
+    }
+    (merged, exceeded)
+}
+
+fn is_in_glibc_floor(soname: &str, abi: ElfAbi) -> bool {
+    is_in_glibc_floor_abi(soname, abi.class, abi.data, abi.machine)
+}
+
+fn is_in_glibc_floor_abi(soname: &str, class: u8, data: u8, e_machine: u16) -> bool {
+    if class != header::ELFCLASS64
+        || data != header::ELFDATA2LSB
+        || !matches!(e_machine, header::EM_X86_64 | header::EM_AARCH64)
+    {
+        return false;
+    }
+    if soname == "ld-linux-x86-64.so.2" {
+        return e_machine == header::EM_X86_64;
+    }
+    if soname == "ld-linux-aarch64.so.1" {
+        return e_machine == header::EM_AARCH64;
+    }
+    // glibc 2.36 of `debian:bookworm-slim` builds `libmvec.so.1` for x86_64 only. glibc 2.41 of
+    // `debian:trixie-slim` builds it for aarch64 too, but the floor is what both images ship.
+    if soname == "libmvec.so.1" {
+        return e_machine == header::EM_X86_64;
+    }
+    GLIBC_FLOOR_SONAMES.binary_search(&soname).is_ok()
+}
+
+fn read_at_most(file: &mut File, max_len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(max_len);
+    let limit = u64::try_from(max_len).unwrap_or(u64::MAX);
+    file.take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_exact_at(
+    file: &mut File,
+    file_len: u64,
+    offset: u64,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    let len_u64 = u64::try_from(len).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidData, "requested read length exceeds u64")
+    })?;
+    let end = offset.checked_add(len_u64).ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidData, "ELF segment offset + size overflow")
+    })?;
+    if end > file_len {
+        return Err(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            format!("ELF segment range {offset}..{end} exceeds file size {file_len}"),
+        ));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glibc_floor_list_is_sorted_and_enforces_abi_and_exclusions() {
+        assert!(
+            GLIBC_FLOOR_SONAMES.windows(2).all(|w| w[0] < w[1]),
+            "GLIBC_FLOOR_SONAMES must stay sorted for binary_search"
+        );
+        let x64 = (header::ELFCLASS64, header::ELFDATA2LSB, header::EM_X86_64);
+        let arm64 = (header::ELFCLASS64, header::ELFDATA2LSB, header::EM_AARCH64);
+
+        assert!(is_in_glibc_floor_abi("libc.so.6", x64.0, x64.1, x64.2));
+        assert!(is_in_glibc_floor_abi(
+            "libm.so.6",
+            arm64.0,
+            arm64.1,
+            arm64.2
+        ));
+        assert!(is_in_glibc_floor_abi("libgcc_s.so.1", x64.0, x64.1, x64.2));
+        assert!(is_in_glibc_floor_abi(
+            "libstdc++.so.6",
+            arm64.0,
+            arm64.1,
+            arm64.2
+        ));
+        assert!(is_in_glibc_floor_abi(
+            "ld-linux-x86-64.so.2",
+            x64.0,
+            x64.1,
+            x64.2
+        ));
+        assert!(!is_in_glibc_floor_abi(
+            "ld-linux-x86-64.so.2",
+            arm64.0,
+            arm64.1,
+            arm64.2
+        ));
+        assert!(is_in_glibc_floor_abi(
+            "ld-linux-aarch64.so.1",
+            arm64.0,
+            arm64.1,
+            arm64.2
+        ));
+        assert!(!is_in_glibc_floor_abi(
+            "ld-linux-aarch64.so.1",
+            x64.0,
+            x64.1,
+            x64.2
+        ));
+        // 32-bit, big-endian, or unsupported architectures are rejected.
+        assert!(!is_in_glibc_floor_abi(
+            "libc.so.6",
+            header::ELFCLASS32,
+            header::ELFDATA2LSB,
+            header::EM_386
+        ));
+        assert!(!is_in_glibc_floor_abi(
+            "libc.so.6",
+            header::ELFCLASS64,
+            header::ELFDATA2MSB,
+            header::EM_X86_64
+        ));
+        assert!(!is_in_glibc_floor_abi("libz.so.1", x64.0, x64.1, x64.2));
+        assert!(!is_in_glibc_floor_abi("libssl.so.3", x64.0, x64.1, x64.2));
+        assert!(!is_in_glibc_floor_abi(
+            "libsqlite3.so.0",
+            x64.0,
+            x64.1,
+            x64.2
+        ));
+    }
+
+    #[test]
+    fn origin_expansion_matches_ld_so_tokens() {
+        let origin = Path::new("/opt/env/bin");
+        assert_eq!(
+            expand_origin("$ORIGIN", origin),
+            PathBuf::from("/opt/env/bin")
+        );
+        assert_eq!(
+            expand_origin("$ORIGIN/../lib", origin),
+            PathBuf::from("/opt/env/bin/../lib")
+        );
+        assert_eq!(
+            expand_origin("${ORIGIN}/../lib", origin),
+            PathBuf::from("/opt/env/bin/../lib")
+        );
+        assert_eq!(
+            expand_origin("${ORIGIN}extra", origin),
+            PathBuf::from("/opt/env/binextra")
+        );
+        assert_eq!(
+            expand_origin("$ORIGIN_EXTRA/lib", origin),
+            PathBuf::from("$ORIGIN_EXTRA/lib")
+        );
+    }
+}

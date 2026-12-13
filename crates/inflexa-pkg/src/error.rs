@@ -70,6 +70,12 @@ pub enum PkgError {
     #[error("sbom error: {}", Sanitized(.0))]
     Sbom(String),
 
+    #[error("elf-audit failed:\n{}", Sanitized(.0))]
+    ElfAudit(String),
+
+    #[error("load-check failed:\n{}", Sanitized(.0))]
+    LoadCheck(String),
+
     #[error(
         "`inflexa-pkg {command}` is not implemented yet (tracked in inflexa-ai/inflexa-packages#{issue})"
     )]
@@ -87,7 +93,12 @@ impl PkgError {
             Self::Conflict { .. } => EXIT_CONFLICT,
             Self::Network { .. } => EXIT_NETWORK,
             Self::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
-            Self::Io { .. } | Self::Solve(_) | Self::Materialize(_) | Self::Sbom(_) => EXIT_ERROR,
+            Self::Io { .. }
+            | Self::Solve(_)
+            | Self::Materialize(_)
+            | Self::Sbom(_)
+            | Self::ElfAudit(_)
+            | Self::LoadCheck(_) => EXIT_ERROR,
         };
         ExitCode::from(code)
     }
@@ -110,7 +121,7 @@ impl fmt::Display for Sanitized<'_> {
     }
 }
 
-fn sanitize_single_line(input: &str) -> String {
+pub(crate) fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         if ch.is_control() {

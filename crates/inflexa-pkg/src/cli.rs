@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::error::EXIT_CODES_HELP;
+use crate::load_check::DEFAULT_R_BATCH_SIZE;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,10 +23,10 @@ pub enum Commands {
     Solve(SolveArgs),
     /// Assemble `/opt/env` or `/opt/tools` offline from a solved lockfile, `pkg-cache/`, and `custom-pkgs/`
     Materialize(MaterializeArgs),
-    /// Run offline Python, R, and CLI import/load checks on a prefix (tracked in #14)
-    LoadCheck,
-    /// Audit ELF binaries and shared libraries in a prefix (tracked in #14)
-    ElfAudit,
+    /// Run offline Python, R, and CLI import/load checks on a prefix
+    LoadCheck(LoadCheckArgs),
+    /// Audit ELF binaries and shared libraries in a prefix
+    ElfAudit(ElfAuditArgs),
     /// Emit a deterministic CycloneDX 1.6 SBOM from a solved lockfile
     Sbom(SbomArgs),
 }
@@ -105,4 +106,26 @@ pub struct MaterializeArgs {
     /// Target platform subdir (defaults to the current host platform)
     #[arg(long)]
     pub platform: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LoadCheckArgs {
+    /// Materialized prefix to check, such as `/opt/env` or `/opt/tools` (repeatable)
+    #[arg(long = "prefix", required = true)]
+    pub prefixes: Vec<PathBuf>,
+
+    /// R namespaces loaded per `Rscript` process; one process for all hits the DLL cap of R
+    #[arg(long, default_value_t = DEFAULT_R_BATCH_SIZE)]
+    pub r_batch_size: usize,
+
+    /// Concurrent child processes; defaults to available CPU parallelism
+    #[arg(long)]
+    pub jobs: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct ElfAuditArgs {
+    /// Materialized prefix to audit, such as `/opt/env` or `/opt/tools` (repeatable)
+    #[arg(long = "prefix", required = true)]
+    pub prefixes: Vec<PathBuf>,
 }
