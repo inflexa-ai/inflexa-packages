@@ -1,0 +1,1357 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Once};
+
+use rattler_conda_types::{GenericVirtualPackage, RepoDataRecord, Subdir};
+use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPath, Verbatim};
+use tokio::sync::Semaphore;
+use url::Url;
+use uv_cache::Cache;
+use uv_client::{AuthIntegration, BaseClientBuilder, RegistryClientBuilder};
+use uv_configuration::{
+    BuildKind, BuildOptions, BuildOutput, Constraints, DependencyModifiers, NoBinary, NoBuild,
+    NoSources,
+};
+use uv_distribution::{ArchiveMetadata, DistributionDatabase};
+use uv_distribution_filename::DistFilename;
+use uv_distribution_types::{
+    BuildableSource, BuiltDist, CachedDist, ConfigSettings, DependencyMetadata, Dist,
+    ExtraBuildRequires, ExtraBuildVariables, File, Index, IndexCapabilities, IndexLocations,
+    IndexMetadata, IndexUrl, InstalledDist, InstalledDistKind, InstalledRegistryDist, Name,
+    PackageConfigSettings, RemoteSource, Requirement, RequiresPython, ResolvedDist, SourceDist,
+    StaticMetadata, VerbatimFile,
+};
+use uv_git::GitResolver;
+use uv_normalize::PackageName;
+use uv_pep440::{Operator, Version, VersionSpecifier, VersionSpecifiers};
+use uv_pep508::{MarkerEnvironment, MarkerEnvironmentBuilder, VerbatimUrl};
+use uv_platform_tags::{Arch, Os, Platform as UvPlatform, Tags, TagsOptions};
+use uv_pypi_types::{
+    Conflicts, HashAlgorithm, HashDigest, ResolutionMetadata, ResolverMarkerEnvironment,
+    VerbatimParsedUrl,
+};
+use uv_python_interpreter::{Interpreter, PythonEnvironment};
+use uv_resolver::{
+    DefaultResolverProvider, Exclusions, FlatIndex, InMemoryIndex, Manifest, MetadataResponse,
+    Options, PackageVersionsResult, Preference, Preferences, PythonRequirement, ResolveError,
+    Resolver, ResolverEnvironment, ResolverOutput, ResolverProvider, VariantsJsonResponse,
+    WheelMetadataResult,
+};
+use uv_resolver_types::MetadataUnavailable;
+use uv_static::TarBackend;
+use uv_types::{
+    AnyErrorBuild, BuildArena, BuildContext, BuildIsolation, BuildStack, HashStrategy,
+    InstalledPackagesProvider, ResolvedRequirements, SourceBuildTrait,
+};
+use uv_workspace::WorkspaceCache;
+
+use crate::error::{PkgError, Result, format_error_chain};
+use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
+
+static INIT_UV_PREVIEW: Once = Once::new();
+
+pub struct PypiSolveInput<'a> {
+    pub environment: &'a str,
+    pub subdir: Subdir,
+    pub python_version: &'a str,
+    pub virtual_packages: &'a [GenericVirtualPackage],
+    pub indexes: &'a [Url],
+    pub conda_records: &'a [RepoDataRecord],
+    pub base_packages: &'a [PypiPackageData],
+    pub requested: &'a [pep508_rs::Requirement],
+    pub cache_dir: &'a Path,
+}
+
+pub struct PypiSolveOutput {
+    pub packages: Vec<PypiPackageData>,
+    pub dropped_unused: Vec<String>,
+}
+
+pub(crate) fn conda_changes_require_pypi_resolve(
+    base_conda: &[RepoDataRecord],
+    solved_conda: &[RepoDataRecord],
+    base_pypi: &[PypiPackageData],
+) -> bool {
+    if base_pypi.is_empty() {
+        return false;
+    }
+    let base_installed = CondaInstalledPackages::from_conda_records(base_conda);
+    let solved_installed = CondaInstalledPackages::from_conda_records(solved_conda);
+    if base_installed.versions() != solved_installed.versions() {
+        return true;
+    }
+    base_pypi.iter().any(|pkg| {
+        PackageName::from_str(pkg.name().as_ref())
+            .is_ok_and(|name| solved_installed.contains(&name))
+    })
+}
+
+pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
+    if input.base_packages.is_empty() && input.requested.is_empty() {
+        return Ok(PypiSolveOutput {
+            packages: Vec::new(),
+            dropped_unused: Vec::new(),
+        });
+    }
+
+    INIT_UV_PREVIEW.call_once(|| {
+        // `uv-preview` panics on resolution if its process-global state is uninitialized.
+        // An `Err` here means another caller already finalized global preview state.
+        if uv_preview::set(uv_preview::Preview::default()).is_err() {}
+    });
+
+    let requested_uv = convert_requested_pypi(input.requested)?;
+
+    let (markers, tags, requires_python, python_req, env) =
+        build_target_environment(input.subdir, input.python_version, input.virtual_packages)?;
+    let locations = build_index_locations(input.indexes)?;
+    let cache = Cache::from_path(input.cache_dir.join("uv"));
+    let base_client = BaseClientBuilder::default()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        // Disable ambient credential probing (~/.netrc, UV_CREDENTIALS_DIR, HF_TOKEN, cloud signers).
+        .auth_integration(AuthIntegration::NoAuthMiddleware);
+    let client = RegistryClientBuilder::new(base_client, cache.clone())
+        .index_locations(locations.clone())
+        .build()
+        .map_err(|err| PkgError::Network {
+            target: "pypi".to_string(),
+            detail: format_error_chain(&err),
+        })?;
+
+    let conda_installed = CondaInstalledPackages::from_conda_records(input.conda_records);
+    let conda_constraints = conda_installed.as_constraints();
+    let (preferences, dependency_metadata, locked_sdists, unused_sorted) =
+        extract_base_state(input.base_packages, &requested_uv, &conda_installed, &env)?;
+
+    let locked_sdist_names: HashSet<PackageName> =
+        locked_sdists.iter().map(|(name, _)| name.clone()).collect();
+
+    let ctx = NoBuildContext {
+        cache,
+        git: GitResolver::default(),
+        build_arena: BuildArena::default(),
+        capabilities: IndexCapabilities::default(),
+        dependency_metadata,
+        // `NoBuildResolverProvider` enforces `NoBuild::All` on every non-locked-sdist package
+        // and blocks every unlocked sdist version before `DistributionDatabase` can build.
+        build_options: BuildOptions::new(NoBinary::None, NoBuild::None),
+        config_settings: ConfigSettings::default(),
+        config_settings_package: PackageConfigSettings::default(),
+        sources: NoSources::default(),
+        locations,
+        workspace_cache: WorkspaceCache::default(),
+        extra_build_requires: ExtraBuildRequires::default(),
+        extra_build_variables: ExtraBuildVariables::default(),
+    };
+
+    let runner = PypiSolveRunner {
+        client: &client,
+        ctx: &ctx,
+        requires_python: &requires_python,
+        python_req: &python_req,
+        env: &env,
+        markers: &markers,
+        tags: &tags,
+        preferences: &preferences,
+        conda_installed,
+        conda_constraints,
+        no_build_options: BuildOptions::new(NoBinary::None, NoBuild::All),
+        allow_sdist_options: BuildOptions::new(NoBinary::None, NoBuild::None),
+        locked_sdist_names: Arc::new(locked_sdist_names),
+        locked_sdists: Arc::new(locked_sdists),
+        flat_index: FlatIndex::default(),
+        in_memory: InMemoryIndex::default(),
+        hasher: HashStrategy::default(),
+        downloads_semaphore: Arc::new(Semaphore::new(16)),
+    };
+
+    // Tier 1: soft-prefer `base.lock` versions while keeping all catalog packages.
+    let all_reqs = build_requirements(&requested_uv, &unused_sorted);
+    let tier1_conflict = match runner.resolve(&all_reqs).await {
+        Ok(output) => {
+            let packages = convert_resolution(output, input.base_packages)?;
+            return Ok(PypiSolveOutput {
+                packages,
+                dropped_unused: Vec::new(),
+            });
+        }
+        Err(ResolveError::NoSolution(err)) => err,
+        Err(err) => return Err(map_resolve_error(err, input.environment, input.subdir)),
+    };
+
+    // Check whether the requested packages alone are satisfiable. If not, report Tier 4 conflict.
+    let req_only = build_requirements(&requested_uv, &[]);
+    match runner.resolve(&req_only).await {
+        Ok(_) => {}
+        Err(ResolveError::NoSolution(err)) => {
+            return Err(PkgError::Conflict {
+                environment: input.environment.to_string(),
+                platform: input.subdir.to_string(),
+                detail: err.to_string(),
+            });
+        }
+        Err(err) => return Err(map_resolve_error(err, input.environment, input.subdir)),
+    }
+
+    // Tier 2 fast path: try dropping unused packages named in PubGrub's conflict derivation tree,
+    // then verify inclusion-minimality by re-adding candidates in sorted order.
+    let unused_set: BTreeSet<PackageName> = unused_sorted.iter().cloned().collect();
+    let mut conflict_candidates: Vec<PackageName> = tier1_conflict
+        .packages()
+        .filter(|name| unused_set.contains(*name))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut kept_unused = if !conflict_candidates.is_empty() {
+        let candidate_set: BTreeSet<&PackageName> = conflict_candidates.iter().collect();
+        let mut base_kept: Vec<PackageName> = unused_sorted
+            .iter()
+            .filter(|name| !candidate_set.contains(name))
+            .cloned()
+            .collect();
+        let trial_reqs = build_requirements(&requested_uv, &base_kept);
+        match runner.resolve(&trial_reqs).await {
+            Ok(_) => {
+                for candidate in conflict_candidates.drain(..) {
+                    base_kept.push(candidate.clone());
+                    let check_reqs = build_requirements(&requested_uv, &base_kept);
+                    match runner.resolve(&check_reqs).await {
+                        Ok(_) => {}
+                        Err(ResolveError::NoSolution(_)) => {
+                            let _ = base_kept.pop();
+                        }
+                        Err(err) => {
+                            return Err(map_resolve_error(err, input.environment, input.subdir));
+                        }
+                    }
+                }
+                base_kept
+            }
+            Err(ResolveError::NoSolution(_)) => {
+                let mut kept = Vec::new();
+                keep_maximal_unused_pypi(
+                    &runner,
+                    &requested_uv,
+                    &mut kept,
+                    &unused_sorted,
+                    input.environment,
+                    input.subdir,
+                )
+                .await?;
+                kept
+            }
+            Err(err) => return Err(map_resolve_error(err, input.environment, input.subdir)),
+        }
+    } else {
+        let mut kept = Vec::new();
+        keep_maximal_unused_pypi(
+            &runner,
+            &requested_uv,
+            &mut kept,
+            &unused_sorted,
+            input.environment,
+            input.subdir,
+        )
+        .await?;
+        kept
+    };
+
+    kept_unused.sort();
+    let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
+    let dropped_unused: Vec<String> = unused_sorted
+        .iter()
+        .filter(|name| !kept_set.contains(name))
+        .map(ToString::to_string)
+        .collect();
+
+    let final_reqs = build_requirements(&requested_uv, &kept_unused);
+    let final_output = runner
+        .resolve(&final_reqs)
+        .await
+        .map_err(|err| map_resolve_error(err, input.environment, input.subdir))?;
+    let packages = convert_resolution(final_output, input.base_packages)?;
+
+    Ok(PypiSolveOutput {
+        packages,
+        dropped_unused,
+    })
+}
+
+async fn keep_maximal_unused_pypi<'a>(
+    runner: &PypiSolveRunner<'a>,
+    requested: &[uv_pep508::Requirement<VerbatimParsedUrl>],
+    kept: &mut Vec<PackageName>,
+    candidates: &[PackageName],
+    environment: &str,
+    subdir: Subdir,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut trial = Vec::with_capacity(kept.len() + candidates.len());
+    trial.extend(kept.iter().cloned());
+    trial.extend(candidates.iter().cloned());
+    let reqs = build_requirements(requested, &trial);
+    match runner.resolve(&reqs).await {
+        Ok(_) => {
+            kept.extend(candidates.iter().cloned());
+            return Ok(());
+        }
+        Err(ResolveError::NoSolution(_)) => {}
+        Err(err) => return Err(map_resolve_error(err, environment, subdir)),
+    }
+    if candidates.len() == 1 {
+        return Ok(());
+    }
+    let mid = candidates.len() / 2;
+    Box::pin(keep_maximal_unused_pypi(
+        runner,
+        requested,
+        kept,
+        &candidates[..mid],
+        environment,
+        subdir,
+    ))
+    .await?;
+    Box::pin(keep_maximal_unused_pypi(
+        runner,
+        requested,
+        kept,
+        &candidates[mid..],
+        environment,
+        subdir,
+    ))
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct CondaInstalledPackages {
+    by_name: Arc<BTreeMap<PackageName, InstalledDist>>,
+}
+
+impl CondaInstalledPackages {
+    fn from_conda_records(records: &[RepoDataRecord]) -> Self {
+        let mut by_name = BTreeMap::new();
+        for record in records {
+            let version_str = record.package_record.version.to_string();
+            let Ok(version) = Version::from_str(&version_str) else {
+                continue;
+            };
+
+            let pypi_names: Vec<PackageName> = match &record.package_record.purls {
+                Some(purls) => purls
+                    .iter()
+                    .filter(|purl| purl.package_type() == "pypi")
+                    .filter_map(|purl| PackageName::from_str(purl.name()).ok())
+                    .collect(),
+                None => {
+                    let conda_name = record.package_record.name.as_normalized();
+                    let depends_on_python = conda_name != "python"
+                        && record.package_record.depends.iter().any(|dep| {
+                            matches!(dep.split_whitespace().next(), Some("python" | "python_abi"))
+                        });
+                    if depends_on_python {
+                        PackageName::from_str(conda_name).into_iter().collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+
+            for name in pypi_names {
+                let dist =
+                    InstalledDist::from(InstalledDistKind::Registry(InstalledRegistryDist {
+                        name: name.clone(),
+                        version: version.clone(),
+                        path: PathBuf::from(format!("/conda/{name}-{version}.dist-info"))
+                            .into_boxed_path(),
+                        cache_info: None,
+                        build_info: None,
+                    }));
+                by_name.entry(name).or_insert(dist);
+            }
+        }
+        Self {
+            by_name: Arc::new(by_name),
+        }
+    }
+
+    fn contains(&self, name: &PackageName) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    fn versions(&self) -> BTreeMap<&PackageName, &Version> {
+        self.by_name
+            .iter()
+            .map(|(name, dist)| (name, dist.version()))
+            .collect()
+    }
+
+    fn as_constraints(&self) -> Constraints {
+        let reqs = self.by_name.values().filter_map(|dist| {
+            let spec =
+                VersionSpecifier::from_version(Operator::Equal, dist.version().clone()).ok()?;
+            let pep_req = uv_pep508::Requirement::<VerbatimParsedUrl> {
+                name: dist.name().clone(),
+                extras: Box::new([]),
+                version_or_url: Some(uv_pep508::VersionOrUrl::VersionSpecifier(
+                    VersionSpecifiers::from(spec),
+                )),
+                marker: uv_pep508::MarkerTree::TRUE,
+                origin: None,
+            };
+            Some(Requirement::from(pep_req))
+        });
+        Constraints::from_requirements(reqs)
+    }
+}
+
+impl InstalledPackagesProvider for CondaInstalledPackages {
+    fn iter(&self) -> impl Iterator<Item = &InstalledDist> {
+        self.by_name.values()
+    }
+
+    fn get_packages(&self, name: &PackageName) -> Vec<&InstalledDist> {
+        self.by_name.get(name).into_iter().collect()
+    }
+}
+
+struct PypiSolveRunner<'a> {
+    client: &'a uv_client::RegistryClient,
+    ctx: &'a NoBuildContext,
+    requires_python: &'a RequiresPython,
+    python_req: &'a PythonRequirement,
+    env: &'a ResolverEnvironment,
+    markers: &'a MarkerEnvironment,
+    tags: &'a Tags,
+    preferences: &'a Preferences,
+    conda_installed: CondaInstalledPackages,
+    conda_constraints: Constraints,
+    no_build_options: BuildOptions,
+    allow_sdist_options: BuildOptions,
+    locked_sdist_names: Arc<HashSet<PackageName>>,
+    locked_sdists: Arc<HashSet<(PackageName, Version)>>,
+    flat_index: FlatIndex,
+    in_memory: InMemoryIndex,
+    hasher: HashStrategy,
+    downloads_semaphore: Arc<Semaphore>,
+}
+
+impl PypiSolveRunner<'_> {
+    async fn resolve(
+        &self,
+        requirements: &[Requirement],
+    ) -> std::result::Result<ResolverOutput, ResolveError> {
+        let manifest = Manifest::new(
+            requirements.to_vec(),
+            self.conda_constraints.clone(),
+            DependencyModifiers::default(),
+            self.preferences.clone(),
+            None,
+            BTreeMap::new(),
+            Exclusions::default(),
+            Vec::new(),
+        );
+        let options = Options::default();
+        let allowed_yanks =
+            uv_resolver::AllowedYanks::from_manifest(&manifest, self.env, options.dependency_mode);
+        let db_no_build =
+            DistributionDatabase::new(self.client, self.ctx, Arc::clone(&self.downloads_semaphore));
+        let inner_no_build = DefaultResolverProvider::new(
+            db_no_build,
+            &self.flat_index,
+            Some(self.tags),
+            self.requires_python,
+            allowed_yanks.clone(),
+            &self.hasher,
+            options.exclude_newer.clone(),
+            self.ctx.locations(),
+            &self.no_build_options,
+            self.ctx.capabilities(),
+            options.minimum_libc_version,
+        );
+        let db_allow_sdist =
+            DistributionDatabase::new(self.client, self.ctx, Arc::clone(&self.downloads_semaphore));
+        let inner_allow_sdist = DefaultResolverProvider::new(
+            db_allow_sdist,
+            &self.flat_index,
+            Some(self.tags),
+            self.requires_python,
+            allowed_yanks,
+            &self.hasher,
+            options.exclude_newer.clone(),
+            self.ctx.locations(),
+            &self.allow_sdist_options,
+            self.ctx.capabilities(),
+            options.minimum_libc_version,
+        );
+        let provider = NoBuildResolverProvider {
+            inner_no_build,
+            inner_allow_sdist,
+            conda_installed: self.conda_installed.clone(),
+            locked_sdist_names: Arc::clone(&self.locked_sdist_names),
+            locked_sdists: Arc::clone(&self.locked_sdists),
+        };
+        let resolver = Resolver::new_custom_io(
+            manifest,
+            options,
+            &self.hasher,
+            self.env.clone(),
+            self.markers,
+            Some(self.tags.clone()),
+            self.python_req,
+            Conflicts::empty(),
+            &self.in_memory,
+            self.ctx.git(),
+            self.ctx.capabilities(),
+            self.ctx.locations(),
+            provider,
+            self.conda_installed.clone(),
+        );
+        resolver.resolve().await
+    }
+}
+
+struct NoBuildResolverProvider<'a> {
+    inner_no_build: DefaultResolverProvider<'a, NoBuildContext>,
+    inner_allow_sdist: DefaultResolverProvider<'a, NoBuildContext>,
+    conda_installed: CondaInstalledPackages,
+    locked_sdist_names: Arc<HashSet<PackageName>>,
+    locked_sdists: Arc<HashSet<(PackageName, Version)>>,
+}
+
+impl ResolverProvider for NoBuildResolverProvider<'_> {
+    async fn get_package_versions<'io>(
+        &'io self,
+        package_name: &'io PackageName,
+        index: Option<&'io IndexMetadata>,
+    ) -> PackageVersionsResult {
+        if self.locked_sdist_names.contains(package_name) {
+            self.inner_allow_sdist
+                .get_package_versions(package_name, index)
+                .await
+        } else {
+            self.inner_no_build
+                .get_package_versions(package_name, index)
+                .await
+        }
+    }
+
+    async fn get_or_build_wheel_metadata<'io>(&'io self, dist: &'io Dist) -> WheelMetadataResult {
+        match dist {
+            Dist::Built(_) => self.inner_no_build.get_or_build_wheel_metadata(dist).await,
+            Dist::Source(sdist) => {
+                let allowed = sdist.version().is_some_and(|version| {
+                    self.locked_sdists
+                        .contains(&(sdist.name().clone(), version.clone()))
+                });
+                if allowed {
+                    self.inner_allow_sdist
+                        .get_or_build_wheel_metadata(dist)
+                        .await
+                } else {
+                    // Return non-fatal `Unavailable` rather than fatal `Error` so PubGrub can
+                    // backtrack past unlocked sdist versions and let Tier 2 drop conflicting ones.
+                    Ok(MetadataResponse::Unavailable(
+                        MetadataUnavailable::InconsistentMetadata(Arc::new(
+                            uv_distribution::Error::NoBuild,
+                        )),
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn get_wheel_variant_metadata<'io>(
+        &'io self,
+        wheel: &'io BuiltDist,
+    ) -> std::result::Result<
+        Option<uv_distribution_types::VariantsJsonContent>,
+        uv_distribution::Error,
+    > {
+        self.inner_no_build.get_wheel_variant_metadata(wheel).await
+    }
+
+    async fn get_installed_metadata<'io>(
+        &'io self,
+        dist: &'io InstalledDist,
+    ) -> WheelMetadataResult {
+        if self.conda_installed.contains(dist.name()) {
+            let metadata = ResolutionMetadata {
+                name: dist.name().clone(),
+                version: dist.version().clone(),
+                requires_dist: Box::new([]),
+                requires_python: None,
+                provides_extra: Box::new([]),
+                dynamic: false,
+            };
+            return Ok(MetadataResponse::Found(ArchiveMetadata::from_metadata23(
+                metadata,
+            )));
+        }
+        self.inner_no_build.get_installed_metadata(dist).await
+    }
+
+    async fn fetch_variants_json<'io>(
+        &'io self,
+        package_name: &'io PackageName,
+        file: &'io VerbatimFile,
+        index: &'io IndexUrl,
+    ) -> std::result::Result<VariantsJsonResponse, uv_client::Error> {
+        self.inner_no_build
+            .fetch_variants_json(package_name, file, index)
+            .await
+    }
+
+    fn with_reporter(self, reporter: Arc<dyn uv_distribution::Reporter>) -> Self {
+        Self {
+            inner_no_build: self.inner_no_build.with_reporter(Arc::clone(&reporter)),
+            inner_allow_sdist: self.inner_allow_sdist.with_reporter(reporter),
+            conda_installed: self.conda_installed,
+            locked_sdist_names: self.locked_sdist_names,
+            locked_sdists: self.locked_sdists,
+        }
+    }
+}
+
+fn build_target_environment(
+    subdir: Subdir,
+    python_version_str: &str,
+    virtual_packages: &[GenericVirtualPackage],
+) -> Result<(
+    MarkerEnvironment,
+    Tags,
+    RequiresPython,
+    PythonRequirement,
+    ResolverEnvironment,
+)> {
+    let py_ver = Version::from_str(python_version_str).map_err(|err| {
+        PkgError::Solve(format!(
+            "invalid Python version {python_version_str:?} for PyPI solve: {err}"
+        ))
+    })?;
+    let release = py_ver.release();
+    let py_major = u8::try_from(release.first().copied().unwrap_or(3)).map_err(|_| {
+        PkgError::Solve(format!(
+            "Python major version out of range: {python_version_str:?}"
+        ))
+    })?;
+    let py_minor = u8::try_from(release.get(1).copied().unwrap_or(12)).map_err(|_| {
+        PkgError::Solve(format!(
+            "Python minor version out of range: {python_version_str:?}"
+        ))
+    })?;
+    let py_short = format!("{py_major}.{py_minor}");
+
+    let (glibc_major, glibc_minor) = extract_virtual_version(virtual_packages, "__glibc", (2, 28));
+    let (osx_major, osx_minor) = extract_virtual_version(virtual_packages, "__osx", (14, 0));
+
+    let (uv_platform, os_name, platform_machine, platform_system, sys_platform) =
+        if subdir == Subdir::Linux64 {
+            (
+                UvPlatform::new(
+                    Os::Manylinux {
+                        major: glibc_major,
+                        minor: glibc_minor,
+                    },
+                    Arch::X86_64,
+                ),
+                "posix",
+                "x86_64",
+                "Linux",
+                "linux",
+            )
+        } else if subdir == Subdir::LinuxAarch64 {
+            (
+                UvPlatform::new(
+                    Os::Manylinux {
+                        major: glibc_major,
+                        minor: glibc_minor,
+                    },
+                    Arch::Aarch64,
+                ),
+                "posix",
+                "aarch64",
+                "Linux",
+                "linux",
+            )
+        } else if subdir == Subdir::OsxArm64 {
+            (
+                UvPlatform::new(
+                    Os::Macos {
+                        major: osx_major,
+                        minor: osx_minor,
+                    },
+                    Arch::Aarch64,
+                ),
+                "posix",
+                "arm64",
+                "Darwin",
+                "darwin",
+            )
+        } else if subdir == Subdir::Osx64 {
+            (
+                UvPlatform::new(
+                    Os::Macos {
+                        major: osx_major,
+                        minor: osx_minor,
+                    },
+                    Arch::X86_64,
+                ),
+                "posix",
+                "x86_64",
+                "Darwin",
+                "darwin",
+            )
+        } else {
+            return Err(PkgError::Usage(format!(
+                "unsupported platform {subdir:?} for PyPI resolution"
+            )));
+        };
+
+    let markers = MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
+        implementation_name: "cpython",
+        implementation_version: python_version_str,
+        os_name,
+        platform_machine,
+        platform_python_implementation: "CPython",
+        platform_release: "5.15.0",
+        platform_system,
+        platform_version: "",
+        python_full_version: python_version_str,
+        python_version: &py_short,
+        sys_platform,
+    })
+    .map_err(|err| PkgError::Solve(format!("failed to build PyPI marker environment: {err}")))?;
+
+    let tags = Tags::from_env(
+        uv_platform,
+        (py_major, py_minor),
+        "cpython",
+        (py_major, py_minor),
+        TagsOptions {
+            // `TagsOptions::default()` disables manylinux tags; enable them so Linux wheels match.
+            manylinux_compatible: true,
+            ..TagsOptions::default()
+        },
+    )
+    .map_err(|err| PkgError::Solve(format!("failed to build PyPI platform tags: {err}")))?;
+
+    let requires_python =
+        RequiresPython::greater_than_equal_version(&py_ver.only_release().without_trailing_zeros());
+    let python_req = PythonRequirement::from_marker_environment(&markers, requires_python.clone());
+    let env = ResolverEnvironment::specific(ResolverMarkerEnvironment::from(markers.clone()));
+    Ok((markers, tags, requires_python, python_req, env))
+}
+
+fn convert_requested_pypi(
+    requested: &[pep508_rs::Requirement],
+) -> Result<Vec<uv_pep508::Requirement<VerbatimParsedUrl>>> {
+    let mut out = Vec::with_capacity(requested.len());
+    for req in requested {
+        if matches!(req.version_or_url, Some(pep508_rs::VersionOrUrl::Url(_))) {
+            return Err(PkgError::Project(format!(
+                "direct URL PyPI requirement {:?} is forbidden",
+                req.name
+            )));
+        }
+        let parsed = uv_pep508::Requirement::<VerbatimParsedUrl>::from_str(&req.to_string())
+            .map_err(|err| {
+                PkgError::Project(format!(
+                    "invalid PyPI requirement {:?}: {err}",
+                    req.to_string()
+                ))
+            })?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+fn extract_virtual_version(
+    virtual_packages: &[GenericVirtualPackage],
+    pkg_name: &str,
+    default: (u16, u16),
+) -> (u16, u16) {
+    for vp in virtual_packages {
+        if vp.name.as_normalized() == pkg_name {
+            let ver_str = vp.version.to_string();
+            let mut parts = ver_str.split('.');
+            if let (Some(major_s), Some(minor_s)) = (parts.next(), parts.next())
+                && let (Ok(major), Ok(minor)) = (major_s.parse::<u16>(), minor_s.parse::<u16>())
+            {
+                return (major, minor);
+            }
+        }
+    }
+    default
+}
+
+fn build_index_locations(indexes: &[Url]) -> Result<IndexLocations> {
+    let mut uv_indexes = Vec::with_capacity(indexes.len());
+    for (idx, url) in indexes.iter().enumerate() {
+        let verbatim = VerbatimUrl::parse_url(url.as_str())
+            .map_err(|err| PkgError::Config(format!("invalid PyPI index URL {url:?}: {err}")))?;
+        let index_url = IndexUrl::from(verbatim);
+        // `IndexLocations::indexes()` queries extra indexes before the default index, so mark
+        // only the last entry as default to preserve declared priority order (`indexes[0..n]`).
+        if idx + 1 == indexes.len() {
+            uv_indexes.push(Index::from_index_url(index_url));
+        } else {
+            uv_indexes.push(Index::from_extra_index_url(index_url));
+        }
+    }
+    IndexLocations::new(uv_indexes, Vec::new(), Vec::new(), false)
+        .map_err(|err| PkgError::Config(format!("invalid PyPI index configuration: {err}")))
+}
+
+type BasePypiState = (
+    Preferences,
+    DependencyMetadata,
+    HashSet<(PackageName, Version)>,
+    Vec<PackageName>,
+);
+
+fn extract_base_state(
+    base_packages: &[PypiPackageData],
+    requested: &[uv_pep508::Requirement<VerbatimParsedUrl>],
+    conda_installed: &CondaInstalledPackages,
+    env: &ResolverEnvironment,
+) -> Result<BasePypiState> {
+    let mut requested_names = BTreeSet::new();
+    for req in requested {
+        requested_names.insert(req.name.clone());
+    }
+
+    let mut pref_list = Vec::new();
+    let mut static_entries = Vec::new();
+    let mut locked_sdists = HashSet::new();
+    let mut unused_names = BTreeSet::new();
+
+    for pkg in base_packages {
+        let Some(dist) = pkg.as_wheel() else {
+            return Err(PkgError::Lock(format!(
+                "unsupported PyPI source entry {:?} in base lockfile",
+                pkg.location().inner().as_str()
+            )));
+        };
+        let name = PackageName::from_str(dist.name.as_ref()).map_err(|err| {
+            PkgError::Lock(format!(
+                "invalid PyPI package name {:?} in base lock: {err}",
+                dist.name
+            ))
+        })?;
+        let version = Version::from_str(&dist.version.to_string()).map_err(|err| {
+            PkgError::Lock(format!(
+                "invalid PyPI version {:?} for {name} in base lock: {err}",
+                dist.version
+            ))
+        })?;
+
+        if conda_installed.contains(&name) {
+            continue;
+        }
+
+        pref_list.push(Preference::from_locked(
+            name.clone(),
+            version.clone(),
+            None,
+            Vec::new(),
+        ));
+
+        if !requested_names.contains(&name) {
+            unused_names.insert(name.clone());
+        }
+
+        let filename: Cow<'_, str> = match dist.location.inner() {
+            UrlOrPath::Url(url) => {
+                let verbatim = VerbatimUrl::parse_url(url.as_str()).map_err(|err| {
+                    PkgError::Lock(format!(
+                        "invalid PyPI URL {:?} for {name}=={version} in base lock: {err}",
+                        url.as_str()
+                    ))
+                })?;
+                Cow::Owned(
+                    verbatim
+                        .raw()
+                        .filename()
+                        .map_err(|err| {
+                            PkgError::Lock(format!(
+                                "PyPI entry {:?} for {name}=={version} in base lock has invalid filename: {err}",
+                                url.as_str()
+                            ))
+                        })?
+                        .into_owned(),
+                )
+            }
+            UrlOrPath::Path(path) => Cow::Borrowed(path.file_name().ok_or_else(|| {
+                PkgError::Lock(format!(
+                    "PyPI entry {:?} for {name}=={version} in base lock has no filename",
+                    path.as_str()
+                ))
+            })?),
+        };
+        let is_sdist = match DistFilename::try_from_filename_with_reason(&filename, &name) {
+            Ok(DistFilename::WheelFilename(_)) => false,
+            Ok(DistFilename::SourceDistFilename(_)) => true,
+            Err(err) => {
+                return Err(PkgError::Lock(format!(
+                    "invalid PyPI distribution filename {filename:?} for {name}=={version} in base lock: {err}"
+                )));
+            }
+        };
+        if is_sdist {
+            let mut uv_requires = Vec::with_capacity(dist.requires_dist.len());
+            for req in &dist.requires_dist {
+                let parsed = uv_pep508::Requirement::<VerbatimParsedUrl>::from_str(
+                    &req.to_string(),
+                )
+                .map_err(|err| {
+                    PkgError::Lock(format!(
+                        "invalid `requires_dist` entry {req:?} for locked sdist {name}=={version}: {err}"
+                    ))
+                })?;
+                uv_requires.push(parsed);
+            }
+            let uv_requires_python = dist
+                .requires_python
+                .as_ref()
+                .map(|spec| {
+                    VersionSpecifiers::from_str(&spec.to_string()).map_err(|err| {
+                        PkgError::Lock(format!(
+                            "invalid `requires_python` {spec:?} for locked sdist {name}=={version}: {err}"
+                        ))
+                    })
+                })
+                .transpose()?;
+            locked_sdists.insert((name.clone(), version.clone()));
+            static_entries.push(StaticMetadata {
+                name,
+                version: Some(version),
+                requires_dist: uv_requires.into_boxed_slice(),
+                requires_python: uv_requires_python,
+                provides_extra: Box::new([]),
+            });
+        }
+    }
+
+    let preferences = Preferences::from_iter(pref_list, env);
+    let dependency_metadata = DependencyMetadata::from_entries(static_entries);
+    let unused_sorted: Vec<PackageName> = unused_names.into_iter().collect();
+    Ok((
+        preferences,
+        dependency_metadata,
+        locked_sdists,
+        unused_sorted,
+    ))
+}
+
+fn build_requirements(
+    requested: &[uv_pep508::Requirement<VerbatimParsedUrl>],
+    unused_names: &[PackageName],
+) -> Vec<Requirement> {
+    let mut reqs = Vec::with_capacity(requested.len() + unused_names.len());
+    for req in requested {
+        reqs.push(Requirement::from(req.clone()));
+    }
+    for name in unused_names {
+        let pep_req = uv_pep508::Requirement::<VerbatimParsedUrl> {
+            name: name.clone(),
+            extras: Box::new([]),
+            version_or_url: None,
+            marker: uv_pep508::MarkerTree::TRUE,
+            origin: None,
+        };
+        reqs.push(Requirement::from(pep_req));
+    }
+    reqs
+}
+
+fn convert_resolution(
+    output: ResolverOutput,
+    base_packages: &[PypiPackageData],
+) -> Result<Vec<PypiPackageData>> {
+    let mut base_lookup = BTreeMap::new();
+    for pkg in base_packages {
+        if let Some(dist) = pkg.as_wheel() {
+            base_lookup.insert(dist.location.inner().as_str(), dist);
+        }
+    }
+
+    let mut result = Vec::with_capacity(output.len());
+    for (_, annotated) in output.base_dists() {
+        if matches!(annotated.dist, ResolvedDist::Installed { .. }) {
+            // Conda-provided Python packages are already recorded in the conda lock section.
+            continue;
+        }
+        let (file, index_url) = extract_file_and_index(&annotated.dist)?;
+        let raw_url = file
+            .location
+            .to_url()
+            .map_err(|err| PkgError::Solve(format!("invalid resolved PyPI URL: {err}")))?;
+        let url = Url::parse(raw_url.without_credentials().as_str())
+            .map_err(|err| PkgError::Solve(format!("failed to parse resolved PyPI URL: {err}")))?;
+
+        let name = pep508_rs::PackageName::from_str(annotated.name.as_ref()).map_err(|err| {
+            PkgError::Solve(format!(
+                "invalid resolved PyPI package name {:?}: {err}",
+                annotated.name
+            ))
+        })?;
+        let version =
+            pep440_rs::Version::from_str(&annotated.version.to_string()).map_err(|err| {
+                PkgError::Solve(format!(
+                    "invalid resolved PyPI version {:?}: {err}",
+                    annotated.version
+                ))
+            })?;
+
+        // Extract hashes from the selected `file`, never `annotated.hashes`, because
+        // `annotated.hashes` mixes digests across every wheel and sdist of that release.
+        let mut hash = extract_hashes(file.hashes.as_slice(), &url)?;
+        if hash.as_ref().and_then(PackageHashes::sha256).is_none()
+            && let Some(locked) = base_lookup.get(url.as_str())
+        {
+            hash = locked.hash.clone();
+        }
+        if hash.as_ref().and_then(PackageHashes::sha256).is_none() {
+            return Err(PkgError::Solve(format!(
+                "resolved PyPI artifact {:?} is missing a SHA-256 digest",
+                url.as_str()
+            )));
+        }
+
+        let (requires_dist, requires_python) = if let Some(metadata) = annotated.metadata() {
+            let mut reqs = Vec::with_capacity(metadata.requires_dist.len());
+            for req in &metadata.requires_dist {
+                let converted =
+                    pep508_rs::Requirement::from_str(&req.to_string()).map_err(|err| {
+                        PkgError::Solve(format!(
+                            "failed to convert resolved requirement {req:?} for {name}=={version}: {err}"
+                        ))
+                    })?;
+                reqs.push(converted);
+            }
+            let py = metadata
+                .requires_python
+                .as_ref()
+                .map(|spec| {
+                    pep440_rs::VersionSpecifiers::from_str(&spec.to_string()).map_err(|err| {
+                        PkgError::Solve(format!(
+                            "failed to convert `requires-python` {spec:?} for {name}=={version}: {err}"
+                        ))
+                    })
+                })
+                .transpose()?;
+            (reqs, py)
+        } else {
+            (Vec::new(), None)
+        };
+
+        result.push(PypiPackageData::from(PypiDistributionData {
+            name,
+            version,
+            location: Verbatim::from(UrlOrPath::Url(url)),
+            index_url,
+            hash,
+            requires_dist,
+            requires_python,
+        }));
+    }
+
+    result.sort_by(|a, b| {
+        a.name()
+            .as_ref()
+            .cmp(b.name().as_ref())
+            .then_with(|| a.location().inner().cmp(b.location().inner()))
+    });
+    Ok(result)
+}
+
+fn extract_file_and_index(dist: &ResolvedDist) -> Result<(&File, Option<Url>)> {
+    match dist {
+        ResolvedDist::Installable { dist, .. } => match dist.as_ref() {
+            Dist::Built(BuiltDist::Registry(reg)) => {
+                let wheel = reg.best_wheel();
+                let index = Url::parse(wheel.index.without_credentials().as_str()).ok();
+                Ok((&wheel.file, index))
+            }
+            Dist::Source(SourceDist::Registry(reg)) => {
+                let index = Url::parse(reg.index.without_credentials().as_str()).ok();
+                Ok((&reg.file, index))
+            }
+            Dist::Built(BuiltDist::DirectUrl(_) | BuiltDist::Path(_) | BuiltDist::GitPath(_))
+            | Dist::Source(
+                SourceDist::DirectUrl(_)
+                | SourceDist::Path(_)
+                | SourceDist::Directory(_)
+                | SourceDist::GitPath(_)
+                | SourceDist::GitDirectory(_),
+            ) => Err(PkgError::Solve(format!(
+                "unsupported non-registry PyPI distribution: {dist}"
+            ))),
+        },
+        ResolvedDist::Installed { dist } => Err(PkgError::Solve(format!(
+            "unexpected pre-installed PyPI distribution in resolution: {dist}"
+        ))),
+    }
+}
+
+fn extract_hashes(digests: &[HashDigest], url: &Url) -> Result<Option<PackageHashes>> {
+    let mut md5 = None;
+    let mut sha256 = None;
+    for digest in digests {
+        match digest.algorithm() {
+            HashAlgorithm::Sha256 => {
+                let parsed = rattler_digest::parse_digest_from_hex::<rattler_digest::Sha256>(
+                    digest.digest(),
+                )
+                .ok_or_else(|| {
+                    PkgError::Solve(format!(
+                        "malformed SHA-256 digest {:?} for PyPI artifact {:?}",
+                        digest.digest(),
+                        url.as_str()
+                    ))
+                })?;
+                if sha256.is_none() {
+                    sha256 = Some(parsed);
+                }
+            }
+            HashAlgorithm::Md5 => {
+                let parsed =
+                    rattler_digest::parse_digest_from_hex::<rattler_digest::Md5>(digest.digest())
+                        .ok_or_else(|| {
+                        PkgError::Solve(format!(
+                            "malformed MD5 digest {:?} for PyPI artifact {:?}",
+                            digest.digest(),
+                            url.as_str()
+                        ))
+                    })?;
+                if md5.is_none() {
+                    md5 = Some(parsed);
+                }
+            }
+            HashAlgorithm::Sha384 | HashAlgorithm::Sha512 | HashAlgorithm::Blake2b256 => {}
+        }
+    }
+    Ok(PackageHashes::from_hashes(md5, sha256))
+}
+
+fn map_resolve_error(err: ResolveError, environment: &str, subdir: Subdir) -> PkgError {
+    match err {
+        ResolveError::Dependencies(inner, ..) => map_resolve_error(*inner, environment, subdir),
+        ResolveError::NoSolution(no_sol) => PkgError::Conflict {
+            environment: environment.to_string(),
+            platform: subdir.to_string(),
+            detail: no_sol.to_string(),
+        },
+        ResolveError::Client(client_err) => PkgError::Network {
+            target: "pypi".to_string(),
+            detail: format_error_chain(&client_err),
+        },
+        ResolveError::Distribution(
+            ref dist_err @ (uv_distribution::Error::Client(_)
+            | uv_distribution::Error::Reqwest(_)
+            | uv_distribution::Error::ReqwestMiddlewareError(_)),
+        ) => PkgError::Network {
+            target: "pypi".to_string(),
+            detail: format_error_chain(dist_err),
+        },
+        ResolveError::Dist(_, _, _, ref dist_err)
+            if matches!(
+                dist_err.as_ref(),
+                uv_distribution::Error::Client(_)
+                    | uv_distribution::Error::Reqwest(_)
+                    | uv_distribution::Error::ReqwestMiddlewareError(_)
+            ) =>
+        {
+            PkgError::Network {
+                target: "pypi".to_string(),
+                detail: format_error_chain(dist_err.as_ref()),
+            }
+        }
+        other @ (ResolveError::Distribution(_)
+        | ResolveError::ChannelClosed
+        | ResolveError::UnregisteredTask(_)
+        | ResolveError::ConflictingUrls { .. }
+        | ResolveError::ConflictingIndexesForEnvironment { .. }
+        | ResolveError::ConflictingIndexes(..)
+        | ResolveError::DisallowedUrl { .. }
+        | ResolveError::DistributionType(_)
+        | ResolveError::Dist(..)
+        | ResolveError::InvalidVersion(_)
+        | ResolveError::UnhashedPackage(_)
+        | ResolveError::ConflictingDistribution(_)
+        | ResolveError::PackageUnavailable(_)
+        | ResolveError::ConflictMarker(_)
+        | ResolveError::MismatchedPackageName { .. }) => {
+            PkgError::Solve(format_error_chain(&other))
+        }
+    }
+}
+
+struct NoSourceBuild;
+
+impl SourceBuildTrait for NoSourceBuild {
+    async fn metadata(&mut self) -> std::result::Result<Option<PathBuf>, AnyErrorBuild> {
+        Err(uv_distribution::Error::NoBuild.into())
+    }
+
+    async fn wheel<'a>(&'a self, _: &'a Path) -> std::result::Result<String, AnyErrorBuild> {
+        Err(uv_distribution::Error::NoBuild.into())
+    }
+}
+
+struct NoBuildContext {
+    cache: Cache,
+    git: GitResolver,
+    build_arena: BuildArena<NoSourceBuild>,
+    capabilities: IndexCapabilities,
+    dependency_metadata: DependencyMetadata,
+    build_options: BuildOptions,
+    config_settings: ConfigSettings,
+    config_settings_package: PackageConfigSettings,
+    sources: NoSources,
+    locations: IndexLocations,
+    workspace_cache: WorkspaceCache,
+    extra_build_requires: ExtraBuildRequires,
+    extra_build_variables: ExtraBuildVariables,
+}
+
+impl BuildContext for NoBuildContext {
+    type SourceDistBuilder = NoSourceBuild;
+
+    fn tar_backend(&self) -> TarBackend {
+        TarBackend::default()
+    }
+
+    async fn interpreter(&self) -> &Interpreter {
+        // Every unlocked source distribution is rejected by `NoBuildResolverProvider` before
+        // `DistributionDatabase` can enter sdist building, and locked catalog sdists are served
+        // from `DependencyMetadata`, so `interpreter()` cannot be called during solve.
+        unreachable!("sdist building is disabled during inflexa-pkg solve")
+    }
+
+    fn cache(&self) -> &Cache {
+        &self.cache
+    }
+
+    fn git(&self) -> &GitResolver {
+        &self.git
+    }
+
+    fn build_arena(&self) -> &BuildArena<Self::SourceDistBuilder> {
+        &self.build_arena
+    }
+
+    fn capabilities(&self) -> &IndexCapabilities {
+        &self.capabilities
+    }
+
+    fn dependency_metadata(&self) -> &DependencyMetadata {
+        &self.dependency_metadata
+    }
+
+    fn build_options(&self) -> &BuildOptions {
+        &self.build_options
+    }
+
+    fn build_isolation(&self) -> BuildIsolation<'_> {
+        BuildIsolation::Isolated
+    }
+
+    fn config_settings(&self) -> &ConfigSettings {
+        &self.config_settings
+    }
+
+    fn config_settings_package(&self) -> &PackageConfigSettings {
+        &self.config_settings_package
+    }
+
+    fn sources(&self) -> &NoSources {
+        &self.sources
+    }
+
+    fn locations(&self) -> &IndexLocations {
+        &self.locations
+    }
+
+    fn workspace_cache(&self) -> &WorkspaceCache {
+        &self.workspace_cache
+    }
+
+    fn extra_build_requires(&self) -> &ExtraBuildRequires {
+        &self.extra_build_requires
+    }
+
+    fn extra_build_variables(&self) -> &ExtraBuildVariables {
+        &self.extra_build_variables
+    }
+
+    #[allow(
+        refining_impl_trait,
+        reason = "NoBuildContext is private and always returns uv_distribution::Error::NoBuild"
+    )]
+    async fn resolve<'a>(
+        &'a self,
+        _: &'a [Requirement],
+        _: Option<&'a HashStrategy>,
+        _: &'a BuildStack,
+    ) -> std::result::Result<ResolvedRequirements, uv_distribution::Error> {
+        Err(uv_distribution::Error::NoBuild)
+    }
+
+    #[allow(
+        refining_impl_trait,
+        reason = "NoBuildContext is private and always returns uv_distribution::Error::NoBuild"
+    )]
+    async fn install<'a>(
+        &'a self,
+        _: &'a ResolvedRequirements,
+        _: &'a PythonEnvironment,
+        _: &'a BuildStack,
+    ) -> std::result::Result<Vec<CachedDist>, uv_distribution::Error> {
+        Err(uv_distribution::Error::NoBuild)
+    }
+
+    #[allow(
+        refining_impl_trait,
+        reason = "NoBuildContext is private and always returns uv_distribution::Error::NoBuild"
+    )]
+    async fn setup_build<'a>(
+        &'a self,
+        _: &'a Path,
+        _: Option<&'a Path>,
+        _: &'a Path,
+        _: Option<&'a Path>,
+        _: Option<&'a str>,
+        _: Option<&'a BuildableSource<'a>>,
+        _: &'a NoSources,
+        _: BuildKind,
+        _: BuildOutput,
+        _: BuildStack,
+    ) -> std::result::Result<Self::SourceDistBuilder, uv_distribution::Error> {
+        Err(uv_distribution::Error::NoBuild)
+    }
+
+    #[allow(
+        refining_impl_trait,
+        reason = "NoBuildContext is private and always returns uv_distribution::Error::NoBuild"
+    )]
+    async fn direct_build<'a>(
+        &'a self,
+        _: &'a Path,
+        _: Option<&'a Path>,
+        _: &'a Path,
+        _: NoSources,
+        _: BuildKind,
+        _: Option<&'a str>,
+    ) -> std::result::Result<Option<DistFilename>, uv_distribution::Error> {
+        Err(uv_distribution::Error::NoBuild)
+    }
+}

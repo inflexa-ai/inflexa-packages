@@ -14,10 +14,44 @@ license = "Apache-2.0"
 repository = "https://github.com/inflexa-ai/inflexa-packages"
 
 [workspace.dependencies]
+async-trait = "0.1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+pep440_rs = "0.7"
+pep508_rs = "0.9"
+rattler_conda_types = { version = "=0.60.0", default-features = false }
+rattler_digest = { version = "=2.1.1", default-features = false }
 rattler_lock = "0.35"
+rattler_networking = { version = "=0.34.13", default-features = false, features = ["rustls"] }
+rattler_repodata_gateway = { version = "=0.39.1", default-features = false, features = ["rustls", "gateway"] }
+rattler_solve = { version = "=15.0.0", default-features = false, features = ["resolvo"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "sync"] }
 toml = "1.0"
+url = "2"
+# Exact-pinned internal uv resolver crates: upgrade all uv-* crates together in one PR.
+uv-cache = "=0.0.107"
+uv-client = "=0.0.107"
+uv-configuration = "=0.0.107"
+uv-distribution = "=0.0.107"
+uv-distribution-filename = "=0.0.107"
+uv-distribution-types = "=0.0.107"
+uv-git = "=0.0.107"
+uv-normalize = "=0.0.107"
+uv-pep440 = "=0.0.107"
+uv-pep508 = "=0.0.107"
+uv-platform-tags = "=0.0.107"
+uv-preview = "=0.0.107"
+uv-pypi-types = "=0.0.107"
+uv-python-interpreter = "=0.0.107"
+uv-resolver = "=0.0.107"
+uv-resolver-types = "=0.0.107"
+uv-static = "=0.0.107"
+uv-types = "=0.0.107"
+uv-workspace = "=0.0.107"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
