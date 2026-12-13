@@ -16,8 +16,11 @@ repository = "https://github.com/inflexa-ai/inflexa-packages"
 [workspace.dependencies]
 async-trait = "0.1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+cyclonedx-bom = "0.9"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 pep440_rs = "0.7"
 pep508_rs = "0.9"
+purl = { version = "0.1", default-features = false }
 rattler_conda_types = { version = "=0.60.0", default-features = false }
 rattler_digest = { version = "=2.1.1", default-features = false }
 rattler_lock = "0.35"
@@ -27,6 +30,7 @@ rattler_solve = { version = "=15.0.0", default-features = false, features = ["re
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+spdx = "0.13"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "sync"] }

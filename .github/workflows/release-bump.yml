@@ -1,0 +1,248 @@
+name: "Release: inflexa-pkg"
+
+# Computes the next inflexa-pkg version on main, updates crates/inflexa-pkg/Cargo.toml
+# and Cargo.lock, pushes the DCO-signed commit to main as the release GitHub App,
+# and waits until release.yml publishes the GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump for crates/inflexa-pkg/Cargo.toml on main"
+        required: true
+        type: choice
+        options: [patch, minor, major]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-bump-inflexa-pkg
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Bump inflexa-pkg version and wait for release
+    runs-on: ubuntu-24.04
+    environment: release-app
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify workflow runs from main
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::release-bump.yml must run from refs/heads/main (got ${GITHUB_REF})"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Plan the next release version
+        id: plan
+        env:
+          BUMP: ${{ inputs.bump }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current="$(python3 -I - <<'PY'
+          import re, sys, tomllib
+          with open("crates/inflexa-pkg/Cargo.toml", "rb") as f:
+              ver = tomllib.load(f).get("package", {}).get("version")
+          if not isinstance(ver, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", ver):
+              print(f"crates/inflexa-pkg/Cargo.toml has non-semver version {ver!r}", file=sys.stderr)
+              sys.exit(1)
+          print(ver)
+          PY
+          )"
+
+          IFS=. read -r major minor patch <<<"${current}"
+          case "${BUMP}" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="${major}.$((minor + 1)).0" ;;
+            patch) version="${major}.${minor}.$((patch + 1))" ;;
+            *)
+              echo "::error::unknown bump '${BUMP}'"
+              exit 1
+              ;;
+          esac
+
+          tag="inflexa-pkg-v${version}"
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null || rc=$?
+          if [[ "${rc}" -eq 0 ]]; then
+            echo "::error::tag ${tag} already exists while main carries ${current}"
+            exit 1
+          elif [[ "${rc}" -ne 2 ]]; then
+            echo "::error::git ls-remote failed with exit code ${rc} while checking ${tag}"
+            exit "${rc}"
+          fi
+
+          http_status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}")"
+          case "${http_status}" in
+            404) ;;
+            200)
+              echo "::error::release ${tag} is already published while main carries ${current}"
+              exit 1
+              ;;
+            *)
+              echo "::error::GitHub releases API returned HTTP ${http_status} while checking ${tag}"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### inflexa-pkg"
+            echo
+            echo "| on main | bump | target |"
+            echo "| --- | --- | --- |"
+            echo "| ${current} | ${BUMP} | ${version} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Update Cargo.toml and Cargo.lock before minting App token
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -I - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          path = pathlib.Path("crates/inflexa-pkg/Cargo.toml")
+          lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+          in_package = False
+          updated = False
+          for idx, line in enumerate(lines):
+              stripped = line.strip()
+              if stripped.startswith("["):
+                  in_package = stripped == "[package]"
+                  continue
+              if in_package and re.match(r'^version\s*=\s*"[^"]+"\s*$', stripped):
+                  lines[idx] = f'version = "{version}"\n'
+                  updated = True
+                  break
+          if not updated:
+              raise SystemExit('failed to find explicit version = "..." under [package]')
+          path.write_text("".join(lines), encoding="utf-8")
+          PY
+
+          cargo update --workspace --offline || cargo update --workspace
+          git --no-pager diff --stat -- crates/inflexa-pkg/Cargo.toml Cargo.lock
+
+      - name: Mint downscoped repo token for git push
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.TAP_APP_ID }}
+          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+          owner: inflexa-ai
+          repositories: inflexa-packages
+          permission-contents: write
+          skip-token-revoke: true
+
+      - name: Commit and push version bump to main
+        id: push
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git add crates/inflexa-pkg/Cargo.toml Cargo.lock
+          git commit -s -m "chore(inflexa-pkg): bump the version to ${VERSION}"
+
+          read_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="${read_header}" \
+            git fetch origin main
+          git rebase origin/main
+          push_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="${push_header}" \
+            git push origin HEAD:main
+          echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Revoke App token immediately after push
+        if: always() && steps.app-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh api -X DELETE /installation/token
+
+      - name: Wait for release.yml to publish
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          PUSHED_SHA: ${{ steps.push.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 75 * 60 ))
+          grace=20
+
+          while :; do
+            if http_status="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"; then
+              if [[ "${http_status}" == "200" ]]; then
+                echo "${TAG} is published"
+                break
+              fi
+            else
+              echo "::warning::release tag check failed — still waiting"
+            fi
+
+            if ! runs="$(gh run list --workflow release.yml --branch main --limit 20 \
+              --json headSha,createdAt,status,conclusion,url)"; then
+              echo "::warning::run list API call failed — still waiting"
+              runs="[]"
+            fi
+            run="$(jq -c --arg sha "${PUSHED_SHA}" \
+              '[.[] | select(.headSha == $sha)] | sort_by(.createdAt) | last // {}' <<<"${runs}")"
+            conclusion="$(jq -r '.conclusion // ""' <<<"${run}")"
+            url="$(jq -r '.url // "the Actions tab"' <<<"${run}")"
+
+            case "${conclusion}" in
+              "") ;;
+              success)
+                grace=$((grace - 1))
+                if [[ "${grace}" -le 0 ]]; then
+                  echo "::error::release.yml succeeded for ${PUSHED_SHA} but ${TAG} is not published — ${url}"
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "::error::release.yml concluded '${conclusion}' for ${PUSHED_SHA} — ${url}"
+                exit 1
+                ;;
+            esac
+
+            if [[ "$(date +%s)" -ge "${deadline}" ]]; then
+              echo "::error::timed out after 75 minutes waiting for ${TAG} — ${url}"
+              exit 1
+            fi
+            echo "waiting for ${TAG} (${PUSHED_SHA})..."
+            sleep 30
+          done

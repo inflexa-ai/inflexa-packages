@@ -1,0 +1,90 @@
+name: Version Guard
+
+# The version field of crates/inflexa-pkg/Cargo.toml is the release trigger for
+# release.yml. This workflow runs on every pull request targeting main with no
+# paths filter so it can serve as a required status check.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  version-guard:
+    name: version-guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Block unauthorized inflexa-pkg version changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "${BASE_SHA}"
+
+          python3 -I - <<'PY'
+          import os, re, subprocess, sys, tomllib
+
+          SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+          base_sha = os.environ["BASE_SHA"]
+          github_repo = os.environ["GITHUB_REPOSITORY"]
+          head_repo = os.environ.get("HEAD_REPO", "")
+          author_assoc = os.environ.get("AUTHOR_ASSOCIATION", "")
+          author_login = os.environ.get("AUTHOR_LOGIN", "")
+
+          def git_toml(rev: str, path: str) -> dict:
+              raw = subprocess.check_output(["git", "show", f"{rev}:{path}"])
+              return tomllib.loads(raw.decode("utf-8"))
+
+          def resolve_effective_version(pkg_toml: dict, root_toml: dict) -> str:
+              ver = pkg_toml.get("package", {}).get("version")
+              if isinstance(ver, str):
+                  return ver
+              if isinstance(ver, dict) and ver.get("workspace") is True:
+                  ws_ver = root_toml.get("workspace", {}).get("package", {}).get("version")
+                  if isinstance(ws_ver, str):
+                      return ws_ver
+              raise SystemExit(f"::error::unable to resolve base package.version: {ver!r}")
+
+          base_pkg = git_toml(base_sha, "crates/inflexa-pkg/Cargo.toml")
+          base_root = git_toml(base_sha, "Cargo.toml")
+          base_ver = resolve_effective_version(base_pkg, base_root)
+
+          with open("crates/inflexa-pkg/Cargo.toml", "rb") as f:
+              head_pkg = tomllib.load(f)
+          head_raw = head_pkg.get("package", {}).get("version")
+          if not isinstance(head_raw, str) or not SEMVER_RE.fullmatch(head_raw):
+              raise SystemExit(
+                  f"::error::crates/inflexa-pkg/Cargo.toml package.version must be strict MAJOR.MINOR.PATCH, got {head_raw!r}"
+              )
+
+          if base_ver == head_raw:
+              print(f"crates/inflexa-pkg/Cargo.toml version unchanged ({head_raw}) — pass")
+              sys.exit(0)
+
+          if head_repo == github_repo:
+              print(
+                  f"version change ({base_ver} -> {head_raw}) from in-repo branch by {author_login} — authorized"
+              )
+              sys.exit(0)
+
+          if author_assoc in ("OWNER", "MEMBER"):
+              print(
+                  f"version change ({base_ver} -> {head_raw}) by {author_login} ({author_assoc}, fork PR) — authorized"
+              )
+              sys.exit(0)
+
+          raise SystemExit(
+              f"::error::crates/inflexa-pkg/Cargo.toml version changed ({base_ver} -> {head_raw}), "
+              f"but PR author {author_login} ({author_assoc}, fork PR) is not verifiably a maintainer."
+          )
+          PY

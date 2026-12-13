@@ -49,6 +49,16 @@ fn scenario_version_and_help_succeed() {
     assert!(stdout.contains("--base-lock"), "got: {stdout}");
     assert!(stdout.contains("--project"), "got: {stdout}");
     assert!(stdout.contains("--config"), "got: {stdout}");
+    let sbom_help = Command::new(bin)
+        .args(["sbom", "--help"])
+        .output()
+        .expect("run inflexa-pkg sbom --help");
+    assert_eq!(sbom_help.status.code(), Some(i32::from(EXIT_OK)));
+    let stdout = String::from_utf8_lossy(&sbom_help.stdout);
+    assert!(stdout.contains("--lockfile"), "got: {stdout}");
+    assert!(stdout.contains("--output"), "got: {stdout}");
+    assert!(stdout.contains("--platform"), "got: {stdout}");
+    assert!(stdout.contains("--environment"), "got: {stdout}");
 }
 
 #[test]
@@ -59,7 +69,6 @@ fn scenario_reserved_subcommands_exit_with_not_implemented_status() {
         ("materialize", "#13"),
         ("load-check", "#14"),
         ("elf-audit", "#14"),
-        ("sbom", "#15"),
     ] {
         let out = Command::new(bin)
             .arg(cmd)

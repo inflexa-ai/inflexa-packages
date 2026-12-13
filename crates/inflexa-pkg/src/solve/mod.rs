@@ -95,6 +95,12 @@ struct SolvedPlatformPackages {
     pypi: Vec<PypiPackageData>,
 }
 
+pub fn read_lockfile(path: &Path) -> Result<LockFile> {
+    let raw = read_file_bounded(path, MAX_LOCK_BYTES)?;
+    LockFile::from_str_with_base_directory(&raw, None)
+        .map_err(|err| PkgError::Lock(err.to_string()))
+}
+
 pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
     validate_named_env_output_paths(
         &request.output_lock_path,
@@ -102,9 +108,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         &request.manifest,
     )?;
 
-    let base_lock_raw = read_file_bounded(&request.base_lock_path, MAX_LOCK_BYTES)?;
-    let base_lock = LockFile::from_str_with_base_directory(&base_lock_raw, None)
-        .map_err(|err| PkgError::Lock(err.to_string()))?;
+    let base_lock = read_lockfile(&request.base_lock_path)?;
 
     let target_platforms = resolve_target_platforms(&base_lock, request.platforms.as_deref())?;
 
@@ -565,7 +569,7 @@ fn paths_collide(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn strip_url_credentials(url: &Url) -> Url {
+pub(crate) fn strip_url_credentials(url: &Url) -> Url {
     let mut clean = url.clone();
     if !clean.username().is_empty() || clean.password().is_some() {
         // `Url::set_username` and `set_password` fail only on cannot-be-a-base URLs without host authority.

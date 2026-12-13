@@ -1,6 +1,6 @@
 [package]
 name = "inflexa-pkg"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,8 +10,11 @@ description = "Static orchestrator binary for Inflexa package environments"
 [dependencies]
 async-trait.workspace = true
 clap.workspace = true
+cyclonedx-bom.workspace = true
+futures-util.workspace = true
 pep440_rs.workspace = true
 pep508_rs.workspace = true
+purl.workspace = true
 rattler_conda_types.workspace = true
 rattler_digest.workspace = true
 rattler_lock.workspace = true
@@ -20,6 +23,8 @@ rattler_repodata_gateway.workspace = true
 rattler_solve.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+spdx.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -46,7 +51,6 @@ uv-types.workspace = true
 uv-workspace.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]

@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod project;
+pub mod sbom;
 pub mod solve;
 
 use std::ffi::OsString;
@@ -10,10 +11,11 @@ use std::path::Path;
 use clap::Parser;
 use clap::error::ErrorKind;
 
-use crate::cli::{Cli, Commands, SolveArgs};
+use crate::cli::{Cli, Commands, SbomArgs, SolveArgs};
 use crate::config::{ChannelConfig, parse_supported_platform};
 use crate::error::{PkgError, Result};
 use crate::project::ProjectManifest;
+use crate::sbom::{SbomRequest, SbomSummary};
 use crate::solve::{SolveRequest, SolveSummary};
 
 pub async fn run_args<I, T>(args: I) -> Result<Option<String>>
@@ -51,27 +53,56 @@ where
             command: "elf-audit",
             issue: 14,
         }),
-        Commands::Sbom => Err(PkgError::NotImplemented {
-            command: "sbom",
-            issue: 15,
-        }),
+        Commands::Sbom(sbom_args) => {
+            let summary = execute_sbom(sbom_args).await?;
+            Ok(Some(summary.format_report()))
+        }
     }
 }
 
-async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
-    let cli_platforms = if args.platforms.is_empty() {
+fn parse_cli_platforms(
+    raw_platforms: &[String],
+) -> Result<Option<Vec<rattler_conda_types::Subdir>>> {
+    if raw_platforms.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed = Vec::with_capacity(raw_platforms.len());
+    for raw in raw_platforms {
+        let platform = parse_supported_platform(raw)
+            .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))?;
+        if !parsed.contains(&platform) {
+            parsed.push(platform);
+        }
+    }
+    Ok(Some(parsed))
+}
+
+async fn execute_sbom(args: SbomArgs) -> Result<SbomSummary> {
+    let platforms = parse_cli_platforms(&args.platforms)?;
+
+    let environments = if args.environments.is_empty() {
         None
     } else {
-        let mut parsed = Vec::with_capacity(args.platforms.len());
-        for raw in &args.platforms {
-            let platform = parse_supported_platform(raw)
-                .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))?;
-            if !parsed.contains(&platform) {
-                parsed.push(platform);
+        let mut deduped = Vec::with_capacity(args.environments.len());
+        for name in args.environments {
+            if !deduped.contains(&name) {
+                deduped.push(name);
             }
         }
-        Some(parsed)
+        Some(deduped)
     };
+
+    sbom::generate_sbom(SbomRequest {
+        lockfile_path: args.lockfile,
+        output_path: args.output,
+        platforms,
+        environments,
+    })
+    .await
+}
+
+async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
+    let cli_platforms = parse_cli_platforms(&args.platforms)?;
 
     let config = match args.config.as_deref() {
         Some(path) => ChannelConfig::from_file(path)?,

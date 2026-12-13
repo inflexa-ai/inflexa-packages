@@ -12,9 +12,9 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
-- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve` and the CLI frame for later subcommands).
+- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `sbom`, and the CLI frame for later subcommands).
 - `crates/inflexa-r-recipes`: workspace target for the R-to-conda recipe generator.
-- `scripts/`: public R2 channel index and verification scripts.
+- `scripts/`: public R2 channel index and release binary verification scripts.
 
 ## Run `inflexa-pkg solve`
 
@@ -28,6 +28,18 @@ cargo run --locked -p inflexa-pkg -- solve \
 ```
 
 Pass `--config channels.toml` to configure channels or set `[default].r2_channel = "https://packages.inflexa.dev"`. If the configuration omits `r2_channel` or sets an empty value, `solve` skips the R2 channel. If an R2 channel returns HTTP 404 for a subdir, `solve` uses an empty subdir. Run `inflexa-pkg --help` to list the documented exit codes.
+
+## Run `inflexa-pkg sbom`
+
+`inflexa-pkg sbom` reads a solved lockfile in `pixi.lock` format and writes a deterministic CycloneDX 1.6 JSON SBOM:
+
+```bash
+cargo run --locked -p inflexa-pkg -- sbom \
+  --lockfile project.lock \
+  --output sbom.cdx.json
+```
+
+Pass `--platform` or `--environment` to limit the SBOM to specific platforms or environments. If a package has no resolved license, `inflexa-pkg sbom` fails with exit code `2`, names each missing package, and writes no output file.
 
 ## Update the catalog and lockfile
 
