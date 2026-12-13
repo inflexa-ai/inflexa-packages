@@ -613,7 +613,7 @@ fn write_unix_python_entry_point(
     })
 }
 
-fn create_symlink_replacing_existing(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn create_symlink_replacing_existing(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;

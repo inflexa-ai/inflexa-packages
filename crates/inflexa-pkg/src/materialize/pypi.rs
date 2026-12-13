@@ -1,6 +1,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -14,7 +15,9 @@ use uv_pep440::Version as UvVersion;
 use uv_pypi_types::{Metadata10, Scheme};
 
 use crate::error::{PkgError, Result, format_error_chain};
-use crate::materialize::conda::{LinkStrategy, probe_link_strategy};
+use crate::materialize::conda::{
+    LinkStrategy, create_symlink_replacing_existing, probe_link_strategy,
+};
 
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
 
@@ -557,6 +560,18 @@ pub(crate) fn install_resolved_wheel(
     match &wheel.source {
         WheelSource::CachedDir { dir, wheel_file } => {
             let strategy = probe_link_strategy(wheel_file, prefix)?;
+            if cached_wheel_needs_writable_metadata_staging(wheel_file) {
+                install_readonly_cached_wheel(
+                    dir,
+                    wheel_file,
+                    &wheel.filename,
+                    layout,
+                    prefix,
+                    strategy,
+                    state,
+                )?;
+                return Ok(Some(strategy));
+            }
             let link_mode = match strategy {
                 LinkStrategy::SameFilesystem {
                     prefer_reflink: true,
@@ -632,5 +647,241 @@ pub(crate) fn install_resolved_wheel(
             })?;
             Ok(None)
         }
+    }
+}
+
+/// `uv_install_wheel` copies `RECORD` preserving source mode bits and then rewrites it with
+/// `File::create`, which fails with `EACCES` when a read-only cache stores `0o444` metadata files.
+fn cached_wheel_needs_writable_metadata_staging(wheel_file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(dist_info_dir) = wheel_file.parent() else {
+            return false;
+        };
+        let record_file = dist_info_dir.join("RECORD");
+        let dir_ro = fs::metadata(dist_info_dir)
+            .map(|m| m.permissions().mode() & 0o200 == 0)
+            .unwrap_or(false);
+        let record_ro = fs::metadata(&record_file)
+            .map(|m| m.permissions().mode() & 0o200 == 0)
+            .unwrap_or(false);
+        dir_ro || record_ro
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = wheel_file;
+        false
+    }
+}
+
+fn install_readonly_cached_wheel(
+    wheel_dir: &Path,
+    wheel_file: &Path,
+    filename: &WheelFilename,
+    layout: &Layout,
+    prefix: &Path,
+    strategy: LinkStrategy,
+    state: &InstallState,
+) -> Result<()> {
+    let dist_info_dir = wheel_file.parent().ok_or_else(|| {
+        PkgError::Materialize(format!(
+            "cached wheel `{}` has invalid `.dist-info` path",
+            wheel_dir.display()
+        ))
+    })?;
+    let dist_info_name = dist_info_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            PkgError::Materialize(format!(
+                "cached wheel `{}` has non-UTF-8 `.dist-info` name",
+                wheel_dir.display()
+            ))
+        })?;
+    let data_dir_name = dist_info_name
+        .strip_suffix(".dist-info")
+        .map(|stem| format!("{stem}.data"));
+
+    let staging = Builder::new()
+        .prefix(".inflexa-wheel-meta-")
+        .tempdir_in(prefix)
+        .map_err(|source| PkgError::Io {
+            path: prefix.display().to_string(),
+            source,
+        })?;
+
+    copy_tree_writable(dist_info_dir, &staging.path().join(dist_info_name))?;
+    if let Some(ref data_name) = data_dir_name {
+        let src_data = wheel_dir.join(data_name);
+        if src_data.is_dir() {
+            copy_tree_writable(&src_data, &staging.path().join(data_name))?;
+        }
+    }
+
+    install_wheel::<(), ()>(
+        layout,
+        false,
+        staging.path(),
+        filename,
+        None,
+        None,
+        None,
+        Some(&format!("{INFLEXA_INSTALLER_TAG}\n")),
+        true,
+        LinkMode::Copy,
+        state,
+    )
+    .map_err(|err| {
+        PkgError::Materialize(format!(
+            "failed to install metadata for read-only cached PyPI wheel `{filename}` from `{}`: {}",
+            wheel_dir.display(),
+            format_error_chain(&err)
+        ))
+    })?;
+
+    let mut top_entries = Vec::new();
+    for entry in fs::read_dir(wheel_dir).map_err(|source| PkgError::Io {
+        path: wheel_dir.display().to_string(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PkgError::Io {
+            path: wheel_dir.display().to_string(),
+            source,
+        })?;
+        let name = entry.file_name();
+        if name == dist_info_name
+            || data_dir_name
+                .as_deref()
+                .is_some_and(|data_name| name == data_name)
+        {
+            continue;
+        }
+        top_entries.push((entry.path(), layout.scheme.purelib.join(name)));
+    }
+    top_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (src, dst) in top_entries {
+        link_wheel_payload_tree(&src, &dst, strategy)?;
+    }
+
+    Ok(())
+}
+
+fn copy_tree_writable(src: &Path, dst: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src).map_err(|source| PkgError::Io {
+        path: src.display().to_string(),
+        source,
+    })?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|source| PkgError::Io {
+            path: dst.display().to_string(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dst, fs::Permissions::from_mode(0o755)).map_err(|source| {
+                PkgError::Io {
+                    path: dst.display().to_string(),
+                    source,
+                }
+            })?;
+        }
+        for entry in fs::read_dir(src).map_err(|source| PkgError::Io {
+            path: src.display().to_string(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| PkgError::Io {
+                path: src.display().to_string(),
+                source,
+            })?;
+            copy_tree_writable(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(src, dst).map_err(|source| PkgError::Io {
+            path: dst.display().to_string(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() | 0o200;
+            fs::set_permissions(dst, fs::Permissions::from_mode(mode)).map_err(|source| {
+                PkgError::Io {
+                    path: dst.display().to_string(),
+                    source,
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn link_wheel_payload_tree(src: &Path, dst: &Path, strategy: LinkStrategy) -> Result<()> {
+    let meta = fs::symlink_metadata(src).map_err(|source| PkgError::Io {
+        path: src.display().to_string(),
+        source,
+    })?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|source| PkgError::Io {
+            path: dst.display().to_string(),
+            source,
+        })?;
+        for entry in fs::read_dir(src).map_err(|source| PkgError::Io {
+            path: src.display().to_string(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| PkgError::Io {
+                path: src.display().to_string(),
+                source,
+            })?;
+            link_wheel_payload_tree(&entry.path(), &dst.join(entry.file_name()), strategy)?;
+        }
+        return Ok(());
+    }
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src).map_err(|source| PkgError::Io {
+            path: src.display().to_string(),
+            source,
+        })?;
+        return create_symlink_replacing_existing(&target, dst);
+    }
+
+    match strategy {
+        LinkStrategy::Symlink => create_symlink_replacing_existing(src, dst),
+        LinkStrategy::SameFilesystem { prefer_reflink } => {
+            if prefer_reflink && try_reflink_replacing_existing(src, dst).is_ok() {
+                return Ok(());
+            }
+            match fs::hard_link(src, dst) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    fs::remove_file(dst).map_err(|source| PkgError::Io {
+                        path: dst.display().to_string(),
+                        source,
+                    })?;
+                    fs::hard_link(src, dst).map_err(|source| PkgError::Io {
+                        path: dst.display().to_string(),
+                        source,
+                    })
+                }
+                Err(source) => Err(PkgError::Io {
+                    path: dst.display().to_string(),
+                    source,
+                }),
+            }
+        }
+    }
+}
+
+fn try_reflink_replacing_existing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match reflink_copy::reflink(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            fs::remove_file(dst)?;
+            reflink_copy::reflink(src, dst)
+        }
+        Err(err) => Err(err),
     }
 }
