@@ -26,8 +26,27 @@ pub enum Commands {
     LoadCheck,
     /// Audit ELF binaries and shared libraries in a prefix (tracked in #14)
     ElfAudit,
-    /// Emit a deterministic CycloneDX 1.6 SBOM from a solved lockfile (tracked in #15)
-    Sbom,
+    /// Emit a deterministic CycloneDX 1.6 SBOM from a solved lockfile
+    Sbom(SbomArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SbomArgs {
+    /// Path to the solved lockfile in `pixi.lock` format
+    #[arg(long, default_value = "pixi.lock")]
+    pub lockfile: PathBuf,
+
+    /// Output path for the CycloneDX 1.6 JSON SBOM
+    #[arg(long, default_value = "sbom.cdx.json")]
+    pub output: PathBuf,
+
+    /// Target platform(s) to include (repeatable; defaults to all platforms in the lockfile)
+    #[arg(long = "platform")]
+    pub platforms: Vec<String>,
+
+    /// Environment(s) to include (repeatable; defaults to all environments in the lockfile)
+    #[arg(long = "environment")]
+    pub environments: Vec<String>,
 }
 
 #[derive(Debug, Args)]

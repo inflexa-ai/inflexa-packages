@@ -1,0 +1,317 @@
+name: "Publish: inflexa-pkg"
+
+# Ships static release binaries for inflexa-pkg. The trigger is a version bump
+# in crates/inflexa-pkg/Cargo.toml on main (guarded by version-guard.yml).
+# Tag existence (inflexa-pkg-v<version>), not commit diffing, gates the release
+# so a failed run can be retried via workflow_dispatch and a non-bump push is a
+# no-op.
+on:
+  push:
+    branches: [main]
+    paths: [crates/inflexa-pkg/Cargo.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never cancel a release in flight; later pushes queue behind it and no-op once
+# the tag exists.
+concurrency:
+  group: release-inflexa-pkg
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Gate on an unreleased version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      release: ${{ steps.gate.outputs.release }}
+      version: ${{ steps.gate.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether inflexa-pkg-v<version> exists
+        id: gate
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::release.yml must run from refs/heads/main (got ${GITHUB_REF})"
+            exit 1
+          fi
+
+          version="$(python3 -I - <<'PY'
+          import re, sys, tomllib
+          with open("crates/inflexa-pkg/Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          ver = data.get("package", {}).get("version")
+          if not isinstance(ver, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", ver):
+              print(f"invalid or non-string package.version in crates/inflexa-pkg/Cargo.toml: {ver!r}", file=sys.stderr)
+              sys.exit(1)
+          print(ver)
+          PY
+          )"
+
+          tag="inflexa-pkg-v${version}"
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null || rc=$?
+          case "${rc}" in
+            0)
+              echo "${tag} is already released — nothing to do"
+              echo "release=false" >> "${GITHUB_OUTPUT}"
+              ;;
+            2)
+              echo "${tag} is unreleased — proceeding"
+              {
+                echo "release=true"
+                echo "version=${version}"
+                echo "tag=${tag}"
+              } >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "::error::git ls-remote failed with exit code ${rc} while checking ${tag}"
+              exit "${rc}"
+              ;;
+          esac
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: gate
+    if: needs.gate.outputs.release == 'true'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub retired macos-13 and macos-14; macos-15 and macos-15-intel
+          # are the standard public-repo successors, and ubuntu-24.04-arm builds
+          # and executes linux-arm64 natively.
+          - artifact: inflexa-pkg-linux-amd64
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            kind: linux
+            cc_env: CC_x86_64_unknown_linux_musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - artifact: inflexa-pkg-linux-arm64
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            kind: linux
+            cc_env: CC_aarch64_unknown_linux_musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+          - artifact: inflexa-pkg-darwin-arm64
+            target: aarch64-apple-darwin
+            os: macos-15
+            kind: darwin
+            cc_env: ""
+            linker_env: ""
+          - artifact: inflexa-pkg-darwin-x64
+            target: x86_64-apple-darwin
+            os: macos-15-intel
+            kind: darwin
+            cc_env: ""
+            linker_env: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux musl build tools
+        if: matrix.kind == 'linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools cmake file binutils
+
+      - name: Verify dependency graph contains no OpenSSL
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tree_out="$(cargo tree --locked --target "${TARGET}" -p inflexa-pkg --prefix none --format '{p}')"
+          if grep -Eq '^openssl-sys ' <<<"${tree_out}"; then
+            echo "::error::openssl-sys appeared in the dependency graph for ${TARGET}"
+            grep -E '^openssl-sys ' <<<"${tree_out}"
+            exit 1
+          fi
+
+      - name: Build static release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+          CC_ENV: ${{ matrix.cc_env }}
+          LINKER_ENV: ${{ matrix.linker_env }}
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          if [[ "${KIND}" == "linux" ]]; then
+            export "${CC_ENV}=musl-gcc"
+            export "${LINKER_ENV}=musl-gcc"
+          fi
+          cargo build --locked --release -p inflexa-pkg --target "${TARGET}"
+
+      - name: Verify binary linking and version on target
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+          EXPECTED_VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${TARGET}/release/inflexa-pkg" "dist/${ARTIFACT}"
+          chmod +x "dist/${ARTIFACT}"
+          bash scripts/verify-release-binary.sh "${KIND}" "dist/${ARTIFACT}" "${EXPECTED_VERSION}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Create tag and GitHub release
+    needs: [gate, build]
+    if: needs.gate.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Wait for CI checks to pass on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          required=(
+            "Format, lint, test, and validate catalog"
+            "Check multi-arch pixi.lock freshness"
+          )
+          deadline=$(( $(date +%s) + 1800 ))
+          while :; do
+            if ! runs="$(gh api --paginate --slurp \
+              "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?filter=all&per_page=100" |
+              jq '[.[] | .check_runs[] | {id, name, status, conclusion, app_slug: (.app.slug // "")}]')"; then
+              echo "::warning::check-runs API call failed — still waiting"
+              runs="[]"
+            fi
+            passed=0
+            failed=""
+            for name in "${required[@]}"; do
+              state="$(jq -r --arg n "${name}" \
+                '[.[] | select(.app_slug == "github-actions" and .name == $n)]
+                 | if length == 0 then "absent"
+                   else (max_by(.id) | if .status != "completed" then "pending" else (.conclusion // "pending") end)
+                   end' \
+                <<<"${runs}")"
+              case "${state}" in
+                success) passed=$((passed + 1)) ;;
+                absent | pending) ;;
+                *) failed="${failed} \"${name}\"=${state}" ;;
+              esac
+            done
+            if [[ -n "${failed}" ]]; then
+              echo "::error::refusing to release — CI checks did not pass:${failed}"
+              exit 1
+            fi
+            if [[ "${passed}" -eq "${#required[@]}" ]]; then
+              echo "all ${#required[@]} CI checks passed on ${GITHUB_SHA}"
+              break
+            fi
+            if [[ "$(date +%s)" -ge "${deadline}" ]]; then
+              echo "::error::timed out waiting for CI checks on ${GITHUB_SHA}"
+              exit 1
+            fi
+            echo "waiting for CI checks (${passed}/${#required[@]} passed)..."
+            sleep 30
+          done
+
+      - name: Download built release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: inflexa-pkg-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          chmod +x \
+            inflexa-pkg-darwin-arm64 \
+            inflexa-pkg-darwin-x64 \
+            inflexa-pkg-linux-amd64 \
+            inflexa-pkg-linux-arm64
+          sha256sum \
+            inflexa-pkg-darwin-arm64 \
+            inflexa-pkg-darwin-x64 \
+            inflexa-pkg-linux-amd64 \
+            inflexa-pkg-linux-arm64 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish draft-first GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Re-verify tag absence immediately before creating the release to prevent TOCTOU races.
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null || rc=$?
+          if [[ "${rc}" -eq 0 ]]; then
+            echo "::error::tag ${TAG} already exists on origin; refusing to publish"
+            exit 1
+          elif [[ "${rc}" -ne 2 ]]; then
+            echo "::error::git ls-remote failed with exit code ${rc} while re-checking ${TAG}"
+            exit "${rc}"
+          fi
+
+          # Delete any stale drafts from previous failed uploads before creating a fresh draft.
+          stale_ids="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" |
+            jq -r --arg tag "${TAG}" \
+              '.[] | .[] | select(.draft and .tag_name == $tag) | .id')"
+          while IFS= read -r id; do
+            [[ -z "${id}" ]] && continue
+            echo "deleting stale draft release ${id} for ${TAG}"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+          done <<<"${stale_ids}"
+
+          gh release create "${TAG}" \
+            --draft \
+            --target "${GITHUB_SHA}" \
+            --title "${TAG}" \
+            --generate-notes \
+            dist/inflexa-pkg-darwin-arm64 \
+            dist/inflexa-pkg-darwin-x64 \
+            dist/inflexa-pkg-linux-amd64 \
+            dist/inflexa-pkg-linux-arm64 \
+            dist/SHA256SUMS
+
+          draft_ids="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" |
+            jq -r --arg tag "${TAG}" --arg sha "${GITHUB_SHA}" \
+              '[.[] | .[] | select(.draft and .tag_name == $tag and .target_commitish == $sha) | .id]')"
+          draft_count="$(jq -r 'length' <<<"${draft_ids}")"
+          if [[ "${draft_count}" -ne 1 ]]; then
+            echo "::error::expected 1 draft release for ${TAG} at ${GITHUB_SHA}, found ${draft_count}"
+            exit 1
+          fi
+          draft_id="$(jq -r '.[0]' <<<"${draft_ids}")"
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" -F draft=false

@@ -61,6 +61,12 @@ pub enum PkgError {
     #[error("solve error: {}", Sanitized(.0))]
     Solve(String),
 
+    #[error("missing resolved license for {}:\n{}", format_missing_count(.0.len()), format_missing_licenses(.0))]
+    MissingLicense(Vec<String>),
+
+    #[error("sbom error: {}", Sanitized(.0))]
+    Sbom(String),
+
     #[error(
         "`inflexa-pkg {command}` is not implemented yet (tracked in inflexa-ai/inflexa-packages#{issue})"
     )]
@@ -70,11 +76,15 @@ pub enum PkgError {
 impl PkgError {
     pub fn exit_code(&self) -> ExitCode {
         let code = match self {
-            Self::Usage(_) | Self::Config(_) | Self::Project(_) | Self::Lock(_) => EXIT_USAGE,
+            Self::Usage(_)
+            | Self::Config(_)
+            | Self::Project(_)
+            | Self::Lock(_)
+            | Self::MissingLicense(_) => EXIT_USAGE,
             Self::Conflict { .. } => EXIT_CONFLICT,
             Self::Network { .. } => EXIT_NETWORK,
             Self::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
-            Self::Io { .. } | Self::Solve(_) => EXIT_ERROR,
+            Self::Io { .. } | Self::Solve(_) | Self::Sbom(_) => EXIT_ERROR,
         };
         ExitCode::from(code)
     }
@@ -95,6 +105,34 @@ impl fmt::Display for Sanitized<'_> {
         }
         Ok(())
     }
+}
+
+fn sanitize_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            out.push_str(&ch.escape_debug().to_string());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_missing_count(count: usize) -> String {
+    if count == 1 {
+        "1 package".to_string()
+    } else {
+        format!("{count} packages")
+    }
+}
+
+fn format_missing_licenses(entries: &[String]) -> String {
+    entries
+        .iter()
+        .map(|entry| format!("  - {}", sanitize_single_line(entry)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
