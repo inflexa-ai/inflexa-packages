@@ -61,6 +61,9 @@ pub enum PkgError {
     #[error("solve error: {}", Sanitized(.0))]
     Solve(String),
 
+    #[error("materialize error: {}", Sanitized(.0))]
+    Materialize(String),
+
     #[error("missing resolved license for {}:\n{}", format_missing_count(.0.len()), format_missing_licenses(.0))]
     MissingLicense(Vec<String>),
 
@@ -84,7 +87,7 @@ impl PkgError {
             Self::Conflict { .. } => EXIT_CONFLICT,
             Self::Network { .. } => EXIT_NETWORK,
             Self::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
-            Self::Io { .. } | Self::Solve(_) | Self::Sbom(_) => EXIT_ERROR,
+            Self::Io { .. } | Self::Solve(_) | Self::Materialize(_) | Self::Sbom(_) => EXIT_ERROR,
         };
         ExitCode::from(code)
     }

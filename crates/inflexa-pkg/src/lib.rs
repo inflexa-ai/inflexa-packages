@@ -1,6 +1,8 @@
 pub mod cli;
 pub mod config;
 pub mod error;
+mod lockfile;
+pub mod materialize;
 pub mod project;
 pub mod sbom;
 pub mod solve;
@@ -11,9 +13,10 @@ use std::path::Path;
 use clap::Parser;
 use clap::error::ErrorKind;
 
-use crate::cli::{Cli, Commands, SbomArgs, SolveArgs};
+use crate::cli::{Cli, Commands, MaterializeArgs, SbomArgs, SolveArgs};
 use crate::config::{ChannelConfig, parse_supported_platform};
 use crate::error::{PkgError, Result};
+use crate::materialize::{MaterializeRequest, MaterializeSummary};
 use crate::project::ProjectManifest;
 use crate::sbom::{SbomRequest, SbomSummary};
 use crate::solve::{SolveRequest, SolveSummary};
@@ -41,10 +44,10 @@ where
             let summary = execute_solve(solve_args).await?;
             Ok(Some(summary.format_report()))
         }
-        Commands::Materialize => Err(PkgError::NotImplemented {
-            command: "materialize",
-            issue: 13,
-        }),
+        Commands::Materialize(materialize_args) => {
+            let summary = execute_materialize(materialize_args).await?;
+            Ok(Some(summary.format_report()))
+        }
         Commands::LoadCheck => Err(PkgError::NotImplemented {
             command: "load-check",
             issue: 14,
@@ -130,4 +133,25 @@ async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
     };
 
     solve::solve_project(request).await
+}
+
+async fn execute_materialize(args: MaterializeArgs) -> Result<MaterializeSummary> {
+    let platform = match args.platform.as_deref() {
+        Some(raw) => Some(
+            parse_supported_platform(raw)
+                .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))?,
+        ),
+        None => None,
+    };
+
+    let request = MaterializeRequest {
+        lock_path: args.lock,
+        pkg_cache_dir: args.pkg_cache,
+        custom_pkgs_dir: args.custom_pkgs,
+        environment: args.env,
+        prefix: args.prefix,
+        platform,
+    };
+
+    materialize::materialize_prefix(request).await
 }

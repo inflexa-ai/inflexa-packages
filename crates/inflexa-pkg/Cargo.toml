@@ -11,16 +11,21 @@ description = "Static orchestrator binary for Inflexa package environments"
 async-trait.workspace = true
 clap.workspace = true
 cyclonedx-bom.workspace = true
+filetime.workspace = true
+fs-err.workspace = true
 futures-util.workspace = true
 pep440_rs.workspace = true
 pep508_rs.workspace = true
 purl.workspace = true
+rattler.workspace = true
 rattler_conda_types.workspace = true
 rattler_digest.workspace = true
 rattler_lock.workspace = true
 rattler_networking.workspace = true
+rattler_package_streaming.workspace = true
 rattler_repodata_gateway.workspace = true
 rattler_solve.workspace = true
+reflink-copy.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,7 +41,9 @@ uv-configuration.workspace = true
 uv-distribution.workspace = true
 uv-distribution-filename.workspace = true
 uv-distribution-types.workspace = true
+uv-extract.workspace = true
 uv-git.workspace = true
+uv-install-wheel.workspace = true
 uv-normalize.workspace = true
 uv-pep440.workspace = true
 uv-pep508.workspace = true
@@ -52,6 +59,7 @@ uv-workspace.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }
+zip.workspace = true
 
 [lints]
 workspace = true

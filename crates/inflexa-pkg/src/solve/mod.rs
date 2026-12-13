@@ -16,12 +16,12 @@ use tempfile::TempDir;
 use url::Url;
 
 use crate::config::{ChannelConfig, is_forbidden_tools_r_package, is_supported_platform};
-use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
+use crate::error::{PkgError, Result, write_atomic};
+pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
+use crate::lockfile::extract_env_records;
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, build_gateway, solve_conda};
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
-
-pub const MAX_LOCK_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -93,12 +93,6 @@ struct TargetPlatform {
 struct SolvedPlatformPackages {
     conda: Vec<RepoDataRecord>,
     pypi: Vec<PypiPackageData>,
-}
-
-pub fn read_lockfile(path: &Path) -> Result<LockFile> {
-    let raw = read_file_bounded(path, MAX_LOCK_BYTES)?;
-    LockFile::from_str_with_base_directory(&raw, None)
-        .map_err(|err| PkgError::Lock(err.to_string()))
 }
 
 pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
@@ -444,62 +438,6 @@ fn parse_virtual_packages(raw: &[String], subdir: Subdir) -> Result<Vec<GenericV
         out.push(vp);
     }
     Ok(out)
-}
-
-fn extract_env_records(
-    base_lock: &LockFile,
-    env_name: &str,
-    subdir: Subdir,
-) -> Result<(Vec<RepoDataRecord>, Vec<PypiPackageData>)> {
-    let Some(env) = base_lock.environment(env_name) else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let Some(platform) = base_lock
-        .platforms()
-        .find(|platform| platform.subdir() == subdir)
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-
-    let mut conda = Vec::new();
-    if let Some(packages) = env.conda_packages(platform) {
-        for pkg in packages {
-            match pkg {
-                CondaPackageData::Binary(binary) => {
-                    let record = RepoDataRecord::try_from(binary.as_ref()).map_err(|err| {
-                        PkgError::Lock(format!(
-                            "failed to read `{env_name}` ({subdir}) conda record {:?}: {err}",
-                            binary.location.as_str()
-                        ))
-                    })?;
-                    conda.push(record);
-                }
-                CondaPackageData::Source(source) => {
-                    return Err(PkgError::Lock(format!(
-                        "unsupported conda source entry {:?} in `{env_name}` ({subdir})",
-                        source.location.as_str()
-                    )));
-                }
-            }
-        }
-    }
-
-    let mut pypi = Vec::new();
-    if let Some(packages) = env.pypi_packages(platform) {
-        for pkg in packages {
-            match pkg {
-                PypiPackageData::Distribution(_) => pypi.push(pkg.clone()),
-                PypiPackageData::Source(source) => {
-                    return Err(PkgError::Lock(format!(
-                        "unsupported PyPI source entry {:?} in `{env_name}` ({subdir})",
-                        source.location.inner().as_str()
-                    )));
-                }
-            }
-        }
-    }
-
-    Ok((conda, pypi))
 }
 
 fn find_python_version(records: &[RepoDataRecord]) -> Option<String> {
