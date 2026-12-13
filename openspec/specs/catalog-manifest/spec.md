@@ -13,11 +13,11 @@ Defines the direct `pixi.toml` package manifest and the `r-sources.toml` upstrea
 - **THEN** `[workspace]` declares `channels = ["conda-forge"]` and `platforms = ["linux-64", "linux-aarch64"]`, `[dependencies]` pins `r-base = "==4.6.2"` and `python = "3.12.*"`, `[feature.tools]` attaches `bioconda` with `no-default-feature = true`, and `pixi lock --check` succeeds
 
 ### Requirement: `r-sources.toml` declares migrated R sources with exact GitHub and git pins
-`r-sources.toml` SHALL declare `bioconductor = "3.24"`, all migrated CRAN packages (including `WGCNA`), all migrated Bioconductor packages (including `GENIE3`), every `[[github]]` entry with `repo` (`owner/repo`), a mandatory 40-character lowercase hex `commit` SHA, and an optional `tag` resolved exclusively under `refs/tags/<tag>`, and every `[[git]]` entry (`DEP` at `RELEASE_3_22` and `cosmosR` at `RELEASE_3_24`) with `name`, an `https://` `url` on an allowlisted git host (`git.bioconductor.org`) with a repository path, and a 40-character lowercase hex `commit`.
+`r-sources.toml` SHALL declare `bioconductor = "3.24"`, the migrated CRAN packages (including `WGCNA`, and excluding interactive R installers `remotes`, `BiocManager`, `devtools`, and `pak` because sandboxes have no egress and #6 resolves `Imports` automatically), all migrated Bioconductor packages (including `GENIE3`), every `[[github]]` entry with `repo` (`owner/repo`), a mandatory 40-character lowercase hex `commit` SHA, and an optional `tag` resolved exclusively under `refs/tags/<tag>`, and every `[[git]]` entry (`DEP` at `RELEASE_3_22` and `cosmosR` at `RELEASE_3_24`) with `name`, an `https://` `url` on an allowlisted git host (`git.bioconductor.org`) with a repository path, and a 40-character lowercase hex `commit`.
 
 #### Scenario: Committed `r-sources.toml` validates cleanly
 - **WHEN** `inflexa-catalog check-r-sources --path r-sources.toml` runs
-- **THEN** validation succeeds with exit code 0
+- **THEN** validation succeeds with exit code 0 and `r-sources.toml` does not list `remotes`, `BiocManager`, `devtools`, or `pak`
 
 #### Scenario: Unpinned, tag-only, branch-named, or malformed `[[github]]` entry is rejected
 - **WHEN** a `[[github]]` entry omits `commit` (including tag-only entries), sets an unknown field such as `branch`, sets `tag` to a floating name (`HEAD`, `main`, `master`, `devel`, `dev`, `latest`, `nightly`, `stable`, `release`, `canary`, `edge`), an invalid git ref (`..`, trailing `.`, `.lock`), or a slash path, uses a short or uppercase SHA, or uses traversal, leading `-`/`.`, or `.git` in `repo` or `subdir`
