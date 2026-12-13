@@ -12,7 +12,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
-- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `sbom`, and the CLI frame for later subcommands).
+- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `sbom`, and the CLI frame for later subcommands).
 - `crates/inflexa-r-recipes`: workspace target for the R-to-conda recipe generator.
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
@@ -28,6 +28,21 @@ cargo run --locked -p inflexa-pkg -- solve \
 ```
 
 Pass `--config channels.toml` to configure channels or set `[default].r2_channel = "https://packages.inflexa.dev"`. If the configuration omits `r2_channel` or sets an empty value, `solve` skips the R2 channel. If an R2 channel returns HTTP 404 for a subdir, `solve` uses an empty subdir. Run `inflexa-pkg --help` to list the documented exit codes.
+
+## Run `inflexa-pkg materialize`
+
+`inflexa-pkg materialize` assembles one flat prefix offline from a solved lockfile, an immutable `pkg-cache/`, and optional `custom-pkgs/` archives:
+
+```bash
+cargo run --locked -p inflexa-pkg -- materialize \
+  --lock project.lock \
+  --pkg-cache /pkg-cache \
+  --custom-pkgs custom-pkgs \
+  --env default \
+  --prefix /opt/env
+```
+
+Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package.
 
 ## Run `inflexa-pkg sbom`
 

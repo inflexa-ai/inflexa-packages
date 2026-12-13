@@ -20,8 +20,8 @@ pub struct Cli {
 pub enum Commands {
     /// Resolve `project.toml` against a base `pixi.lock` with Tier 1-4 conflict resolution
     Solve(SolveArgs),
-    /// Assemble `/opt/env` or `/opt/tools` offline from a solved lockfile (tracked in #13)
-    Materialize,
+    /// Assemble `/opt/env` or `/opt/tools` offline from a solved lockfile, `pkg-cache/`, and `custom-pkgs/`
+    Materialize(MaterializeArgs),
     /// Run offline Python, R, and CLI import/load checks on a prefix (tracked in #14)
     LoadCheck,
     /// Audit ELF binaries and shared libraries in a prefix (tracked in #14)
@@ -78,4 +78,31 @@ pub struct SolveArgs {
     /// Optional cache directory for repodata and PyPI metadata
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct MaterializeArgs {
+    /// Path to the solved lockfile in `pixi.lock` format (`project.lock`, `base.lock`, or `envs/<name>.lock`)
+    #[arg(long, default_value = "project.lock")]
+    pub lock: PathBuf,
+
+    /// Path to the unpacked immutable `pkg-cache/` directory
+    #[arg(long)]
+    pub pkg_cache: PathBuf,
+
+    /// Optional path to the per-project `custom-pkgs/` directory containing `.conda` or `.whl` archives
+    #[arg(long)]
+    pub custom_pkgs: Option<PathBuf>,
+
+    /// Environment name in the lockfile to materialize (`default`, `tools`, or a named environment)
+    #[arg(long, default_value = "default")]
+    pub env: String,
+
+    /// Target prefix directory (defaults to `/opt/env` for `default` and `/opt/tools` for `tools`)
+    #[arg(long)]
+    pub prefix: Option<PathBuf>,
+
+    /// Target platform subdir (defaults to the current host platform)
+    #[arg(long)]
+    pub platform: Option<String>,
 }

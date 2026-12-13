@@ -49,6 +49,19 @@ fn scenario_version_and_help_succeed() {
     assert!(stdout.contains("--base-lock"), "got: {stdout}");
     assert!(stdout.contains("--project"), "got: {stdout}");
     assert!(stdout.contains("--config"), "got: {stdout}");
+
+    let mat_help = Command::new(bin)
+        .args(["materialize", "--help"])
+        .output()
+        .expect("run inflexa-pkg materialize --help");
+    assert_eq!(mat_help.status.code(), Some(i32::from(EXIT_OK)));
+    let stdout = String::from_utf8_lossy(&mat_help.stdout);
+    assert!(stdout.contains("--lock"), "got: {stdout}");
+    assert!(stdout.contains("--pkg-cache"), "got: {stdout}");
+    assert!(stdout.contains("--custom-pkgs"), "got: {stdout}");
+    assert!(stdout.contains("--env"), "got: {stdout}");
+    assert!(stdout.contains("--prefix"), "got: {stdout}");
+
     let sbom_help = Command::new(bin)
         .args(["sbom", "--help"])
         .output()
@@ -65,11 +78,7 @@ fn scenario_version_and_help_succeed() {
 fn scenario_reserved_subcommands_exit_with_not_implemented_status() {
     let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
 
-    for (cmd, issue) in [
-        ("materialize", "#13"),
-        ("load-check", "#14"),
-        ("elf-audit", "#14"),
-    ] {
+    for (cmd, issue) in [("load-check", "#14"), ("elf-audit", "#14")] {
         let out = Command::new(bin)
             .arg(cmd)
             .output()
