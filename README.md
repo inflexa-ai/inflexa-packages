@@ -12,7 +12,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
-- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `sbom`, and the CLI frame for later subcommands).
+- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `load-check`, `elf-audit`, `sbom`, and the CLI frame for later subcommands).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
@@ -55,6 +55,15 @@ cargo run --locked -p inflexa-pkg -- sbom \
 ```
 
 Pass `--platform` or `--environment` to limit the SBOM to specific platforms or environments. If a package has no resolved license, `inflexa-pkg sbom` fails with exit code `2`, names each missing package, and writes no output file.
+
+## Run `inflexa-pkg load-check` and `inflexa-pkg elf-audit`
+
+`inflexa-pkg elf-audit` inspects ELF executables and shared libraries in each prefix separately with no `LD_LIBRARY_PATH`. `inflexa-pkg load-check` runs parallel Python imports, batched R namespace loads over stdin (`R_MAX_NUM_DLLS=1000`), and CLI checks from conda `paths.json` metadata on each prefix. Each child process gets the `runtime` `PATH`, with the first `--prefix` in the place of `/opt/env` and each later `--prefix` last:
+
+```bash
+cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --prefix /opt/tools
+cargo run --locked -p inflexa-pkg -- load-check --prefix /opt/env --prefix /opt/tools
+```
 
 ## Run `inflexa-r-recipes generate`
 

@@ -1,0 +1,1798 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattler_conda_types::PrefixRecord;
+use rattler_conda_types::prefix_record::PathType;
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::elf_audit::{display_rel, resolve_prefix_dirs};
+use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
+
+pub const DEFAULT_R_BATCH_SIZE: usize = 48;
+const MAX_JOBS: usize = 1024;
+const DEFAULT_MODULE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_R_BATCH_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+
+const HEAD_CAPTURE_BYTES: usize = 64 * 1024;
+const TAIL_CAPTURE_BYTES: usize = 64 * 1024;
+const STREAM_WINDOW_OVERLAP: usize = 128;
+const MAX_TOP_LEVEL_BYTES: usize = 1024 * 1024;
+const MAX_PREFIX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NAMESPACE_DEPTH: usize = 2;
+const R_FAIL_PREFIX: &str = "LOAD_CHECK_R_FAIL\t";
+const R_DONE_PREFIX: &str = "LOAD_CHECK_R_DONE\t";
+
+const R_DRIVER_SCRIPT: &str = r#"con <- file("stdin", open = "r")
+pkgs <- readLines(con, warn = FALSE)
+close(con)
+pkgs <- trimws(pkgs)
+pkgs <- pkgs[nzchar(pkgs)]
+failed <- FALSE
+processed <- 0L
+for (p in pkgs) {
+  err <- tryCatch(
+    {
+      loadNamespace(p)
+      NULL
+    },
+    error = conditionMessage
+  )
+  processed <- processed + 1L
+  if (!is.null(err)) {
+    failed <- TRUE
+    cat(sprintf("\nLOAD_CHECK_R_FAIL\t%s\t%s\n", p, gsub("[\r\n]+", " ", err)), file = stderr())
+  }
+}
+cat(sprintf("\nLOAD_CHECK_R_DONE\t%d\n", processed), file = stderr())
+if (failed) {
+  quit(status = 1L, save = "no")
+}
+"#;
+
+const LOADER_ERROR_PATTERNS: &[&str] = &[
+    "error while loading shared libraries",
+    "cannot open shared object file",
+    "symbol lookup error",
+    "undefined symbol",
+    "invalid ELF header",
+    "wrong ELF class",
+    "Library not loaded",
+    "unable to load shared object",
+    "dlopen failed",
+    "could not load shared library",
+    "failed to load shared library",
+    "Traceback (most recent call last)",
+    "ImportError",
+    "ModuleNotFoundError",
+    "SyntaxError",
+];
+
+#[derive(Debug, Clone)]
+pub struct LoadCheckRequest {
+    pub prefixes: Vec<PathBuf>,
+    pub r_batch_size: usize,
+    pub jobs: usize,
+    pub module_timeout: Duration,
+    pub r_batch_timeout: Duration,
+    pub cli_timeout: Duration,
+}
+
+impl LoadCheckRequest {
+    pub fn new(prefixes: Vec<PathBuf>, r_batch_size: usize, jobs: Option<usize>) -> Result<Self> {
+        if prefixes.is_empty() {
+            return Err(PkgError::Usage(
+                "at least one `--prefix` path is required".to_string(),
+            ));
+        }
+        if r_batch_size == 0 {
+            return Err(PkgError::Usage(
+                "`--r-batch-size` must be at least 1".to_string(),
+            ));
+        }
+        let resolved_jobs = match jobs {
+            Some(0) => {
+                return Err(PkgError::Usage("`--jobs` must be at least 1".to_string()));
+            }
+            Some(n) if n > MAX_JOBS => {
+                return Err(PkgError::Usage(format!(
+                    "`--jobs` must be at most {MAX_JOBS}"
+                )));
+            }
+            Some(n) => n,
+            None => std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .min(MAX_JOBS),
+        };
+        Ok(Self {
+            prefixes,
+            r_batch_size,
+            jobs: resolved_jobs,
+            module_timeout: DEFAULT_MODULE_TIMEOUT,
+            r_batch_timeout: DEFAULT_R_BATCH_TIMEOUT,
+            cli_timeout: DEFAULT_CLI_TIMEOUT,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadCheckSummary {
+    pub prefixes: Vec<PrefixLoadReport>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefixLoadReport {
+    pub prefix: PathBuf,
+    pub python_modules_checked: usize,
+    pub r_namespaces_checked: usize,
+    pub r_batches_run: usize,
+    pub cli_binaries_checked: usize,
+}
+
+impl LoadCheckSummary {
+    pub fn format_report(&self) -> String {
+        let mut out = String::new();
+        for report in &self.prefixes {
+            out.push_str(&format!(
+                "load-check ok: {} (python: {}, r: {} in {} batches, cli: {})\n",
+                report.prefix.display(),
+                report.python_modules_checked,
+                report.r_namespaces_checked,
+                report.r_batches_run,
+                report.cli_binaries_checked,
+            ));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CheckFailure {
+    prefix: PathBuf,
+    category: &'static str,
+    target: String,
+    detail: String,
+}
+
+#[derive(Debug, Default)]
+struct CapturedStream {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    truncated: bool,
+    matched_loader_error: bool,
+    r_fail_lines: Vec<String>,
+    r_fail_lines_overflowed: bool,
+    r_done_count: Option<usize>,
+}
+
+impl CapturedStream {
+    fn render(&self) -> String {
+        if !self.truncated {
+            let mut full = Vec::with_capacity(self.head.len() + self.tail.len());
+            full.extend_from_slice(&self.head);
+            full.extend(self.tail.iter().copied());
+            return String::from_utf8_lossy(&full).trim().to_string();
+        }
+        let head = String::from_utf8_lossy(&self.head).trim().to_string();
+        let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
+        let tail = String::from_utf8_lossy(&tail_bytes).trim().to_string();
+        match (head.is_empty(), tail.is_empty()) {
+            (false, false) => format!("{head}\n...(truncated)...\n{tail}"),
+            (true, false) => format!("...(truncated)...\n{tail}"),
+            (false, true) => format!("{head}\n...(truncated)"),
+            (true, true) => String::new(),
+        }
+    }
+}
+
+struct CommandResult {
+    status: ExitStatus,
+    stdout: CapturedStream,
+    stderr: CapturedStream,
+}
+
+struct WorkerScratch {
+    _root: TempDir,
+    home: PathBuf,
+    tmp: PathBuf,
+    mpl: PathBuf,
+    numba: PathBuf,
+    xdg: PathBuf,
+}
+
+impl WorkerScratch {
+    fn new() -> std::result::Result<Self, String> {
+        let root = TempDir::new().map_err(|err| format!("failed to create scratch dir: {err}"))?;
+        let home = root.path().join("home");
+        let tmp = root.path().join("tmp");
+        let mpl = root.path().join("mpl");
+        let numba = root.path().join("numba");
+        let xdg = root.path().join("xdg");
+        for dir in [&home, &tmp, &mpl, &numba, &xdg] {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("failed to create scratch subdir: {err}"))?;
+        }
+        Ok(Self {
+            _root: root,
+            home,
+            tmp,
+            mpl,
+            numba,
+            xdg,
+        })
+    }
+}
+
+pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummary> {
+    if request.prefixes.is_empty() {
+        return Err(PkgError::Usage(
+            "at least one `--prefix` path is required".to_string(),
+        ));
+    }
+    if request.r_batch_size == 0 {
+        return Err(PkgError::Usage(
+            "`--r-batch-size` must be at least 1".to_string(),
+        ));
+    }
+    if request.jobs == 0 || request.jobs > MAX_JOBS {
+        return Err(PkgError::Usage(format!(
+            "`--jobs` must be between 1 and {MAX_JOBS}"
+        )));
+    }
+
+    let canonical_prefixes = resolve_prefix_dirs(&request.prefixes)?;
+    let path_env = production_path(&canonical_prefixes)?;
+    let cwd_dir = TempDir::new().map_err(|source| PkgError::Io {
+        path: "<load-check-cwd>".to_string(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Make the shared empty working directory read-only so subprocesses cannot drop files into CWD.
+        fs::set_permissions(cwd_dir.path(), fs::Permissions::from_mode(0o500)).map_err(
+            |source| PkgError::Io {
+                path: cwd_dir.path().display().to_string(),
+                source,
+            },
+        )?;
+    }
+
+    let semaphore = Arc::new(Semaphore::new(request.jobs));
+    let mut reports = Vec::with_capacity(canonical_prefixes.len());
+    let mut all_failures = BTreeSet::new();
+
+    for prefix in &canonical_prefixes {
+        let (report, failures) = check_single_prefix(
+            prefix,
+            &request,
+            cwd_dir.path(),
+            &path_env,
+            Arc::clone(&semaphore),
+        )
+        .await?;
+        reports.push(report);
+        all_failures.extend(failures);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Restore write permission before TempDir drop removes the directory.
+        fs::set_permissions(cwd_dir.path(), fs::Permissions::from_mode(0o700)).ok();
+    }
+
+    if !all_failures.is_empty() {
+        let lines: Vec<String> = all_failures
+            .into_iter()
+            .map(|f| {
+                format!(
+                    "  [{}] {} ({}): {}",
+                    f.category,
+                    sanitize_single_line(&f.target),
+                    sanitize_single_line(&f.prefix.display().to_string()),
+                    render_detail(&f.detail)
+                )
+            })
+            .collect();
+        return Err(PkgError::LoadCheck(lines.join("\n")));
+    }
+
+    Ok(LoadCheckSummary { prefixes: reports })
+}
+
+async fn check_single_prefix(
+    prefix: &Path,
+    request: &LoadCheckRequest,
+    isolated_cwd: &Path,
+    path_env: &OsStr,
+    semaphore: Arc<Semaphore>,
+) -> Result<(PrefixLoadReport, BTreeSet<CheckFailure>)> {
+    let mut failures = BTreeSet::new();
+
+    let (python_modules, py_disc_failures) = discover_python_modules(prefix);
+    failures.extend(py_disc_failures);
+    let python_checked = python_modules.len();
+    check_python_modules(
+        prefix,
+        &python_modules,
+        isolated_cwd,
+        path_env,
+        request.module_timeout,
+        Arc::clone(&semaphore),
+        &mut failures,
+    )
+    .await;
+
+    let (r_namespaces, r_disc_failures) = discover_r_namespaces(prefix);
+    failures.extend(r_disc_failures);
+    let r_checked = r_namespaces.len();
+    let r_batches_run = check_r_namespaces(
+        prefix,
+        &r_namespaces,
+        request,
+        isolated_cwd,
+        path_env,
+        Arc::clone(&semaphore),
+        &mut failures,
+    )
+    .await?;
+
+    let (cli_binaries, meta_failures) = discover_cli_binaries(prefix);
+    failures.extend(meta_failures);
+    let cli_checked = cli_binaries.len();
+    check_cli_binaries(
+        prefix,
+        &cli_binaries,
+        isolated_cwd,
+        path_env,
+        request.cli_timeout,
+        semaphore,
+        &mut failures,
+    )
+    .await;
+
+    Ok((
+        PrefixLoadReport {
+            prefix: prefix.to_path_buf(),
+            python_modules_checked: python_checked,
+            r_namespaces_checked: r_checked,
+            r_batches_run,
+            cli_binaries_checked: cli_checked,
+        },
+        failures,
+    ))
+}
+
+type PrefixRead<T> = std::result::Result<T, CheckFailure>;
+
+// The one reader of the paths of a prefix for one category. A failed read is one finding: the
+// target holds the path that the category reads, also when the defect is on a parent directory,
+// and the detail holds the action and the error. A failed listing gives no entries. An absent path
+// with no dangling symlink on it is not a failure, and the caller decides what the absence means.
+struct PrefixReader<'a> {
+    prefix: &'a Path,
+    category: &'static str,
+}
+
+impl PrefixReader<'_> {
+    fn finding(&self, path: &Path, detail: impl Into<String>) -> CheckFailure {
+        CheckFailure {
+            prefix: self.prefix.to_path_buf(),
+            category: self.category,
+            target: display_rel(path, self.prefix),
+            detail: detail.into(),
+        }
+    }
+
+    fn failure(&self, path: &Path, action: &str, err: impl std::fmt::Display) -> CheckFailure {
+        self.finding(path, format!("{action}: {err}"))
+    }
+
+    // A symlink on the path whose target is absent fails, because the module or file that the path
+    // names fails at load time.
+    fn metadata(&self, path: &Path) -> PrefixRead<Option<fs::Metadata>> {
+        match fs::metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if self.has_dangling_symlink(path) {
+                    Err(self.failure(path, "read metadata", "dangling symlink on the path"))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => Err(self.failure(path, "read metadata", err)),
+        }
+    }
+
+    fn has_dangling_symlink(&self, path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix(self.prefix) else {
+            return false;
+        };
+        let mut current = self.prefix.to_path_buf();
+        rel.components().any(|component| {
+            current.push(component);
+            fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink())
+                && fs::metadata(&current).is_err()
+        })
+    }
+
+    // `None` when the path is absent or is not a directory.
+    fn dir(&self, dir: &Path) -> PrefixRead<Option<PathBuf>> {
+        match self.metadata(dir)? {
+            Some(meta) if meta.is_dir() => self.resolve(dir).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn list(&self, dir: &Path) -> PrefixRead<Vec<(PathBuf, OsString)>> {
+        let fail = |err| self.failure(dir, "list directory", err);
+        fs::read_dir(dir)
+            .map_err(fail)?
+            .map(|entry| {
+                entry
+                    .map(|entry| (entry.path(), entry.file_name()))
+                    .map_err(fail)
+            })
+            .collect()
+    }
+
+    fn resolve(&self, path: &Path) -> PrefixRead<PathBuf> {
+        let canonical =
+            fs::canonicalize(path).map_err(|err| self.failure(path, "resolve path", err))?;
+        if !canonical.starts_with(self.prefix) {
+            return Err(self.failure(
+                path,
+                "resolve path",
+                format_args!("symlink escapes prefix to `{}`", canonical.display()),
+            ));
+        }
+        Ok(canonical)
+    }
+
+    fn read_to_string(&self, path: &Path, max_bytes: usize) -> PrefixRead<String> {
+        let canonical = self.resolve(path)?;
+        // The messages of `read_file_bounded` hold the path, which the target of the finding
+        // already holds.
+        read_file_bounded(&canonical, max_bytes).map_err(|err| {
+            if let PkgError::Io { source, .. } = &err {
+                self.failure(path, "read file", source)
+            } else if matches!(err, PkgError::Usage(_)) {
+                self.failure(
+                    path,
+                    "read file",
+                    format_args!("larger than {max_bytes} bytes"),
+                )
+            } else {
+                self.failure(path, "read file", err)
+            }
+        })
+    }
+}
+
+fn python_module_stem(file_name: &str) -> Option<&str> {
+    if let Some(stem) = file_name.strip_suffix(".py") {
+        Some(stem)
+    } else if file_name.ends_with(".so") {
+        file_name.split_once('.').map(|(stem, _)| stem)
+    } else {
+        None
+    }
+}
+
+fn is_importable_name(name: &str) -> bool {
+    is_valid_python_ident(name) && !is_skipped_python_module(name)
+}
+
+fn discover_python_modules(prefix: &Path) -> (Vec<String>, Vec<CheckFailure>) {
+    let reader = PrefixReader {
+        prefix,
+        category: "python",
+    };
+    let mut failures = Vec::new();
+    let Ok(Some(lib_dir)) = reader
+        .dir(&prefix.join("lib"))
+        .map_err(|f| failures.push(f))
+    else {
+        return (Vec::new(), failures);
+    };
+
+    let mut site_packages_dirs = Vec::new();
+    for (path, name) in reader
+        .list(&lib_dir)
+        .map_err(|f| failures.push(f))
+        .unwrap_or_default()
+    {
+        if !name.to_str().is_some_and(|name| name.starts_with("python")) {
+            continue;
+        }
+        if let Ok(Some(canon)) = reader
+            .dir(&path.join("site-packages"))
+            .map_err(|f| failures.push(f))
+        {
+            site_packages_dirs.push(canon);
+        }
+    }
+    site_packages_dirs.sort();
+
+    let mut modules = BTreeSet::new();
+    for sp_dir in site_packages_dirs {
+        for (path, file_name) in reader
+            .list(&sp_dir)
+            .map_err(|f| failures.push(f))
+            .unwrap_or_default()
+        {
+            let Ok(Some(meta)) = reader.metadata(&path).map_err(|f| failures.push(f)) else {
+                continue;
+            };
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+
+            if meta.is_dir() && name.ends_with(".dist-info") {
+                let top_level = path.join("top_level.txt");
+                if let Ok(Some(meta)) = reader.metadata(&top_level).map_err(|f| failures.push(f))
+                    && meta.is_file()
+                    && let Ok(content) = reader
+                        .read_to_string(&top_level, MAX_TOP_LEVEL_BYTES)
+                        .map_err(|f| failures.push(f))
+                {
+                    modules.extend(
+                        content
+                            .lines()
+                            .map(|line| line.trim().replace('/', "."))
+                            .filter(|module| {
+                                is_valid_python_module_name(module)
+                                    && !is_skipped_python_module(module)
+                            }),
+                    );
+                }
+            } else if meta.is_dir() && is_importable_name(name) {
+                if let Ok(canon_dir) = reader.resolve(&path).map_err(|f| failures.push(f)) {
+                    collect_python_dir_modules(
+                        &reader,
+                        &canon_dir,
+                        name,
+                        0,
+                        &mut modules,
+                        &mut failures,
+                    );
+                }
+            } else if meta.is_file()
+                && let Some(stem) = python_module_stem(name)
+                && is_importable_name(stem)
+                && reader.resolve(&path).map_err(|f| failures.push(f)).is_ok()
+            {
+                modules.insert(stem.to_string());
+            }
+        }
+    }
+
+    (modules.into_iter().collect(), failures)
+}
+
+fn collect_python_dir_modules(
+    reader: &PrefixReader<'_>,
+    dir: &Path,
+    qualified_name: &str,
+    depth: usize,
+    modules: &mut BTreeSet<String>,
+    failures: &mut Vec<CheckFailure>,
+) {
+    let mut direct_files: Vec<(PathBuf, String)> = Vec::new();
+    let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
+    let mut has_init = false;
+
+    for (child_path, file_name) in reader
+        .list(dir)
+        .map_err(|f| failures.push(f))
+        .unwrap_or_default()
+    {
+        let Ok(Some(meta)) = reader.metadata(&child_path).map_err(|f| failures.push(f)) else {
+            continue;
+        };
+        let Some(name) = file_name.to_str().map(str::to_string) else {
+            continue;
+        };
+
+        if meta.is_file() {
+            if is_init_module_file(&name) {
+                has_init |= reader
+                    .resolve(&child_path)
+                    .map_err(|f| failures.push(f))
+                    .is_ok();
+            } else {
+                direct_files.push((child_path, name));
+            }
+        } else if meta.is_dir() && is_importable_name(&name) {
+            child_dirs.push((child_path, name));
+        }
+    }
+
+    if has_init {
+        modules.insert(qualified_name.to_string());
+        return;
+    }
+
+    // PEP 420 namespace package (no `__init__.*`): import direct `.py`/`.so` modules as
+    // `{qualified_name}.{stem}` and descend boundedly into valid-identifier subpackages.
+    for (file_path, file_name) in direct_files {
+        if let Some(stem) = python_module_stem(&file_name)
+            && is_importable_name(stem)
+            && reader
+                .resolve(&file_path)
+                .map_err(|f| failures.push(f))
+                .is_ok()
+        {
+            modules.insert(format!("{qualified_name}.{stem}"));
+        }
+    }
+
+    if depth >= MAX_NAMESPACE_DEPTH {
+        return;
+    }
+
+    for (child_path, child_name) in child_dirs {
+        if let Ok(canon_child) = reader.resolve(&child_path).map_err(|f| failures.push(f)) {
+            collect_python_dir_modules(
+                reader,
+                &canon_child,
+                &format!("{qualified_name}.{child_name}"),
+                depth + 1,
+                modules,
+                failures,
+            );
+        }
+    }
+}
+
+fn is_init_module_file(name: &str) -> bool {
+    name == "__init__.py"
+        || name == "__init__.pyc"
+        || (name.starts_with("__init__.") && name.ends_with(".so"))
+}
+
+fn is_valid_python_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_valid_python_module_name(s: &str) -> bool {
+    !s.is_empty() && s.split('.').all(is_valid_python_ident)
+}
+
+fn is_skipped_python_module(name: &str) -> bool {
+    matches!(
+        name,
+        "__pycache__" | "sitecustomize" | "usercustomize" | "conftest"
+    )
+}
+
+fn is_valid_r_package_name(name: &str) -> bool {
+    if name.len() < 2 || name.ends_with('.') {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
+}
+
+// The first of `bin/python` and `bin/python3` that is a regular file inside the prefix. A failed
+// read of a name is a finding, and the search continues with the next name.
+fn find_python_interpreter(reader: &PrefixReader<'_>) -> (Option<PathBuf>, Vec<CheckFailure>) {
+    let mut failures = Vec::new();
+    for candidate in ["bin/python", "bin/python3"] {
+        let path = reader.prefix.join(candidate);
+        let found = match reader.metadata(&path) {
+            Ok(Some(meta)) if meta.is_file() => reader.resolve(&path).map(|_| true),
+            Ok(_) => Ok(false),
+            Err(failure) => Err(failure),
+        };
+        match found {
+            Ok(true) => return (Some(path), failures),
+            Ok(false) => {}
+            Err(failure) => failures.push(failure),
+        }
+    }
+    (None, failures)
+}
+
+async fn check_python_modules(
+    prefix: &Path,
+    modules: &[String],
+    isolated_cwd: &Path,
+    path_env: &OsStr,
+    timeout: Duration,
+    semaphore: Arc<Semaphore>,
+    failures: &mut BTreeSet<CheckFailure>,
+) {
+    if modules.is_empty() {
+        return;
+    }
+
+    let reader = PrefixReader {
+        prefix,
+        category: "python",
+    };
+    let (python_bin, read_failures) = find_python_interpreter(&reader);
+    let Some(python_bin) = python_bin else {
+        if read_failures.is_empty() {
+            failures.insert(CheckFailure {
+                prefix: prefix.to_path_buf(),
+                category: "python",
+                target: "<interpreter>".to_string(),
+                detail: format!(
+                    "discovered {} Python module(s) in site-packages, but no `bin/python` or `bin/python3` is a regular file inside the prefix",
+                    modules.len()
+                ),
+            });
+        }
+        failures.extend(read_failures);
+        return;
+    };
+    failures.extend(read_failures);
+
+    let mut join_set = JoinSet::new();
+
+    for module in modules {
+        let permit = Arc::clone(&semaphore);
+        let python_bin = python_bin.clone();
+        let prefix_owned = prefix.to_path_buf();
+        let module_owned = module.clone();
+        let path_env = path_env.to_os_string();
+        let cwd_owned = isolated_cwd.to_path_buf();
+
+        join_set.spawn(async move {
+            let Ok(_guard) = permit.acquire_owned().await else {
+                return Some(CheckFailure {
+                    prefix: prefix_owned,
+                    category: "python",
+                    target: module_owned,
+                    detail: "worker semaphore closed unexpectedly".to_string(),
+                });
+            };
+
+            let scratch = match WorkerScratch::new() {
+                Ok(s) => s,
+                Err(detail) => {
+                    return Some(CheckFailure {
+                        prefix: prefix_owned,
+                        category: "python",
+                        target: module_owned,
+                        detail,
+                    });
+                }
+            };
+
+            let mut cmd = Command::new(&python_bin);
+            // `-I` enables isolated mode (ignores PYTHON* env vars, omits user site, and omits CWD
+            // from sys.path[0] while keeping prefix site-packages and `.pth` execution intact).
+            cmd.arg("-I")
+                .arg("-c")
+                .arg("import importlib, sys; importlib.import_module(sys.argv[1])")
+                .arg(&module_owned)
+                .current_dir(&cwd_owned)
+                .env_clear()
+                .env("PATH", &path_env)
+                .env("HOME", &scratch.home)
+                .env("TMPDIR", &scratch.tmp)
+                .env("LC_ALL", "C")
+                .env("MPLBACKEND", "Agg")
+                .env("MPLCONFIGDIR", &scratch.mpl)
+                .env("NUMBA_CACHE_DIR", &scratch.numba)
+                .env("XDG_CACHE_HOME", &scratch.xdg)
+                .env("RGL_USE_NULL", "TRUE");
+            #[cfg(target_arch = "aarch64")]
+            cmd.env("NUMBA_CPU_NAME", "generic");
+
+            match run_command_bounded(cmd, None, timeout, false).await {
+                Ok(res) if res.status.success() => None,
+                Ok(res) => Some(CheckFailure {
+                    prefix: prefix_owned,
+                    category: "python",
+                    target: module_owned,
+                    detail: format_process_failure(&res),
+                }),
+                Err(msg) => Some(CheckFailure {
+                    prefix: prefix_owned,
+                    category: "python",
+                    target: module_owned,
+                    detail: msg,
+                }),
+            }
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Some(failure)) => {
+                failures.insert(failure);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                failures.insert(CheckFailure {
+                    prefix: prefix.to_path_buf(),
+                    category: "python",
+                    target: "<worker>".to_string(),
+                    detail: format!("Python load-check task panicked or cancelled: {err}"),
+                });
+            }
+        }
+    }
+}
+
+fn discover_r_namespaces(prefix: &Path) -> (Vec<String>, Vec<CheckFailure>) {
+    let reader = PrefixReader {
+        prefix,
+        category: "r",
+    };
+    let mut failures = Vec::new();
+    let Ok(Some(r_lib_dir)) = reader
+        .dir(&prefix.join("lib/R/library"))
+        .map_err(|f| failures.push(f))
+    else {
+        return (Vec::new(), failures);
+    };
+
+    let mut packages = BTreeSet::new();
+    for (path, file_name) in reader
+        .list(&r_lib_dir)
+        .map_err(|f| failures.push(f))
+        .unwrap_or_default()
+    {
+        let Ok(Some(entry_meta)) = reader.metadata(&path).map_err(|f| failures.push(f)) else {
+            continue;
+        };
+        if !entry_meta.is_dir() {
+            continue;
+        }
+        let Some(name) = file_name.to_str().map(str::to_string) else {
+            failures.push(reader.finding(&path, "non-UTF-8 R package directory name"));
+            continue;
+        };
+        if name.starts_with('.') || name.starts_with("00LOCK") {
+            continue;
+        }
+        // R 4.6.2 ships `translations/` with `DESCRIPTION` but no `NAMESPACE`; `loadNamespace`
+        // rejects it. Every loadable R package has `NAMESPACE` except built-in `base`.
+        let mut is_file = |file: &str| {
+            matches!(
+                reader.metadata(&path.join(file)).map_err(|f| failures.push(f)),
+                Ok(Some(meta)) if meta.is_file()
+            )
+        };
+        let has_description = is_file("DESCRIPTION");
+        let has_namespace = name == "base" || is_file("NAMESPACE");
+        if has_description && has_namespace {
+            if !is_valid_r_package_name(&name) {
+                failures.push(reader.finding(&path, "invalid R package directory name"));
+                continue;
+            }
+            match reader.resolve(&path) {
+                Ok(_) => {
+                    packages.insert(name);
+                }
+                Err(failure) => failures.push(failure),
+            }
+        }
+    }
+
+    (packages.into_iter().collect(), failures)
+}
+
+async fn check_r_namespaces(
+    prefix: &Path,
+    namespaces: &[String],
+    request: &LoadCheckRequest,
+    isolated_cwd: &Path,
+    path_env: &OsStr,
+    semaphore: Arc<Semaphore>,
+    failures: &mut BTreeSet<CheckFailure>,
+) -> Result<usize> {
+    let batch_size = request.r_batch_size;
+    let timeout = request.r_batch_timeout;
+    if namespaces.is_empty() {
+        return Ok(0);
+    }
+
+    let reader = PrefixReader {
+        prefix,
+        category: "r",
+    };
+    let rscript_bin = prefix.join("bin/Rscript");
+    let interpreter = match reader.metadata(&rscript_bin) {
+        Ok(Some(meta)) if meta.is_file() => reader.resolve(&rscript_bin).map(|_| ()),
+        Ok(Some(_)) => Err(reader.finding(&rscript_bin, "the interpreter is not a regular file")),
+        Ok(None) => Err(reader.finding(
+            &rscript_bin,
+            format!(
+                "discovered {} R namespace(s) in `lib/R/library`, but the interpreter does not exist",
+                namespaces.len()
+            ),
+        )),
+        Err(failure) => Err(failure),
+    };
+    if let Err(failure) = interpreter {
+        failures.insert(failure);
+        return Ok(0);
+    }
+
+    // Isolate the R driver script in its own read-only TempDir created solely for this R phase so
+    // Python or CLI workers never see or modify it.
+    let script_dir = TempDir::new().map_err(|source| PkgError::Io {
+        path: "<load-check-r-script>".to_string(),
+        source,
+    })?;
+    let r_script_path = script_dir.path().join("load_check_r.R");
+    fs::write(&r_script_path, R_DRIVER_SCRIPT).map_err(|source| PkgError::Io {
+        path: r_script_path.display().to_string(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&r_script_path, fs::Permissions::from_mode(0o400)).map_err(
+            |source| PkgError::Io {
+                path: r_script_path.display().to_string(),
+                source,
+            },
+        )?;
+        fs::set_permissions(script_dir.path(), fs::Permissions::from_mode(0o500)).map_err(
+            |source| PkgError::Io {
+                path: script_dir.path().display().to_string(),
+                source,
+            },
+        )?;
+    }
+
+    let r_lib_site = prefix.join("lib/R/library");
+    let mut join_set = JoinSet::new();
+    let mut batches_run = 0usize;
+
+    for (batch_idx, chunk) in namespaces.chunks(batch_size).enumerate() {
+        batches_run += 1;
+        let permit = Arc::clone(&semaphore);
+        let rscript_bin = rscript_bin.clone();
+        let r_script_path = r_script_path.clone();
+        let prefix_owned = prefix.to_path_buf();
+        let r_lib_site = r_lib_site.clone();
+        let path_env = path_env.to_os_string();
+        let cwd_owned = isolated_cwd.to_path_buf();
+        let batch_pkgs: Vec<String> = chunk.to_vec();
+
+        join_set.spawn(async move {
+            let mut batch_failures = Vec::new();
+            let batch_label = format!(
+                "batch-{} ({}..{})",
+                batch_idx + 1,
+                batch_pkgs.first().map(String::as_str).unwrap_or(""),
+                batch_pkgs.last().map(String::as_str).unwrap_or(""),
+            );
+            let Ok(_guard) = permit.acquire_owned().await else {
+                batch_failures.push(CheckFailure {
+                    prefix: prefix_owned,
+                    category: "r",
+                    target: batch_label,
+                    detail: "worker semaphore closed unexpectedly".to_string(),
+                });
+                return batch_failures;
+            };
+
+            let scratch = match WorkerScratch::new() {
+                Ok(s) => s,
+                Err(detail) => {
+                    batch_failures.push(CheckFailure {
+                        prefix: prefix_owned,
+                        category: "r",
+                        target: batch_label,
+                        detail,
+                    });
+                    return batch_failures;
+                }
+            };
+
+            let mut stdin_payload = String::new();
+            for pkg in &batch_pkgs {
+                stdin_payload.push_str(pkg);
+                stdin_payload.push('\n');
+            }
+
+            // Point R_LIBS_USER at a nonexistent path so `${R_HOME}/etc/Renviron` never falls back
+            // to a host user library (`~/R/...`).
+            let nonexistent_r_user_lib = scratch.home.join("no-user-r-lib");
+
+            let mut cmd = Command::new(&rscript_bin);
+            cmd.arg("--vanilla")
+                .arg(&r_script_path)
+                .current_dir(&cwd_owned)
+                .env_clear()
+                .env("PATH", &path_env)
+                .env("HOME", &scratch.home)
+                .env("TMPDIR", &scratch.tmp)
+                .env("LC_ALL", "C")
+                .env("R_MAX_NUM_DLLS", "1000")
+                .env("R_LIBS_SITE", &r_lib_site)
+                .env("R_LIBS_USER", &nonexistent_r_user_lib)
+                .env("RGL_USE_NULL", "TRUE");
+            #[cfg(target_arch = "aarch64")]
+            cmd.env("NUMBA_CPU_NAME", "generic");
+
+            match run_command_bounded(cmd, Some(stdin_payload.into_bytes()), timeout, true).await {
+                Ok(res) => {
+                    let mut parsed_any = false;
+                    for line in &res.stderr.r_fail_lines {
+                        if let Some((pkg, msg)) = parse_r_fail_line(line) {
+                            parsed_any = true;
+                            batch_failures.push(CheckFailure {
+                                prefix: prefix_owned.clone(),
+                                category: "r",
+                                target: pkg,
+                                detail: msg,
+                            });
+                        }
+                    }
+                    if res.stderr.r_fail_lines_overflowed {
+                        batch_failures.push(CheckFailure {
+                            prefix: prefix_owned.clone(),
+                            category: "r",
+                            target: batch_label.clone(),
+                            detail: "R batch emitted more failure lines than the capture cap"
+                                .to_string(),
+                        });
+                    }
+                    let expected_count = batch_pkgs.len();
+                    let completed_all = res.stderr.r_done_count == Some(expected_count);
+                    let abnormal_exit =
+                        exit_signal(&res.status).is_some() || res.status.code() != Some(1);
+                    if !completed_all {
+                        batch_failures.push(CheckFailure {
+                            prefix: prefix_owned,
+                            category: "r",
+                            target: batch_label,
+                            detail: format!(
+                                "R batch did not finish all {expected_count} namespaces (completed: {:?}): {}",
+                                res.stderr.r_done_count,
+                                format_process_failure(&res)
+                            ),
+                        });
+                    } else if !res.status.success() && (!parsed_any || abnormal_exit) {
+                        batch_failures.push(CheckFailure {
+                            prefix: prefix_owned,
+                            category: "r",
+                            target: batch_label,
+                            detail: format_process_failure(&res),
+                        });
+                    }
+                }
+                Err(msg) => {
+                    batch_failures.push(CheckFailure {
+                        prefix: prefix_owned,
+                        category: "r",
+                        target: batch_label,
+                        detail: msg,
+                    });
+                }
+            }
+            batch_failures
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(batch_failures) => {
+                failures.extend(batch_failures);
+            }
+            Err(err) => {
+                failures.insert(CheckFailure {
+                    prefix: prefix.to_path_buf(),
+                    category: "r",
+                    target: "<worker>".to_string(),
+                    detail: format!("R batch load-check task panicked or cancelled: {err}"),
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(script_dir.path(), fs::Permissions::from_mode(0o700)).ok();
+        fs::set_permissions(&r_script_path, fs::Permissions::from_mode(0o600)).ok();
+    }
+
+    Ok(batches_run)
+}
+
+fn parse_r_fail_line(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix(R_FAIL_PREFIX)?;
+    let (pkg, msg) = rest.split_once('\t')?;
+    let pkg = pkg.trim();
+    if pkg.is_empty() {
+        return None;
+    }
+    Some((pkg.to_string(), msg.trim().to_string()))
+}
+
+fn discover_cli_binaries(prefix: &Path) -> (BTreeMap<PathBuf, String>, Vec<CheckFailure>) {
+    let reader = PrefixReader {
+        prefix,
+        category: "cli",
+    };
+    let mut failures = Vec::new();
+    let Ok(Some(conda_meta)) = reader
+        .dir(&prefix.join("conda-meta"))
+        .map_err(|f| failures.push(f))
+    else {
+        return (BTreeMap::new(), failures);
+    };
+
+    let mut json_files = Vec::new();
+    for (path, file_name) in reader
+        .list(&conda_meta)
+        .map_err(|f| failures.push(f))
+        .unwrap_or_default()
+    {
+        if !file_name.to_str().is_some_and(|n| n.ends_with(".json")) {
+            continue;
+        }
+        if let Ok(Some(meta)) = reader.metadata(&path).map_err(|f| failures.push(f))
+            && meta.is_file()
+        {
+            json_files.push(path);
+        }
+    }
+    json_files.sort();
+
+    let mut binaries: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for json_path in json_files {
+        let Ok(raw) = reader
+            .read_to_string(&json_path, MAX_PREFIX_RECORD_BYTES)
+            .map_err(|f| failures.push(f))
+        else {
+            continue;
+        };
+        let record = match PrefixRecord::from_str(&raw) {
+            Ok(rec) => rec,
+            Err(err) => {
+                failures.push(reader.failure(&json_path, "parse conda PrefixRecord", err));
+                continue;
+            }
+        };
+
+        let pkg_name = record.name().as_normalized().to_string();
+        if !record.paths_data.paths.is_empty() {
+            for entry in &record.paths_data.paths {
+                if entry.path_type == PathType::Directory {
+                    continue;
+                }
+                if is_direct_bin_path(&entry.relative_path) {
+                    binaries
+                        .entry(entry.relative_path.clone())
+                        .or_insert_with(|| pkg_name.clone());
+                }
+            }
+        } else {
+            for rel in &record.files {
+                if is_direct_bin_path(rel) {
+                    binaries
+                        .entry(rel.clone())
+                        .or_insert_with(|| pkg_name.clone());
+                }
+            }
+        }
+    }
+
+    (binaries, failures)
+}
+
+fn is_direct_bin_path(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(Component::Normal(first)),
+            Some(Component::Normal(second)),
+            None
+        ) if first == "bin"
+            && second
+                .to_str()
+                .is_some_and(|name| !name.is_empty() && !is_conda_lifecycle_hook(name))
+    )
+}
+
+fn is_conda_lifecycle_hook(name: &str) -> bool {
+    name.starts_with('.')
+        && (name.ends_with("-pre-link.sh")
+            || name.ends_with("-post-link.sh")
+            || name.ends_with("-pre-unlink.sh")
+            || name.ends_with("-post-unlink.sh"))
+}
+
+async fn check_cli_binaries(
+    prefix: &Path,
+    binaries: &BTreeMap<PathBuf, String>,
+    isolated_cwd: &Path,
+    path_env: &OsStr,
+    timeout: Duration,
+    semaphore: Arc<Semaphore>,
+    failures: &mut BTreeSet<CheckFailure>,
+) {
+    if binaries.is_empty() {
+        return;
+    }
+
+    let mut join_set = JoinSet::new();
+
+    for (rel_path, pkg_name) in binaries {
+        let permit = Arc::clone(&semaphore);
+        let prefix_owned = prefix.to_path_buf();
+        let rel_owned = rel_path.clone();
+        let pkg_owned = pkg_name.clone();
+        let path_env = path_env.to_os_string();
+        let cwd_owned = isolated_cwd.to_path_buf();
+
+        join_set.spawn(async move {
+            let target = format!("{} (package `{}`)", rel_owned.display(), pkg_owned);
+            let Ok(_guard) = permit.acquire_owned().await else {
+                return Some(CheckFailure {
+                    prefix: prefix_owned,
+                    category: "cli",
+                    target,
+                    detail: "worker semaphore closed unexpectedly".to_string(),
+                });
+            };
+
+            let full_path = prefix_owned.join(&rel_owned);
+            let reader = PrefixReader {
+                prefix: &prefix_owned,
+                category: "cli",
+            };
+            let installed = match reader.metadata(&full_path) {
+                Ok(Some(meta)) if !meta.is_file() => {
+                    Err(reader.finding(&full_path, "installed `bin/*` entry is not a regular file"))
+                }
+                Ok(Some(meta)) => reader.resolve(&full_path).map(|_| meta),
+                Ok(None) => Err(reader.finding(&full_path, "installed executable does not exist")),
+                Err(failure) => Err(failure),
+            };
+            let meta = match installed {
+                Ok(meta) => meta,
+                Err(failure) => return Some(CheckFailure { target, ..failure }),
+            };
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o111) == 0 {
+                    return Some(CheckFailure {
+                        prefix: prefix_owned,
+                        category: "cli",
+                        target,
+                        detail: "installed `bin/*` entry does not have execute permissions"
+                            .to_string(),
+                    });
+                }
+            }
+
+            let scratch = match WorkerScratch::new() {
+                Ok(s) => s,
+                Err(detail) => {
+                    return Some(CheckFailure {
+                        prefix: prefix_owned,
+                        category: "cli",
+                        target,
+                        detail,
+                    });
+                }
+            };
+
+            let mut cmd = Command::new(&full_path);
+            cmd.arg("--help")
+                .current_dir(&cwd_owned)
+                .env_clear()
+                .env("PATH", &path_env)
+                .env("HOME", &scratch.home)
+                .env("TMPDIR", &scratch.tmp)
+                .env("LC_ALL", "C")
+                .env("MPLBACKEND", "Agg")
+                .env("MPLCONFIGDIR", &scratch.mpl)
+                .env("NUMBA_CACHE_DIR", &scratch.numba)
+                .env("XDG_CACHE_HOME", &scratch.xdg)
+                .env("RGL_USE_NULL", "TRUE");
+            #[cfg(target_arch = "aarch64")]
+            cmd.env("NUMBA_CPU_NAME", "generic");
+
+            match run_command_bounded(cmd, None, timeout, false).await {
+                Ok(res) => evaluate_cli_result(&res).err().map(|detail| CheckFailure {
+                    prefix: prefix_owned,
+                    category: "cli",
+                    target,
+                    detail,
+                }),
+                Err(detail) => Some(CheckFailure {
+                    prefix: prefix_owned,
+                    category: "cli",
+                    target,
+                    detail,
+                }),
+            }
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Some(failure)) => {
+                failures.insert(failure);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                failures.insert(CheckFailure {
+                    prefix: prefix.to_path_buf(),
+                    category: "cli",
+                    target: "<worker>".to_string(),
+                    detail: format!("CLI load-check task panicked or cancelled: {err}"),
+                });
+            }
+        }
+    }
+}
+
+fn evaluate_cli_result(res: &CommandResult) -> std::result::Result<(), String> {
+    if exit_signal(&res.status).is_some() {
+        return Err(format_process_failure(res));
+    }
+    match res.status.code() {
+        Some(0) => Ok(()),
+        // Many getopt-based bioinformatics binaries (such as `wgsim` and `tabix`) print usage and
+        // exit 1 or 2 on `--help` after dynamic linking succeeds. Reject those exits whenever a
+        // dynamic linker or interpreter import error appears anywhere in stdout or stderr.
+        Some(1) | Some(2) => {
+            if res.stderr.matched_loader_error || res.stdout.matched_loader_error {
+                Err(format_process_failure(res))
+            } else {
+                Ok(())
+            }
+        }
+        Some(_) | None => Err(format_process_failure(res)),
+    }
+}
+
+async fn run_command_bounded(
+    mut cmd: Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    collect_r_markers: bool,
+) -> std::result::Result<CommandResult, String> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn process: {err}"))?;
+
+    let child_stdin = child.stdin.take();
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "child stdout pipe unavailable".to_string())?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "child stderr pipe unavailable".to_string())?;
+
+    let run_future = async {
+        let write_stdin = async move {
+            if let (Some(mut pipe), Some(bytes)) = (child_stdin, stdin_bytes) {
+                if let Err(err) = pipe.write_all(&bytes).await
+                    && err.kind() != ErrorKind::BrokenPipe
+                {
+                    return Err(format!("failed writing stdin: {err}"));
+                }
+                if let Err(err) = pipe.shutdown().await
+                    && err.kind() != ErrorKind::BrokenPipe
+                {
+                    return Err(format!("failed closing stdin: {err}"));
+                }
+            }
+            Ok::<(), String>(())
+        };
+        let read_stdout = read_stream_bounded(child_stdout, false);
+        let read_stderr = read_stream_bounded(child_stderr, collect_r_markers);
+
+        let (stdin_res, stdout_res, stderr_res) =
+            tokio::join!(write_stdin, read_stdout, read_stderr);
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| format!("failed waiting for process: {err}"))?;
+        let stdout = stdout_res.map_err(|err| format!("failed reading stdout: {err}"))?;
+        let stderr = stderr_res.map_err(|err| format!("failed reading stderr: {err}"))?;
+        stdin_res?;
+
+        Ok::<CommandResult, String>(CommandResult {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+
+    match tokio::time::timeout(timeout, run_future).await {
+        Ok(result) => result,
+        Err(_) => {
+            // Best-effort cleanup on timeout; kill fails only if the child already exited.
+            child.kill().await.ok();
+            child.wait().await.ok();
+            Err(format!("process timed out after {timeout:?}"))
+        }
+    }
+}
+
+async fn read_stream_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    collect_r_markers: bool,
+) -> std::io::Result<CapturedStream> {
+    let mut out = CapturedStream::default();
+    let mut buf = [0u8; 8192];
+    let mut scan_buf: Vec<u8> = Vec::with_capacity(STREAM_WINDOW_OVERLAP + buf.len());
+    let mut line_buf: Vec<u8> = Vec::new();
+
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+
+        if collect_r_markers {
+            collect_r_markers_from_chunk(chunk, &mut line_buf, &mut out);
+        }
+
+        let head_remaining = HEAD_CAPTURE_BYTES.saturating_sub(out.head.len());
+        let take = head_remaining.min(chunk.len());
+        if take > 0 {
+            out.head.extend_from_slice(&chunk[..take]);
+        }
+        if take < chunk.len() && push_tail_ring(&mut out.tail, &chunk[take..]) {
+            out.truncated = true;
+        }
+
+        if !out.matched_loader_error {
+            scan_buf.extend_from_slice(chunk);
+            if find_loader_error_pos(&scan_buf).is_some() {
+                out.matched_loader_error = true;
+                scan_buf.clear();
+            } else if scan_buf.len() > STREAM_WINDOW_OVERLAP {
+                let drop_n = scan_buf.len() - STREAM_WINDOW_OVERLAP;
+                scan_buf.drain(..drop_n);
+            }
+        }
+    }
+
+    if collect_r_markers && !line_buf.is_empty() {
+        flush_r_marker_line(&mut line_buf, &mut out);
+    }
+
+    Ok(out)
+}
+
+fn push_tail_ring(tail: &mut VecDeque<u8>, chunk: &[u8]) -> bool {
+    if chunk.len() >= TAIL_CAPTURE_BYTES {
+        let dropped = !tail.is_empty() || chunk.len() > TAIL_CAPTURE_BYTES;
+        tail.clear();
+        tail.extend(&chunk[chunk.len() - TAIL_CAPTURE_BYTES..]);
+        return dropped;
+    }
+    let overflow = tail
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(TAIL_CAPTURE_BYTES);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend(chunk);
+    overflow > 0
+}
+
+fn collect_r_markers_from_chunk(chunk: &[u8], line_buf: &mut Vec<u8>, out: &mut CapturedStream) {
+    const MAX_R_LINE_BYTES: usize = 4096;
+    for &byte in chunk {
+        if byte == b'\n' {
+            flush_r_marker_line(line_buf, out);
+        } else if line_buf.len() < MAX_R_LINE_BYTES {
+            line_buf.push(byte);
+        }
+    }
+}
+
+fn flush_r_marker_line(line_buf: &mut Vec<u8>, out: &mut CapturedStream) {
+    const MAX_R_FAIL_LINES: usize = 1024;
+    if line_buf.starts_with(R_FAIL_PREFIX.as_bytes()) {
+        if out.r_fail_lines.len() < MAX_R_FAIL_LINES {
+            let line = String::from_utf8_lossy(line_buf)
+                .trim_end_matches('\r')
+                .to_string();
+            out.r_fail_lines.push(line);
+        } else {
+            out.r_fail_lines_overflowed = true;
+        }
+    } else if line_buf.starts_with(R_DONE_PREFIX.as_bytes()) {
+        let line = String::from_utf8_lossy(line_buf);
+        if let Some(raw_count) = line.trim_end_matches('\r').strip_prefix(R_DONE_PREFIX)
+            && let Ok(parsed) = raw_count.trim().parse::<usize>()
+        {
+            out.r_done_count = Some(parsed);
+        }
+    }
+    line_buf.clear();
+}
+
+fn find_loader_error_pos(haystack: &[u8]) -> Option<usize> {
+    LOADER_ERROR_PATTERNS
+        .iter()
+        .filter_map(|pat| find_subslice(haystack, pat.as_bytes()))
+        .min()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn format_process_failure(res: &CommandResult) -> String {
+    let status_desc = if let Some(sig) = exit_signal(&res.status) {
+        format!("terminated by signal {sig}")
+    } else if let Some(code) = res.status.code() {
+        format!("exited with status {code}")
+    } else {
+        "terminated abnormally".to_string()
+    };
+
+    let stderr = indent_child_output(&res.stderr.render());
+    let stdout = indent_child_output(&res.stdout.render());
+
+    if !stderr.is_empty() && !stdout.is_empty() {
+        format!("{status_desc}: {stderr}\n{CHILD_OUTPUT_INDENT}{stdout}")
+    } else if !stderr.is_empty() {
+        format!("{status_desc}: {stderr}")
+    } else if !stdout.is_empty() {
+        format!("{status_desc}: {stdout}")
+    } else {
+        status_desc
+    }
+}
+
+const CHILD_OUTPUT_INDENT: &str = "      | ";
+
+// Only `indent_child_output` may start a continuation line of a finding. Any other newline in a
+// `detail` comes from a path, a record value, or a child message, and must stay on one line.
+fn render_detail(detail: &str) -> String {
+    let mut segments = detail.split('\n');
+    let mut out = sanitize_single_line(segments.next().unwrap_or_default());
+    for segment in segments {
+        if segment.starts_with(CHILD_OUTPUT_INDENT) {
+            out.push('\n');
+            out.push_str(&sanitize_single_line(segment));
+        } else {
+            out.push_str("\\n");
+            out.push_str(&sanitize_single_line(segment));
+        }
+    }
+    out
+}
+
+fn indent_child_output(text: &str) -> String {
+    text.replace('\n', &format!("\n{CHILD_OUTPUT_INDENT}"))
+}
+
+#[cfg(unix)]
+fn exit_signal(status: &ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_status: &ExitStatus) -> Option<i32> {
+    None
+}
+
+// The `PATH` of `runtime` in ARCHITECTURE.md, with the prefixes of the run: the first prefix in the
+// place of `/opt/env`, and each later prefix in the place of `/opt/tools`, last.
+fn production_path(prefixes: &[PathBuf]) -> Result<OsString> {
+    let system = [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ]
+    .map(PathBuf::from);
+    let bin = |prefix: &PathBuf| prefix.join("bin");
+    let dirs = prefixes
+        .first()
+        .map(bin)
+        .into_iter()
+        .chain(system)
+        .chain(prefixes.iter().skip(1).map(bin));
+    std::env::join_paths(dirs).map_err(|_| {
+        PkgError::Usage("a `--prefix` path cannot hold `:`, the separator of `PATH`".to_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_and_r_name_validation() {
+        assert!(is_valid_python_ident("numpy"));
+        assert!(is_valid_python_ident("_polars_runtime_32"));
+        assert!(!is_valid_python_ident("numpy.libs"));
+        assert!(!is_valid_python_ident("numpy-2.5.5.dist-info"));
+        assert!(!is_valid_python_ident("123bad"));
+        assert!(is_valid_python_module_name("google.protobuf"));
+        assert!(!is_valid_python_module_name("..escape"));
+        assert!(is_skipped_python_module("__pycache__"));
+        assert!(is_skipped_python_module("sitecustomize"));
+
+        assert!(is_valid_r_package_name("base"));
+        assert!(is_valid_r_package_name("data.table"));
+        assert!(is_valid_r_package_name("Matrix"));
+        assert!(!is_valid_r_package_name("bad\tname"));
+        assert!(!is_valid_r_package_name("bad\nname"));
+        assert!(!is_valid_r_package_name("bad name"));
+        assert!(!is_valid_r_package_name("trailing."));
+        assert!(!is_valid_r_package_name("9numeric"));
+    }
+
+    #[test]
+    fn direct_bin_path_filter_skips_only_conda_lifecycle_hooks() {
+        assert!(is_direct_bin_path(Path::new("bin/eagle")));
+        assert!(is_direct_bin_path(Path::new("bin/samtools")));
+        assert!(is_direct_bin_path(Path::new("bin/.hidden-tool")));
+        assert!(!is_direct_bin_path(Path::new("bin")));
+        assert!(!is_direct_bin_path(Path::new("bin/.pkg-pre-link.sh")));
+        assert!(!is_direct_bin_path(Path::new(
+            "bin/.gdk-pixbuf-post-link.sh"
+        )));
+        assert!(!is_direct_bin_path(Path::new(
+            "bin/.fontconfig-pre-unlink.sh"
+        )));
+        assert!(!is_direct_bin_path(Path::new("bin/.pkg-post-unlink.sh")));
+        assert!(!is_direct_bin_path(Path::new("bin/sub/helper")));
+        assert!(!is_direct_bin_path(Path::new("lib/libhts.so.3")));
+        assert!(!is_direct_bin_path(Path::new("../bin/eagle")));
+    }
+
+    #[test]
+    fn process_failure_indents_multiline_output() {
+        #[cfg(unix)]
+        {
+            let res = CommandResult {
+                status: std::process::Command::new("/bin/sh")
+                    .args(["-c", "exit 1"])
+                    .status()
+                    .expect("exit 1 status"),
+                stdout: CapturedStream::default(),
+                stderr: CapturedStream {
+                    head: b"line1\nload-check ok: forged\n  [cli] fake".to_vec(),
+                    ..CapturedStream::default()
+                },
+            };
+            let rendered = format_process_failure(&res);
+            for continuation in rendered.lines().skip(1) {
+                assert!(
+                    continuation.starts_with("      | "),
+                    "continuation line must be indented: {continuation:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detail_render_keeps_only_indented_child_output_lines() {
+        assert_eq!(render_detail("plain"), "plain");
+        assert_eq!(render_detail(""), "");
+        assert_eq!(
+            render_detail("exited with status 1: line1\n      | load-check ok: x\n      | tail"),
+            "exited with status 1: line1\n      | load-check ok: x\n      | tail"
+        );
+        assert_eq!(
+            render_detail("x\n      | a\tb\rc\x1b[31md\n  [cli] forged"),
+            "x\n      | a\\tb\\rc\\u{1b}[31md\\n  [cli] forged"
+        );
+        assert_eq!(
+            render_detail("failed to access `/p/conda-meta/evil\n  [cli] forged.json`: denied"),
+            "failed to access `/p/conda-meta/evil\\n  [cli] forged.json`: denied"
+        );
+        // A path can at most produce an indented child-output line, never a finding line.
+        assert_eq!(
+            render_detail("symlink escapes prefix to `/outside\n      | indented`"),
+            "symlink escapes prefix to `/outside\n      | indented`"
+        );
+        assert_eq!(render_detail("a\tb"), "a\\tb");
+    }
+
+    #[tokio::test]
+    async fn streaming_reader_avoids_duplication_under_128kib_and_preserves_late_soname() {
+        let mut mid = vec![b'A'; HEAD_CAPTURE_BYTES];
+        mid.extend_from_slice(b"TAIL_MARKER");
+        let mid_stream = read_stream_bounded(&mid[..], false)
+            .await
+            .expect("read 65 KiB stream");
+        assert!(!mid_stream.truncated);
+        let mid_rendered = mid_stream.render();
+        assert_eq!(mid_rendered.len(), HEAD_CAPTURE_BYTES + "TAIL_MARKER".len());
+        assert!(!mid_rendered.contains("...(truncated)..."));
+        assert!(mid_rendered.ends_with("TAIL_MARKER"));
+
+        let exact = vec![b'B'; HEAD_CAPTURE_BYTES + TAIL_CAPTURE_BYTES];
+        let exact_stream = read_stream_bounded(&exact[..], false)
+            .await
+            .expect("read exact 128 KiB stream");
+        assert!(!exact_stream.truncated);
+        assert_eq!(
+            exact_stream.render().len(),
+            HEAD_CAPTURE_BYTES + TAIL_CAPTURE_BYTES
+        );
+
+        let over = vec![b'C'; HEAD_CAPTURE_BYTES + TAIL_CAPTURE_BYTES + 1];
+        let over_stream = read_stream_bounded(&over[..], false)
+            .await
+            .expect("read 128 KiB + 1 stream");
+        assert!(over_stream.truncated);
+        assert!(over_stream.render().contains("...(truncated)..."));
+
+        let mut payload = b"Traceback (most recent call last):\n".to_vec();
+        payload.extend(std::iter::repeat_n(
+            b'x',
+            HEAD_CAPTURE_BYTES + TAIL_CAPTURE_BYTES,
+        ));
+        payload.extend_from_slice(
+            b"\nImportError: liblate.so.7: cannot open shared object file: No such file or directory\n",
+        );
+        let stream = read_stream_bounded(&payload[..], false)
+            .await
+            .expect("read bounded stream");
+        assert!(stream.truncated);
+        assert!(stream.matched_loader_error);
+        let rendered = stream.render();
+        assert!(
+            rendered.contains("Traceback (most recent call last):"),
+            "rendered output missing traceback header: {rendered}"
+        );
+        assert!(
+            rendered.contains("liblate.so.7"),
+            "rendered output missing final SONAME: {rendered}"
+        );
+    }
+}

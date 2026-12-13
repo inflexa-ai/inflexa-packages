@@ -2,9 +2,7 @@ use std::fs;
 use std::process::Command;
 
 use inflexa_pkg::config::ChannelConfig;
-use inflexa_pkg::error::{
-    EXIT_CONFLICT, EXIT_ERROR, EXIT_NETWORK, EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_USAGE, PkgError,
-};
+use inflexa_pkg::error::{EXIT_CONFLICT, EXIT_ERROR, EXIT_NETWORK, EXIT_OK, EXIT_USAGE, PkgError};
 use inflexa_pkg::project::ProjectManifest;
 use tempfile::TempDir;
 
@@ -72,26 +70,6 @@ fn scenario_version_and_help_succeed() {
     assert!(stdout.contains("--output"), "got: {stdout}");
     assert!(stdout.contains("--platform"), "got: {stdout}");
     assert!(stdout.contains("--environment"), "got: {stdout}");
-}
-
-#[test]
-fn scenario_reserved_subcommands_exit_with_not_implemented_status() {
-    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
-
-    for (cmd, issue) in [("load-check", "#14"), ("elf-audit", "#14")] {
-        let out = Command::new(bin)
-            .arg(cmd)
-            .output()
-            .expect("run reserved subcommand");
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(EXIT_NOT_IMPLEMENTED)),
-            "subcommand {cmd} expected exit code {EXIT_NOT_IMPLEMENTED}"
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(cmd), "stderr missing {cmd}: {stderr}");
-        assert!(stderr.contains(issue), "stderr missing {issue}: {stderr}");
-    }
 }
 
 #[test]

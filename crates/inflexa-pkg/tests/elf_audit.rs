@@ -1,0 +1,1974 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use common::write_file;
+use goblin::elf::{Elf, dynamic, header, program_header};
+use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
+use tempfile::TempDir;
+
+#[cfg(unix)]
+use common::{RestoreMode, running_as_root};
+
+struct Elf64Spec<'a> {
+    e_type: u16,
+    e_machine: u16,
+    needed: &'a [&'a str],
+    rpaths: &'a [&'a str],
+    runpaths: &'a [&'a str],
+    interp: Option<&'a str>,
+}
+
+fn build_elf64_le(spec: &Elf64Spec<'_>) -> Vec<u8> {
+    if spec.e_type == header::ET_REL {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(header::ELFMAG);
+        buf[header::EI_CLASS] = header::ELFCLASS64;
+        buf[header::EI_DATA] = header::ELFDATA2LSB;
+        buf[header::EI_VERSION] = header::EV_CURRENT;
+        buf[16..18].copy_from_slice(&header::ET_REL.to_le_bytes());
+        buf[18..20].copy_from_slice(&spec.e_machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        return buf;
+    }
+
+    let mut dynstr = vec![0u8];
+    let mut add_str = |s: &str| -> u64 {
+        let off = u64::try_from(dynstr.len()).expect("dynstr fits u64");
+        dynstr.extend_from_slice(s.as_bytes());
+        dynstr.push(0);
+        off
+    };
+
+    let mut dyn_entries: Vec<(u64, u64)> = Vec::new();
+    for lib in spec.needed {
+        dyn_entries.push((dynamic::DT_NEEDED, add_str(lib)));
+    }
+    for rpath in spec.rpaths {
+        dyn_entries.push((dynamic::DT_RPATH, add_str(rpath)));
+    }
+    for runpath in spec.runpaths {
+        dyn_entries.push((dynamic::DT_RUNPATH, add_str(runpath)));
+    }
+
+    let has_interp = spec.interp.is_some();
+    let phnum: u16 = if has_interp { 3 } else { 2 };
+    let ehdr_size = 64usize;
+    let phdr_size = 56usize;
+    let phdr_end = ehdr_size + usize::from(phnum) * phdr_size;
+
+    let dyn_off = (phdr_end + 7) & !7;
+    let dyn_count = dyn_entries.len() + 3;
+    let dyn_size = dyn_count * 16;
+    let strtab_off = dyn_off + dyn_size;
+    let strtab_size = dynstr.len();
+
+    let interp_bytes: Vec<u8> = spec
+        .interp
+        .map(|s| {
+            let mut v = s.as_bytes().to_vec();
+            v.push(0);
+            v
+        })
+        .unwrap_or_default();
+    let interp_off = strtab_off + strtab_size;
+    let total_size = interp_off + interp_bytes.len();
+
+    dyn_entries.push((
+        dynamic::DT_STRTAB,
+        u64::try_from(strtab_off).expect("strtab_off fits u64"),
+    ));
+    dyn_entries.push((
+        dynamic::DT_STRSZ,
+        u64::try_from(strtab_size).expect("strtab_size fits u64"),
+    ));
+    dyn_entries.push((dynamic::DT_NULL, 0));
+
+    let mut buf = vec![0u8; total_size];
+
+    buf[0..4].copy_from_slice(header::ELFMAG);
+    buf[header::EI_CLASS] = header::ELFCLASS64;
+    buf[header::EI_DATA] = header::ELFDATA2LSB;
+    buf[header::EI_VERSION] = header::EV_CURRENT;
+    buf[16..18].copy_from_slice(&spec.e_type.to_le_bytes());
+    buf[18..20].copy_from_slice(&spec.e_machine.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+    let write_phdr = |buf: &mut [u8], idx: usize, p_type: u32, p_flags: u32, off: u64, sz: u64| {
+        let base = ehdr_size + idx * phdr_size;
+        buf[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
+        buf[base + 4..base + 8].copy_from_slice(&p_flags.to_le_bytes());
+        buf[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
+        buf[base + 16..base + 24].copy_from_slice(&off.to_le_bytes());
+        buf[base + 24..base + 32].copy_from_slice(&off.to_le_bytes());
+        buf[base + 32..base + 40].copy_from_slice(&sz.to_le_bytes());
+        buf[base + 40..base + 48].copy_from_slice(&sz.to_le_bytes());
+        buf[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+
+    write_phdr(
+        &mut buf,
+        0,
+        program_header::PT_LOAD,
+        program_header::PF_R | program_header::PF_X,
+        0,
+        u64::try_from(total_size).expect("total_size fits u64"),
+    );
+    write_phdr(
+        &mut buf,
+        1,
+        program_header::PT_DYNAMIC,
+        program_header::PF_R | program_header::PF_W,
+        u64::try_from(dyn_off).expect("dyn_off fits u64"),
+        u64::try_from(dyn_size).expect("dyn_size fits u64"),
+    );
+    if has_interp {
+        write_phdr(
+            &mut buf,
+            2,
+            program_header::PT_INTERP,
+            program_header::PF_R,
+            u64::try_from(interp_off).expect("interp_off fits u64"),
+            u64::try_from(interp_bytes.len()).expect("interp_len fits u64"),
+        );
+    }
+
+    for (i, (tag, val)) in dyn_entries.iter().enumerate() {
+        let pos = dyn_off + i * 16;
+        buf[pos..pos + 8].copy_from_slice(&tag.to_le_bytes());
+        buf[pos + 8..pos + 16].copy_from_slice(&val.to_le_bytes());
+    }
+    buf[strtab_off..strtab_off + strtab_size].copy_from_slice(&dynstr);
+    if has_interp {
+        buf[interp_off..interp_off + interp_bytes.len()].copy_from_slice(&interp_bytes);
+    }
+
+    let parsed = Elf::parse(&buf).expect("fixture ELF64 must be valid for goblin::elf::Elf");
+    assert_eq!(parsed.libraries, spec.needed);
+    assert_eq!(parsed.rpaths, spec.rpaths);
+    assert_eq!(parsed.runpaths, spec.runpaths);
+    buf
+}
+
+#[cfg(unix)]
+fn symlink_path(target: &Path, link: &Path) {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).expect("create symlink parent dirs");
+    }
+    std::os::unix::fs::symlink(target, link).expect("create symlink");
+}
+
+#[test]
+fn scenario_valid_prefix_with_origin_rpath_and_non_elf_files_passes() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+
+    write_file(
+        &prefix.join("bin/tool"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libfoo.so.1", "libc.so.6", "ld-linux-x86-64.so.2"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &prefix.join("bin/tool_braces"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libfoo.so.1"],
+            rpaths: &[],
+            runpaths: &["${ORIGIN}/../lib"],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &prefix.join("lib/libfoo.so.1.2.3"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libbar.so.1", "libm.so.6"],
+            rpaths: &["$ORIGIN/.:$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    #[cfg(unix)]
+    symlink_path(
+        Path::new("libfoo.so.1.2.3"),
+        &prefix.join("lib/libfoo.so.1"),
+    );
+    write_file(
+        &prefix.join("lib/libbar.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/crt1.o"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_REL,
+            e_machine: header::EM_X86_64,
+            needed: &[],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(&prefix.join("bin/helper.sh"), b"#!/bin/sh\necho ok\n");
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "expected pass; stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("4 ELF files audited"),
+        "unexpected audit count: {stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_symlinked_prefix_with_absolute_rpath_passes() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let real_prefix = tmp.path().join("base-env");
+    let link_prefix = tmp.path().join("opt_env");
+
+    write_file(
+        &real_prefix.join("lib/libfoo.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    symlink_path(&real_prefix, &link_prefix);
+
+    let abs_link_lib = link_prefix.join("lib");
+    let abs_link_lib_str = abs_link_lib.to_str().expect("utf8 path");
+    write_file(
+        &real_prefix.join("bin/tool"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libfoo.so.1"],
+            rpaths: &[abs_link_lib_str],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&link_prefix)
+        .output()
+        .expect("run elf-audit on symlinked prefix");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "symlinked --prefix with absolute in-prefix RPATH must pass; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn scenario_shared_library_linking_absent_soname_rejected_with_file_and_soname() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+
+    write_file(
+        &prefix.join("lib/libbroken.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libmissing.so.9", "libc.so.6"],
+            rpaths: &["$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "expected failure; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("lib/libbroken.so"),
+        "stderr missing file path: {stderr}"
+    );
+    assert!(
+        stderr.contains("libmissing.so.9"),
+        "stderr missing absent SONAME: {stderr}"
+    );
+}
+
+#[test]
+fn scenario_runpath_supersedes_rpath() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+
+    fs::create_dir_all(prefix.join("empty_lib")).expect("create empty_lib");
+    write_file(
+        &prefix.join("lib/libfoo.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("bin/tool"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libfoo.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &["$ORIGIN/../empty_lib"],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &prefix.join("bin/tool_outside_runpath"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libfoo.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &["/nonexistent/outside"],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("bin/tool"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("bin/tool_outside_runpath"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("libfoo.so.1"), "stderr: {stderr}");
+}
+
+#[test]
+fn scenario_transitive_rpath_inherited_while_runpath_is_not() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Executable with DT_RPATH -> libmid (no RPATH) -> libleaf passes.
+    let prefix_rpath = tmp.path().join("rpath_env");
+    write_file(
+        &prefix_rpath.join("bin/tool_rpath"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libmid.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &prefix_rpath.join("lib/libmid.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libleaf.so.1"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_rpath.join("lib/libleaf.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    let pass = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix_rpath)
+        .output()
+        .expect("run elf-audit with transitive DT_RPATH");
+    assert_eq!(
+        pass.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "expected pass; stderr={}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+
+    // Executable with DT_RUNPATH -> libmid (no RPATH) -> libleaf fails.
+    let prefix_runpath = tmp.path().join("runpath_env");
+    write_file(
+        &prefix_runpath.join("bin/tool_runpath"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libmid.so.1"],
+            rpaths: &[],
+            runpaths: &["$ORIGIN/../lib"],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &prefix_runpath.join("lib/libmid.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libleaf.so.1"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_runpath.join("lib/libleaf.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    let fail = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix_runpath)
+        .output()
+        .expect("run elf-audit with non-inherited DT_RUNPATH");
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert_eq!(
+        fail.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "expected fail; stderr={stderr}"
+    );
+    assert!(stderr.contains("lib/libmid.so.1"), "stderr: {stderr}");
+    assert!(stderr.contains("libleaf.so.1"), "stderr: {stderr}");
+}
+
+#[test]
+fn scenario_runpath_object_stops_the_loader_rpath_chain() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("chain_stop_env");
+    fs::create_dir_all(prefix.join("rlib")).expect("create empty rlib dir");
+    // Live glibc 2.41 ld.so searches only the RUNPATH of `libmid.so.1`, then the system directories,
+    // although `bin/tool_rpath` holds an RPATH that holds `libleaf.so.1`.
+    write_file(
+        &prefix.join("bin/tool_rpath"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libmid.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &prefix.join("lib/libmid.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libleaf.so.1"],
+            rpaths: &[],
+            runpaths: &["$ORIGIN/../rlib"],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/libleaf.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit on RUNPATH object that stops the RPATH chain");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "RUNPATH object must stop the loader RPATH chain like ld.so; stderr={stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("lib/libmid.so.1") && line.contains("libleaf.so.1")),
+        "expected one unresolved finding on libmid for libleaf: {stderr}"
+    );
+    assert!(!stderr.contains("unsafe"), "stderr: {stderr}");
+}
+
+#[test]
+fn scenario_pass2_multi_hop_shared_lib_chain_independent_of_filename_order() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+
+    // `lib0_leaf.so` sorts alphabetically before `libtop.so` yet is reached transitively from
+    // `libtop.so` through `libmid.so` (which has no own RPATH).
+    write_file(
+        &prefix.join("lib/libtop.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libmid.so.1"],
+            rpaths: &["$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/libmid.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["lib0_leaf.so"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/lib0_leaf.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libcommon.so.1", "libsub.so.1"],
+            rpaths: &["$ORIGIN/sub"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/libcommon.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/sub/libsub.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit on multi-hop Pass 2 chain");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn scenario_mutual_dependency_cycle_and_diamond_dag_terminate_cleanly() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+
+    // Mutual dependency cycle with no executable root (Pass 3).
+    write_file(
+        &prefix.join("lib/libcycle_a.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libcycle_b.so.1"],
+            rpaths: &["$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/libcycle_b.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libcycle_a.so.1"],
+            rpaths: &["$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    // 14-level diamond DAG with distinct RPATH directory per level (would blow up 2^14 without dedup).
+    for level in 0..14usize {
+        let dir = prefix.join(format!("dag/d{level}"));
+        fs::create_dir_all(&dir).expect("create dag dir");
+    }
+    write_file(
+        &prefix.join("dag/d13/libend.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &["$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    for level in (0..13usize).rev() {
+        let next_dir_rpath = format!("$ORIGIN/../d{}", level + 1);
+        let needed_names: Vec<String> = if level == 12 {
+            vec!["libend.so.1".to_string()]
+        } else {
+            vec![
+                format!("libl{}_a.so.1", level + 1),
+                format!("libl{}_b.so.1", level + 1),
+            ]
+        };
+        let needed_refs: Vec<&str> = needed_names.iter().map(String::as_str).collect();
+        for side in ["a", "b"] {
+            write_file(
+                &prefix.join(format!("dag/d{level}/libl{level}_{side}.so.1")),
+                build_elf64_le(&Elf64Spec {
+                    e_type: header::ET_DYN,
+                    e_machine: header::EM_X86_64,
+                    needed: &needed_refs,
+                    rpaths: &["$ORIGIN", &next_dir_rpath],
+                    runpaths: &[],
+                    interp: None,
+                }),
+            );
+        }
+    }
+    write_file(
+        &prefix.join("bin/dag_root"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libl0_a.so.1", "libl0_b.so.1"],
+            rpaths: &["$ORIGIN/../dag/d0"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit on cycle + diamond DAG");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn scenario_more_than_64_own_rpaths_and_pass3_provider_cycle_order() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Library with 65 own DT_RPATH directories (target in dir 65), both standalone and linked
+    // by an executable with DT_RPATH, must neither panic nor truncate own_rpaths.
+    let prefix65 = tmp.path().join("rpath65");
+    let mut rpath_tokens = Vec::with_capacity(65);
+    for idx in 0..65usize {
+        fs::create_dir_all(prefix65.join(format!("dirs/d{idx:02}"))).expect("create rpath dir");
+        rpath_tokens.push(format!("$ORIGIN/../dirs/d{idx:02}"));
+    }
+    let joined_rpath = rpath_tokens.join(":");
+    write_file(
+        &prefix65.join("dirs/d64/libdeep.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix65.join("lib/libmany_rpath.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libdeep.so.1"],
+            rpaths: &[joined_rpath.as_str()],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let standalone_ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix65)
+        .output()
+        .expect("run elf-audit on standalone 65-RPATH library");
+    assert_eq!(
+        standalone_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "standalone >64 RPATH must pass; stderr={}",
+        String::from_utf8_lossy(&standalone_ok.stderr)
+    );
+
+    // Link it from an executable carrying its own DT_RPATH so inherited_rpaths is non-empty.
+    write_file(
+        &prefix65.join("bin/caller"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libmany_rpath.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let linked_ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix65)
+        .output()
+        .expect("run elf-audit on executable linking 65-RPATH library");
+    assert_eq!(
+        linked_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "inherited >64 RPATH must pass without panic; stderr={}",
+        String::from_utf8_lossy(&linked_ok.stderr)
+    );
+
+    // Transitive inheritance of >64 RPATH dirs (caller 65 dirs -> libmid -> libdeep in d64).
+    let prefix_inherit65 = tmp.path().join("inherit65");
+    let mut caller65_tokens = Vec::with_capacity(65);
+    for idx in 0..65usize {
+        fs::create_dir_all(prefix_inherit65.join(format!("dirs/d{idx:02}")))
+            .expect("create inherit65 dir");
+        caller65_tokens.push(format!("$ORIGIN/../dirs/d{idx:02}"));
+    }
+    let caller65_rpath = caller65_tokens.join(":");
+    write_file(
+        &prefix_inherit65.join("dirs/d64/libdeep.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_inherit65.join("dirs/d00/libmid.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libdeep.so.1"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_inherit65.join("bin/caller"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libmid.so.1"],
+            rpaths: &[caller65_rpath.as_str()],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let inherit65_ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix_inherit65)
+        .output()
+        .expect("run elf-audit on 65-dir transitive RPATH inheritance");
+    assert_eq!(
+        inherit65_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "65 transitively inherited RPATH dirs must pass; stderr={}",
+        String::from_utf8_lossy(&inherit65_ok.stderr)
+    );
+
+    // Exactly 256 unique merged dirs (caller 128 + libmid 128) must pass at the cap.
+    let prefix_exact_cap = tmp.path().join("inherit_exact_cap");
+    let mut caller_128 = Vec::with_capacity(128);
+    let mut mid_128 = Vec::with_capacity(128);
+    for idx in 0..128usize {
+        fs::create_dir_all(prefix_exact_cap.join(format!("dirs/e{idx:03}")))
+            .expect("create exact-cap caller dir");
+        fs::create_dir_all(prefix_exact_cap.join(format!("dirs/f{idx:03}")))
+            .expect("create exact-cap mid dir");
+        caller_128.push(format!("$ORIGIN/../dirs/e{idx:03}"));
+        mid_128.push(format!("$ORIGIN/../../dirs/f{idx:03}"));
+    }
+    write_file(
+        &prefix_exact_cap.join("dirs/f127/libleaf.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_exact_cap.join("dirs/e000/libmid.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libleaf.so.1"],
+            rpaths: &[mid_128.join(":").as_str()],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_exact_cap.join("bin/caller"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libmid.so.1"],
+            rpaths: &[caller_128.join(":").as_str()],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let exact_cap_ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix_exact_cap)
+        .output()
+        .expect("run elf-audit at exact 256-dir merged RPATH cap");
+    assert_eq!(
+        exact_cap_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "exactly 256 merged RPATH dirs must pass; stderr={}",
+        String::from_utf8_lossy(&exact_cap_ok.stderr)
+    );
+
+    // Exceeding the 256-dir inherited RPATH cap must fail loudly with a named error.
+    let prefix_over_cap = tmp.path().join("inherit_over_cap");
+    let mut caller_dirs = Vec::with_capacity(140);
+    let mut mid_dirs = Vec::with_capacity(140);
+    for idx in 0..140usize {
+        fs::create_dir_all(prefix_over_cap.join(format!("dirs/a{idx:03}")))
+            .expect("create caller dir");
+        fs::create_dir_all(prefix_over_cap.join(format!("dirs/b{idx:03}")))
+            .expect("create mid dir");
+        caller_dirs.push(format!("$ORIGIN/../dirs/a{idx:03}"));
+        mid_dirs.push(format!("$ORIGIN/../../dirs/b{idx:03}"));
+    }
+    let caller_over = caller_dirs.join(":");
+    let mid_over = mid_dirs.join(":");
+    write_file(
+        &prefix_over_cap.join("dirs/b000/libleaf.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_over_cap.join("dirs/a000/libmid.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libleaf.so.1"],
+            rpaths: &[mid_over.as_str()],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_over_cap.join("bin/caller"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libmid.so.1"],
+            rpaths: &[caller_over.as_str()],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let over_cap_out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix_over_cap)
+        .output()
+        .expect("run elf-audit past 256-dir inherited RPATH cap");
+    let over_cap_stderr = String::from_utf8_lossy(&over_cap_out.stderr);
+    assert_eq!(over_cap_out.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        over_cap_stderr.contains("exceeds limit of 256 unique directories"),
+        "expected named RPATH cap failure, got: {over_cap_stderr}"
+    );
+
+    // Pass 3 mutual-dependency provider cycle linking an earlier-sorting non-RPATH library.
+    let prefix_cycle = tmp.path().join("provider_cycle");
+    write_file(
+        &prefix_cycle.join("lib/libb_c1.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libb_c2.so", "liba_child.so"],
+            rpaths: &["$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_cycle.join("lib/libb_c2.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libb_c1.so"],
+            rpaths: &["$ORIGIN"],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_cycle.join("lib/liba_child.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libz_dep.so"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix_cycle.join("lib/libz_dep.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let cycle_ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix_cycle)
+        .output()
+        .expect("run elf-audit on Pass 3 provider cycle");
+    assert_eq!(
+        cycle_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "Pass 3 provider cycle linking earlier-sorting child must pass; stderr={}",
+        String::from_utf8_lossy(&cycle_ok.stderr)
+    );
+}
+
+#[test]
+fn scenario_unsafe_rpath_tokens_and_ld_library_path_rejected() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Even when `$ORIGIN/../lib` resolves `libfoo.so.1`, unsafe empty/relative/outside RPATH tokens fail.
+    for (name, rpath, expected_detail) in [
+        ("empty_leading", ":$ORIGIN/../lib", "unsafe empty token"),
+        ("empty_trailing", "$ORIGIN/../lib:", "unsafe empty token"),
+        ("cwd_relative", "lib:$ORIGIN/../lib", "unsafe CWD-relative"),
+        (
+            "outside_dir",
+            "/usr/lib:$ORIGIN/../lib",
+            "resolves outside prefix",
+        ),
+        ("no_rpath_ld_env", "", "unresolved DT_NEEDED `libfoo.so.1`"),
+    ] {
+        let p = tmp.path().join(format!("case_{name}"));
+        write_file(
+            &p.join("lib/libfoo.so.1"),
+            build_elf64_le(&Elf64Spec {
+                e_type: header::ET_DYN,
+                e_machine: header::EM_X86_64,
+                needed: &["libc.so.6"],
+                rpaths: &[],
+                runpaths: &[],
+                interp: None,
+            }),
+        );
+        let rpaths: &[&str] = if rpath.is_empty() { &[] } else { &[rpath] };
+        write_file(
+            &p.join("bin/tool"),
+            build_elf64_le(&Elf64Spec {
+                e_type: header::ET_EXEC,
+                e_machine: header::EM_X86_64,
+                needed: &["libfoo.so.1"],
+                rpaths,
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            }),
+        );
+
+        let out = Command::new(bin)
+            .args(["elf-audit", "--prefix"])
+            .arg(&p)
+            .current_dir(&p)
+            .env("LD_LIBRARY_PATH", p.join("lib"))
+            .output()
+            .expect("run elf-audit on unsafe rpath");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_ERROR)),
+            "case `{name}` (rpath={rpath:?}) must fail; stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("bin/tool"),
+            "case `{name}` stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains(expected_detail),
+            "case `{name}` stderr missing {expected_detail:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn scenario_abi_mismatch_and_non_elf_target_rejected() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+
+    // Wrong-architecture library (AArch64) and plain text file masquerading as `.so`.
+    write_file(
+        &prefix.join("lib/libwrongarch.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_AARCH64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("lib/libtext.so.1"),
+        b"INPUT ( libreal.so.1 )\n",
+    );
+    write_file(
+        &prefix.join("bin/tool"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libwrongarch.so.1", "libtext.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit on ABI mismatch");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(stderr.contains("incompatible ELF ABI"), "stderr: {stderr}");
+    assert!(stderr.contains("libwrongarch.so.1"), "stderr: {stderr}");
+    assert!(stderr.contains("libtext.so.1"), "stderr: {stderr}");
+    assert!(stderr.contains("invalid ELF header"), "stderr: {stderr}");
+}
+
+#[test]
+fn scenario_non_elf_first_match_fails_but_multilib_wrong_abi_falls_through() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    fs::create_dir_all(prefix.join("lib64")).expect("create lib64");
+    fs::create_dir_all(prefix.join("lib")).expect("create lib");
+
+    // Non-ELF file at first RPATH dir must fail immediately like glibc ld.so (`invalid ELF header`).
+    write_file(
+        &prefix.join("lib64/libdup.so.1"),
+        b"INPUT ( libreal.so.1 ) padded past the ELF header size 0123456789abcdef\n",
+    );
+    write_file(
+        &prefix.join("lib/libdup.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &prefix.join("bin/tool"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libdup.so.1"],
+            rpaths: &["$ORIGIN/../lib64:$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let non_elf_out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit with non-ELF first match");
+    let non_elf_stderr = String::from_utf8_lossy(&non_elf_out.stderr);
+    assert_eq!(non_elf_out.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        non_elf_stderr.contains("lib64/libdup.so.1")
+            && non_elf_stderr.contains("invalid ELF header"),
+        "non-ELF first match must fail immediately: {non_elf_stderr}"
+    );
+
+    // Wrong-ABI valid ELF at first RPATH dir skips to compatible ELF in second dir (multilib ld.so).
+    write_file(
+        &prefix.join("lib64/libdup.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_AARCH64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let multilib_ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit with multilib wrong-ABI first match");
+    assert_eq!(
+        multilib_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "multilib wrong-ABI first match must fall through to compatible ELF: {}",
+        String::from_utf8_lossy(&multilib_ok.stderr)
+    );
+
+    // Multi-root floor-SONAME interaction. `bin/a_clean` audits `lib/libshared.so.1`
+    // first (where `libc.so.6` resolves via glibc floor); `bin/b_corrupt_rpath` then links the same
+    // library with a non-ELF `badlib/libc.so.6` ahead of `lib`, which must still fail (`invalid ELF header`).
+    let floor_prefix = tmp.path().join("floor_shadow");
+    write_file(
+        &floor_prefix.join("lib/libshared.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &floor_prefix.join("bin/a_clean"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libshared.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &floor_prefix.join("bin/b_corrupt_rpath"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libshared.so.1"],
+            rpaths: &["$ORIGIN/../badlib:$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    write_file(
+        &floor_prefix.join("badlib/libc.so.6"),
+        b"INPUT ( /lib/x86_64-linux-gnu/libc.so.6 ) non-ELF linker script text\n",
+    );
+    let shadow_fail = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&floor_prefix)
+        .output()
+        .expect("run elf-audit on multi-root non-ELF floor shadow");
+    let shadow_stderr = String::from_utf8_lossy(&shadow_fail.stderr);
+    assert_eq!(shadow_fail.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        shadow_stderr.contains("badlib/libc.so.6") && shadow_stderr.contains("invalid ELF header"),
+        "later root with non-ELF libc.so.6 shadow must fail: {shadow_stderr}"
+    );
+
+    // Replacing `badlib/libc.so.6` with a wrong-ABI valid ELF falls through to the glibc floor,
+    // matching live glibc 2.41 ld.so multilib behavior (`exit 0`).
+    write_file(
+        &floor_prefix.join("badlib/libc.so.6"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_AARCH64,
+            needed: &[],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let floor_abi_ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&floor_prefix)
+        .output()
+        .expect("run elf-audit on wrong-ABI floor shadow");
+    assert_eq!(
+        floor_abi_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "wrong-ABI libc.so.6 in RPATH skips to glibc floor like ld.so: {}",
+        String::from_utf8_lossy(&floor_abi_ok.stderr)
+    );
+}
+
+#[test]
+fn scenario_absolute_and_relative_slash_dt_needed() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let outside = tmp.path().join("outside");
+
+    write_file(
+        &prefix.join("lib/libabs.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    write_file(
+        &outside.join("libout.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    let in_prefix_abs = fs::canonicalize(prefix.join("lib/libabs.so.1")).expect("canon");
+    let out_prefix_abs = fs::canonicalize(outside.join("libout.so.1")).expect("canon");
+
+    write_file(
+        &prefix.join("bin/ok_abs"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &[in_prefix_abs.to_str().expect("utf8")],
+            rpaths: &[],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit on in-prefix absolute DT_NEEDED");
+    assert_eq!(
+        ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Out-of-prefix absolute, relative-with-slash, and trailing-slash DT_NEEDED must fail.
+    let trailing_slash = format!("{}/", in_prefix_abs.display());
+    let trailing_dot = format!("{}/.", in_prefix_abs.display());
+    write_file(
+        &prefix.join("bin/bad_slash"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &[
+                out_prefix_abs.to_str().expect("utf8"),
+                "lib/libabs.so.1",
+                trailing_slash.as_str(),
+                trailing_dot.as_str(),
+            ],
+            rpaths: &[],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let bad = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .current_dir(&prefix)
+        .output()
+        .expect("run elf-audit on bad slash DT_NEEDED");
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert_eq!(bad.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(stderr.contains("libout.so.1"), "stderr: {stderr}");
+    assert!(stderr.contains("lib/libabs.so.1"), "stderr: {stderr}");
+    assert!(stderr.contains("libabs.so.1/"), "stderr: {stderr}");
+    assert!(stderr.contains("libabs.so.1/."), "stderr: {stderr}");
+
+    // Bare `.` and `..` DT_NEEDED entries must be explicitly rejected in code.
+    write_file(
+        &prefix.join("bin/bad_dots"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["..", "."],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    let dots = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit with bare dot DT_NEEDED");
+    let dots_stderr = String::from_utf8_lossy(&dots.stderr);
+    assert_eq!(dots.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        dots_stderr.contains("invalid bare DT_NEEDED `..`")
+            && dots_stderr.contains("invalid bare DT_NEEDED `.`"),
+        "expected explicit invalid bare DT_NEEDED failure: {dots_stderr}"
+    );
+}
+
+#[test]
+fn scenario_glibc_floor_accepted_and_non_floor_libs_rejected() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+
+    let ok_prefix = tmp.path().join("ok_floor");
+    write_file(
+        &ok_prefix.join("lib/python3.12/site-packages/numpy/_pocketfft.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &[
+                "libc.so.6",
+                "libm.so.6",
+                "libmvec.so.1",
+                "libgcc_s.so.1",
+                "libstdc++.so.6",
+                "ld-linux-x86-64.so.2",
+            ],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let ok = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&ok_prefix)
+        .output()
+        .expect("run elf-audit on floor-only extension");
+    assert_eq!(
+        ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let bad_prefix = tmp.path().join("bad_floor");
+    write_file(
+        &bad_prefix.join("lib/libneeds_nonfloor.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_AARCH64,
+            needed: &["libz.so.1", "libssl.so.3", "ld-linux-x86-64.so.2"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let bad = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&bad_prefix)
+        .output()
+        .expect("run elf-audit on non-floor libs");
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert_eq!(
+        bad.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "stderr={stderr}"
+    );
+    for expected in ["libz.so.1", "libssl.so.3", "ld-linux-x86-64.so.2"] {
+        assert!(
+            stderr.contains(expected),
+            "stderr missing {expected}: {stderr}"
+        );
+    }
+
+    // `debian:bookworm-slim` on arm64 (glibc 2.36) ships no `libmvec.so.1`.
+    let arm_prefix = tmp.path().join("arm_mvec");
+    write_file(
+        &arm_prefix.join("lib/libvector.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_AARCH64,
+            needed: &[
+                "libc.so.6",
+                "libm.so.6",
+                "libmvec.so.1",
+                "ld-linux-aarch64.so.1",
+            ],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let arm = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&arm_prefix)
+        .output()
+        .expect("run elf-audit on an aarch64 libmvec user");
+    let arm_stderr = String::from_utf8_lossy(&arm.stderr);
+    assert_eq!(
+        arm.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "stderr={arm_stderr}"
+    );
+    let findings: Vec<&str> = arm_stderr.lines().skip(1).collect();
+    assert_eq!(findings.len(), 1, "stderr={arm_stderr}");
+    assert!(
+        findings[0].contains("lib/libvector.so") && findings[0].contains("libmvec.so.1"),
+        "stderr={arm_stderr}"
+    );
+}
+
+#[test]
+fn scenario_corrupt_elf_variants_fail_audit() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("corrupt");
+
+    // 1) Truncated header.
+    write_file(&prefix.join("lib/libtrunc.so"), b"\x7fELFtruncated");
+
+    // 2) PT_DYNAMIC p_filesz larger than file size (must fail before huge allocation).
+    let mut bad_filesz = build_elf64_le(&Elf64Spec {
+        e_type: header::ET_DYN,
+        e_machine: header::EM_X86_64,
+        needed: &["libc.so.6"],
+        rpaths: &[],
+        runpaths: &[],
+        interp: None,
+    });
+    // Phdr 1 (PT_DYNAMIC) starts at 64 + 56 = 120; p_filesz is at +32..+40.
+    bad_filesz[120 + 32..120 + 40].copy_from_slice(&(8 * 1024 * 1024u64).to_le_bytes());
+    write_file(&prefix.join("lib/libbad_filesz.so"), &bad_filesz);
+
+    // 3) Out-of-bounds DT_NEEDED string table offset.
+    let mut bad_off = build_elf64_le(&Elf64Spec {
+        e_type: header::ET_DYN,
+        e_machine: header::EM_X86_64,
+        needed: &["libc.so.6"],
+        rpaths: &[],
+        runpaths: &[],
+        interp: None,
+    });
+    // First Dyn entry (DT_NEEDED) starts at 64 + 2*56 = 176; d_val at +8..+16.
+    bad_off[176 + 8..176 + 16].copy_from_slice(&99999u64.to_le_bytes());
+    write_file(&prefix.join("lib/libbad_str_off.so"), &bad_off);
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit on corrupt ELFs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "stderr={stderr}"
+    );
+    for expected in [
+        "lib/libtrunc.so",
+        "lib/libbad_filesz.so",
+        "lib/libbad_str_off.so",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "stderr missing {expected}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn scenario_cross_prefix_rpath_and_escaping_symlinks_rejected() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let env_prefix = tmp.path().join("opt_env");
+    let tools_prefix = tmp.path().join("opt_tools");
+
+    write_file(
+        &env_prefix.join("lib/libshared.so.1"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+
+    let env_lib_abs = fs::canonicalize(env_prefix.join("lib")).expect("canonical env lib");
+    let env_lib_str = env_lib_abs.to_str().expect("utf8 path");
+    write_file(
+        &tools_prefix.join("bin/cross_tool"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libshared.so.1"],
+            rpaths: &[env_lib_str],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&env_prefix)
+        .arg("--prefix")
+        .arg(&tools_prefix)
+        .output()
+        .expect("run elf-audit across env and tools");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "cross-prefix RPATH must fail; stderr={stderr}"
+    );
+    assert!(stderr.contains("bin/cross_tool"), "stderr: {stderr}");
+    assert!(stderr.contains("libshared.so.1"), "stderr: {stderr}");
+
+    // File symlink escaping prefix into sibling `/opt/env` must fail even in single-prefix mode.
+    #[cfg(unix)]
+    {
+        let tools_symlink_prefix = tmp.path().join("opt_tools_symlink");
+        symlink_path(
+            &env_prefix.join("lib/libshared.so.1"),
+            &tools_symlink_prefix.join("lib/libshared.so.1"),
+        );
+        write_file(
+            &tools_symlink_prefix.join("bin/sym_tool"),
+            build_elf64_le(&Elf64Spec {
+                e_type: header::ET_EXEC,
+                e_machine: header::EM_X86_64,
+                needed: &["libshared.so.1"],
+                rpaths: &["$ORIGIN/../lib"],
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            }),
+        );
+
+        let sym_out = Command::new(bin)
+            .args(["elf-audit", "--prefix"])
+            .arg(&tools_symlink_prefix)
+            .output()
+            .expect("run single-prefix elf-audit with escaping file symlink");
+        let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+        assert_eq!(
+            sym_out.status.code(),
+            Some(i32::from(EXIT_ERROR)),
+            "escaping file symlink must fail even in single-prefix run; stderr={sym_stderr}"
+        );
+        assert!(
+            sym_stderr.contains("libshared.so.1"),
+            "stderr: {sym_stderr}"
+        );
+        assert!(
+            sym_stderr.contains("escapes prefix"),
+            "stderr: {sym_stderr}"
+        );
+
+        // Escaping directory symlink must fail.
+        let escape_dir_prefix = tmp.path().join("escape_dir_env");
+        symlink_path(&env_prefix.join("lib"), &escape_dir_prefix.join("lib"));
+        write_file(
+            &escape_dir_prefix.join("bin/tool"),
+            build_elf64_le(&Elf64Spec {
+                e_type: header::ET_EXEC,
+                e_machine: header::EM_X86_64,
+                needed: &["libshared.so.1"],
+                rpaths: &["$ORIGIN/../lib"],
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            }),
+        );
+        let dir_out = Command::new(bin)
+            .args(["elf-audit", "--prefix"])
+            .arg(&escape_dir_prefix)
+            .output()
+            .expect("run elf-audit with escaping dir symlink");
+        let dir_stderr = String::from_utf8_lossy(&dir_out.stderr);
+        assert_eq!(
+            dir_out.status.code(),
+            Some(i32::from(EXIT_ERROR)),
+            "escaping dir symlink must fail; stderr={dir_stderr}"
+        );
+        assert!(dir_stderr.contains("bin/tool"), "stderr: {dir_stderr}");
+        assert!(
+            dir_stderr.contains("outside prefix"),
+            "stderr: {dir_stderr}"
+        );
+    }
+}
+
+#[test]
+fn scenario_elf_audit_cli_validation_and_sanitized_diagnostics() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+
+    let missing_arg = Command::new(bin)
+        .arg("elf-audit")
+        .output()
+        .expect("run elf-audit without --prefix");
+    assert_eq!(missing_arg.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&missing_arg.stderr).contains("--prefix"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_arg.stderr)
+    );
+
+    let file_path = tmp.path().join("not-a-dir");
+    write_file(&file_path, b"hello");
+    let not_dir = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&file_path)
+        .output()
+        .expect("run elf-audit on regular file");
+    assert_eq!(not_dir.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&not_dir.stderr).contains("is not a directory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&not_dir.stderr)
+    );
+
+    let nonexistent = tmp.path().join("does-not-exist");
+    let missing = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&nonexistent)
+        .output()
+        .expect("run elf-audit on missing dir");
+    assert_eq!(missing.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("does-not-exist"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    let ansi_prefix = tmp.path().join("ansi");
+    write_file(
+        &ansi_prefix.join("lib/libansi.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["lib\x1b[31mfake.so.1"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let ansi_out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&ansi_prefix)
+        .output()
+        .expect("run elf-audit on ANSI SONAME");
+    let stderr = String::from_utf8_lossy(&ansi_out.stderr);
+    assert_eq!(ansi_out.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(!stderr.contains('\x1b'), "raw ESC leaked: {stderr:?}");
+    assert!(stderr.contains("\\u{1b}"), "escaped ESC missing: {stderr}");
+
+    // A newline in a file name or in a DT_NEEDED string must not forge a second finding line.
+    let forged_name = ansi_prefix.join("lib/x\n  bin/tool [p]: unresolved DT_NEEDED `libc.so.6`");
+    write_file(&forged_name, b"\x7fELFtruncated");
+    write_file(
+        &ansi_prefix.join("lib/libforged_needed.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["lib\n  bin/forged [x]: y.so"],
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let forged = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&ansi_prefix)
+        .output()
+        .expect("run elf-audit with newline in names");
+    let forged_stderr = String::from_utf8_lossy(&forged.stderr);
+    assert_eq!(forged.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        !forged_stderr.contains("\n  bin/tool [p]")
+            && !forged_stderr.contains("\n  bin/forged [x]"),
+        "newline in a name forged a finding line: {forged_stderr}"
+    );
+    assert!(
+        forged_stderr.contains("lib/x\\n  bin/tool [p]")
+            && forged_stderr.contains("lib\\n  bin/forged [x]: y.so"),
+        "escaped newline missing: {forged_stderr}"
+    );
+
+    // Per-ELF limits fail with a named error at one past the limit, and not at the limit.
+    let limit_prefix = tmp.path().join("limits");
+    let repeated_rpath = vec!["$ORIGIN/../lib"; 256].join(":");
+    write_file(
+        &limit_prefix.join("lib/libatsegments.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[repeated_rpath.as_str()],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let at_segments = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&limit_prefix)
+        .output()
+        .expect("run elf-audit with 256 RPATH segments");
+    assert_eq!(
+        at_segments.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "256 RPATH segments must pass; stderr={}",
+        String::from_utf8_lossy(&at_segments.stderr)
+    );
+
+    let repeated_rpath = vec!["$ORIGIN/../lib"; 257].join(":");
+    write_file(
+        &limit_prefix.join("lib/libmany_segments.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libc.so.6"],
+            rpaths: &[repeated_rpath.as_str()],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let segments = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&limit_prefix)
+        .output()
+        .expect("run elf-audit with 257 RPATH segments");
+    let segments_stderr = String::from_utf8_lossy(&segments.stderr);
+    assert_eq!(segments.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        segments_stderr.contains("exceeds maximum search path segment limit (256)"),
+        "stderr: {segments_stderr}"
+    );
+
+    let needed_at_limit: Vec<String> = (0..4096).map(|i| format!("lib{i}.so")).collect();
+    let needed_refs: Vec<&str> = needed_at_limit.iter().map(String::as_str).collect();
+    fs::remove_file(limit_prefix.join("lib/libmany_segments.so")).expect("remove segment fixture");
+    write_file(
+        &limit_prefix.join("lib/libatlimit.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &needed_refs,
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let at_limit = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&limit_prefix)
+        .output()
+        .expect("run elf-audit with 4096 DT_NEEDED entries");
+    let at_limit_stderr = String::from_utf8_lossy(&at_limit.stderr);
+    assert_eq!(at_limit.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        !at_limit_stderr.contains("exceeds maximum DT_NEEDED entry limit"),
+        "4096 DT_NEEDED entries must not hit the limit: {}",
+        at_limit_stderr.lines().next().unwrap_or_default()
+    );
+
+    let needed_over: Vec<String> = (0..4097).map(|i| format!("lib{i}.so")).collect();
+    let needed_over_refs: Vec<&str> = needed_over.iter().map(String::as_str).collect();
+    write_file(
+        &limit_prefix.join("lib/liboverlimit.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &needed_over_refs,
+            rpaths: &[],
+            runpaths: &[],
+            interp: None,
+        }),
+    );
+    let over_limit = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&limit_prefix)
+        .output()
+        .expect("run elf-audit with 4097 DT_NEEDED entries");
+    let over_limit_stderr = String::from_utf8_lossy(&over_limit.stderr);
+    assert_eq!(over_limit.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        over_limit_stderr.contains("exceeds maximum DT_NEEDED entry limit (4096)"),
+        "stderr: {}",
+        over_limit_stderr
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_walk_error_collects_failure_and_completes_graph_audit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A root user reads a mode 000 directory, so the walk error cannot be provoked as root.
+    if running_as_root() {
+        eprintln!("skipping: mode 000 directories stay readable for root");
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+
+    // `aaa_locked` sorts before `bin/` under `WalkDir::sort_by_file_name`, so an early abort on
+    // the walk error would skip auditing `bin/broken`.
+    let locked_dir = prefix.join("aaa_locked");
+    fs::create_dir_all(&locked_dir).expect("create locked dir");
+    write_file(
+        &prefix.join("bin/broken"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libafter_walk_err.so.1"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let _restore = RestoreMode(vec![locked_dir]);
+
+    let out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run elf-audit with unreadable subdirectory");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        stderr.contains("aaa_locked") && stderr.contains("directory walk failed"),
+        "expected walk error for aaa_locked in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("bin/broken") && stderr.contains("libafter_walk_err.so.1"),
+        "expected graph audit to continue past walk error; stderr: {stderr}"
+    );
+
+    // Walk error on the prefix root itself must render `.` rather than an empty file path.
+    let locked_root = tmp.path().join("locked_root");
+    fs::create_dir_all(&locked_root).expect("create locked root");
+    fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o000)).expect("chmod root 000");
+    let _restore_root = RestoreMode(vec![locked_root.clone()]);
+
+    let root_out = Command::new(bin)
+        .args(["elf-audit", "--prefix"])
+        .arg(&locked_root)
+        .output()
+        .expect("run elf-audit on unreadable prefix root");
+    let root_stderr = String::from_utf8_lossy(&root_out.stderr);
+    assert_eq!(root_out.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        root_stderr.contains("  . [") && root_stderr.contains("directory walk failed"),
+        "prefix root walk error must render `.` as file field: {root_stderr}"
+    );
+}
