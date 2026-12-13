@@ -40,15 +40,11 @@ cran = [
   "ComplexUpset",
 
   # Omics helpers / multivariate / network
-  "remotes",
   "optparse",
   "matrixStats",
   "SNFtool",
   "Rcpp",
   "RcppArmadillo",
-  "BiocManager",
-  "devtools",
-  "pak",
   "ggrepel",
   "pROC",
   "vegan",

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use inflexa_catalog::CatalogError;
-use inflexa_catalog::lock::{verify_lock_file, verify_lock_str};
+use inflexa_catalog::lock::{R2_CHANNEL_URL, verify_lock_file, verify_lock_str};
 use inflexa_catalog::r_sources::{
     MAX_R_SOURCES_BYTES, validate_r_sources_file, validate_r_sources_str,
 };
@@ -39,7 +39,7 @@ commit = "251eef42dac5d6e648742ab8b79b8322d6218533"
 "#
 }
 
-fn minimal_valid_tools_lock() -> String {
+fn minimal_valid_lock() -> String {
     format!(
         r#"
 version: 7
@@ -47,6 +47,18 @@ platforms:
   - name: linux-64
   - name: linux-aarch64
 environments:
+  default:
+    channels:
+      - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+      - https://pypi.org/simple
+    packages:
+      linux-64:
+        - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda
+        - pypi: https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl
+      linux-aarch64:
+        - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/python-3.12.16-h5f976f7_0_cpython.conda
+        - pypi: https://files.pythonhosted.org/packages/c2/22/numpy-2.5.5-cp312-cp312-manylinux_2_28_aarch64.whl
   tools:
     channels:
       - url: https://conda.anaconda.org/conda-forge/
@@ -61,6 +73,10 @@ environments:
         - conda: https://conda.anaconda.org/bioconda/linux-aarch64/plink2-2.0.0b1.post4-he764272_0.conda
         - conda: https://conda.anaconda.org/bioconda/noarch/tabix-1.11-hdfd78af_0.tar.bz2
 packages:
+  - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda
+    sha256: "{VALID_SHA256}"
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/python-3.12.16-h5f976f7_0_cpython.conda
+    sha256: "{VALID_SHA256}"
   - conda: https://conda.anaconda.org/bioconda/linux-64/samtools-1.22.1-h96c455f_0.tar.bz2
     sha256: "{VALID_SHA256}"
   - conda: https://conda.anaconda.org/bioconda/linux-64/plink2-2.0.0b1.post4-hea6131b_0.conda
@@ -70,6 +86,14 @@ packages:
   - conda: https://conda.anaconda.org/bioconda/linux-aarch64/samtools-1.22.1-h0b41a95_0.tar.bz2
     sha256: "{VALID_SHA256}"
   - conda: https://conda.anaconda.org/bioconda/linux-aarch64/plink2-2.0.0b1.post4-he764272_0.conda
+    sha256: "{VALID_SHA256}"
+  - pypi: https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: numpy
+    version: "2.5.5"
+    sha256: "{VALID_SHA256}"
+  - pypi: https://files.pythonhosted.org/packages/c2/22/numpy-2.5.5-cp312-cp312-manylinux_2_28_aarch64.whl
+    name: numpy
+    version: "2.5.5"
     sha256: "{VALID_SHA256}"
 "#
     )
@@ -129,7 +153,7 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
         Some(true)
     );
 
-    // Spec scenario: Committed `r-sources.toml` validates cleanly.
+    // Spec scenario: Committed `r-sources.toml` validates cleanly and omits interactive R installers.
     let sources = validate_r_sources_file(&root.join("r-sources.toml"))
         .expect("committed r-sources.toml must validate");
     assert_eq!(sources.bioconductor, "3.24");
@@ -137,6 +161,16 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
     assert!(sources.bioc.iter().any(|n| n == "GENIE3"));
     assert!(!sources.bioc.iter().any(|n| n == "WGCNA"));
     assert!(!sources.bioc.iter().any(|n| n == "cosmosR"));
+    for omitted in ["remotes", "BiocManager", "devtools", "pak"] {
+        assert!(
+            !sources.cran.iter().any(|n| n.eq_ignore_ascii_case(omitted)),
+            "r-sources.toml must omit interactive R installer {omitted:?}"
+        );
+        assert!(
+            !sources.bioc.iter().any(|n| n.eq_ignore_ascii_case(omitted)),
+            "r-sources.toml must omit interactive R installer {omitted:?}"
+        );
+    }
     assert!(
         sources
             .git
@@ -559,8 +593,9 @@ fn scenario_r_sources_enforces_exact_github_and_git_pins_and_url_hygiene() {
 
 #[test]
 fn scenario_lock_rejects_r_packages_in_tools_across_platforms() {
-    let base = minimal_valid_tools_lock();
-    verify_lock_str(&base).expect("minimal valid tools lock must pass");
+    let base = minimal_valid_lock();
+    verify_lock_str(&base).expect("minimal valid lock must pass");
+    assert_eq!(R2_CHANNEL_URL, "https://packages.inflexa.dev");
 
     // R packages (`r`, `r-*`, `_r-*`, `bioconductor-*`) in `tools` are rejected on both arches.
     let with_r = base
@@ -605,14 +640,18 @@ fn scenario_lock_rejects_r_packages_in_tools_across_platforms() {
     let actual_lines: Vec<&str> = msg.lines().skip(1).collect();
     assert_eq!(actual_lines, expected_lines);
 
-    // Missing `tools` environment is rejected (V7 lockfile).
-    let missing_tools = "version: 7\nplatforms: []\nenvironments: {}\npackages: []\n";
-    let err = verify_lock_str(missing_tools).expect_err("missing tools environment must fail");
+    // Missing required environments are rejected (V7 lockfile).
+    let missing_envs = "version: 7\nplatforms: []\nenvironments: {}\npackages: []\n";
+    let err = verify_lock_str(missing_envs).expect_err("missing environments must fail");
     assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+    let msg = err.to_string();
     assert!(
-        err.to_string()
-            .contains("missing required environment `tools`"),
-        "got: {err}"
+        msg.contains("missing required environment `default`"),
+        "got: {msg}"
+    );
+    assert!(
+        msg.contains("missing required environment `tools`"),
+        "got: {msg}"
     );
 
     // Malformed V7 lockfile returns CatalogError::Lock with escaped control characters.
@@ -625,6 +664,84 @@ fn scenario_lock_rejects_r_packages_in_tools_across_platforms() {
         "raw ESC leaked in lock parse error: {msg:?}"
     );
     assert!(msg.contains("\\u{1b}"), "escaped ESC missing: {msg}");
+}
+
+#[test]
+fn scenario_lock_enforces_bounded_url_host_allowlist() {
+    let base = minimal_valid_lock();
+
+    // 1. Edited conda host in `default` is rejected.
+    let edited_default_host = base.replace(
+        "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+        "https://evil.example/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+    );
+    let err =
+        verify_lock_str(&edited_default_host).expect_err("edited default conda host must fail");
+    assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(
+            "environment `default` (linux-64) has disallowed conda URL \"https://evil.example/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda\""
+        ),
+        "got: {msg}"
+    );
+
+    // 2. Edited conda host in `tools` is rejected.
+    let edited_tools_host = base.replace(
+        "https://conda.anaconda.org/bioconda/linux-64/samtools-1.22.1-h96c455f_0.tar.bz2",
+        "https://evil.example/bioconda/linux-64/samtools-1.22.1-h96c455f_0.tar.bz2",
+    );
+    let err = verify_lock_str(&edited_tools_host).expect_err("edited tools conda host must fail");
+    assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(
+            "environment `tools` (linux-64) has disallowed conda URL \"https://evil.example/bioconda/linux-64/samtools-1.22.1-h96c455f_0.tar.bz2\""
+        ),
+        "got: {msg}"
+    );
+
+    // 3. `bioconda` in `default` is rejected.
+    let bioconda_in_default = base.replace(
+        "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+        "https://conda.anaconda.org/bioconda/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+    );
+    let err = verify_lock_str(&bioconda_in_default).expect_err("bioconda in default must fail");
+    assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+    assert!(
+        err.to_string().contains(
+            "environment `default` (linux-64) has disallowed conda URL \"https://conda.anaconda.org/bioconda/linux-64/python-3.12.16-h5f976f7_0_cpython.conda\""
+        ),
+        "got: {err}"
+    );
+
+    // 4. Non-HTTPS (`http://`) package URL is rejected.
+    let http_scheme = base.replace(
+        "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+        "http://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+    );
+    let err = verify_lock_str(&http_scheme).expect_err("http scheme must fail");
+    assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+    assert!(
+        err.to_string().contains(
+            "environment `default` (linux-64) has disallowed conda URL \"http://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda\""
+        ),
+        "got: {err}"
+    );
+
+    // 5. Edited PyPI host is rejected.
+    let edited_pypi_host = base.replace(
+        "https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl",
+        "https://evil.example/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl",
+    );
+    let err = verify_lock_str(&edited_pypi_host).expect_err("edited PyPI host must fail");
+    assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+    assert!(
+        err.to_string().contains(
+            "environment `default` (linux-64) has disallowed PyPI URL \"https://evil.example/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl\""
+        ),
+        "got: {err}"
+    );
 }
 
 #[test]
