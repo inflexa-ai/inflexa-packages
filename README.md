@@ -14,6 +14,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `tools` R-package ban check (`check-lock`).
 - `crates/inflexa-pkg`: workspace target for the static `rattler` orchestrator binary.
 - `crates/inflexa-r-recipes`: workspace target for the R-to-conda recipe generator.
+- `scripts/`: public R2 channel index and verification scripts.
 
 ## Update the catalog and lockfile
 

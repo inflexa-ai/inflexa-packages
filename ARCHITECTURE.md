@@ -5,7 +5,7 @@ This document gives the settled architecture decisions, shared interface contrac
 ## Settled architecture decisions
 
 - **Orchestrator binary:** One static Rust binary, `inflexa-pkg`, embeds the `conda/rattler` crates natively. Linux release binaries build statically (for example with `musl`) so they run on a barebone glibc container with no glibc mismatch.
-- **Public package channel:** Cloudflare R2 at `https://packages.inflexa.ai` serves `.conda` archives publicly. CI publishes archives with `rattler-build publish --to s3://...` and updates repodata with `rattler-index s3` (CEP-16 sharded repodata).
+- **Public package channel:** Cloudflare R2 at `https://packages.inflexa.dev` serves `.conda` archives publicly. CI publishes archives with `rattler-build publish --to s3://...` and updates repodata with `rattler-index s3` (CEP-16 sharded repodata).
 - **Base OS and image ownership:**
   - `ghcr.io/inflexa-ai/runtime` (`inflexa-packages`, under 100 MB): digest-pinned barebone glibc Linux (`debian:trixie-slim` or `debian:bookworm-slim`), non-root `uid 1000`, `/opt/env` and `/opt/tools` environment contracts, and `inflexa-pkg`. It contains zero compilers, zero `rocker/r-ver`, zero apt science libraries, zero browser, and zero Node, Java, Tailwind, `uv`, `ruff`, or fonts.
   - `ghcr.io/inflexa-ai/provisioner` (`inflexa-packages`): built `FROM ghcr.io/inflexa-ai/runtime` with `rattler-build`, conda GCC, G++, `gfortran`, and `cmake` pinned to `base.lock`, `uv`, and `inflexa-r-recipes`.
@@ -17,7 +17,7 @@ This document gives the settled architecture decisions, shared interface contrac
 | `r-base 4.6.2`, `python 3.12`, native C, C++, and Fortran shared libraries | `conda-forge` | Native ABI floor for `linux-64` and `linux-aarch64` in `/opt/env` |
 | Bioinformatics command-line tools (`samtools`, `bcftools`, `bedtools`, `vcftools`, `tabix`, `mageck`, `cellsnp-lite`, `plink2`, and `linux-64` `eagle2`) | `bioconda` | Isolated in the `tools` environment (`/opt/tools`). Never pull `bioconductor-*` or `r-*` packages from `bioconda`. |
 | Python analysis libraries | PyPI (through `rattler` and `uv`) | Full PEP 508 constraints in the lockfile |
-| R packages (CRAN, Bioconductor `3.24`, pinned GitHub, pinned git) | Upstream CRAN, `bioconductor.org` (`3.24`), and pinned git repositories | Compile once with `rattler-build` against `conda-forge` `r-base 4.6.2` into `https://packages.inflexa.ai` |
+| R packages (CRAN, Bioconductor `3.24`, pinned GitHub, pinned git) | Upstream CRAN, `bioconductor.org` (`3.24`), and pinned git repositories | Compile once with `rattler-build` against `conda-forge` `r-base 4.6.2` into `https://packages.inflexa.dev` |
 
 - **Per-project isolation:** The base catalog stays immutable and read-only. Each project owns `project.toml`, `project.lock`, and `custom-pkgs/`. There is no shared dynamic binary cache across projects, no `deps.json`, and no persistent symlink farm.
 - **Dynamic linking for R and Python:** R and bioinformatics libraries use `gfortran` and GNU `libstdc++`. Compile R, C, C++, and Fortran extensions dynamically against the `conda-forge` sysroot with GCC and `gfortran`. Do not use static linking or `zig cc` for R or Python extensions.
@@ -94,7 +94,7 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 - Pull requests update `pixi.toml`, `r-sources.toml`, and `pixi.lock` together before merge. CI runs `inflexa-catalog check-r-sources`, `pixi lock --check`, and `inflexa-catalog check-lock` with no post-publish bot commits.
 - **Lockfile threat model:** `pixi` generates `pixi.lock`, `pixi lock --check` keeps it aligned with `pixi.toml`, and a maintainer approves each pull request. This repository does not validate the artifact integrity of `pixi.lock`. `pixi.toml` isolates `default` to `conda-forge`, and `inflexa-catalog check-lock` reads `pixi.lock` with `rattler_lock` to ban `r`, `r-*`, `_r-*`, and `bioconductor-*` packages from `tools` across all platforms.
 - **Known gap on `pixi.lock` URL hosts:** `pixi lock --check` passes when a pull request edits the host of a conda package URL in `pixi.lock` and keeps package identity the same. Maintainer review of the `pixi.lock` diff is the only guard against an edited URL host.
-- R `.conda` records join `pixi.toml` and `pixi.lock` once `https://packages.inflexa.ai` publishes them.
+- R `.conda` records join `pixi.toml` and `pixi.lock` once `https://packages.inflexa.dev` publishes them.
 
 ## Critical traps and invariants
 

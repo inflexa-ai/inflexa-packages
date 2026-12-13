@@ -1,0 +1,107 @@
+name: Channel Index
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/channel-index.yml"
+      - "scripts/channel-index/**"
+      - "scripts/install-rattler-index.sh"
+      - "scripts/index-channel.sh"
+      - "scripts/smoke-channel.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dry-check:
+    name: Dry-check local channel index and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.86.0
+          run-install: false
+          cache: false
+
+      - name: Install SHA-256-locked rattler-index
+        shell: bash
+        run: bash scripts/install-rattler-index.sh "${RUNNER_TEMP}/rattler-index"
+
+      - name: Index local folder channel and run file:// pixi smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel_dir="$(mktemp -d)"
+          trap 'rm -rf "${channel_dir}"' EXIT
+          export RATTLER_INDEX_BIN="${RUNNER_TEMP}/rattler-index/.pixi/envs/default/bin/rattler-index"
+          bash scripts/index-channel.sh fs "${channel_dir}"
+          bash scripts/smoke-channel.sh "file://${channel_dir}"
+
+  index:
+    name: Index R2 public channel
+    needs: dry-check
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment: r2-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.86.0
+          run-install: false
+          cache: false
+
+      - name: Install SHA-256-locked rattler-index without credentials
+        shell: bash
+        run: bash scripts/install-rattler-index.sh "${RUNNER_TEMP}/rattler-index"
+
+      - name: Index R2 channel repodata
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          S3_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          unset S3_ENDPOINT_URL
+          export RATTLER_INDEX_BIN="${RUNNER_TEMP}/rattler-index/.pixi/envs/default/bin/rattler-index"
+          bash scripts/index-channel.sh s3
+
+  smoke-live:
+    name: Smoke-test live public channel
+    needs: index
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.86.0
+          run-install: false
+          cache: false
+
+      - name: Verify live public channel without credentials
+        shell: bash
+        run: bash scripts/smoke-channel.sh https://packages.inflexa.dev

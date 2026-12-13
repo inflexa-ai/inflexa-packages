@@ -784,3 +784,664 @@ fn cli_end_to_end_success_defaults_help_and_errors() {
         );
     }
 }
+
+fn strip_yaml_comments(workflow: &str) -> String {
+    let mut out = String::with_capacity(workflow.len());
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for line in workflow.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let trimmed = line.trim_start();
+
+        if let Some(parent_indent) = block_scalar_indent {
+            if trimmed.is_empty() || indent > parent_indent {
+                // Keep block-scalar content verbatim because GitHub expands `${{ }}` inside `run:` scripts.
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if trimmed.starts_with('#') {
+            continue;
+        }
+
+        if trimmed.starts_with("run:") || trimmed.starts_with("- run:") {
+            let value = trimmed.split_once(':').map_or("", |(_, v)| v).trim();
+            if matches!(value, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+                block_scalar_indent = Some(indent);
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let cleaned = line.split(" #").next().unwrap_or(line);
+        out.push_str(cleaned);
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_workflow_jobs(workflow: &str) -> std::collections::BTreeMap<String, String> {
+    let mut jobs = std::collections::BTreeMap::new();
+    let mut in_jobs = false;
+    let mut current_job: Option<String> = None;
+    let mut current_body = String::new();
+
+    for line in workflow.lines() {
+        if !in_jobs {
+            if line == "jobs:" {
+                in_jobs = true;
+            }
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with(' ') {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("  ")
+            && !rest.starts_with(' ')
+            && let Some(name) = rest.strip_suffix(':')
+        {
+            if let Some(prev) = current_job.replace(name.to_string()) {
+                jobs.insert(prev, std::mem::take(&mut current_body));
+            }
+            continue;
+        }
+        if current_job.is_some() {
+            current_body.push_str(line);
+            current_body.push('\n');
+        }
+    }
+    if let Some(prev) = current_job {
+        jobs.insert(prev, current_body);
+    }
+    jobs
+}
+
+fn parse_job_steps(job_body: &str) -> Vec<String> {
+    let mut steps = Vec::new();
+    let mut in_steps = false;
+    let mut current = String::new();
+
+    for line in job_body.lines() {
+        if !in_steps {
+            if line.trim() == "steps:" {
+                in_steps = true;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("    ")
+            && !rest.starts_with(' ')
+            && !rest.is_empty()
+        {
+            break;
+        }
+        if line.starts_with("      - ") {
+            if !current.is_empty() {
+                steps.push(std::mem::take(&mut current));
+            }
+            current.push_str(line);
+            current.push('\n');
+        } else if !current.is_empty() {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    if !current.is_empty() {
+        steps.push(current);
+    }
+    steps
+}
+
+fn contains_secret_reference(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("secrets.") || lower.contains("secrets[") || lower.contains("tojson(secrets)")
+}
+
+#[test]
+fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_preconditions() {
+    let root = repo_root();
+    let retired_host = concat!("packages.", "inflexa.ai");
+
+    for rel in ["ARCHITECTURE.md", "pixi.toml", "r-sources.toml"] {
+        let content = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
+        assert!(
+            content.contains("https://packages.inflexa.dev"),
+            "{rel} must reference https://packages.inflexa.dev"
+        );
+    }
+
+    let ls_out = Command::new("git")
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run git ls-files");
+    assert!(
+        ls_out.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    let paths: Vec<String> = ls_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+
+    let mut offenders = Vec::new();
+    for rel in paths {
+        // Historical archived changes and active change proposals may record the old hostname.
+        if rel.starts_with("openspec/changes/") {
+            continue;
+        }
+        let full = root.join(&rel);
+        let bytes = fs::read(&full).unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
+        let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        if text.contains(retired_host) {
+            offenders.push(rel);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "current repository files must not name the retired channel host: {offenders:?}"
+    );
+
+    assert!(
+        root.join("openspec/changes/archive/2026-12-13-catalog-lockfile/proposal.md")
+            .is_file(),
+        "archived OpenSpec change must remain intact"
+    );
+
+    let tool_lock_path = root.join("scripts/channel-index/pixi.lock");
+    let tool_lock = rattler_lock::LockFile::from_path(&tool_lock_path)
+        .expect("parse scripts/channel-index/pixi.lock");
+    let default_env = tool_lock
+        .environment("default")
+        .expect("scripts/channel-index/pixi.lock must define default environment");
+    for (platform, pypi_pkgs) in default_env.pypi_packages_by_platform() {
+        assert_eq!(
+            pypi_pkgs.count(),
+            0,
+            "channel-index lockfile ({}) must contain zero PyPI packages",
+            platform.name()
+        );
+    }
+    let mut saw_rattler_index_platforms = Vec::new();
+    for (platform, conda_pkgs) in default_env.conda_packages_by_platform() {
+        for pkg in conda_pkgs {
+            let bin = pkg
+                .as_binary()
+                .expect("channel-index lockfile must contain only binary conda packages");
+            assert!(
+                bin.package_record.sha256.is_some(),
+                "locked package {} must carry a sha256 digest",
+                bin.package_record.name.as_normalized()
+            );
+            let url = bin
+                .location
+                .as_url()
+                .expect("locked package location must be a URL");
+            let raw = url.as_str();
+            assert!(
+                !raw.contains("..") && !raw.contains('%'),
+                "locked package URL must not contain traversal or percent-encoding: {raw}"
+            );
+            assert_eq!(
+                url.scheme(),
+                "https",
+                "locked package URL must use https: {raw}"
+            );
+            assert_eq!(
+                url.host_str(),
+                Some("conda.anaconda.org"),
+                "locked package URL must use conda.anaconda.org: {raw}"
+            );
+            assert!(
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "locked package URL must not have credentials, port, query, or fragment: {raw}"
+            );
+            let segments: Vec<&str> = url.path().split('/').collect();
+            assert_eq!(
+                segments.len(),
+                4,
+                "locked package path must be /conda-forge/<subdir>/<file>.conda: {raw}"
+            );
+            assert_eq!(segments[0], "");
+            assert_eq!(segments[1], "conda-forge");
+            assert!(
+                matches!(segments[2], "linux-64" | "linux-aarch64" | "noarch"),
+                "unexpected subdir in locked package URL: {raw}"
+            );
+            assert!(
+                segments[3].ends_with(".conda") && !segments[3].is_empty(),
+                "locked package filename must end with .conda: {raw}"
+            );
+            if bin.package_record.name.as_normalized() == "rattler-index" {
+                assert_eq!(bin.package_record.version.to_string(), "0.34.12");
+                saw_rattler_index_platforms.push(platform.name().to_string());
+            }
+        }
+    }
+    saw_rattler_index_platforms.sort();
+    assert_eq!(
+        saw_rattler_index_platforms,
+        vec!["linux-64", "linux-aarch64"],
+        "rattler-index 0.34.12 must be locked for linux-64 and linux-aarch64"
+    );
+
+    for rel in [
+        ".github/workflows/channel-index.yml",
+        "scripts/index-channel.sh",
+        "scripts/install-rattler-index.sh",
+    ] {
+        let content = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
+        assert!(
+            !content.contains("--disable-precondition-checks"),
+            "{rel} must not pass --disable-precondition-checks"
+        );
+        assert!(
+            !content.contains("pixi exec"),
+            "{rel} must not invoke unpinned pixi exec"
+        );
+    }
+
+    let workflow_raw = fs::read_to_string(root.join(".github/workflows/channel-index.yml"))
+        .expect("read channel-index.yml");
+    let workflow = strip_yaml_comments(&workflow_raw);
+    let workflow_lower = workflow.to_ascii_lowercase();
+    assert!(
+        !workflow_lower.contains("vars.") && !workflow_lower.contains("vars["),
+        "channel-index.yml must not read non-secret vars into public logs"
+    );
+    assert!(
+        !workflow_lower.contains("::add-mask::"),
+        "channel-index.yml must rely on GitHub secrets.* masking instead of post-hoc ::add-mask::"
+    );
+    assert!(
+        workflow.contains("permissions:\n  contents: read\n"),
+        "channel-index.yml must set top-level permissions: contents: read"
+    );
+    assert!(
+        workflow.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+        "channel-index.yml must keep main concurrency non-canceling"
+    );
+
+    let mut uses_count = 0usize;
+    for line in workflow.lines() {
+        let trimmed = line.trim();
+        let after_uses = trimmed
+            .strip_prefix("- uses:")
+            .or_else(|| trimmed.strip_prefix("uses:"));
+        if let Some(after) = after_uses {
+            uses_count += 1;
+            let spec = after.trim();
+            let (_repo, sha) = spec
+                .split_once('@')
+                .unwrap_or_else(|| panic!("action uses without @SHA pin: {spec}"));
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "action {spec} must be pinned to a 40-character lowercase hex SHA"
+            );
+        }
+    }
+    assert!(
+        uses_count > 0,
+        "expected SHA-pinned action steps in channel-index.yml"
+    );
+
+    let jobs = parse_workflow_jobs(&workflow);
+    let job_names: Vec<&str> = jobs.keys().map(String::as_str).collect();
+    assert_eq!(
+        job_names,
+        vec!["dry-check", "index", "smoke-live"],
+        "unexpected jobs in channel-index.yml"
+    );
+
+    let expected_main_if = "    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')";
+
+    for (name, body) in &jobs {
+        let steps = parse_job_steps(body);
+        let checkout_steps: Vec<&String> = steps
+            .iter()
+            .filter(|s| s.contains("actions/checkout@"))
+            .collect();
+        assert_eq!(
+            checkout_steps.len(),
+            1,
+            "job `{name}` must have one actions/checkout step"
+        );
+        assert!(
+            checkout_steps[0].contains("persist-credentials: false"),
+            "job `{name}` checkout step must set persist-credentials: false"
+        );
+        assert!(
+            body.lines()
+                .any(|l| l.trim().starts_with("timeout-minutes:")),
+            "job `{name}` must declare timeout-minutes"
+        );
+        assert!(
+            !body
+                .lines()
+                .any(|l| l.trim_start().starts_with("permissions:")),
+            "job `{name}` must not override top-level permissions"
+        );
+    }
+
+    let dry_check = jobs.get("dry-check").expect("dry-check job");
+    assert!(
+        !dry_check
+            .lines()
+            .any(|l| l.trim().starts_with("environment:")),
+        "dry-check must not bind an environment"
+    );
+    assert!(
+        !contains_secret_reference(dry_check),
+        "dry-check must not reference secrets"
+    );
+
+    let index_job = jobs.get("index").expect("index job");
+    assert!(
+        index_job.lines().any(|l| l == "    needs: dry-check"),
+        "index job must declare needs: dry-check"
+    );
+    assert!(
+        index_job.lines().any(|l| l == expected_main_if),
+        "index job must enforce exact main push/workflow_dispatch guard"
+    );
+    assert!(
+        index_job
+            .lines()
+            .any(|l| l == "    environment: r2-publish"),
+        "index job must bind environment: r2-publish"
+    );
+    let index_steps = parse_job_steps(index_job);
+    let install_step_idx = index_steps
+        .iter()
+        .position(|s| s.contains("scripts/install-rattler-index.sh"))
+        .expect("index job must have an install-rattler-index.sh step");
+    assert!(
+        !contains_secret_reference(&index_steps[install_step_idx]),
+        "install-rattler-index.sh step must not reference secrets"
+    );
+    let first_secret_step_idx = index_steps
+        .iter()
+        .position(|s| contains_secret_reference(s))
+        .expect("index job must have a credentialed indexing step");
+    assert!(
+        install_step_idx < first_secret_step_idx,
+        "locked rattler-index install step must run before any step referencing secrets"
+    );
+    let publish_step = &index_steps[first_secret_step_idx];
+    for secret in [
+        "secrets.R2_BUCKET",
+        "secrets.R2_ACCOUNT_ID",
+        "secrets.R2_ACCESS_KEY_ID",
+        "secrets.R2_SECRET_ACCESS_KEY",
+    ] {
+        assert!(
+            publish_step.contains(secret),
+            "index publish step must read {secret}"
+        );
+    }
+
+    let smoke_live = jobs.get("smoke-live").expect("smoke-live job");
+    assert!(
+        smoke_live.lines().any(|l| l == "    needs: index"),
+        "smoke-live job must declare needs: index"
+    );
+    assert!(
+        smoke_live.lines().any(|l| l == expected_main_if),
+        "smoke-live job must enforce exact main push/workflow_dispatch guard"
+    );
+    assert!(
+        !smoke_live
+            .lines()
+            .any(|l| l.trim().starts_with("environment:")),
+        "smoke-live must not bind an environment"
+    );
+    assert!(
+        !contains_secret_reference(smoke_live),
+        "smoke-live must not reference secrets"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_bin = tmp.path().join("fake-rattler-index");
+    let record_file = tmp.path().join("invocations.log");
+    fs::write(
+        &fake_bin,
+        format!(
+            "#!/usr/bin/env bash\nprintf 'ARGS=%s|EP=%s|REG=%s|STYLE=%s|ACC=%s|AWS=%s|STOK=%s\\n' \"$*\" \"${{S3_ENDPOINT_URL:-}}\" \"${{S3_REGION:-}}\" \"${{S3_ADDRESSING_STYLE:-}}\" \"${{R2_ACCOUNT_ID:-}}\" \"${{AWS_ENDPOINT_URL_S3:-}}\" \"${{S3_SESSION_TOKEN:-}}\" >> {:?}\n",
+            record_file
+        ),
+    )
+    .expect("write fake bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
+    }
+
+    let index_script = root.join("scripts/index-channel.sh");
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let base_index_env = [
+        ("RATTLER_INDEX_BIN", fake_bin.to_str().expect("utf8 path")),
+        ("R2_BUCKET", "valid-bucket"),
+        ("R2_ACCOUNT_ID", "0123456789abcdef0123456789abcdef"),
+        ("S3_ACCESS_KEY_ID", "validkey"),
+        ("S3_SECRET_ACCESS_KEY", "validsecret"),
+    ];
+
+    // Positive s3 invocation derives endpoint, sets path style + auto region, and clears ambient AWS_*/R2_*/S3_SESSION_TOKEN.
+    let mut ok_cmd = Command::new("bash");
+    ok_cmd
+        .arg(&index_script)
+        .arg("s3")
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("AWS_ENDPOINT_URL_S3", "https://ambient.invalid")
+        .env("S3_SESSION_TOKEN", "ambient-token");
+    for (k, v) in base_index_env {
+        ok_cmd.env(k, v);
+    }
+    let ok_out = ok_cmd
+        .output()
+        .expect("run index-channel.sh s3 positive case");
+    assert!(
+        ok_out.status.success(),
+        "index-channel.sh s3 failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let recorded = fs::read_to_string(&record_file).expect("read fake invocations");
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "ARGS=s3 --target-platform noarch -- s3://valid-bucket|EP=https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com|REG=auto|STYLE=path|ACC=|AWS=|STOK=",
+            "ARGS=s3 --target-platform linux-64 -- s3://valid-bucket|EP=https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com|REG=auto|STYLE=path|ACC=|AWS=|STOK=",
+            "ARGS=s3 --target-platform linux-aarch64 -- s3://valid-bucket|EP=https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com|REG=auto|STYLE=path|ACC=|AWS=|STOK=",
+        ]
+    );
+
+    fs::remove_file(&record_file).expect("clear invocations log before fs test");
+    let dash_dir = tmp.path().join("-chan");
+    fs::create_dir(&dash_dir).expect("create leading-dash channel dir");
+    let fs_out = Command::new("bash")
+        .arg(&index_script)
+        .args(["fs", "-chan"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("RATTLER_INDEX_BIN", &fake_bin)
+        .output()
+        .expect("run index-channel.sh fs with leading-dash dir");
+    assert!(
+        fs_out.status.success(),
+        "index-channel.sh fs -chan failed: {}",
+        String::from_utf8_lossy(&fs_out.stderr)
+    );
+    let fs_recorded = fs::read_to_string(&record_file).expect("read fs invocations");
+    assert!(
+        fs_recorded.lines().all(|line| line.contains("-- -chan|")),
+        "fs mode must pass `--` before channel dir: {fs_recorded}"
+    );
+
+    for (label, extra, expected_err) in [
+        (
+            "relative binary path",
+            vec![("RATTLER_INDEX_BIN", "rattler-index")],
+            "must be an absolute path",
+        ),
+        (
+            "ambient S3_ENDPOINT_URL rejected in s3 mode",
+            vec![("S3_ENDPOINT_URL", "https://attacker.example")],
+            "S3_ENDPOINT_URL must not be set",
+        ),
+        (
+            "uppercase account ID rejected",
+            vec![("R2_ACCOUNT_ID", "0123456789ABCDEF0123456789ABCDEF")],
+            "32-character lowercase hex",
+        ),
+        (
+            "invalid bucket name rejected",
+            vec![("R2_BUCKET", "Bad-Bucket-")],
+            "not a valid R2 bucket name",
+        ),
+        (
+            "secret with newline rejected",
+            vec![("S3_SECRET_ACCESS_KEY", "abc\ndef")],
+            "without whitespace or control characters",
+        ),
+    ] {
+        if record_file.exists() {
+            fs::remove_file(&record_file).expect("clear invocations log before negative case");
+        }
+        let mut cmd = Command::new("bash");
+        cmd.arg(&index_script)
+            .arg("s3")
+            .env_clear()
+            .env("PATH", &path_env);
+        for (k, v) in base_index_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run index-channel.sh negative case");
+        assert!(!out.status.success(), "case `{label}` must fail");
+        assert!(
+            !record_file.exists(),
+            "case `{label}` must not invoke rattler-index"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "case `{label}` stderr `{stderr}` missing `{expected_err}`"
+        );
+    }
+
+    let smoke_script = root.join("scripts/smoke-channel.sh");
+    for (label, arg) in [
+        ("empty explicit URL", ""),
+        (
+            "multiple trailing slashes on https",
+            "https://packages.inflexa.dev///",
+        ),
+        ("double trailing slash on file", "file:///tmp/chan//"),
+        ("disallowed external host", "https://example.com"),
+        ("plaintext http host", "http://packages.inflexa.dev"),
+        ("file traversal", "file:///tmp/../etc"),
+    ] {
+        let out = Command::new("bash")
+            .arg(&smoke_script)
+            .arg(arg)
+            .output()
+            .expect("run smoke-channel.sh negative case");
+        assert!(!out.status.success(), "smoke case `{label}` must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("channel URL must be https://packages.inflexa.dev or file://"),
+            "smoke case `{label}` stderr unexpected: `{stderr}`"
+        );
+    }
+
+    let make_valid_local_channel = |dir: &Path| {
+        for subdir in ["noarch", "linux-64", "linux-aarch64"] {
+            let sd = dir.join(subdir);
+            fs::create_dir_all(&sd).expect("create subdir");
+            fs::write(
+                sd.join("repodata.json"),
+                format!(
+                    r#"{{"info":{{"subdir":"{subdir}"}},"packages":{{}},"packages.conda":{{}}}}"#
+                ),
+            )
+            .expect("write repodata.json");
+            fs::write(sd.join("repodata.json.zst"), b"zst").expect("write repodata.json.zst");
+            fs::write(sd.join("repodata_shards.msgpack.zst"), b"shards")
+                .expect("write repodata_shards.msgpack.zst");
+        }
+    };
+
+    let missing_dir = tmp.path().join("smoke-missing");
+    make_valid_local_channel(&missing_dir);
+    fs::remove_file(missing_dir.join("noarch/repodata.json")).expect("remove repodata.json");
+    let out = Command::new("bash")
+        .arg(&smoke_script)
+        .arg(format!("file://{}", missing_dir.display()))
+        .output()
+        .expect("run smoke missing repodata");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing ") && stderr.contains("noarch/repodata.json"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let wrong_subdir_dir = tmp.path().join("smoke-wrong-subdir");
+    make_valid_local_channel(&wrong_subdir_dir);
+    fs::write(
+        wrong_subdir_dir.join("linux-64/repodata.json"),
+        r#"{"info":{"subdir":"wrong"},"packages":{},"packages.conda":{}}"#,
+    )
+    .expect("write wrong subdir repodata");
+    let out = Command::new("bash")
+        .arg(&smoke_script)
+        .arg(format!("file://{}", wrong_subdir_dir.display()))
+        .output()
+        .expect("run smoke wrong subdir");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid repodata JSON"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let empty_zst_dir = tmp.path().join("smoke-empty-zst");
+    make_valid_local_channel(&empty_zst_dir);
+    fs::write(empty_zst_dir.join("linux-aarch64/repodata.json.zst"), b"")
+        .expect("truncate repodata.json.zst");
+    let out = Command::new("bash")
+        .arg(&smoke_script)
+        .arg(format!("file://{}", empty_zst_dir.display()))
+        .output()
+        .expect("run smoke empty zst");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing or empty") && stderr.contains("linux-aarch64/repodata.json.zst"),
+        "unexpected stderr: {stderr}"
+    );
+}

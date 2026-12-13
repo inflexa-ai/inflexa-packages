@@ -3,7 +3,7 @@
 # Edit this file directly (or use `pixi add` / `pixi update`), then run
 # `pixi lock` before opening or updating a pull request.
 # Upstream R build inputs live in `r-sources.toml`; R `.conda` entries join
-# this manifest in #7 once `https://packages.inflexa.ai` exists.
+# this manifest in #7 once `https://packages.inflexa.dev` exists.
 
 [workspace]
 name = "inflexa-catalog"
