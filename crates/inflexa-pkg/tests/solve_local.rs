@@ -1,0 +1,3453 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use inflexa_pkg::error::{EXIT_CONFLICT, EXIT_ERROR, EXIT_NETWORK, EXIT_OK, EXIT_USAGE};
+use rattler_conda_types::RepoData;
+use rattler_lock::LockFile;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+
+const SHA256_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MD5_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn fake_sha256(seed: &str) -> String {
+    rattler_digest::compute_bytes_digest::<rattler_digest::Sha256>(seed.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+struct CondaPkgSpec {
+    name: &'static str,
+    version: &'static str,
+    build: &'static str,
+    subdir: &'static str,
+    depends: Vec<&'static str>,
+}
+
+fn write_conda_channel(dir: &Path, subdirs: &[(&str, Vec<CondaPkgSpec>)]) {
+    for (subdir, pkgs) in subdirs {
+        let sub_dir = dir.join(subdir);
+        fs::create_dir_all(&sub_dir).expect("create channel subdir");
+        let mut packages_conda = serde_json::Map::new();
+        for pkg in pkgs {
+            let filename = format!("{}-{}-{}.conda", pkg.name, pkg.version, pkg.build);
+            packages_conda.insert(
+                filename,
+                json!({
+                    "name": pkg.name,
+                    "version": pkg.version,
+                    "build": pkg.build,
+                    "build_number": 0,
+                    "subdir": pkg.subdir,
+                    "depends": pkg.depends,
+                    "sha256": SHA256_A,
+                    "md5": MD5_A,
+                    "size": 1024,
+                    "timestamp": 1700000000000_i64
+                }),
+            );
+        }
+        let repodata_json = json!({
+            "info": { "subdir": subdir },
+            "packages": {},
+            "packages.conda": packages_conda,
+            "removed": [],
+            "repodata_version": 2
+        });
+        let typed: RepoData =
+            serde_json::from_value(repodata_json).expect("valid rattler_conda_types::RepoData");
+        fs::write(
+            sub_dir.join("repodata.json"),
+            serde_json::to_string_pretty(&typed).expect("serialize typed RepoData"),
+        )
+        .expect("write repodata.json");
+    }
+}
+
+fn file_channel_url(dir: &Path) -> String {
+    Url::from_directory_path(dir)
+        .expect("valid file:// channel URL")
+        .to_string()
+}
+
+struct PypiWheelEntry {
+    filename: String,
+    metadata: String,
+    is_wheel: bool,
+}
+
+type RouteMap = BTreeMap<String, (u16, String, Vec<u8>)>;
+
+#[derive(Clone)]
+struct MockHttpState {
+    routes: Arc<RouteMap>,
+    archive_downloads: Arc<AtomicUsize>,
+}
+
+async fn start_mock_http_server(
+    routes: RouteMap,
+) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local test HTTP server");
+    let addr = listener.local_addr().expect("local addr");
+    let archive_downloads = Arc::new(AtomicUsize::new(0));
+    let state = MockHttpState {
+        routes: Arc::new(routes),
+        archive_downloads: Arc::clone(&archive_downloads),
+    };
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let raw_path = parts.next().unwrap_or("/");
+                let path = raw_path.split('?').next().unwrap_or(raw_path);
+
+                if path.ends_with(".whl") || path.ends_with(".tar.gz") {
+                    state.archive_downloads.fetch_add(1, Ordering::SeqCst);
+                }
+
+                let (status, content_type, body) = match state.routes.get(path) {
+                    Some((code, ct, data)) => (*code, ct.as_str(), data.as_slice()),
+                    None => (404, "text/plain", b"not found".as_slice()),
+                };
+
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                if method != "HEAD" && stream.write_all(body).await.is_err() {
+                    return;
+                }
+                if stream.shutdown().await.is_err() {}
+            });
+        }
+    });
+
+    (addr, archive_downloads, handle)
+}
+
+fn build_pep503_routes(packages: BTreeMap<&str, Vec<PypiWheelEntry>>) -> RouteMap {
+    let mut routes = BTreeMap::new();
+    for (pkg_name, entries) in packages {
+        let mut files = Vec::new();
+        for entry in entries {
+            let file_url = format!("/files/{}", entry.filename);
+            if entry.is_wheel {
+                let meta_bytes = entry.metadata.as_bytes().to_vec();
+                let meta_sha: String =
+                    rattler_digest::compute_bytes_digest::<rattler_digest::Sha256>(&meta_bytes)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                routes.insert(
+                    format!("{file_url}.metadata"),
+                    (200, "text/plain; charset=utf-8".to_string(), meta_bytes),
+                );
+                routes.insert(
+                    file_url.clone(),
+                    (
+                        200,
+                        "application/octet-stream".to_string(),
+                        b"dummy".to_vec(),
+                    ),
+                );
+                let file_sha = fake_sha256(&entry.filename);
+                files.push(json!({
+                    "filename": entry.filename,
+                    "url": file_url,
+                    "hashes": { "sha256": file_sha },
+                    "requires-python": ">=3.12",
+                    "core-metadata": { "sha256": meta_sha }
+                }));
+            } else {
+                let file_sha = fake_sha256(&entry.filename);
+                routes.insert(
+                    file_url.clone(),
+                    (
+                        200,
+                        "application/octet-stream".to_string(),
+                        b"dummy".to_vec(),
+                    ),
+                );
+                files.push(json!({
+                    "filename": entry.filename,
+                    "url": file_url,
+                    "hashes": { "sha256": file_sha },
+                    "requires-python": ">=3.8"
+                }));
+            }
+        }
+        let body = serde_json::to_vec(&json!({
+            "meta": { "api-version": "1.1" },
+            "name": pkg_name,
+            "files": files
+        }))
+        .expect("serialize PEP 691 JSON");
+        routes.insert(
+            format!("/simple/{pkg_name}/"),
+            (200, "application/vnd.pypi.simple.v1+json".to_string(), body),
+        );
+    }
+    routes
+}
+
+fn wheel_metadata(name: &str, version: &str, requires_dist: &[&str]) -> String {
+    let mut s = format!(
+        "Metadata-Version: 2.1\nName: {name}\nVersion: {version}\nRequires-Python: >=3.12\n"
+    );
+    for req in requires_dist {
+        s.push_str(&format!("Requires-Dist: {req}\n"));
+    }
+    s
+}
+
+fn build_standard_local_pypi_routes() -> BTreeMap<String, (u16, String, Vec<u8>)> {
+    let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+    pkgs.insert(
+        "numpy",
+        vec![
+            PypiWheelEntry {
+                filename: "numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.1.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "numpy-2.4.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.4.0", &[]),
+                is_wheel: true,
+            },
+        ],
+    );
+    pkgs.insert(
+        "polars",
+        vec![PypiWheelEntry {
+            filename: "polars-1.30.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("polars", "1.30.0", &["numpy>=2.0"]),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "scipy",
+        vec![PypiWheelEntry {
+            filename: "scipy-1.14.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+            metadata: wheel_metadata("scipy", "1.14.0", &["numpy>=2.0,<2.5"]),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "legacy-pkg",
+        vec![PypiWheelEntry {
+            filename: "legacy_pkg-1.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("legacy-pkg", "1.0.0", &["numpy>=2.0,<2.2"]),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "good-pkg",
+        vec![PypiWheelEntry {
+            filename: "good_pkg-1.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("good-pkg", "1.0.0", &[]),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "annoy",
+        vec![PypiWheelEntry {
+            filename: "annoy-1.17.3.tar.gz".to_string(),
+            metadata: String::new(),
+            is_wheel: false,
+        }],
+    );
+    build_pep503_routes(pkgs)
+}
+
+fn write_base_lock_yaml(
+    cf_url: &str,
+    bio_url: &str,
+    pypi_index: &str,
+    pypi_files_base: &str,
+    include_sdist: bool,
+) -> String {
+    let cf = cf_url.trim_end_matches('/');
+    let bio = bio_url.trim_end_matches('/');
+    let sdist_env_line = if include_sdist {
+        format!("        - pypi: {pypi_files_base}/files/annoy-1.17.3.tar.gz\n")
+    } else {
+        String::new()
+    };
+    let sha_numpy = fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl");
+    let sha_scipy = fake_sha256("scipy-1.14.0-cp312-cp312-manylinux_2_28_x86_64.whl");
+    let sha_legacy = fake_sha256("legacy_pkg-1.0.0-py3-none-any.whl");
+    let sha_good = fake_sha256("good_pkg-1.0.0-py3-none-any.whl");
+    let sha_annoy = fake_sha256("annoy-1.17.3.tar.gz");
+    let sdist_pkg_block = if include_sdist {
+        format!(
+            "  - pypi: {pypi_files_base}/files/annoy-1.17.3.tar.gz\n    name: annoy\n    version: \"1.17.3\"\n    sha256: \"{sha_annoy}\"\n    requires_python: \">=3.8\"\n"
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - conda: {cf}/linux-64/core-1.0.0-h0_0.conda
+        - conda: {cf}/linux-64/alpha-1.0.0-h0_0.conda
+        - conda: {cf}/linux-64/beta-1.0.0-h0_0.conda
+        - conda: {cf}/linux-64/stable-1.0.0-h0_0.conda
+        - pypi: {pypi_files_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+        - pypi: {pypi_files_base}/files/scipy-1.14.0-cp312-cp312-manylinux_2_28_x86_64.whl
+        - pypi: {pypi_files_base}/files/legacy_pkg-1.0.0-py3-none-any.whl
+        - pypi: {pypi_files_base}/files/good_pkg-1.0.0-py3-none-any.whl
+{sdist_env_line}  tools:
+    channels:
+      - url: {cf}/
+      - url: {bio}/
+    packages:
+      linux-64:
+        - conda: {bio}/linux-64/samtools-1.22.1-h0_0.conda
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda: {cf}/linux-64/core-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda: {cf}/linux-64/alpha-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends:
+      - core ==1.0.0
+  - conda: {cf}/linux-64/beta-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends:
+      - core ==1.0.0
+  - conda: {cf}/linux-64/stable-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda: {bio}/linux-64/samtools-1.22.1-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: {pypi_files_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: numpy
+    version: "2.1.0"
+    sha256: "{sha_numpy}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_files_base}/files/scipy-1.14.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: scipy
+    version: "1.14.0"
+    sha256: "{sha_scipy}"
+    requires_dist:
+      - "numpy>=2.0,<2.5"
+    requires_python: ">=3.12"
+  - pypi: {pypi_files_base}/files/legacy_pkg-1.0.0-py3-none-any.whl
+    name: legacy-pkg
+    version: "1.0.0"
+    sha256: "{sha_legacy}"
+    requires_dist:
+      - "numpy>=2.0,<2.2"
+    requires_python: ">=3.12"
+  - pypi: {pypi_files_base}/files/good_pkg-1.0.0-py3-none-any.whl
+    name: good-pkg
+    version: "1.0.0"
+    sha256: "{sha_good}"
+    requires_python: ">=3.12"
+{sdist_pkg_block}"#
+    )
+}
+
+fn setup_local_conda_channels(root: &Path) -> (String, String) {
+    let cf_dir = root.join("conda-forge");
+    let bio_dir = root.join("bioconda");
+
+    write_conda_channel(
+        &cf_dir,
+        &[
+            (
+                "linux-64",
+                vec![
+                    CondaPkgSpec {
+                        name: "python",
+                        version: "3.12.16",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "core",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "core",
+                        version: "2.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "slot",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "slot",
+                        version: "2.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "alpha",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec!["core ==1.0.0"],
+                    },
+                    CondaPkgSpec {
+                        name: "alpha",
+                        version: "2.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec!["core >=2.0.0", "slot ==1.0.0"],
+                    },
+                    CondaPkgSpec {
+                        name: "beta",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec!["core ==1.0.0"],
+                    },
+                    CondaPkgSpec {
+                        name: "beta",
+                        version: "2.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec!["core >=2.0.0", "slot ==2.0.0"],
+                    },
+                    CondaPkgSpec {
+                        name: "stable",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "extra-lib",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec!["core >=1.0.0"],
+                    },
+                    CondaPkgSpec {
+                        name: "old-only",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec!["core <2.0.0"],
+                    },
+                ],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+
+    write_conda_channel(
+        &bio_dir,
+        &[
+            (
+                "linux-64",
+                vec![
+                    CondaPkgSpec {
+                        name: "samtools",
+                        version: "1.22.1",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "bedtools",
+                        version: "2.31.1",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "bioconda-only",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                ],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+
+    (file_channel_url(&cf_dir), file_channel_url(&bio_dir))
+}
+
+fn conda_versions_in_lock(lock_path: &Path, env_name: &str) -> BTreeMap<String, String> {
+    let raw = fs::read_to_string(lock_path).expect("read lockfile");
+    let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse lockfile");
+    let env = lock.environment(env_name).expect("environment exists");
+    let platform = lock.platform("linux-64").expect("linux-64 platform");
+    let mut map = BTreeMap::new();
+    for pkg in env.conda_packages(platform).expect("conda packages") {
+        let ver = pkg
+            .record()
+            .expect("binary conda record")
+            .version
+            .to_string();
+        map.insert(pkg.name().as_normalized().to_string(), ver);
+    }
+    map
+}
+
+fn pypi_versions_in_lock(lock_path: &Path, env_name: &str) -> BTreeMap<String, String> {
+    let raw = fs::read_to_string(lock_path).expect("read lockfile");
+    let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse lockfile");
+    let env = lock.environment(env_name).expect("environment exists");
+    let platform = lock.platform("linux-64").expect("linux-64 platform");
+    let mut map = BTreeMap::new();
+    for pkg in env.pypi_packages(platform).expect("pypi packages") {
+        map.insert(pkg.name().to_string(), pkg.version_string());
+    }
+    map
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_tier1_soft_prefers_base_pins_and_resolves_locked_sdists() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+    let (pypi_addr, downloads, server) =
+        start_mock_http_server(build_standard_local_pypi_routes()).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        write_base_lock_yaml(&cf_url, &bio_url, &pypi_index, &pypi_base, true),
+    )
+    .expect("write base.lock");
+
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+r2_channel = ""
+pypi_indexes = ["{pypi_index}"]
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write channels.toml");
+
+    // Compatible addition: adds conda `extra-lib`, PyPI `polars`, and tools `bedtools`.
+    let project = tmp.path().join("project.toml");
+    fs::write(
+        &project,
+        r#"
+[dependencies]
+extra-lib = ">=1.0"
+
+[pypi-dependencies]
+polars = ">=1.0"
+
+[tools.dependencies]
+bedtools = ">=2.31"
+"#,
+    )
+    .expect("write project.toml");
+
+    let out_lock = tmp.path().join("project.lock");
+    let cache_dir = tmp.path().join("cache");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run inflexa-pkg solve");
+
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("tier 2:"),
+        "unexpected Tier 2 drop: {stdout}"
+    );
+
+    // Tier 1 kept `core == 1.0.0`, `numpy == 2.1.0`, `annoy == 1.17.3` (locked sdist),
+    // and added `extra-lib`, `polars`, and `bedtools` (in `tools` only).
+    let def_conda = conda_versions_in_lock(&out_lock, "default");
+    assert_eq!(def_conda.get("core").map(String::as_str), Some("1.0.0"));
+    assert_eq!(
+        def_conda.get("extra-lib").map(String::as_str),
+        Some("1.0.0")
+    );
+    assert!(!def_conda.contains_key("bedtools"));
+    assert!(!def_conda.contains_key("samtools"));
+
+    let tools_conda = conda_versions_in_lock(&out_lock, "tools");
+    assert_eq!(
+        tools_conda.get("samtools").map(String::as_str),
+        Some("1.22.1")
+    );
+    assert_eq!(
+        tools_conda.get("bedtools").map(String::as_str),
+        Some("2.31.1")
+    );
+
+    let def_pypi = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(def_pypi.get("numpy").map(String::as_str), Some("2.1.0"));
+    assert_eq!(def_pypi.get("polars").map(String::as_str), Some("1.30.0"));
+    assert_eq!(def_pypi.get("scipy").map(String::as_str), Some("1.14.0"));
+    assert_eq!(
+        def_pypi.get("legacy-pkg").map(String::as_str),
+        Some("1.0.0")
+    );
+    assert_eq!(def_pypi.get("annoy").map(String::as_str), Some("1.17.3"));
+
+    // Zero wheel or sdist archive downloads occurred during resolution.
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_tier2_pypi_polars_newer_numpy_and_conda_overlapping_conflicts() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+    let (pypi_addr, downloads, server) =
+        start_mock_http_server(build_standard_local_pypi_routes()).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        write_base_lock_yaml(&cf_url, &bio_url, &pypi_index, &pypi_base, false),
+    )
+    .expect("write base.lock");
+
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+pypi_indexes = ["{pypi_index}"]
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write channels.toml");
+
+    // 1) Conda overlapping conflict: `core >=2.0` causes `alpha` (slot==1) and `beta` (slot==2)
+    //    to mutually conflict; deterministic inclusion-minimal drop keeps `alpha`, drops ONLY `beta`.
+    // 2) PyPI conflict: `polars >=1.0` + `numpy >=2.3` conflicts with unused `legacy-pkg` (<2.2);
+    //    drops ONLY `legacy-pkg`, keeps `scipy` and `good-pkg`.
+    let project = tmp.path().join("project.toml");
+    fs::write(
+        &project,
+        r#"
+[dependencies]
+core = ">=2.0"
+
+[pypi-dependencies]
+polars = ">=1.0"
+numpy = ">=2.3"
+"#,
+    )
+    .expect("write project.toml");
+
+    let out_lock = tmp.path().join("project.lock");
+    let cache_dir = tmp.path().join("cache");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run inflexa-pkg solve");
+
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "tier 2: dropped unused conda catalog package(s) from `default` (linux-64): beta"
+        ),
+        "stdout missing conda Tier 2 drop report for `beta`: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "tier 2: dropped unused pypi catalog package(s) from `default` (linux-64): legacy-pkg"
+        ),
+        "stdout missing PyPI Tier 2 drop report for `legacy-pkg`: {stdout}\nlockfile:\n{}",
+        fs::read_to_string(&out_lock).unwrap_or_default()
+    );
+
+    let def_conda = conda_versions_in_lock(&out_lock, "default");
+    assert_eq!(def_conda.get("core").map(String::as_str), Some("2.0.0"));
+    assert_eq!(def_conda.get("alpha").map(String::as_str), Some("2.0.0"));
+    assert!(!def_conda.contains_key("beta"), "beta must be dropped");
+    assert_eq!(def_conda.get("stable").map(String::as_str), Some("1.0.0"));
+
+    let def_pypi = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(def_pypi.get("numpy").map(String::as_str), Some("2.4.0"));
+    assert_eq!(def_pypi.get("polars").map(String::as_str), Some("1.30.0"));
+    assert_eq!(def_pypi.get("scipy").map(String::as_str), Some("1.14.0"));
+    assert_eq!(def_pypi.get("good-pkg").map(String::as_str), Some("1.0.0"));
+    assert!(
+        !def_pypi.contains_key("legacy-pkg"),
+        "legacy-pkg must be dropped"
+    );
+
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_tier3_named_env_and_tier4_conflict_chain_and_atomicity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+    let (pypi_addr, downloads, server) =
+        start_mock_http_server(build_standard_local_pypi_routes()).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        write_base_lock_yaml(&cf_url, &bio_url, &pypi_index, &pypi_base, false),
+    )
+    .expect("write base.lock");
+
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+pypi_indexes = ["{pypi_index}"]
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write channels.toml");
+
+    // Tier 3: primary env gets `polars` + `numpy >=2.3`, while `[envs.legacy]` keeps `legacy-pkg` + `numpy <2.2`.
+    let project_t3 = tmp.path().join("project-t3.toml");
+    fs::write(
+        &project_t3,
+        r#"
+[pypi-dependencies]
+polars = ">=1.0"
+numpy = ">=2.3"
+
+[envs.legacy.pypi-dependencies]
+legacy-pkg = ">=1.0"
+numpy = "<2.2"
+"#,
+    )
+    .expect("write project-t3.toml");
+
+    let out_lock = tmp.path().join("gen1").join("project.lock");
+    let cache_dir = tmp.path().join("cache");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project_t3)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run Tier 3 solve");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let legacy_lock = tmp.path().join("gen1").join("envs").join("legacy.lock");
+    assert!(legacy_lock.exists(), "envs/legacy.lock must exist");
+    assert_eq!(
+        pypi_versions_in_lock(&out_lock, "default")
+            .get("numpy")
+            .map(String::as_str),
+        Some("2.4.0")
+    );
+    let legacy_pypi = pypi_versions_in_lock(&legacy_lock, "legacy");
+    assert_eq!(legacy_pypi.get("numpy").map(String::as_str), Some("2.1.0"));
+    assert_eq!(
+        legacy_pypi.get("legacy-pkg").map(String::as_str),
+        Some("1.0.0")
+    );
+
+    // Tier 4 (PyPI): impossible single-process request (`legacy-pkg` + `numpy >=2.3`).
+    let project_t4_pypi = tmp.path().join("project-t4-pypi.toml");
+    fs::write(
+        &project_t4_pypi,
+        r#"
+[pypi-dependencies]
+legacy-pkg = ">=1.0"
+numpy = ">=2.3"
+"#,
+    )
+    .expect("write project-t4-pypi.toml");
+
+    let t4_pypi_lock = tmp.path().join("t4-pypi").join("project.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project_t4_pypi)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&t4_pypi_lock)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run Tier 4 PyPI solve");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_CONFLICT)));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("legacy-pkg"),
+        "conflict chain missing legacy-pkg: {stderr}"
+    );
+    assert!(
+        stderr.contains("numpy"),
+        "conflict chain missing numpy: {stderr}"
+    );
+    assert!(
+        !t4_pypi_lock.exists(),
+        "failed Tier 4 solve must not write project.lock"
+    );
+
+    // Tier 4 (Conda): impossible single-process request (`old-only` needs `core <2.0` + `core >=2.0`).
+    let project_t4_conda = tmp.path().join("project-t4-conda.toml");
+    fs::write(
+        &project_t4_conda,
+        r#"
+[dependencies]
+old-only = ">=1.0"
+core = ">=2.0"
+"#,
+    )
+    .expect("write project-t4-conda.toml");
+
+    let t4_conda_lock = tmp.path().join("t4-conda").join("project.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project_t4_conda)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&t4_conda_lock)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run Tier 4 conda solve");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_CONFLICT)));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("old-only"),
+        "conflict chain missing old-only: {stderr}"
+    );
+    assert!(
+        stderr.contains("core"),
+        "conflict chain missing core: {stderr}"
+    );
+    assert!(
+        !t4_conda_lock.exists(),
+        "failed Tier 4 solve must not write project.lock"
+    );
+
+    // Cross-env atomicity: `default` succeeds, Tier 3 `[envs.broken]` fails ->
+    // NEITHER `project.lock` NOR `envs/broken.lock` is written.
+    let project_broken_named = tmp.path().join("project-broken-named.toml");
+    fs::write(
+        &project_broken_named,
+        r#"
+[dependencies]
+extra-lib = ">=1.0"
+
+[envs.broken.pypi-dependencies]
+legacy-pkg = ">=1.0"
+numpy = ">=2.3"
+"#,
+    )
+    .expect("write project-broken-named.toml");
+
+    let atomic_dir = tmp.path().join("atomic-check");
+    let atomic_lock = atomic_dir.join("project.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project_broken_named)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&atomic_lock)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run atomic check solve");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_CONFLICT)));
+    let broken_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        broken_stderr.contains("broken")
+            && broken_stderr.contains("legacy-pkg")
+            && broken_stderr.contains("numpy"),
+        "expected broken named env conflict stderr naming broken/legacy-pkg/numpy, got: {broken_stderr}"
+    );
+    assert!(
+        !atomic_lock.exists(),
+        "project.lock must not be written when a named env fails"
+    );
+    assert!(
+        !atomic_dir.join("envs").join("broken.lock").exists(),
+        "broken.lock must not exist"
+    );
+
+    // Pre-existing `project.lock` stays byte-for-byte intact and untruncated on a failed solve.
+    let existing_lock = tmp.path().join("preexisting.lock");
+    let sentinel = "# sentinel-lockfile-must-not-change\n";
+    fs::write(&existing_lock, sentinel).expect("write preexisting lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project_broken_named)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&existing_lock)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run solve over existing lock");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_CONFLICT)));
+    assert_eq!(
+        fs::read_to_string(&existing_lock).expect("read preexisting lock"),
+        sentinel,
+        "pre-existing project.lock must stay intact on failure"
+    );
+
+    // Zero wheel downloads across all Tier 3 and Tier 4 runs.
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_r2_channel_404_partial_and_network_error_handling() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        write_base_lock_yaml(
+            &cf_url,
+            &bio_url,
+            "https://pypi.org/simple",
+            "https://files.pythonhosted.org",
+            false,
+        ),
+    )
+    .expect("write base.lock");
+
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[dependencies]\nextra-lib = \">=1.0\"\n").expect("write project.toml");
+
+    // 1. Empty R2 HTTP server returning 404 for both `noarch/repodata.json` and `linux-64/repodata.json`.
+    let (empty_r2_addr, _, empty_server) = start_mock_http_server(BTreeMap::new()).await;
+    let empty_cfg = tmp.path().join("cfg-empty-r2.toml");
+    fs::write(
+        &empty_cfg,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+r2_channel = "http://{empty_r2_addr}"
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write empty R2 config");
+
+    let out_empty = tmp.path().join("empty-r2.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&empty_cfg)
+        .args(["--output"])
+        .arg(&out_empty)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-empty"))
+        .output()
+        .expect("run solve with empty 404 R2 channel");
+    empty_server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "empty 404 R2 channel must pass, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&out_empty)
+            .expect("stat output lockfile")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "lockfile must be world-readable mode 0644");
+    }
+    assert!(conda_versions_in_lock(&out_empty, "default").contains_key("extra-lib"));
+
+    // 2a. Partial R2 HTTP server: `noarch/repodata.json` returns 200 with `r-noarch`, `linux-64` returns 404.
+    let mut noarch_only_routes = BTreeMap::new();
+    let r2_noarch: Value = json!({
+        "info": { "subdir": "noarch" },
+        "packages": {},
+        "packages.conda": {
+            "r-noarch-0.9.0-r46_0.conda": {
+                "name": "r-noarch",
+                "version": "0.9.0",
+                "build": "r46_0",
+                "build_number": 0,
+                "subdir": "noarch",
+                "depends": ["core >=1.0.0"],
+                "sha256": SHA256_A,
+                "md5": MD5_A,
+                "size": 1024,
+                "timestamp": 1700000000000_i64
+            }
+        },
+        "removed": [],
+        "repodata_version": 2
+    });
+    noarch_only_routes.insert(
+        "/noarch/repodata.json".to_string(),
+        (
+            200,
+            "application/json".to_string(),
+            serde_json::to_vec(&r2_noarch).expect("serialize noarch r2 repodata"),
+        ),
+    );
+    let (noarch_r2_addr, _, noarch_server) = start_mock_http_server(noarch_only_routes).await;
+    let noarch_cfg = tmp.path().join("cfg-noarch-r2.toml");
+    fs::write(
+        &noarch_cfg,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+r2_channel = "http://{noarch_r2_addr}"
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write noarch R2 config");
+    let noarch_project = tmp.path().join("project-noarch-r2.toml");
+    fs::write(&noarch_project, "[dependencies]\nr-noarch = \"==0.9.0\"\n")
+        .expect("write noarch r2 project");
+    let out_noarch = tmp.path().join("noarch-r2.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&noarch_project)
+        .args(["--config"])
+        .arg(&noarch_cfg)
+        .args(["--output"])
+        .arg(&out_noarch)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-noarch"))
+        .output()
+        .expect("run solve with noarch-only R2 channel");
+    noarch_server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "partial R2 channel (200 noarch, 404 linux-64) must pass, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        conda_versions_in_lock(&out_noarch, "default")
+            .get("r-noarch")
+            .map(String::as_str),
+        Some("0.9.0")
+    );
+
+    // 2. Partial R2 HTTP server: `noarch/repodata.json` returns 404, `linux-64/repodata.json` serves `r-custom`.
+    let mut partial_routes = BTreeMap::new();
+    let r2_repodata: Value = json!({
+        "info": { "subdir": "linux-64" },
+        "packages": {},
+        "packages.conda": {
+            "r-custom-1.2.3-h0_0.conda": {
+                "name": "r-custom",
+                "version": "1.2.3",
+                "build": "h0_0",
+                "build_number": 0,
+                "subdir": "linux-64",
+                "depends": ["core >=1.0.0"],
+                "sha256": SHA256_A,
+                "md5": MD5_A,
+                "size": 1024,
+                "timestamp": 1700000000000_i64
+            }
+        },
+        "removed": [],
+        "repodata_version": 2
+    });
+    partial_routes.insert(
+        "/linux-64/repodata.json".to_string(),
+        (
+            200,
+            "application/json".to_string(),
+            serde_json::to_vec(&r2_repodata).expect("serialize r2 repodata"),
+        ),
+    );
+    let (partial_r2_addr, _, partial_server) = start_mock_http_server(partial_routes).await;
+    let partial_cfg = tmp.path().join("cfg-partial-r2.toml");
+    fs::write(
+        &partial_cfg,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+r2_channel = "http://{partial_r2_addr}"
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write partial R2 config");
+
+    let r2_project = tmp.path().join("project-r2.toml");
+    fs::write(&r2_project, "[dependencies]\nr-custom = \"==1.2.3\"\n").expect("write r2 project");
+    let out_partial = tmp.path().join("partial-r2.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&r2_project)
+        .args(["--config"])
+        .arg(&partial_cfg)
+        .args(["--output"])
+        .arg(&out_partial)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-partial"))
+        .output()
+        .expect("run solve with partial R2 channel");
+    partial_server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "partial R2 channel (404 noarch, 200 linux-64) must pass, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        conda_versions_in_lock(&out_partial, "default")
+            .get("r-custom")
+            .map(String::as_str),
+        Some("1.2.3")
+    );
+
+    // 3. Broken R2 HTTP server returning 500 must fail with EXIT_NETWORK (4) and write no lockfile.
+    let mut err_routes = BTreeMap::new();
+    err_routes.insert(
+        "/noarch/repodata.json".to_string(),
+        (500, "text/plain".to_string(), b"internal error".to_vec()),
+    );
+    err_routes.insert(
+        "/linux-64/repodata.json".to_string(),
+        (500, "text/plain".to_string(), b"internal error".to_vec()),
+    );
+    let (err_r2_addr, _, err_server) = start_mock_http_server(err_routes).await;
+    let err_cfg = tmp.path().join("cfg-err-r2.toml");
+    fs::write(
+        &err_cfg,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+r2_channel = "http://{err_r2_addr}"
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write broken R2 config");
+
+    let out_err = tmp.path().join("err-r2.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&err_cfg)
+        .args(["--output"])
+        .arg(&out_err)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-err"))
+        .output()
+        .expect("run solve with 500 R2 channel");
+    err_server.abort();
+    let err_r2_stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_NETWORK)),
+        "HTTP 500 R2 channel must fail with EXIT_NETWORK (4), stderr: {err_r2_stderr}"
+    );
+    assert!(
+        err_r2_stderr.contains(&err_r2_addr.to_string()),
+        "R2 HTTP 500 stderr must name failing channel {err_r2_addr}, got: {err_r2_stderr}"
+    );
+    assert!(
+        !out_err.exists(),
+        "failed network solve must not write lockfile"
+    );
+
+    // 4. Environment isolation: requesting a bioconda-only package in `[dependencies]` (`default`) fails.
+    let iso_project = tmp.path().join("project-iso.toml");
+    fs::write(&iso_project, "[dependencies]\nbioconda-only = \">=1.0\"\n")
+        .expect("write iso project");
+    let iso_cfg = tmp.path().join("cfg-iso.toml");
+    fs::write(
+        &iso_cfg,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write iso cfg");
+    let out_iso = tmp.path().join("iso.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&iso_project)
+        .args(["--config"])
+        .arg(&iso_cfg)
+        .args(["--output"])
+        .arg(&out_iso)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-iso"))
+        .output()
+        .expect("run isolation test");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_CONFLICT)));
+    let iso_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        iso_stderr.contains("bioconda-only"),
+        "isolation conflict stderr must name bioconda-only, got: {iso_stderr}"
+    );
+    assert!(!out_iso.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_tier2_pypi_overlapping_conflicts_drop_deterministic_minimal_subset() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+
+    // Two unused PyPI packages (`alpha-py` and `beta-py`) coexist at `numpy==2.1.0`,
+    // but at `numpy>=2.3` `alpha-py 2.0.0` requires `slot-py==1.0.0` while `beta-py 2.0.0`
+    // requires `slot-py==2.0.0`. Dropping either one alone succeeds; deterministic inclusion-minimal
+    // drop must keep `alpha-py` and drop only `beta-py`.
+    let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+    pkgs.insert(
+        "numpy",
+        vec![
+            PypiWheelEntry {
+                filename: "numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.1.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "numpy-2.4.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.4.0", &[]),
+                is_wheel: true,
+            },
+        ],
+    );
+    pkgs.insert(
+        "slot-py",
+        vec![
+            PypiWheelEntry {
+                filename: "slot_py-1.0.0-py3-none-any.whl".to_string(),
+                metadata: wheel_metadata("slot-py", "1.0.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "slot_py-2.0.0-py3-none-any.whl".to_string(),
+                metadata: wheel_metadata("slot-py", "2.0.0", &[]),
+                is_wheel: true,
+            },
+        ],
+    );
+    pkgs.insert(
+        "alpha-py",
+        vec![
+            PypiWheelEntry {
+                filename: "alpha_py-1.0.0-py3-none-any.whl".to_string(),
+                metadata: wheel_metadata("alpha-py", "1.0.0", &["numpy==2.1.0"]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "alpha_py-2.0.0-py3-none-any.whl".to_string(),
+                metadata: wheel_metadata("alpha-py", "2.0.0", &["numpy>=2.3", "slot-py==1.0.0"]),
+                is_wheel: true,
+            },
+        ],
+    );
+    pkgs.insert(
+        "beta-py",
+        vec![
+            PypiWheelEntry {
+                filename: "beta_py-1.0.0-py3-none-any.whl".to_string(),
+                metadata: wheel_metadata("beta-py", "1.0.0", &["numpy==2.1.0"]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "beta_py-2.0.0-py3-none-any.whl".to_string(),
+                metadata: wheel_metadata("beta-py", "2.0.0", &["numpy>=2.3", "slot-py==2.0.0"]),
+                is_wheel: true,
+            },
+        ],
+    );
+    pkgs.insert(
+        "steady-py",
+        vec![PypiWheelEntry {
+            filename: "steady_py-1.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("steady-py", "1.0.0", &[]),
+            is_wheel: true,
+        }],
+    );
+
+    let (pypi_addr, downloads, server) = start_mock_http_server(build_pep503_routes(pkgs)).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let cf = cf_url.trim_end_matches('/');
+
+    let base_lock_yaml = format!(
+        r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+        - pypi: {pypi_base}/files/alpha_py-1.0.0-py3-none-any.whl
+        - pypi: {pypi_base}/files/beta_py-1.0.0-py3-none-any.whl
+        - pypi: {pypi_base}/files/steady_py-1.0.0-py3-none-any.whl
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: numpy
+    version: "2.1.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/alpha_py-1.0.0-py3-none-any.whl
+    name: alpha-py
+    version: "1.0.0"
+    sha256: "{}"
+    requires_dist:
+      - "numpy==2.1.0"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/beta_py-1.0.0-py3-none-any.whl
+    name: beta-py
+    version: "1.0.0"
+    sha256: "{}"
+    requires_dist:
+      - "numpy==2.1.0"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/steady_py-1.0.0-py3-none-any.whl
+    name: steady-py
+    version: "1.0.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+"#,
+        fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        fake_sha256("alpha_py-1.0.0-py3-none-any.whl"),
+        fake_sha256("beta_py-1.0.0-py3-none-any.whl"),
+        fake_sha256("steady_py-1.0.0-py3-none-any.whl"),
+    );
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(&base_lock, base_lock_yaml).expect("write base.lock");
+
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write config");
+
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[pypi-dependencies]\nnumpy = \">=2.3\"\n").expect("write project");
+
+    let out_lock = tmp.path().join("project.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache"))
+        .output()
+        .expect("run overlapping PyPI solve");
+
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "tier 2: dropped unused pypi catalog package(s) from `default` (linux-64): beta-py"
+        ),
+        "expected only `beta-py` dropped, stdout: {stdout}"
+    );
+    let pypi = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(pypi.get("numpy").map(String::as_str), Some("2.4.0"));
+    assert_eq!(pypi.get("alpha-py").map(String::as_str), Some("2.0.0"));
+    assert_eq!(pypi.get("steady-py").map(String::as_str), Some("1.0.0"));
+    assert!(!pypi.contains_key("beta-py"), "beta-py must be dropped");
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_pypi_wheel_hash_and_conflicting_locked_sdist_tier2_drop() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+
+    // `polars 1.30.0` publishes BOTH a wheel and an sdist `.tar.gz` (different sha256).
+    // `pywgcna` has locked sdist `2.2.1` (requiring `numpy>=2.1`) and older unlocked sdist `2.2.0`.
+    let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+    pkgs.insert(
+        "numpy",
+        vec![
+            PypiWheelEntry {
+                filename: "numpy-1.26.4-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "1.26.4", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "numpy-1.26.4.tar.gz".to_string(),
+                metadata: String::new(),
+                is_wheel: false,
+            },
+            PypiWheelEntry {
+                filename: "numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.1.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "numpy-2.1.0.tar.gz".to_string(),
+                metadata: String::new(),
+                is_wheel: false,
+            },
+        ],
+    );
+    pkgs.insert(
+        "polars",
+        vec![
+            PypiWheelEntry {
+                filename: "polars-1.30.0-py3-none-any.whl".to_string(),
+                metadata: wheel_metadata("polars", "1.30.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "polars-1.30.0.tar.gz".to_string(),
+                metadata: String::new(),
+                is_wheel: false,
+            },
+        ],
+    );
+    pkgs.insert(
+        "pywgcna",
+        vec![
+            PypiWheelEntry {
+                filename: "pywgcna-2.2.0.tar.gz".to_string(),
+                metadata: String::new(),
+                is_wheel: false,
+            },
+            PypiWheelEntry {
+                filename: "pywgcna-2.2.1.tar.gz".to_string(),
+                metadata: String::new(),
+                is_wheel: false,
+            },
+        ],
+    );
+
+    let (pypi_addr, downloads, server) = start_mock_http_server(build_pep503_routes(pkgs)).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let cf = cf_url.trim_end_matches('/');
+
+    let base_lock_yaml = format!(
+        r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+        - pypi: {pypi_base}/files/pywgcna-2.2.1.tar.gz
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: numpy
+    version: "2.1.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/pywgcna-2.2.1.tar.gz
+    name: pywgcna
+    version: "2.2.1"
+    sha256: "{}"
+    requires_dist:
+      - "numpy>=2.1.0"
+    requires_python: ">=3.8"
+"#,
+        fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        fake_sha256("pywgcna-2.2.1.tar.gz"),
+    );
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(&base_lock, base_lock_yaml).expect("write base.lock");
+
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write config");
+
+    // 1. Tier 1: verify wheel sha256 matches the wheel file, NOT the `.tar.gz` sdist hash.
+    let proj_hash = tmp.path().join("project-hash.toml");
+    fs::write(&proj_hash, "[pypi-dependencies]\npolars = \">=1.0\"\n").expect("write proj");
+    let out_hash = tmp.path().join("hash.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_hash)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_hash)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-hash"))
+        .output()
+        .expect("run hash test");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let raw = fs::read_to_string(&out_hash).expect("read hash.lock");
+    let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse hash.lock");
+    let env = lock.environment("default").expect("default env");
+    let plat = lock.platform("linux-64").expect("linux-64");
+    for pkg in env.pypi_packages(plat).expect("pypi packages") {
+        let wheel = pkg.as_wheel().expect("wheel data");
+        if wheel.name.as_ref() == "polars" {
+            let actual = wheel.hash.as_ref().and_then(|h| h.sha256()).map(|digest| {
+                digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            });
+            assert_eq!(
+                actual.as_deref(),
+                Some(fake_sha256("polars-1.30.0-py3-none-any.whl").as_str()),
+                "polars wheel sha256 must match wheel file, not sdist tarball"
+            );
+        }
+        if wheel.name.as_ref() == "numpy" {
+            let actual = wheel.hash.as_ref().and_then(|h| h.sha256()).map(|digest| {
+                digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            });
+            assert_eq!(
+                actual.as_deref(),
+                Some(fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl").as_str()),
+                "numpy wheel sha256 must match wheel file, not sdist tarball"
+            );
+        }
+    }
+
+    // 2. Tier 2: requesting `numpy <2.0` conflicts with locked sdist `pywgcna 2.2.1`;
+    //    backtracking onto unlocked sdist `pywgcna 2.2.0` must NOT fail with exit code 1,
+    //    and Tier 2 must drop `pywgcna` cleanly.
+    let proj_sdist = tmp.path().join("project-sdist.toml");
+    fs::write(
+        &proj_sdist,
+        "[pypi-dependencies]\npolars = \">=1.0\"\nnumpy = \"<2.0\"\n",
+    )
+    .expect("write sdist conflict project");
+    let out_sdist = tmp.path().join("sdist.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_sdist)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_sdist)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-sdist"))
+        .output()
+        .expect("run conflicting locked sdist solve");
+
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "Tier 2 must drop conflicting locked sdist instead of aborting, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "tier 2: dropped unused pypi catalog package(s) from `default` (linux-64): pywgcna"
+        ),
+        "expected `pywgcna` dropped, stdout: {stdout}"
+    );
+    let pypi = pypi_versions_in_lock(&out_sdist, "default");
+    assert_eq!(pypi.get("numpy").map(String::as_str), Some("1.26.4"));
+    assert_eq!(pypi.get("polars").map(String::as_str), Some("1.30.0"));
+    assert!(!pypi.contains_key("pywgcna"), "pywgcna must be dropped");
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_conda_pypi_deduplication_multi_platform_extras_and_python_upgrade() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Multi-arch local conda channel with `python` 3.12 and 3.13, `packaging` (conda Python pkg),
+    // and `numpy` (conda Python pkg).
+    let cf_dir = tmp.path().join("conda-forge-multi");
+    write_conda_channel(
+        &cf_dir,
+        &[
+            (
+                "linux-64",
+                vec![
+                    CondaPkgSpec {
+                        name: "python",
+                        version: "3.12.16",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "python",
+                        version: "3.13.2",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "numpy",
+                        version: "2.1.0",
+                        build: "py312_0",
+                        subdir: "linux-64",
+                        depends: vec!["python >=3.12,<3.13.0a0"],
+                    },
+                ],
+            ),
+            (
+                "linux-aarch64",
+                vec![
+                    CondaPkgSpec {
+                        name: "python",
+                        version: "3.12.16",
+                        build: "h0_0",
+                        subdir: "linux-aarch64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "python",
+                        version: "3.13.2",
+                        build: "h0_0",
+                        subdir: "linux-aarch64",
+                        depends: vec![],
+                    },
+                ],
+            ),
+            (
+                "noarch",
+                vec![CondaPkgSpec {
+                    name: "packaging",
+                    version: "26.4",
+                    build: "pyhd_0",
+                    subdir: "noarch",
+                    depends: vec!["python >=3.10"],
+                }],
+            ),
+        ],
+    );
+    let bio_dir = tmp.path().join("bioconda-multi");
+    write_conda_channel(&bio_dir, &[("linux-64", vec![]), ("linux-aarch64", vec![])]);
+    let cf_url = file_channel_url(&cf_dir);
+    let bio_url = file_channel_url(&bio_dir);
+
+    let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+    pkgs.insert(
+        "packaging",
+        vec![PypiWheelEntry {
+            filename: "packaging-26.4-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("packaging", "26.4", &[]),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "numpy",
+        vec![
+            PypiWheelEntry {
+                filename: "numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.1.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "numpy-2.1.0-cp312-cp312-manylinux_2_28_aarch64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.1.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "numpy-2.4.0-cp313-cp313-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.4.0", &[]),
+                is_wheel: true,
+            },
+        ],
+    );
+    pkgs.insert(
+        "dask",
+        vec![PypiWheelEntry {
+            filename: "dask-2026.1.0-py3-none-any.whl".to_string(),
+            metadata: format!(
+                "{}Provides-Extra: array\nRequires-Dist: packaging>=26.0\nRequires-Dist: extra-dep>=1.0 ; extra == \"array\"\n",
+                wheel_metadata("dask", "2026.1.0", &[])
+            ),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "extra-dep",
+        vec![PypiWheelEntry {
+            filename: "extra_dep-1.2.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("extra-dep", "1.2.0", &[]),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "py312-only",
+        vec![PypiWheelEntry {
+            filename: "py312_only-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+            metadata: "Metadata-Version: 2.1\nName: py312-only\nVersion: 1.0.0\nRequires-Python: >=3.12,<3.13\n".to_string(),
+            is_wheel: true,
+        }],
+    );
+
+    let (pypi_addr, downloads, server) = start_mock_http_server(build_pep503_routes(pkgs)).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let cf = cf_url.trim_end_matches('/');
+
+    let base_lock_yaml = format!(
+        r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+  - name: linux-aarch64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=aarch64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - conda: {cf}/noarch/packaging-26.4-pyhd_0.conda
+        - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+        - pypi: {pypi_base}/files/py312_only-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl
+      linux-aarch64:
+        - conda: {cf}/linux-aarch64/python-3.12.16-h0_0.conda
+        - conda: {cf}/noarch/packaging-26.4-pyhd_0.conda
+        - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_aarch64.whl
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda: {cf}/linux-aarch64/python-3.12.16-h0_0.conda
+    subdir: linux-aarch64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda: {cf}/noarch/packaging-26.4-pyhd_0.conda
+    subdir: noarch
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends:
+      - python >=3.10
+    purls:
+      - pkg:pypi/packaging?source=compressed-mapping
+  - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: numpy
+    version: "2.1.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_aarch64.whl
+    name: numpy
+    version: "2.1.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/py312_only-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: py312-only
+    version: "1.0.0"
+    sha256: "{}"
+    requires_python: ">=3.12,<3.13"
+"#,
+        fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_aarch64.whl"),
+        fake_sha256("py312_only-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+    );
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(&base_lock, base_lock_yaml).expect("write base lock");
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write config");
+
+    // 1. Multi-platform solve with PyPI extras (`dask[array]` depends on `packaging` + `extra-dep`):
+    //    `packaging` is provided by conda PURL so PyPI MUST NOT duplicate it; `extra-dep` IS resolved.
+    let proj_multi = tmp.path().join("project-multi.toml");
+    fs::write(
+        &proj_multi,
+        "[pypi-dependencies]\ndask = { version = \"*\", extras = [\"array\"] }\n",
+    )
+    .expect("write proj multi");
+    let out_multi = tmp.path().join("multi.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_multi)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_multi)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-multi"))
+        .output()
+        .expect("run multi-platform extras solve");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = fs::read_to_string(&out_multi).expect("read multi.lock");
+    let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse multi.lock");
+    let env = lock.environment("default").expect("default env");
+    for plat_name in ["linux-64", "linux-aarch64"] {
+        let plat = lock.platform(plat_name).expect("platform exists");
+        let pypi_names: Vec<String> = env
+            .pypi_packages(plat)
+            .expect("pypi packages")
+            .map(|p| p.name().to_string())
+            .collect();
+        assert!(
+            pypi_names.contains(&"dask".to_string()),
+            "{plat_name} missing dask: {pypi_names:?}"
+        );
+        assert!(
+            pypi_names.contains(&"extra-dep".to_string()),
+            "{plat_name} missing extra-dep from [array] extra: {pypi_names:?}"
+        );
+        assert!(
+            !pypi_names.contains(&"packaging".to_string()),
+            "{plat_name} duplicated conda-provided packaging in PyPI: {pypi_names:?}"
+        );
+    }
+
+    // 2. Adding conda `numpy` (`[dependencies]` only, empty `[pypi-dependencies]`) deduplicates
+    //    `numpy` out of PyPI so `numpy` is present in conda only.
+    let proj_conda_np = tmp.path().join("project-conda-np.toml");
+    fs::write(
+        &proj_conda_np,
+        "platforms = [\"linux-64\"]\n[dependencies]\nnumpy = \"==2.1.0\"\n",
+    )
+    .expect("write conda numpy project");
+    let out_conda_np = tmp.path().join("conda-np.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_conda_np)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_conda_np)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-conda-np"))
+        .output()
+        .expect("run conda numpy deduplication solve");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let conda_vers = conda_versions_in_lock(&out_conda_np, "default");
+    let pypi_vers = pypi_versions_in_lock(&out_conda_np, "default");
+    assert_eq!(conda_vers.get("numpy").map(String::as_str), Some("2.1.0"));
+    assert!(
+        !pypi_vers.contains_key("numpy"),
+        "conda-provided numpy must not be duplicated in PyPI: {pypi_vers:?}"
+    );
+
+    // 3. Conda `python` upgrade (3.12.16 -> 3.13.2) triggers PyPI re-solve even when
+    //    `[pypi-dependencies]` is empty, upgrading `numpy` to cp313 wheel and dropping `py312-only`.
+    let proj_py313 = tmp.path().join("project-py313.toml");
+    fs::write(
+        &proj_py313,
+        "platforms = [\"linux-64\"]\n[dependencies]\npython = \"==3.13.2\"\n",
+    )
+    .expect("write py313 project");
+    let out_py313 = tmp.path().join("py313.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_py313)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_py313)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-py313"))
+        .output()
+        .expect("run py313 upgrade solve");
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("py312-only"),
+        "python 3.13 upgrade must drop py312-only, stdout: {stdout}"
+    );
+    let pypi_313 = pypi_versions_in_lock(&out_py313, "default");
+    assert_eq!(pypi_313.get("numpy").map(String::as_str), Some("2.4.0"));
+    assert!(!pypi_313.contains_key("py312-only"));
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_tier2_pypi_binary_split_fallback_handles_independent_conflicts() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+
+    // Two independent conflicting unused PyPI packages (`conflict-a` and `conflict-b`) both pin
+    // `numpy==2.1.0`. In Tier 1, PubGrub reports one conflict first, so dropping only the fast-path
+    // candidate still fails and forces the binary-split fallback (`keep_maximal_unused_pypi`).
+    let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+    pkgs.insert(
+        "numpy",
+        vec![
+            PypiWheelEntry {
+                filename: "numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.1.0", &[]),
+                is_wheel: true,
+            },
+            PypiWheelEntry {
+                filename: "numpy-2.4.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+                metadata: wheel_metadata("numpy", "2.4.0", &[]),
+                is_wheel: true,
+            },
+        ],
+    );
+    for bad in ["conflict-a", "conflict-b"] {
+        let fname = format!("{}-1.0.0-py3-none-any.whl", bad.replace('-', "_"));
+        pkgs.insert(
+            bad,
+            vec![PypiWheelEntry {
+                filename: fname,
+                metadata: wheel_metadata(bad, "1.0.0", &["numpy==2.1.0"]),
+                is_wheel: true,
+            }],
+        );
+    }
+    for good in ["good-a", "good-b", "good-c"] {
+        let fname = format!("{}-1.0.0-py3-none-any.whl", good.replace('-', "_"));
+        pkgs.insert(
+            good,
+            vec![PypiWheelEntry {
+                filename: fname,
+                metadata: wheel_metadata(good, "1.0.0", &[]),
+                is_wheel: true,
+            }],
+        );
+    }
+
+    let (pypi_addr, downloads, server) = start_mock_http_server(build_pep503_routes(pkgs)).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let cf = cf_url.trim_end_matches('/');
+
+    let base_lock_yaml = format!(
+        r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+        - pypi: {pypi_base}/files/conflict_a-1.0.0-py3-none-any.whl
+        - pypi: {pypi_base}/files/conflict_b-1.0.0-py3-none-any.whl
+        - pypi: {pypi_base}/files/good_a-1.0.0-py3-none-any.whl
+        - pypi: {pypi_base}/files/good_b-1.0.0-py3-none-any.whl
+        - pypi: {pypi_base}/files/good_c-1.0.0-py3-none-any.whl
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: numpy
+    version: "2.1.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/conflict_a-1.0.0-py3-none-any.whl
+    name: conflict-a
+    version: "1.0.0"
+    sha256: "{}"
+    requires_dist: ["numpy==2.1.0"]
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/conflict_b-1.0.0-py3-none-any.whl
+    name: conflict-b
+    version: "1.0.0"
+    sha256: "{}"
+    requires_dist: ["numpy==2.1.0"]
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/good_a-1.0.0-py3-none-any.whl
+    name: good-a
+    version: "1.0.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/good_b-1.0.0-py3-none-any.whl
+    name: good-b
+    version: "1.0.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/good_c-1.0.0-py3-none-any.whl
+    name: good-c
+    version: "1.0.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+"#,
+        fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        fake_sha256("conflict_a-1.0.0-py3-none-any.whl"),
+        fake_sha256("conflict_b-1.0.0-py3-none-any.whl"),
+        fake_sha256("good_a-1.0.0-py3-none-any.whl"),
+        fake_sha256("good_b-1.0.0-py3-none-any.whl"),
+        fake_sha256("good_c-1.0.0-py3-none-any.whl"),
+    );
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(&base_lock, base_lock_yaml).expect("write base lock");
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write config");
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[pypi-dependencies]\nnumpy = \">=2.3\"\n").expect("write project");
+    let out_lock = tmp.path().join("project.lock");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache"))
+        .output()
+        .expect("run binary-split PyPI solve");
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("tier 2: dropped unused pypi catalog package(s) from `default` (linux-64): conflict-a, conflict-b"),
+        "expected both conflict-a and conflict-b dropped, stdout: {stdout}"
+    );
+    let pypi = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(pypi.get("numpy").map(String::as_str), Some("2.4.0"));
+    assert_eq!(pypi.get("good-a").map(String::as_str), Some("1.0.0"));
+    assert_eq!(pypi.get("good-b").map(String::as_str), Some("1.0.0"));
+    assert_eq!(pypi.get("good-c").map(String::as_str), Some("1.0.0"));
+    assert!(!pypi.contains_key("conflict-a"));
+    assert!(!pypi.contains_key("conflict-b"));
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_isolation_guards_channel_relations_tools_r_ban_and_hashes() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. CEP-42 `channel_relations` in repodata cannot pull sibling `../bioconda` into `default`.
+    let ch_root = tmp.path().join("cep42");
+    let primary_dir = ch_root.join("conda-forge");
+    let sibling_bio = ch_root.join("bioconda");
+    write_conda_channel(
+        &sibling_bio,
+        &[
+            (
+                "linux-64",
+                vec![
+                    CondaPkgSpec {
+                        name: "bioconda-only",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "r-base",
+                        version: "4.6.2",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec![],
+                    },
+                    CondaPkgSpec {
+                        name: "bio-pulls-r",
+                        version: "1.0.0",
+                        build: "h0_0",
+                        subdir: "linux-64",
+                        depends: vec!["r-base >=4.0"],
+                    },
+                ],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+    let primary_sub = primary_dir.join("linux-64");
+    fs::create_dir_all(&primary_sub).expect("create primary subdir");
+    let repodata_with_rel = json!({
+        "info": {
+            "subdir": "linux-64",
+            "channel_relations": {
+                "base": "../bioconda"
+            }
+        },
+        "packages": {},
+        "packages.conda": {
+            "core-1.0.0-h0_0.conda": {
+                "name": "core",
+                "version": "1.0.0",
+                "build": "h0_0",
+                "build_number": 0,
+                "subdir": "linux-64",
+                "depends": [],
+                "sha256": SHA256_A,
+                "md5": MD5_A,
+                "size": 1024,
+                "timestamp": 1700000000000_i64
+            }
+        },
+        "removed": [],
+        "repodata_version": 2
+    });
+    fs::write(
+        primary_sub.join("repodata.json"),
+        serde_json::to_string_pretty(&repodata_with_rel).expect("serialize cep42 repodata"),
+    )
+    .expect("write cep42 repodata");
+    let primary_noarch = primary_dir.join("noarch");
+    fs::create_dir_all(&primary_noarch).expect("create noarch");
+    fs::write(
+        primary_noarch.join("repodata.json"),
+        serde_json::to_string_pretty(&json!({
+            "info": { "subdir": "noarch" },
+            "packages": {},
+            "packages.conda": {},
+            "removed": [],
+            "repodata_version": 2
+        }))
+        .expect("serialize empty noarch"),
+    )
+    .expect("write noarch");
+
+    let primary_url = file_channel_url(&primary_dir);
+    let bio_url = file_channel_url(&sibling_bio);
+    let cf_trimmed = primary_url.trim_end_matches('/');
+
+    let base_lock = tmp.path().join("base.lock");
+    fs::write(
+        &base_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf_trimmed}/
+    indexes:
+      - https://pypi.org/simple
+    packages:
+      linux-64:
+        - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+  tools:
+    channels:
+      - url: {cf_trimmed}/
+      - url: {}/
+    packages:
+      linux-64: []
+packages:
+  - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+"#,
+            bio_url.trim_end_matches('/')
+        ),
+    )
+    .expect("write base.lock");
+
+    let cfg = tmp.path().join("channels.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "[default]\nconda_channels = [\"{primary_url}\"]\n\n[tools]\nconda_channels = [\"{primary_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write cfg");
+
+    let proj_cep42 = tmp.path().join("proj-cep42.toml");
+    fs::write(&proj_cep42, "[dependencies]\nbioconda-only = \">=1.0\"\n").expect("write proj");
+    let out_cep42 = tmp.path().join("cep42.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_cep42)
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["--output"])
+        .arg(&out_cep42)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-cep42"))
+        .output()
+        .expect("run cep42 test");
+    let stderr_cep42 = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_CONFLICT)),
+        "CEP-42 channel_relations must stay disabled; stderr: {stderr_cep42}"
+    );
+    assert!(
+        stderr_cep42.contains("unsatisfiable dependencies")
+            && stderr_cep42.contains("bioconda-only"),
+        "CEP-42 rejection stderr must name the unsatisfiable bioconda-only package, got: {stderr_cep42}"
+    );
+    assert!(!out_cep42.exists());
+
+    // 2. Transitive R package (`bio-pulls-r -> r-base`) in `tools` is rejected before write.
+    let proj_tools_r = tmp.path().join("proj-tools-r.toml");
+    fs::write(
+        &proj_tools_r,
+        "[tools.dependencies]\nbio-pulls-r = \">=1.0\"\n",
+    )
+    .expect("write tools r proj");
+    let out_tools_r = tmp.path().join("tools-r.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_tools_r)
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["--output"])
+        .arg(&out_tools_r)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-tools-r"))
+        .output()
+        .expect("run tools R ban test");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_CONFLICT)),
+        "expected EXIT_CONFLICT for transitive R package in tools, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("r-base") && stderr.contains("tools"),
+        "expected tools R ban error naming r-base, got: {stderr}"
+    );
+    assert!(!out_tools_r.exists());
+
+    let proj_empty = tmp.path().join("proj-empty.toml");
+    fs::write(&proj_empty, "").expect("write empty proj");
+
+    // 3. PyPI HTTP 500 exits with EXIT_NETWORK (4) and stderr names both URL and 500 status.
+    //    PEP 503 wheel missing `sha256` fails closed.
+    let mut bad_pypi_routes = BTreeMap::new();
+    bad_pypi_routes.insert(
+        "/simple/err-500/".to_string(),
+        (500, "text/plain".to_string(), b"server error".to_vec()),
+    );
+    let nohash_meta = wheel_metadata("nohash-pkg", "1.0.0", &[]).into_bytes();
+    let nohash_meta_sha: String =
+        rattler_digest::compute_bytes_digest::<rattler_digest::Sha256>(&nohash_meta)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    bad_pypi_routes.insert(
+        "/files/nohash_pkg-1.0.0-py3-none-any.whl.metadata".to_string(),
+        (200, "text/plain; charset=utf-8".to_string(), nohash_meta),
+    );
+    bad_pypi_routes.insert(
+        "/simple/nohash-pkg/".to_string(),
+        (
+            200,
+            "application/vnd.pypi.simple.v1+json".to_string(),
+            serde_json::to_vec(&json!({
+                "meta": { "api-version": "1.1" },
+                "name": "nohash-pkg",
+                "files": [{
+                    "filename": "nohash_pkg-1.0.0-py3-none-any.whl",
+                    "url": "/files/nohash_pkg-1.0.0-py3-none-any.whl",
+                    "hashes": {},
+                    "requires-python": ">=3.12",
+                    "core-metadata": { "sha256": nohash_meta_sha }
+                }]
+            }))
+            .expect("serialize nohash-pkg"),
+        ),
+    );
+
+    let (bad_pypi_addr, bad_downloads, bad_pypi_server) =
+        start_mock_http_server(bad_pypi_routes).await;
+    let bad_pypi_cfg = tmp.path().join("cfg-bad-pypi.toml");
+    fs::write(
+        &bad_pypi_cfg,
+        format!(
+            "[default]\nconda_channels = [\"{primary_url}\"]\npypi_indexes = [\"http://{bad_pypi_addr}/simple\"]\n\n[tools]\nconda_channels = [\"{primary_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write bad pypi cfg");
+
+    // 3a. PyPI HTTP 500 -> EXIT_NETWORK (4) with URL and status 500 in stderr.
+    let proj_500 = tmp.path().join("proj-500.toml");
+    fs::write(&proj_500, "[pypi-dependencies]\nerr-500 = \"*\"\n").expect("write proj 500");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_500)
+        .args(["--config"])
+        .arg(&bad_pypi_cfg)
+        .args(["--output"])
+        .arg(tmp.path().join("out-500.lock"))
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-500"))
+        .output()
+        .expect("run pypi 500 test");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_NETWORK)));
+    let stderr_500 = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_500.contains(&bad_pypi_addr.to_string()) && stderr_500.contains("500"),
+        "PyPI HTTP 500 stderr must include URL and 500 status, got: {stderr_500}"
+    );
+
+    // 3b. Missing SHA-256 on resolved PyPI wheel fails closed with EXIT_ERROR (1).
+    let proj_nohash = tmp.path().join("proj-nohash.toml");
+    fs::write(&proj_nohash, "[pypi-dependencies]\nnohash-pkg = \"*\"\n").expect("write nohash");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_nohash)
+        .args(["--config"])
+        .arg(&bad_pypi_cfg)
+        .args(["--output"])
+        .arg(tmp.path().join("out-nohash.lock"))
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-nohash"))
+        .output()
+        .expect("run nohash test");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
+    let stderr_nohash = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_nohash.contains("SHA-256"),
+        "missing hash stderr must mention SHA-256, got: {stderr_nohash}"
+    );
+    assert_eq!(bad_downloads.load(Ordering::SeqCst), 0);
+
+    // 4. CLI rejects `bioconda` in `[default]` with exit code 2 before any network access.
+    let cli_bio_cfg = tmp.path().join("cfg-cli-bio.toml");
+    fs::write(
+        &cli_bio_cfg,
+        format!(
+            "[default]\nconda_channels = [\"http://{bad_pypi_addr}/bioconda\"]\n\n[tools]\nconda_channels = [\"{primary_url}\"]\n"
+        ),
+    )
+    .expect("write cli bio cfg");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&proj_empty)
+        .args(["--config"])
+        .arg(&cli_bio_cfg)
+        .args(["--output"])
+        .arg(tmp.path().join("out-cli-bio.lock"))
+        .output()
+        .expect("run cli bioconda rejection");
+    bad_pypi_server.abort();
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let stderr_bio = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_bio.contains("bioconda"),
+        "expected bioconda error, got: {stderr_bio}"
+    );
+
+    // 5. `base.lock` containing `PypiPackageData::Source` is rejected with EXIT_USAGE (2).
+    let src_lock = tmp.path().join("base-pypi-source.lock");
+    fs::write(
+        &src_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf_trimmed}/
+    indexes:
+      - https://pypi.org/simple
+    packages:
+      linux-64:
+        - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+        - pypi: ./local-pkg
+packages:
+  - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: ./local-pkg
+    name: local-pkg
+"#
+        ),
+    )
+    .expect("write source base lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&src_lock)
+        .args(["--project"])
+        .arg(&proj_empty)
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["--output"])
+        .arg(tmp.path().join("out-src.lock"))
+        .output()
+        .expect("run pypi source rejection");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let stderr_src = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_src.contains("unsupported PyPI source entry"),
+        "expected PyPI source rejection, got: {stderr_src}"
+    );
+
+    // 6. `base.lock` containing `conda_source:` is rejected with EXIT_USAGE (2).
+    let conda_src_lock = tmp.path().join("base-conda-source.lock");
+    fs::write(
+        &conda_src_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf_trimmed}/
+    indexes:
+      - https://pypi.org/simple
+    packages:
+      linux-64:
+        - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+        - conda_source: "local-conda[12345678] @ {cf_trimmed}/local-conda"
+packages:
+  - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda_source: "local-conda[12345678] @ {cf_trimmed}/local-conda"
+    name: local-conda
+    version: "1.0.0"
+    subdir: linux-64
+    build: "0"
+"#
+        ),
+    )
+    .expect("write conda source base lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&conda_src_lock)
+        .args(["--project"])
+        .arg(&proj_empty)
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["--output"])
+        .arg(tmp.path().join("out-conda-src.lock"))
+        .output()
+        .expect("run conda_source rejection");
+    let stderr_conda_src = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_USAGE)),
+        "conda_source must exit 2, stderr: {stderr_conda_src}"
+    );
+    assert!(
+        stderr_conda_src.contains("unsupported conda source entry"),
+        "expected conda_source rejection, got: {stderr_conda_src}"
+    );
+
+    // 7. `base.lock` containing PyPI entries in `tools` is rejected with EXIT_USAGE (2).
+    let tools_pypi_lock = tmp.path().join("base-tools-pypi.lock");
+    fs::write(
+        &tools_pypi_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf_trimmed}/
+    indexes:
+      - https://pypi.org/simple
+    packages:
+      linux-64:
+        - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+  tools:
+    channels:
+      - url: {cf_trimmed}/
+      - url: {}/
+    packages:
+      linux-64:
+        - pypi: https://files.pythonhosted.org/packages/99/61/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+packages:
+  - conda: {cf_trimmed}/linux-64/core-1.0.0-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: https://files.pythonhosted.org/packages/99/61/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+    name: numpy
+    version: "2.1.0"
+    sha256: "{SHA256_A}"
+"#,
+            bio_url.trim_end_matches('/')
+        ),
+    )
+    .expect("write tools pypi base lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&tools_pypi_lock)
+        .args(["--project"])
+        .arg(&proj_empty)
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["--output"])
+        .arg(tmp.path().join("out-tools-pypi.lock"))
+        .output()
+        .expect("run tools pypi rejection");
+    let stderr_tools_pypi = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_USAGE)),
+        "PyPI in tools must exit 2, stderr: {stderr_tools_pypi}"
+    );
+    assert!(
+        stderr_tools_pypi.contains("tools") && stderr_tools_pypi.contains("PyPI"),
+        "expected tools PyPI rejection, got: {stderr_tools_pypi}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_conda_python_pkg_change_resolves_pypi_without_name_overlap() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Conda provides `packaging` 24.0 (in base.lock) and 26.4 (requested in project.toml).
+    // `packaging` is NOT in `base_pypi`, but PyPI package `old-consumer` requires `packaging<25`.
+    let cf_dir = tmp.path().join("conda-forge-py-change");
+    write_conda_channel(
+        &cf_dir,
+        &[
+            (
+                "linux-64",
+                vec![CondaPkgSpec {
+                    name: "python",
+                    version: "3.12.16",
+                    build: "h0_0",
+                    subdir: "linux-64",
+                    depends: vec![],
+                }],
+            ),
+            (
+                "noarch",
+                vec![
+                    CondaPkgSpec {
+                        name: "packaging",
+                        version: "24.0",
+                        build: "pyhd_0",
+                        subdir: "noarch",
+                        depends: vec!["python >=3.10"],
+                    },
+                    CondaPkgSpec {
+                        name: "packaging",
+                        version: "26.4",
+                        build: "pyhd_0",
+                        subdir: "noarch",
+                        depends: vec!["python >=3.10"],
+                    },
+                ],
+            ),
+        ],
+    );
+    let bio_dir = tmp.path().join("bioconda-py-change");
+    write_conda_channel(&bio_dir, &[("linux-64", vec![])]);
+    let cf_url = file_channel_url(&cf_dir);
+    let bio_url = file_channel_url(&bio_dir);
+
+    let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+    pkgs.insert(
+        "old-consumer",
+        vec![PypiWheelEntry {
+            filename: "old_consumer-1.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("old-consumer", "1.0.0", &["packaging<25.0"]),
+            is_wheel: true,
+        }],
+    );
+    pkgs.insert(
+        "steady-py",
+        vec![PypiWheelEntry {
+            filename: "steady_py-1.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("steady-py", "1.0.0", &[]),
+            is_wheel: true,
+        }],
+    );
+
+    let (pypi_addr, downloads, server) = start_mock_http_server(build_pep503_routes(pkgs)).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let cf = cf_url.trim_end_matches('/');
+
+    let base_lock_yaml = format!(
+        r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - conda: {cf}/noarch/packaging-24.0-pyhd_0.conda
+        - pypi: {pypi_base}/files/old_consumer-1.0.0-py3-none-any.whl
+        - pypi: {pypi_base}/files/steady_py-1.0.0-py3-none-any.whl
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda: {cf}/noarch/packaging-24.0-pyhd_0.conda
+    subdir: noarch
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends:
+      - python >=3.10
+    purls:
+      - pkg:pypi/packaging?source=compressed-mapping
+  - pypi: {pypi_base}/files/old_consumer-1.0.0-py3-none-any.whl
+    name: old-consumer
+    version: "1.0.0"
+    sha256: "{}"
+    requires_dist:
+      - "packaging<25.0"
+    requires_python: ">=3.12"
+  - pypi: {pypi_base}/files/steady_py-1.0.0-py3-none-any.whl
+    name: steady-py
+    version: "1.0.0"
+    sha256: "{}"
+    requires_python: ">=3.12"
+"#,
+        fake_sha256("old_consumer-1.0.0-py3-none-any.whl"),
+        fake_sha256("steady_py-1.0.0-py3-none-any.whl"),
+    );
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(&base_lock, base_lock_yaml).expect("write base lock");
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write config");
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[dependencies]\npackaging = \"==26.4\"\n").expect("write project");
+    let out_lock = tmp.path().join("project.lock");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache"))
+        .output()
+        .expect("run conda packaging upgrade solve");
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "tier 2: dropped unused pypi catalog package(s) from `default` (linux-64): old-consumer"
+        ),
+        "upgrading conda packaging 24.0 -> 26.4 must re-solve PyPI and drop incompatible old-consumer, stdout: {stdout}"
+    );
+    let conda_vers = conda_versions_in_lock(&out_lock, "default");
+    let pypi_vers = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(
+        conda_vers.get("packaging").map(String::as_str),
+        Some("26.4")
+    );
+    assert_eq!(
+        pypi_vers.get("steady-py").map(String::as_str),
+        Some("1.0.0")
+    );
+    assert!(
+        !pypi_vers.contains_key("old-consumer"),
+        "incompatible old-consumer must be dropped: {pypi_vers:?}"
+    );
+    assert!(
+        !pypi_vers.contains_key("packaging"),
+        "conda-provided packaging must not be duplicated in PyPI: {pypi_vers:?}"
+    );
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_pypi_patch_requires_python_and_encoded_wheel_filename() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+
+    // `patch-bound` requires `Python >=3.12.1` (must match solved conda `python 3.12.16`).
+    // `local-wheel` has a percent-encoded `+` local version (`2.6.0%2Bcu124`) in its URL.
+    let mut routes = BTreeMap::new();
+    let patch_whl = "patch_bound-1.0.0-py3-none-any.whl";
+    let patch_meta =
+        "Metadata-Version: 2.1\nName: patch-bound\nVersion: 1.0.0\nRequires-Python: >=3.12.1\n"
+            .as_bytes()
+            .to_vec();
+    let patch_meta_sha: String =
+        rattler_digest::compute_bytes_digest::<rattler_digest::Sha256>(&patch_meta)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    routes.insert(
+        format!("/files/{patch_whl}.metadata"),
+        (200, "text/plain; charset=utf-8".to_string(), patch_meta),
+    );
+    routes.insert(
+        "/simple/patch-bound/".to_string(),
+        (
+            200,
+            "application/vnd.pypi.simple.v1+json".to_string(),
+            serde_json::to_vec(&json!({
+                "meta": { "api-version": "1.1" },
+                "name": "patch-bound",
+                "files": [{
+                    "filename": patch_whl,
+                    "url": format!("/files/{patch_whl}"),
+                    "hashes": { "sha256": fake_sha256(patch_whl) },
+                    "requires-python": ">=3.12.1",
+                    "core-metadata": { "sha256": patch_meta_sha }
+                }]
+            }))
+            .expect("serialize patch-bound"),
+        ),
+    );
+
+    let local_whl_name = "local_wheel-2.6.0+cu124-cp312-cp312-manylinux_2_28_x86_64.whl";
+    let local_whl_encoded = "local_wheel-2.6.0%2Bcu124-cp312-cp312-manylinux_2_28_x86_64.whl";
+    let local_meta = wheel_metadata("local-wheel", "2.6.0+cu124", &[]).into_bytes();
+    let local_meta_sha: String =
+        rattler_digest::compute_bytes_digest::<rattler_digest::Sha256>(&local_meta)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    routes.insert(
+        format!("/files/{local_whl_encoded}.metadata"),
+        (200, "text/plain; charset=utf-8".to_string(), local_meta),
+    );
+    routes.insert(
+        "/simple/local-wheel/".to_string(),
+        (
+            200,
+            "application/vnd.pypi.simple.v1+json".to_string(),
+            serde_json::to_vec(&json!({
+                "meta": { "api-version": "1.1" },
+                "name": "local-wheel",
+                "files": [{
+                    "filename": local_whl_name,
+                    "url": format!("/files/{local_whl_encoded}"),
+                    "hashes": { "sha256": fake_sha256(local_whl_name) },
+                    "requires-python": ">=3.12",
+                    "core-metadata": { "sha256": local_meta_sha }
+                }]
+            }))
+            .expect("serialize local-wheel"),
+        ),
+    );
+
+    let (pypi_addr, downloads, server) = start_mock_http_server(routes).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let cf = cf_url.trim_end_matches('/');
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - pypi: {pypi_base}/files/{local_whl_encoded}
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: {pypi_base}/files/{local_whl_encoded}
+    name: local-wheel
+    version: "2.6.0+cu124"
+    sha256: "{}"
+    requires_python: ">=3.12"
+"#,
+            fake_sha256(local_whl_name)
+        ),
+    )
+    .expect("write base.lock");
+
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write config");
+
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[pypi-dependencies]\npatch-bound = \">=1.0\"\n").expect("write project");
+    let out_lock = tmp.path().join("project.lock");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache"))
+        .output()
+        .expect("run patch-bound + encoded wheel solve");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "expected python 3.12.16 to satisfy >=3.12.1 and %2B wheel URL to parse; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pypi = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(pypi.get("patch-bound").map(String::as_str), Some("1.0.0"));
+    assert_eq!(
+        pypi.get("local-wheel").map(String::as_str),
+        Some("2.6.0+cu124")
+    );
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+
+    // Invalid PyPI distribution filename in `base.lock` fails with EXIT_USAGE (2).
+    let bad_dist_lock = tmp.path().join("bad-dist.lock");
+    fs::write(
+        &bad_dist_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {pypi_index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - pypi: {pypi_base}/files/not-a-dist.txt
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: {pypi_base}/files/not-a-dist.txt
+    name: local-wheel
+    version: "1.0.0"
+    sha256: "{SHA256_A}"
+"#
+        ),
+    )
+    .expect("write bad-dist.lock");
+    let out_bad_dist = tmp.path().join("out-bad-dist.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&bad_dist_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_bad_dist)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-bad-dist"))
+        .output()
+        .expect("run bad-dist solve");
+    server.abort();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_USAGE)),
+        "expected EXIT_USAGE (2) for invalid PyPI filename, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("invalid PyPI distribution filename"),
+        "expected invalid filename diagnostic, got: {stderr}"
+    );
+    assert!(
+        !out_bad_dist.exists(),
+        "failed bad-dist.lock solve must not write output lockfile"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_pypi_index_priority_credentials_markers_and_env_path_collision() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+
+    // Two mock PEP 503 servers: `index_a` (listed first) serves `shared-pkg 1.0.0` with
+    // credentials in its wheel URL; `index_b` (listed second) serves `shared-pkg 2.0.0`.
+    // Declared priority requires `index_a` (`1.0.0`) to win over `index_b` (`2.0.0`).
+    let whl_a = "shared_pkg-1.0.0-py3-none-any.whl";
+    let meta_a = wheel_metadata("shared-pkg", "1.0.0", &[]).into_bytes();
+    let meta_a_sha: String =
+        rattler_digest::compute_bytes_digest::<rattler_digest::Sha256>(&meta_a)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+    let mut routes_a = BTreeMap::new();
+    routes_a.insert(
+        format!("/files/{whl_a}.metadata"),
+        (200, "text/plain; charset=utf-8".to_string(), meta_a),
+    );
+    let (addr_a, downloads_a, server_a) = start_mock_http_server(routes_a).await;
+
+    // Spin up a second server for `index_a`'s simple index that returns an absolute URL
+    // containing credentials pointing at `addr_a`.
+    let mut simple_a_routes = BTreeMap::new();
+    simple_a_routes.insert(
+        "/simple/shared-pkg/".to_string(),
+        (
+            200,
+            "application/vnd.pypi.simple.v1+json".to_string(),
+            serde_json::to_vec(&json!({
+                "meta": { "api-version": "1.1" },
+                "name": "shared-pkg",
+                "files": [{
+                    "filename": whl_a,
+                    "url": format!("http://whluser:whlsecret@{addr_a}/files/{whl_a}"),
+                    "hashes": { "sha256": fake_sha256(whl_a) },
+                    "requires-python": ">=3.12",
+                    "core-metadata": { "sha256": meta_a_sha }
+                }]
+            }))
+            .expect("serialize index_a shared-pkg"),
+        ),
+    );
+    let (simple_a_addr, _, simple_a_server) = start_mock_http_server(simple_a_routes).await;
+
+    let mut pkgs_b: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+    pkgs_b.insert(
+        "shared-pkg",
+        vec![PypiWheelEntry {
+            filename: "shared_pkg-2.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("shared-pkg", "2.0.0", &[]),
+            is_wheel: true,
+        }],
+    );
+    pkgs_b.insert(
+        "win-only-pkg",
+        vec![PypiWheelEntry {
+            filename: "win_only_pkg-1.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("win-only-pkg", "1.0.0", &[]),
+            is_wheel: true,
+        }],
+    );
+    let (addr_b, downloads_b, server_b) = start_mock_http_server(build_pep503_routes(pkgs_b)).await;
+
+    let index_a = format!("http://idxuser:idxsecret@{simple_a_addr}/simple");
+    let index_b = format!("http://{addr_b}/simple");
+    let cf = cf_url.trim_end_matches('/');
+
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - http://{simple_a_addr}/simple
+      - {index_b}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+"#
+        ),
+    )
+    .expect("write base.lock");
+
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{index_a}\", \"{index_b}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write config");
+
+    // 1. Index priority & credential stripping: `index_a` (1.0.0) wins over `index_b` (2.0.0),
+    //    and neither index credentials nor wheel URL credentials appear in `project.lock`.
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[pypi-dependencies]\nshared-pkg = \"*\"\n").expect("write project");
+    let out_lock = tmp.path().join("project.lock");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&out_lock)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-prio"))
+        .output()
+        .expect("run index priority solve");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pypi = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(
+        pypi.get("shared-pkg").map(String::as_str),
+        Some("1.0.0"),
+        "pypi_indexes[0] (1.0.0) must take priority over pypi_indexes[1] (2.0.0); got: {pypi:?}"
+    );
+    let rendered = fs::read_to_string(&out_lock).expect("read rendered lock");
+    for secret in ["idxuser", "idxsecret", "whluser", "whlsecret"] {
+        assert!(
+            !rendered.contains(secret),
+            "credential fragment {secret:?} leaked into rendered lockfile"
+        );
+    }
+
+    // 2. Named environment path collision: `--output <dir>/project.lock --envs-dir <dir>` with
+    //    `[envs.project]` fails with EXIT_USAGE (2) before writing any lockfile.
+    let collide_dir = tmp.path().join("collide");
+    fs::create_dir_all(&collide_dir).expect("create collide dir");
+    let collide_out = collide_dir.join("project.lock");
+    let collide_proj = tmp.path().join("project-collide.toml");
+    fs::write(&collide_proj, "[envs.project]\n").expect("write collide project");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(&base_lock)
+        .args(["--project"])
+        .arg(&collide_proj)
+        .args(["--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&collide_out)
+        .args(["--envs-dir"])
+        .arg(&collide_dir)
+        .args(["--cache-dir"])
+        .arg(tmp.path().join("cache-collide"))
+        .output()
+        .expect("run env collision solve");
+    let collide_stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_USAGE)),
+        "colliding named env path must exit 2, stderr: {collide_stderr}"
+    );
+    assert!(
+        collide_stderr.contains("project") && collide_stderr.contains("collides"),
+        "collision stderr must name the colliding environment, got: {collide_stderr}"
+    );
+    assert!(
+        !collide_out.exists(),
+        "colliding solve must not write project.lock"
+    );
+
+    // 3. Programmatic marker preservation: a Windows-only requirement passed through `SolveRequest`
+    //    must not be installed on `linux-64`.
+    let parsed_cfg = inflexa_pkg::config::ChannelConfig::from_file(&config).expect("load config");
+    let mut manifest = inflexa_pkg::project::ProjectManifest::default();
+    manifest.default_pypi.push(
+        "shared-pkg>=1.0"
+            .parse::<pep508_rs::Requirement>()
+            .expect("parse shared-pkg req"),
+    );
+    manifest.default_pypi.push(
+        "win-only-pkg>=1.0 ; sys_platform == 'win32'"
+            .parse::<pep508_rs::Requirement>()
+            .expect("parse win-only req"),
+    );
+    let marker_out = tmp.path().join("marker.lock");
+    inflexa_pkg::solve::solve_project(inflexa_pkg::solve::SolveRequest {
+        base_lock_path: base_lock.clone(),
+        output_lock_path: marker_out.clone(),
+        envs_dir: tmp.path().join("marker-envs"),
+        config: parsed_cfg,
+        manifest,
+        platforms: None,
+        cache_dir: Some(tmp.path().join("cache-marker")),
+    })
+    .await
+    .expect("marker solve must succeed");
+    let marker_pypi = pypi_versions_in_lock(&marker_out, "default");
+    assert_eq!(
+        marker_pypi.get("shared-pkg").map(String::as_str),
+        Some("1.0.0")
+    );
+    assert!(
+        !marker_pypi.contains_key("win-only-pkg"),
+        "win32-marked requirement must not be installed on linux-64: {marker_pypi:?}"
+    );
+
+    server_a.abort();
+    simple_a_server.abort();
+    server_b.abort();
+    assert_eq!(downloads_a.load(Ordering::SeqCst), 0);
+    assert_eq!(downloads_b.load(Ordering::SeqCst), 0);
+}

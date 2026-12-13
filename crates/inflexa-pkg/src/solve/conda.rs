@@ -1,0 +1,355 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rattler_conda_types::{
+    Channel, GenericVirtualPackage, MatchSpec, PackageName, RepoDataRecord, Subdir,
+};
+use rattler_networking::LazyClient;
+use rattler_repodata_gateway::{
+    ChannelRelationsMode, Gateway, GatewayError, RepoData, RepoDataSource, Source,
+};
+use rattler_solve::resolvo::Solver;
+use rattler_solve::{ChannelPriority, RepoDataIter, SolveError, SolverImpl, SolverTask};
+
+use crate::error::{PkgError, Result, format_error_chain};
+use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
+
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+const MAX_CONCURRENT_IO: usize = 16;
+
+pub struct CondaSolveInput<'a> {
+    pub environment: &'a str,
+    pub subdir: Subdir,
+    pub channels: &'a [Channel],
+    pub r2_channel: Option<&'a Channel>,
+    pub virtual_packages: &'a [GenericVirtualPackage],
+    pub base_records: &'a [RepoDataRecord],
+    pub requested: &'a [MatchSpec],
+}
+
+pub struct CondaSolveOutput {
+    pub records: Vec<RepoDataRecord>,
+    pub dropped_unused: Vec<String>,
+}
+
+pub fn build_gateway(cache_dir: &Path) -> Result<Gateway> {
+    let http_client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()
+        .map_err(|err| PkgError::Network {
+            target: "http-client".to_string(),
+            detail: err.to_string(),
+        })?;
+    Ok(Gateway::builder()
+        .with_client(LazyClient::from(http_client))
+        .with_cache_dir(cache_dir.join("repodata"))
+        .with_max_concurrent_requests(MAX_CONCURRENT_REQUESTS)
+        .with_max_concurrent_io(MAX_CONCURRENT_IO)
+        .finish())
+}
+
+pub async fn solve_conda(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+) -> Result<CondaSolveOutput> {
+    if input.base_records.is_empty() && input.requested.is_empty() {
+        return Ok(CondaSolveOutput {
+            records: Vec::new(),
+            dropped_unused: Vec::new(),
+        });
+    }
+
+    if input.requested.is_empty() && input.r2_channel.is_none() {
+        return Ok(CondaSolveOutput {
+            records: input.base_records.to_vec(),
+            dropped_unused: Vec::new(),
+        });
+    }
+
+    let sources = build_sources(gateway, input.r2_channel, input.channels, input.subdir).await?;
+
+    let mut requested_names = BTreeSet::new();
+    for spec in input.requested {
+        if let Some(exact) = spec.name.as_exact() {
+            requested_names.insert(exact.clone());
+        }
+    }
+
+    let mut unused_names = BTreeSet::new();
+    for record in input.base_records {
+        let name = &record.package_record.name;
+        if !requested_names.contains(name) {
+            unused_names.insert(name.clone());
+        }
+    }
+    let unused_sorted: Vec<PackageName> = unused_names.into_iter().collect();
+
+    let all_specs = build_specs(input.requested, &unused_sorted);
+    let repodata = gateway
+        .query(sources, [input.subdir, Subdir::NoArch], all_specs.clone())
+        .channel_relations(ChannelRelationsMode::Disabled)
+        .recursive(true)
+        .await
+        .map_err(|err| map_gateway_error(err, input.environment))?;
+
+    let locked_refs: Vec<&RepoDataRecord> = input.base_records.iter().collect();
+
+    // Tier 1: soft-prefer `base.lock` versions while keeping all catalog packages.
+    match run_resolvo(&repodata, &locked_refs, input.virtual_packages, &all_specs) {
+        Ok(mut records) => {
+            preserve_base_purls(&mut records, input.base_records);
+            return Ok(CondaSolveOutput {
+                records,
+                dropped_unused: Vec::new(),
+            });
+        }
+        Err(SolveError::Unsolvable(_)) => {}
+        Err(err) => return Err(PkgError::Solve(err.to_string())),
+    }
+
+    // Check whether the requested specs alone are satisfiable. If not, report Tier 4 conflict.
+    match run_resolvo(
+        &repodata,
+        &locked_refs,
+        input.virtual_packages,
+        input.requested,
+    ) {
+        Ok(_) => {}
+        Err(SolveError::Unsolvable(reasons)) => {
+            return Err(PkgError::Conflict {
+                environment: input.environment.to_string(),
+                platform: input.subdir.to_string(),
+                detail: reasons.join("\n"),
+            });
+        }
+        Err(err) => return Err(PkgError::Solve(err.to_string())),
+    }
+
+    // Tier 2: find a deterministic inclusion-minimal drop set over sorted unused catalog packages.
+    let mut kept_unused = Vec::new();
+    keep_maximal_unused(&mut kept_unused, &unused_sorted, &|trial| {
+        let specs = build_specs(input.requested, trial);
+        match run_resolvo(&repodata, &locked_refs, input.virtual_packages, &specs) {
+            Ok(_) => Ok(true),
+            Err(SolveError::Unsolvable(_)) => Ok(false),
+            Err(err) => Err(PkgError::Solve(err.to_string())),
+        }
+    })?;
+
+    let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
+    let dropped_unused: Vec<String> = unused_sorted
+        .iter()
+        .filter(|name| !kept_set.contains(name))
+        .map(|name| name.as_normalized().to_string())
+        .collect();
+
+    let final_specs = build_specs(input.requested, &kept_unused);
+    let mut records = run_resolvo(
+        &repodata,
+        &locked_refs,
+        input.virtual_packages,
+        &final_specs,
+    )
+    .map_err(|err| match err {
+        SolveError::Unsolvable(reasons) => PkgError::Conflict {
+            environment: input.environment.to_string(),
+            platform: input.subdir.to_string(),
+            detail: reasons.join("\n"),
+        },
+        other @ (SolveError::UnsupportedOperations(_)
+        | SolveError::ParseMatchSpecError(_)
+        | SolveError::DuplicateRecords(_)
+        | SolveError::Cancelled) => PkgError::Solve(other.to_string()),
+    })?;
+    preserve_base_purls(&mut records, input.base_records);
+
+    Ok(CondaSolveOutput {
+        records,
+        dropped_unused,
+    })
+}
+
+fn preserve_base_purls(solved: &mut [RepoDataRecord], base_records: &[RepoDataRecord]) {
+    let mut base_purls = BTreeMap::new();
+    for base in base_records {
+        if let Some(purls) = &base.package_record.purls {
+            base_purls.insert(base.package_record.name.clone(), purls.clone());
+        }
+    }
+    for record in solved {
+        if record.package_record.purls.is_none()
+            && let Some(purls) = base_purls.get(&record.package_record.name)
+        {
+            record.package_record.purls = Some(purls.clone());
+        }
+    }
+}
+
+async fn build_sources(
+    gateway: &Gateway,
+    r2_channel: Option<&Channel>,
+    channels: &[Channel],
+    target_subdir: Subdir,
+) -> Result<Vec<Source>> {
+    let mut sources = Vec::with_capacity(channels.len() + usize::from(r2_channel.is_some()));
+
+    if let Some(r2) = r2_channel {
+        let r2_label = r2.base_url.as_str();
+        // `rattler_repodata_gateway` treats 404 as an empty subdir only when `platform != NoArch`.
+        // Probe `noarch` first so an empty R2 channel returns empty subdirs instead of failing.
+        match gateway
+            .names([r2.clone()], [Subdir::NoArch])
+            .channel_relations(ChannelRelationsMode::Disabled)
+            .await
+        {
+            Ok(_) => {
+                sources.push(Source::Channel(r2.clone()));
+            }
+            Err(GatewayError::SubdirNotFoundError(_)) if target_subdir == Subdir::NoArch => {}
+            Err(GatewayError::SubdirNotFoundError(_)) => {
+                let target_names = gateway
+                    .names([r2.clone()], [target_subdir])
+                    .channel_relations(ChannelRelationsMode::Disabled)
+                    .await
+                    .map_err(|err| map_gateway_error(err, r2_label))?;
+                if !target_names.is_empty() {
+                    let name_set: HashSet<PackageName> = target_names.iter().cloned().collect();
+                    let names: Vec<String> = target_names
+                        .into_iter()
+                        .map(|name| name.as_normalized().to_string())
+                        .collect();
+                    sources.push(Source::Custom(Arc::new(SingleSubdirChannelSource {
+                        gateway: gateway.clone(),
+                        channel: r2.clone(),
+                        allowed_subdir: target_subdir,
+                        name_set,
+                        names,
+                    })));
+                }
+            }
+            Err(err) => {
+                return Err(map_gateway_error(err, r2_label));
+            }
+        }
+    }
+
+    for channel in channels {
+        sources.push(Source::Channel(channel.clone()));
+    }
+
+    Ok(sources)
+}
+
+struct SingleSubdirChannelSource {
+    gateway: Gateway,
+    channel: Channel,
+    allowed_subdir: Subdir,
+    name_set: HashSet<PackageName>,
+    names: Vec<String>,
+}
+
+#[async_trait]
+impl RepoDataSource for SingleSubdirChannelSource {
+    async fn fetch_package_records(
+        &self,
+        platform: Subdir,
+        name: &PackageName,
+    ) -> std::result::Result<Vec<Arc<RepoDataRecord>>, GatewayError> {
+        if platform != self.allowed_subdir || !self.name_set.contains(name) {
+            return Ok(Vec::new());
+        }
+        let spec = MatchSpec::from(name.clone());
+        let output = self
+            .gateway
+            .query([self.channel.clone()], [platform], [spec])
+            .channel_relations(ChannelRelationsMode::Disabled)
+            .recursive(false)
+            .await?;
+        let mut records = Vec::new();
+        for repodata in &output {
+            for record in repodata.iter_arc() {
+                records.push(Arc::clone(record));
+            }
+        }
+        Ok(records)
+    }
+
+    fn package_names(&self, platform: Subdir) -> Vec<String> {
+        if platform == self.allowed_subdir {
+            self.names.clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn build_specs(requested: &[MatchSpec], unused_names: &[PackageName]) -> Vec<MatchSpec> {
+    let mut specs = Vec::with_capacity(requested.len() + unused_names.len());
+    specs.extend(requested.iter().cloned());
+    for name in unused_names {
+        specs.push(MatchSpec::from(name.clone()));
+    }
+    specs
+}
+
+fn run_resolvo(
+    repodata: &[RepoData],
+    locked_records: &[&RepoDataRecord],
+    virtual_packages: &[GenericVirtualPackage],
+    specs: &[MatchSpec],
+) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
+    let available = repodata.iter().map(|repo| RepoDataIter(repo.iter()));
+    let task = SolverTask {
+        available_packages: available,
+        locked_packages: locked_records.to_vec(),
+        pinned_packages: Vec::new(),
+        additional_packages: Vec::new(),
+        virtual_packages: virtual_packages.to_vec(),
+        specs: specs.to_vec(),
+        constraints: Vec::new(),
+        timeout: None,
+        channel_priority: ChannelPriority::Strict,
+        exclude_newer: None,
+        strategy: rattler_solve::SolveStrategy::Highest,
+        dependency_overrides: Vec::new(),
+        excluded_candidates: Default::default(),
+        cancellation_token: None,
+    };
+    let result = Solver.solve(task)?;
+    Ok(result.records)
+}
+
+fn keep_maximal_unused(
+    kept: &mut Vec<PackageName>,
+    candidates: &[PackageName],
+    is_solvable: &dyn Fn(&[PackageName]) -> Result<bool>,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut trial = Vec::with_capacity(kept.len() + candidates.len());
+    trial.extend(kept.iter().cloned());
+    trial.extend(candidates.iter().cloned());
+    if is_solvable(&trial)? {
+        kept.extend(candidates.iter().cloned());
+        return Ok(());
+    }
+    if candidates.len() == 1 {
+        return Ok(());
+    }
+    let mid = candidates.len() / 2;
+    keep_maximal_unused(kept, &candidates[..mid], is_solvable)?;
+    keep_maximal_unused(kept, &candidates[mid..], is_solvable)?;
+    Ok(())
+}
+
+fn map_gateway_error(err: GatewayError, target: &str) -> PkgError {
+    PkgError::Network {
+        target: target.to_string(),
+        detail: format_error_chain(&err),
+    }
+}

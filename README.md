@@ -11,10 +11,23 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `ARCHITECTURE.md`: settled architecture decisions, shared interface contracts, and traps.
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
-- `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `tools` R-package ban check (`check-lock`).
-- `crates/inflexa-pkg`: workspace target for the static `rattler` orchestrator binary.
+- `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
+- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve` and the CLI frame for later subcommands).
 - `crates/inflexa-r-recipes`: workspace target for the R-to-conda recipe generator.
 - `scripts/`: public R2 channel index and verification scripts.
+
+## Run `inflexa-pkg solve`
+
+`inflexa-pkg solve` reads a base lockfile in `pixi.lock` format and a `project.toml` manifest. It solves the `default` and `tools` environments separately, writes `project.lock`, and writes each Tier 3 named environment to `envs/<name>.lock`:
+
+```bash
+cargo run --locked -p inflexa-pkg -- solve \
+  --base-lock pixi.lock \
+  --project project.toml \
+  --output project.lock
+```
+
+Pass `--config channels.toml` to configure channels or set `[default].r2_channel = "https://packages.inflexa.dev"`. If the configuration omits `r2_channel` or sets an empty value, `solve` skips the R2 channel. If an R2 channel returns HTTP 404 for a subdir, `solve` uses an empty subdir. Run `inflexa-pkg --help` to list the documented exit codes.
 
 ## Update the catalog and lockfile
 
