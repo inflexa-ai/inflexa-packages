@@ -1,4 +1,4 @@
-# Upstream R package sources compiled into https://packages.inflexa.ai (#6/#7).
+# Upstream R package sources compiled into https://packages.inflexa.dev (#6/#7).
 #
 # R packages join pixi.lock in #7 once the public R2 channel exists.
 # Every [[github]] entry must carry an exact 40-character lowercase commit SHA
