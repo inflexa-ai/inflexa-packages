@@ -36,6 +36,117 @@ Probing `rattler 0.55.13`, `rattler_package_streaming 0.29.2`, `uv-install-wheel
 - Building Python sdists during offline materialization (sdists must be pre-built into wheels or `.conda` archives before `materialize`).
 - Free-threaded `python` builds (`*_cp31Xt`, `python_site_packages_path = lib/python3.1Xt/site-packages`): `materialize` derives `cp31X` wheel tags, so it refuses a `python` record whose `python_site_packages_path` differs from the native `lib/python<major>.<minor>/site-packages` with exit code `2`.
 
+## Path-ownership map
+
+This section is the contract of the review. Each rule names the line that enforces it, the test that fails without it, and the findings that it answers. A finding outside the map extends the map or is hygiene. Lines refer to `d993e02`.
+
+The root cause of the open findings: `materialize` runs two installers into one prefix, `rattler` for conda packages and `uv-install-wheel` for wheels. Each installer knows its own files. No code holds the fact that both need: which package owns a path in the prefix. Each review round from 7 to 9 found one more spelling of that missing fact (a marked `.dist-info`, a `.dist-info` name, one `RECORD` entry, a payload path, the case of a reserved name). Rule O7, when approved, replaces these patches with one check that runs before the prefix exists.
+
+### Who writes a path
+
+| Path in the prefix | Written by | Record of the owner |
+|---|---|---|
+| `conda-meta/<key>.json` | `materialize`, `write_prefix_record` conda.rs:1136; removed by `unlink_package` mod.rs:228 | none: it is the record |
+| `__clobbers__/<pkg>/<path>` | `rattler` `ClobberRegistry` during a link; removed by `post_process` mod.rs:294 | the `original_path` of a prefix record entry |
+| a conda package file, `paths.json` entry, `noarch: python` remapped by `PythonInfo::get_python_noarch_target_path` | `rattler` `link_package` conda.rs:517, or `link_conda_cross_fs` conda.rs:676 | the prefix record of the package |
+| a `noarch: python` entry point `bin/<command>` | `write_unix_python_entry_point` conda.rs:1028 | the prefix record of the package |
+| a wheel payload file below `site-packages` | `uv_install_wheel::link_wheel_files` | the marked `RECORD` |
+| a wheel `.dist-info` (`RECORD`, `METADATA`, `WHEEL`, `INSTALLER`) | `uv_install_wheel::install_wheel` | its own `RECORD` |
+| a wheel console or gui script `bin/<name>` | `uv_install_wheel::write_script_entrypoints` | the marked `RECORD` |
+| a wheel `.data/scripts/<x>` to `bin/<x>`, `.data/data/<x>` to `<prefix>/<x>`, `.data/headers/<x>` to `include/python<major>.<minor>/<name>/<x>`, `.data/purelib/<x>` and `.data/platlib/<x>` to `site-packages/<x>` | `uv_install_wheel::install_data` wheel.rs:755-881 | the marked `RECORD` |
+| a `.pth` file below `site-packages` | a conda package or a wheel; Python reads it at start | as its package |
+| `bin/python3.<minor>` (real file), `bin/python3`, `bin/python` (softlinks) | the `python` package | the `python` prefix record |
+
+### Rules
+
+| Rule | Enforced at | Test | Findings | State |
+|---|---|---|---|---|
+| O1 A package entry path is relative, has no `..` and no empty form, and its first component is not `conda-meta` or `__clobbers__`. It holds for conda `paths.json`, custom `.conda` entries, installed prefix records, wheel zip entries, and wheel `RECORD` entries. | `validate_relative_package_path` conda.rs:1185-1215 (reserved first component :1208). Callers: conda.rs:309, :144, :158, :413-423; pypi.rs:755, :782, :1121, :1851. | `scenario_security_path_traversal_external_symlinks_and_tampered_metadata` | F1, F5, KT2-2, F16 (leading `..` half) | Holds. |
+| O2 A file that lands directly in `bin/` has no reserved Python script name (the set of `uv_install_wheel::reserved_script_name`), with one owner: the `python` package. The rule holds for a conda entry, a `noarch: python` `python-scripts/<x>` entry, a `noarch: python` entry point command, a wheel `.data/scripts/<x>`, a wheel `.data/data/bin/<x>`, and a wheel console or gui script. | `reject_reserved_script` conda.rs:933-943; `reject_reserved_bin_entry` conda.rs:946-972 (`bin` ignores ASCII case :966, `python-scripts/` remap :957-960, `python` :952); `validate_entry_point_command` conda.rs:974-980; wheel `.data` zip entries pypi.rs:949-981; cached wheel `.data/` pypi.rs:1193-1211 through `validate_reserved_scripts_in_dir` pypi.rs:1217; `entry_points.txt` pypi.rs:1035; `uv-install-wheel` at install (wheel.rs:265, :300). | `scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks` (spec: `Package entry with a reserved Python script name fails before prefix mutation`); `scenario_preflight_rejects_wheel_script_paths_data_scripts_and_ini_rules` | F33, F35, KT7-1, F37, KT7-2, KT7-4, KT7-5, KT4-1, KT3-1, KT3-2, KT4-3, F17 | Holds. The `python-scripts/` remap is byte-exact on both sides (`rattler` python.rs:128-136), so `Python-Scripts/x` is not remapped and does not reach `bin/`. |
+| O3 `conda-meta/` and `__clobbers__/` belong to the installer. No package entry, wheel `.data/data/` subdirectory, or `RECORD` entry targets them. `conda-meta` in the prefix is a real directory. | O1 for a first component; `.data/data/{conda-meta,__clobbers__}` of a custom wheel pypi.rs:960-965, of a cached wheel pypi.rs:1199-1205, through `RECORD` pypi.rs:1133; `conda-meta` symlink and non-directory refusal mod.rs:128-150. | `scenario_security_path_traversal_external_symlinks_and_tampered_metadata` (case 10, spec: `Reused prefix with a non-directory conda-meta fails before mutation`) | F1, F4, F34, F41 | **Missing for ASCII case (F41).** Each comparison is `==`. On APFS (`osx-64` and `osx-arm64` are supported platforms) `Conda-Meta/x` passes and lands in `conda-meta/`. Fix: one helper that compares a reserved name with `eq_ignore_ascii_case`, here and in `is_top_level_scheme_root` pypi.rs:1884-1893. |
+| O4 A prefix record read on a later run is valid: its paths obey O1, and a clobbered entry (`original_path` set) sits below `__clobbers__/<pkg>/`. | `validate_existing_prefix_records` conda.rs:394-429 (:409-421 for a clobbered entry); `collect_from_prefix` mod.rs:137. | `scenario_clobbering_conda_packages_re_materialize_cleanly`; `scenario_security_path_traversal_external_symlinks_and_tampered_metadata` | F5, KT2-1, F34 | Holds. |
+| O5 A path that two desired conda packages list: the package that the transaction links later wins. The earlier file moves to `__clobbers__/<pkg>/<path>` and `post_process` removes it. The result is not reported. | `rattler` default `ClobberMode::Rename` (clobber_registry.rs:23-38); `unclobber` in `post_process` (driver.rs:244-246); the cross-FS branch registers in the same registry (conda.rs:676-853). `clobbered_paths` is dropped at mod.rs:294. | `scenario_clobbering_conda_packages_re_materialize_cleanly` | none | Holds, silent. Question 2. |
+| O6 A path that a new or changed conda package lists and that no staying record owns is replaced, whatever is there. | `rattler` replaces a destination before it writes: `create_new` with `remove_existing_destination` (link.rs:197-212), `hardlink_to_destination` (:559-584), `symlink_to_destination` (:650). The cross-FS branch replaces with a rename (`atomic_replace_path` conda.rs:1086-1114, `create_symlink_replacing_existing` conda.rs:1116-1134). | `scenario_reused_prefix_directory_to_file_upgrade_conda_installer_and_unchanged_mode` | F17 (fixed by O2), F30 (rejected), F9 | Holds. The one in-place writer is `copy_to_destination` (link.rs:668-680, `fs::copy`), which F30 names. It is not reachable on the product path. |
+| O7 A path that a resolved wheel writes is not a path that a desired conda package writes. **Rule to approve: refuse.** The check runs before `Prefix::create` and exits `1`. The message names the wheel, the path, and the conda package. | Today: `refuse_wheel_dist_info_collisions` mod.rs:453-499 with `conda_dist_info_dirs` conda.rs:223-246. It compares `.dist-info` directories only, and it computes the wheel-side name from the normalized filename (mod.rs:485-488), not from the unpacked wheel (`uv-install-wheel` `find_dist_info`, install.rs:35). Without a refusal `uv` replaces the conda file: `link_wheel_files` links the whole tree with `OnExistingDirectory::Merge` (linker.rs:253-283), `uv-fs` renames over an existing file (link.rs:802-870), `install_data` moves `.data/` (wheel.rs:755-881), console scripts are written into `bin/` (install.rs:97-118). | `scenario_wheel_and_conda_package_with_same_dist_info_fail_before_prefix_exists` (cached conda source; a name whose `.dist-info` spelling equals its normalized form) | F38, F-A, KT9-1, KT9-2, F40, KT9-3, KT9-4 | **Missing.** Conda destinations: each `paths.json` entry through `get_python_noarch_target_path`, plus `bin/<command>` for each `noarch: python` entry point. Wheel destinations: each file of the unpacked tree or of the zip (the walk that preflight already does, because `link_wheel_files` links the tree and not `RECORD`) through the `.data` mapping in the table above, plus each console and gui script. The check replaces the two functions of today. |
+| O8 A path that a staying installed conda record owns is never deleted by a wheel uninstall: the `INSTALLER` or `RECORD` of a marked `.dist-info`, and each marked `RECORD` entry. A path of a removed record may go, because the transaction unlinks that package. | `uninstall_managed_wheels` pypi.rs:1547; the `conda_owned` map pypi.rs:1613-1624; the owner of a marked `.dist-info` pypi.rs:1732-1745; a `RECORD` entry pypi.rs:1853-1858. | `scenario_conda_owned_dist_info_with_installer_marker_is_never_uninstalled`; `scenario_wheel_record_entry_owned_by_staying_conda_package_is_never_deleted` | F36, F39, F-B, KT9-2 | Holds. With O7, `materialize` cannot make the state that these checks refuse. They stay for a prefix that another tool made, and they fail closed. |
+| O9 `uninstall_wheel` deletes only the paths of a validated marked `RECORD`: `RECORD` is a regular file, each entry stays inside the prefix, is not a directory root or a shared scheme root, is not a directory on disk, and no ancestor below `lib` is a symlink. All marked wheels are validated before the first uninstall. | `RECORD` type pypi.rs:1783-1790 and pypi.rs:2064-2081; containment pypi.rs:1816-1847; directory root :1837-1842; shared scheme root :1863-1868 (`is_top_level_scheme_root` pypi.rs:1884-1893); directory on disk :1871-1878; symlinked `lib`, `pythonX.Y`, `site-packages`, `.dist-info`, `INSTALLER` pypi.rs:1563-1708; validation before deletion pypi.rs:1601 and :1760-1766. | `scenario_two_pass_wheel_uninstall_and_directory_record_rejection`; `scenario_planted_non_regular_record_in_prefix_fails_before_wheel_links`; `scenario_reused_prefix_reconciles_obsolete_conda_packages_and_wheels` | KT2-2, KT2-4, KT7-7, F-D, F4, F16 (rejected half) | Holds. A shared-root name in another ASCII case (`Bin`) is refused on a case-insensitive filesystem by the directory check at :1871. |
+| O10 The `.dist-info` directory of a wheel is the one such directory of the unpacked wheel, and it agrees with `METADATA` name and version and with the wheel filename. | `find_single_dist_info_dir` pypi.rs:370-410; the cached entry pypi.rs:469-485; the zip scan pypi.rs:764, :802, :847-852; `uv-install-wheel` install.rs:72-84. | `scenario_pypi_wheel_tag_filtering_digest_checks_and_preflight`; `scenario_preflight_rejects_wheel_script_paths_data_scripts_and_ini_rules` | KT2-3, KT9-1 | Holds for the identity. O7 reads the wrong source today (the filename). It must read `CachedWheelEntry.dist_info_name` pypi.rs:297 and the single directory of the custom wheel. |
+| O11 A path that two resolved wheels write: the wheel installed later wins, in lockfile order. The `uv` warning `InstallState::warn_package_conflicts` (linker.rs:106) needs a preview flag, warns only, and is not called (mod.rs:308). The lockfile names each PyPI package once (pypi.rs:149-155), so the case needs two distributions that ship the same file. | none | none | none raised; the evidence of F40 names the uncalled warning | **Gap in the map.** No reviewer raised it. Question 2. |
+| O12 A script below `bin/` has one writer: a conda package file, a `noarch: python` entry point, a wheel `.data/scripts/<x>` file, or a wheel console or gui script. Its name obeys O2. Its owner follows O5, O7, and O11. The `python` package owns `bin/python3.<minor>` (real file, prefix placeholder patched), `bin/python3`, and `bin/python`. | O2 for the name; O5, O7, O11 for the owner. | as O2, O7 | as O2, O7 | O2 holds. O7 and O11 as above. |
+| O13 Prefix-root data and headers have one writer: a conda package file, a wheel `.data/data/<x>` file, or a wheel `.data/headers/<x>` file. The reserved directories of O3 apply below `.data/data/`. | O3 for the reserved directories; O5, O7, O11 for the owner. | `scenario_preflight_rejects_wheel_script_paths_data_scripts_and_ini_rules` (reserved part) | KT5-1, KT5-2 (rejected, follow-up) | The reserved part holds. The owner is O7. |
+| O14 A `.pth` file below `site-packages` is a payload file. Python reads it at interpreter start (spec: `Native Python site-packages .pth registration`). `materialize` reads none and runs no interpreter. Its owner follows O5 and O7. | O5, O7. | `scenario_python_pth_execution_through_site_addsitedir_without_pythonpath` | none | Holds by O5. A wheel `.pth` can replace a conda `.pth` today (O7). |
+| O15 A reserved name ignores ASCII case. A package path is compared byte for byte, as on the product filesystem (Linux). | `bin` conda.rs:966. | case `Bin/python3.13` in `scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks` | F37 (fixed), F41 (open) | Partly. O3 is the open case. |
+| O16 Links. A package symlink is relative and stays inside its package root by depth. A cached wheel symlink stays inside the wheel root, and no symlink sits below `.dist-info` or `.data/`. `uv_extract` makes no symlink from a zip. A prefix file that shares the inode with a `pkg-cache/` file is never written in place: `uv-fs` renames over, `RECORD` gets a mutable copy, the `rattler` entry-point writer is replaced by the atomic writer, and a hardlinked installed `RECORD` is removed before `uv` writes it. Cross-filesystem and read-only caches give symlinks with an absolute canonical target. No ancestor symlink escapes the root. | conda.rs:333-351, `validate_symlink_target_within_root` conda.rs:1261-1312, `ExternalSymlinkPolicy::Deny` conda.rs:513, :639, :878; pypi.rs:603-672; `empty_python_link_json_override` conda.rs:988-999; `unlink_existing_installed_record` pypi.rs:2064-2081; `create_symlink_replacing_existing` conda.rs:1116-1134; `install_readonly_cached_wheel` pypi.rs:2151; `ensure_no_escaping_ancestors` conda.rs:1217-1259; `uv-fs` link.rs:802-870. | `scenario_security_path_traversal_external_symlinks_and_tampered_metadata`; `scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev`; `scenario_single_fs_hardlink_or_reflink_with_placeholder_softlink_noarch_and_wheels`; `scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks` | F2, F7, F9, F10, F14, F15, F16, F18, F20, F24, F26, F30, F31, KT-10, KT-12, KT2-10 | Holds. The rejected findings treat the prefix or the cache as attacker input. The threat model (`ARCHITECTURE.md`) says that both are our build output. |
+| O17 `--prefix` is operator input: a lexical absolute UTF-8 path with no control character, with no shell quote metacharacter when entry points are written, and its `conda-meta` is a real directory. | `resolve_target_prefix` mod.rs:335-380; `validate_prefix_for_python_scripts` mod.rs:382-395; `normalize_lexical_path` lockfile.rs:20-34. | `scenario_relative_prefix_normalization_and_re_materialization` | KT-1, F6, KT3-4, F29 (rejected) | Holds. |
+
+### Order of the operations
+
+| Step | Operation | Code | It may assume | It must not |
+|---|---|---|---|---|
+| 0 | `solve` (#12) writes `project.lock`. | `solve/` | the lockfile is generated input | - |
+| 1 | Read the lock. Require the environment and the platform. | mod.rs:91-92, lockfile.rs:140, :161 | step 0 | touch the filesystem |
+| 2 | Resolve `--prefix` and `--platform`. | mod.rs:81-82, :335-412 | operator input | create the prefix |
+| 3 | Index `custom-pkgs/`. | mod.rs:94-105, conda.rs:1314, pypi.rs:55 | `custom-pkgs/` is our build output | extract an archive |
+| 4 | Conda preflight: cache directory or custom archive, digests, O1, O2, O3, O16. | mod.rs:107-123, conda.rs:90-222, :248-392 | the cache and `custom-pkgs/` are our build output | write to the cache or to the prefix |
+| 5 | Read the installed records. Build the transaction. | mod.rs:127-174, conda.rs:394-429 | the prefix is our output (O4) | unlink a path |
+| 6 | `python_info`. | mod.rs:176-190 | step 5 | - |
+| 7 | Wheel preflight: tags, digests, O1, O2, O3, O10, O16. | mod.rs:192-198, pypi.rs:92-222, :512-948 | as step 4 | write to the prefix (a custom wheel is read from the zip) |
+| 8 | Ownership check of a wheel against a conda package. | mod.rs:200, :453-499 | steps 4 and 7 are complete, so each destination set is known | - (today: **O7 is missing**) |
+| 9 | Uninstall the managed wheels. | mod.rs:203-207, pypi.rs:1547-1770 | the prefix is our output; O8 holds for a foreign prefix | delete a conda-owned path |
+| 10 | Create the prefix and the driver. | mod.rs:209-222 | steps 1 to 9 passed | - |
+| 11 | Unlink the removed conda packages. | mod.rs:224-236 | `conda-meta` agrees with the prefix | - |
+| 12 | Remove the empty directories. | mod.rs:238-247 | step 11 | remove a directory that a new package needs |
+| 13 | Link the conda packages. | mod.rs:249-292, conda.rs:488-853 | steps 4, 11, 12 | write to the cache |
+| 14 | `post_process`. | mod.rs:294-300 | step 13 is complete | - |
+| 15 | Install the wheels. | mod.rs:302-322, pypi.rs:1910-2062 | **assumes O7**; today only the `.dist-info` class is enforced | write to the cache |
+
+Step 15 is the only step that writes without a rule for what it replaces: `uv` replaces a file, and nothing above it in the table tells whether a conda package owns that file. O7 makes the assumption true.
+
+### Finding map
+
+Open findings:
+
+| Finding | Row | Kind |
+|---|---|---|
+| KT9-1 | O7, O10 | gap: the collision check reads the wheel filename |
+| KT9-2 | O7, O8 | gap: the payload class is not refused on the install side |
+| KT9-3 | O7 | test: the custom `.conda` source has no case |
+| KT9-4 | O7 | falls out of the O7 check |
+| KT9-5 | none | hygiene: this section and `tasks.md` |
+| KT9-6 | none | hygiene: comments in the test file |
+| F40 | O7 | gap: the payload and `.data` classes are not refused |
+| F41 | O3, O15 | gap: the reserved-name comparison is case-sensitive |
+
+Closed findings of this class, by row:
+
+| Row | Findings (rejected where marked) |
+|---|---|
+| O1 | F1, F5, F16 (leading `..` half) |
+| O2 | F17, F33, F35, KT7-1, KT3-1, KT3-2, KT4-1, KT4-3 |
+| O3 | F1, F4, F34 |
+| O4 | F5, KT2-1, F34 |
+| O6 | F9, F17, F30 (rejected) |
+| O7 | F38, F-A |
+| O8 | F36, F39, F-B |
+| O9 | F4, KT2-2, KT2-4, KT7-7, F-D |
+| O10 | KT2-3 |
+| O13 | KT5-1, KT5-2 (rejected) |
+| O15 | F37 |
+| O16 | F2, F7, F9, F10 (rejected), F14, F15, F16, F18, F20, F24, F26 (rejected), F31 (rejected), KT-10, KT-12, KT2-10 |
+| O17 | KT-1, F6, KT3-4, F29 (rejected) |
+
+Findings with no row: F12 (URL credentials in a message: not a path), KT5-3, KT5-4 (module layout and documents), F-E (comments). Each is hygiene.
+
+Rows with no finding: O5 and O11. A path shared by two conda packages, or by two wheels, is resolved in silence today. No reviewer raised it. It is the remaining gap of the map, and it is a decision (question 2).
+
+### Questions for the user
+
+1. **O7.** Approve the refusal. Before the prefix exists, `materialize` exits `1` when a path of a wheel is also a path of a desired conda package. The message names the wheel, the path, and the conda package. The operator then changes the lockfile. The alternative lets one side win and reports it. The recommendation is the refusal. The goal is a flat and self-consistent prefix, and the lockfile alone decides what the prefix holds.
+2. **O5 and O11.** Today a path that two conda packages list is resolved in silence (the later package wins, the `conda` behavior), and the same holds for two wheels (the `pip` behavior). Keep both as they are, or refuse them with the O7 rule? The recommendation is to keep both: such overlaps are common in `conda-forge` (license files, namespace `__init__.py`), and a refusal would reject lockfiles that `pixi` and `pip` accept.
+3. **O15.** Fix F41 with one helper that compares a reserved name without ASCII case, at each site of O3 and O9. Keep the package path comparison byte-exact. Approve?
+4. **O7 destinations.** The wheel destination mapping follows PEP 427 (the `.data` categories of the table) and lives in our code. `uv-install-wheel` gives no function that returns the destinations. Each category gets a test. The alternative limits O7 to `site-packages` and `bin/`. The recommendation is the full mapping: a missing category is the next review round.
+5. **Scope of the one commit.** O7 with O10 (the check, its tests for the cached and the custom source of each side), O3 with O15 (the helper and its test), the `KT9-5` documents, and the `KT9-6` comments. O8 and O9 stay as they are. One review round against this map. Approve?
+
 ## Decisions
 
 ### 1. CLI contract (`inflexa-pkg materialize`)
