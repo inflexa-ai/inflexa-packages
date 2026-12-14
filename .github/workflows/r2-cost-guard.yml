@@ -48,7 +48,9 @@ jobs:
   guard:
     name: Turn off public access when the monthly cost passes the limit
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-    environment: r2-guard
+    environment:
+      name: r2-guard
+      deployment: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # A run that turns off access must finish and open its issue.
