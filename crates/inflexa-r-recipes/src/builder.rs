@@ -1,0 +1,808 @@
+use crate::dcf::{Dependency, is_base_package};
+use crate::error::{RecipeError, Result};
+use crate::fetch::{BIOCONDUCTOR_URL, CRAN_URL};
+use crate::recipe::{
+    About, Build, DynamicLinking, GitSource, PackageHeader, R_BASE_SPEC, Recipe, Requirements,
+    Source, Test, UrlSource,
+};
+use crate::resolve::{Origin, Package, bioc_path};
+use crate::sysreqs::{Mapped, override_for};
+
+const BUILD_SCRIPT: &str = "R CMD INSTALL --build .";
+/// The copy that `r-base` ships of each standard license, under this prefix.
+const R_LICENSE_DIR: &str = "${{ PREFIX }}/lib/R/share/licenses/";
+
+/// The build requirements of each compiled package. The generator does not
+/// predict the languages or the BLAS link of a package from its files,
+/// because `configure` writes files at build time (`src/Makevars`).
+/// `r-base` brings `libblas` and `liblapack` into the host and run
+/// environments, so they are no requirement of their own.
+const COMPILED_BUILD: [&str; 4] = [
+    "${{ compiler('c') }}",
+    "${{ compiler('cxx') }}",
+    "${{ compiler('fortran') }}",
+    "make",
+];
+
+/// What the generator knows about one package of the closure when it writes
+/// the recipe.
+pub struct PackageFacts<'a> {
+    pub package: &'a Package,
+    /// The sha256 of the source archive, when the source is an archive.
+    pub sha256: Option<&'a str>,
+    /// Whether the package directory has a `src` entry, of any type.
+    pub has_src: bool,
+    pub needs_compilation: Option<bool>,
+    /// The conda packages that `SystemRequirements` maps to.
+    pub mapped: &'a Mapped,
+    pub license: &'a str,
+    pub title: &'a str,
+    pub description: &'a str,
+    pub url: Option<&'a str>,
+}
+
+pub struct BuildContext {
+    /// The Bioconductor version of the catalog, as `r-sources.toml` names it.
+    pub bioc_version: String,
+}
+
+/// Keep the first spec of each conda package name: a dependency of both
+/// `Imports` and `LinkingTo` keeps the constraint of `Imports`.
+fn dedup(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        // A Jinja expression such as a compiler is one spec of its own.
+        let name = if item.starts_with("${{") {
+            item.clone()
+        } else {
+            item.split_whitespace().next().unwrap_or(&item).to_string()
+        };
+        if !names.contains(&name) {
+            names.push(name);
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn archive_name(package: &Package) -> String {
+    format!("{}_{}.tar.gz", package.name, package.r_version)
+}
+
+fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
+    let package = facts.package;
+    let mut sources = Vec::new();
+    match &package.origin {
+        Origin::Cran => {
+            let file = archive_name(package);
+            sources.push(
+                UrlSource {
+                    url: vec![
+                        format!("{CRAN_URL}/src/contrib/{file}"),
+                        format!("{CRAN_URL}/src/contrib/Archive/{}/{file}", package.name),
+                    ],
+                    sha256: facts.sha256.map(str::to_string),
+                    target_directory: None,
+                }
+                .into(),
+            );
+        }
+        Origin::Bioc(repo) => {
+            let file = archive_name(package);
+            sources.push(
+                UrlSource {
+                    url: vec![format!(
+                        "{BIOCONDUCTOR_URL}/{}/{}/src/contrib/{file}",
+                        ctx.bioc_version,
+                        bioc_path(*repo)
+                    )],
+                    sha256: facts.sha256.map(str::to_string),
+                    target_directory: None,
+                }
+                .into(),
+            );
+        }
+        Origin::CranArchive { file } => {
+            sources.push(
+                UrlSource {
+                    url: vec![format!(
+                        "{CRAN_URL}/src/contrib/Archive/{}/{file}",
+                        package.name
+                    )],
+                    sha256: facts.sha256.map(str::to_string),
+                    target_directory: None,
+                }
+                .into(),
+            );
+        }
+        Origin::GitHub { repo, commit, .. } => {
+            sources.push(
+                GitSource {
+                    git: format!("https://github.com/{repo}"),
+                    rev: commit.clone(),
+                }
+                .into(),
+            );
+        }
+        Origin::Git { url, commit, .. } => {
+            sources.push(
+                GitSource {
+                    git: url.clone(),
+                    rev: commit.clone(),
+                }
+                .into(),
+            );
+        }
+    }
+    if let Some(override_) = override_for(&package.name) {
+        sources.extend(override_.sources);
+    }
+    sources
+}
+
+fn subdir_of(origin: &Origin) -> Option<&str> {
+    match origin {
+        Origin::GitHub { subdir, .. } | Origin::Git { subdir, .. } => subdir.as_deref(),
+        Origin::Cran | Origin::Bioc(_) | Origin::CranArchive { .. } => None,
+    }
+}
+
+/// The commands of the build: the environment of the override first, then the
+/// install of the package directory. Each value is quoted: a space in a value
+/// ends an `export` assignment.
+fn build_script(origin: &Origin, override_: Option<&crate::sysreqs::Override>) -> Vec<String> {
+    let mut script: Vec<String> = override_
+        .map(|override_| &override_.script_env)
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| format!("export {name}=\"{value}\""))
+        .collect();
+    script.push(match subdir_of(origin) {
+        Some(subdir) => format!("cd {subdir} && {BUILD_SCRIPT}"),
+        None => BUILD_SCRIPT.to_string(),
+    });
+    script
+}
+
+fn home(facts: &PackageFacts<'_>) -> String {
+    let package = facts.package;
+    if let Some(urls) = facts.url
+        && let Some(first) = urls
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .find(|url| !url.is_empty())
+    {
+        return first.to_string();
+    }
+    match &package.origin {
+        Origin::Cran | Origin::CranArchive { .. } => {
+            format!("https://CRAN.R-project.org/package={}", package.name)
+        }
+        Origin::Bioc(repo) => format!("{BIOCONDUCTOR_URL}/{}/{}", bioc_path(*repo), package.name),
+        Origin::GitHub { repo, .. } => format!("https://github.com/{repo}"),
+        Origin::Git { url, .. } => url.clone(),
+    }
+}
+
+/// A file name with no directory part and no glob character:
+/// `rattler-build` copies each `about.license_file` from the build host into
+/// the package, so `../` or `*` must not reach it.
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Map an R `License` field to a license expression and the license files to
+/// ship, as conda-forge does: a standard license takes the copy that `r-base`
+/// ships in `lib/R/share/licenses/`, and `+ file X` adds `X` from the package.
+/// A field that names a file alone (`file LICENSE`) gives the SPDX reference
+/// `LicenseRef-<Package>`: the file holds the terms.
+pub fn map_license(license: &str, package: &str) -> Result<(String, Vec<String>)> {
+    const KNOWN: &[(&str, &str, Option<&str>)] = &[
+        ("GPL-2", "GPL-2.0-only", Some("GPL-2")),
+        ("GPL-3", "GPL-3.0-only", Some("GPL-3")),
+        ("GPL (>= 2)", "GPL-2.0-or-later", Some("GPL-2")),
+        ("GPL (>= 2.0)", "GPL-2.0-or-later", Some("GPL-2")),
+        ("GPL (>= 3)", "GPL-3.0-or-later", Some("GPL-3")),
+        ("GPL (>= 3.0)", "GPL-3.0-or-later", Some("GPL-3")),
+        ("GPL (== 2)", "GPL-2.0-only", Some("GPL-2")),
+        ("GPL (== 3)", "GPL-3.0-only", Some("GPL-3")),
+        ("LGPL-2", "LGPL-2.0-only", Some("LGPL-2")),
+        ("LGPL-2.1", "LGPL-2.1-only", Some("LGPL-2.1")),
+        ("LGPL-3", "LGPL-3.0-only", Some("LGPL-3")),
+        ("LGPL (>= 2)", "LGPL-2.0-or-later", Some("LGPL-2")),
+        ("LGPL (>= 2.1)", "LGPL-2.1-or-later", Some("LGPL-2.1")),
+        ("LGPL (>= 3)", "LGPL-3.0-or-later", Some("LGPL-3")),
+        ("AGPL-3", "AGPL-3.0-only", Some("AGPL-3")),
+        ("AGPL (>= 3)", "AGPL-3.0-or-later", Some("AGPL-3")),
+        ("MIT", "MIT", Some("MIT")),
+        ("MIT License", "MIT", Some("MIT")),
+        ("Apache License (>= 2.0)", "Apache-2.0", Some("Apache-2.0")),
+        ("Apache License (>= 2)", "Apache-2.0", Some("Apache-2.0")),
+        ("Apache License (== 2.0)", "Apache-2.0", Some("Apache-2.0")),
+        ("Apache License (== 2)", "Apache-2.0", Some("Apache-2.0")),
+        ("Apache License 2.0", "Apache-2.0", Some("Apache-2.0")),
+        ("BSD_2_clause", "BSD-2-Clause", Some("BSD_2_clause")),
+        ("BSD 2-clause License", "BSD-2-Clause", Some("BSD_2_clause")),
+        ("BSD_3_clause", "BSD-3-Clause", Some("BSD_3_clause")),
+        ("Artistic-2.0", "Artistic-2.0", Some("Artistic-2.0")),
+        ("Artistic License 2.0", "Artistic-2.0", Some("Artistic-2.0")),
+        ("GPL (> 2)", "GPL-3.0-or-later", Some("GPL-3")),
+        ("GPL (== 3.0)", "GPL-3.0-only", Some("GPL-3")),
+        (
+            "GNU General Public License (>= 3)",
+            "GPL-3.0-or-later",
+            Some("GPL-3"),
+        ),
+        (
+            "GNU General Public License version 3",
+            "GPL-3.0-only",
+            Some("GPL-3"),
+        ),
+        ("LGPL (>= 2.0)", "LGPL-2.0-or-later", Some("LGPL-2")),
+        // `r-base` ships no copy of the Mozilla Public License: the package
+        // `LICENSE` file holds it, as the `r-data.table` feedstock does.
+        ("MPL-2.0", "MPL-2.0", None),
+        ("MPL (>= 2)", "MPL-2.0", None),
+        ("Mozilla Public License 2.0", "MPL-2.0", None),
+        ("CC0", "CC0-1.0", Some("CC0-1.0")),
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for part in license.split(['|', '+']).map(str::trim) {
+        if part.is_empty() {
+            continue;
+        }
+        if part.to_ascii_lowercase().contains("file") {
+            let file = part.split_whitespace().last().unwrap_or("");
+            if !is_plain_file_name(file) {
+                return Err(RecipeError::source(format!(
+                    "{package}: License {license:?}: {file:?} is not a plain file name"
+                )));
+            }
+            files.push(file.to_string());
+            continue;
+        }
+        match KNOWN.iter().find(|(raw, _, _)| *raw == part) {
+            Some((_, spdx, Some(bundled))) => {
+                let path = format!("{R_LICENSE_DIR}{bundled}");
+                if !files.contains(&path) {
+                    files.push(path);
+                }
+                parts.push((*spdx).to_string());
+            }
+            Some((_, spdx, None)) => parts.push((*spdx).to_string()),
+            None => parts.push(part.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        parts.push(format!("LicenseRef-{package}"));
+    }
+    Ok((parts.join(" OR "), files))
+}
+
+fn dependency_specs(package: &Package, include_linking_to: bool) -> Vec<String> {
+    let spec = |dependency: &Dependency| {
+        (!is_base_package(&dependency.name)).then(|| dependency.conda_spec())
+    };
+    let mut specs: Vec<String> = package
+        .depends
+        .iter()
+        .chain(&package.imports)
+        .filter_map(spec)
+        .collect();
+    if include_linking_to {
+        specs.extend(package.linking_to.iter().filter_map(spec));
+    }
+    specs
+}
+
+pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Recipe> {
+    let package = facts.package;
+    let mapped = facts.mapped;
+    let override_ = override_for(&package.name);
+
+    let compiled =
+        facts.needs_compilation == Some(true) || !package.linking_to.is_empty() || facts.has_src;
+
+    let mut host = vec![R_BASE_SPEC.to_string()];
+    host.extend(dependency_specs(package, true));
+    host.extend(mapped.host.iter().cloned());
+    if let Some(override_) = &override_ {
+        host.extend(override_.host.iter().cloned());
+    }
+    let host = dedup(host);
+
+    let mut run = vec![R_BASE_SPEC.to_string()];
+    run.extend(dependency_specs(package, false));
+    run.extend(mapped.run.iter().cloned());
+    let run = dedup(run);
+
+    let mut build = Vec::new();
+    let mut dynamic_linking = None;
+    let noarch = (!compiled).then(|| "generic".to_string());
+    if compiled {
+        build.extend(COMPILED_BUILD.map(String::from));
+        dynamic_linking = Some(DynamicLinking {
+            rpaths: vec!["lib/R/lib/".to_string(), "lib/".to_string()],
+        });
+    }
+    build.extend(mapped.build.iter().cloned());
+    let build = dedup(build);
+
+    let (license, license_file) = map_license(facts.license, &package.name)?;
+
+    Ok(Recipe {
+        package: PackageHeader {
+            name: format!("r-{}", package.name.to_ascii_lowercase()),
+            version: package.version.clone(),
+        },
+        source: sources(facts, ctx),
+        build: Build {
+            number: 0,
+            noarch,
+            script: build_script(&package.origin, override_.as_ref()),
+            dynamic_linking,
+        },
+        requirements: Requirements { build, host, run },
+        tests: vec![Test {
+            script: vec![format!("R -e \"library('{}')\"", package.name)],
+        }],
+        about: About {
+            homepage: home(facts),
+            license,
+            license_file,
+            summary: facts.title.to_string(),
+            description: facts.description.to_string(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dcf::{Dependency, Description};
+    use crate::resolve::{BiocRepo, ExplicitPackage};
+    use crate::sysreqs::map_system_requirements;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn context() -> BuildContext {
+        BuildContext {
+            bioc_version: "3.24".to_string(),
+        }
+    }
+
+    fn dep(name: &str, constraint: Option<&str>) -> Dependency {
+        Dependency {
+            name: name.to_string(),
+            constraint: constraint.map(str::to_string),
+        }
+    }
+
+    fn package(name: &str, r_version: &str, origin: Origin) -> Package {
+        Package {
+            name: name.to_string(),
+            version: r_version.replace('-', "_"),
+            r_version: r_version.to_string(),
+            origin,
+            md5sum: None,
+            depends: Vec::new(),
+            imports: Vec::new(),
+            linking_to: Vec::new(),
+            needed_by: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_pure_r_package_gets_a_noarch_recipe() {
+        let package = Package {
+            imports: vec![dep("methods", None), dep("R6", Some(">=2.0"))],
+            ..package("glue", "1.8.1", Origin::Cran)
+        };
+        let facts = PackageFacts {
+            package: &package,
+            sha256: Some("abc123"),
+            has_src: false,
+            needs_compilation: Some(false),
+            mapped: &Mapped::default(),
+            license: "MIT + file LICENSE",
+            title: "Implementation of a gluing operator",
+            description: "An implementation of glue.\n",
+            url: Some("https://glue.tidyverse.org/, https://github.com/tidyverse/glue"),
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        let yaml = recipe.to_string();
+        assert!(yaml.contains("  noarch: generic\n"), "{yaml}");
+        assert!(yaml.contains("  sha256: abc123\n"), "{yaml}");
+        assert!(
+            yaml.contains("  - https://cran.r-project.org/src/contrib/glue_1.8.1.tar.gz\n"),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains(
+                "  - https://cran.r-project.org/src/contrib/Archive/glue/glue_1.8.1.tar.gz\n"
+            ),
+            "{yaml}"
+        );
+        assert!(!yaml.contains("compiler"), "{yaml}");
+        assert!(!yaml.contains("rpaths"), "{yaml}");
+        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "r-r6 >=2.0"]);
+        assert_eq!(recipe.requirements.run, recipe.requirements.host);
+        assert_eq!(recipe.about.license, "MIT");
+        assert_eq!(
+            recipe.about.license_file,
+            ["${{ PREFIX }}/lib/R/share/licenses/MIT", "LICENSE"]
+        );
+        assert_eq!(recipe.about.homepage, "https://glue.tidyverse.org/");
+        assert_eq!(recipe.tests.len(), 1);
+        assert_eq!(recipe.tests[0].script, ["R -e \"library('glue')\""]);
+    }
+
+    #[test]
+    fn a_compiled_package_gets_compilers_rpaths_and_linkingto_in_host_only() {
+        let mut package = Package {
+            imports: vec![dep("Rcpp", Some(">=0.11.0"))],
+            linking_to: vec![dep("RcppArmadillo", None)],
+            ..package("DESeq2", "1.54.1", Origin::Bioc(BiocRepo::Software))
+        };
+        package.depends = vec![dep("SummarizedExperiment", None)];
+        let facts = PackageFacts {
+            package: &package,
+            sha256: Some("sha"),
+            has_src: true,
+            needs_compilation: Some(true),
+            mapped: &map_system_requirements("GNU make, C++17"),
+            license: "LGPL (>= 3)",
+            title: "Differential gene expression analysis",
+            description: "Estimate variance-mean dependence.",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        let yaml = recipe.to_string();
+        assert!(!yaml.contains("noarch"), "{yaml}");
+        assert_eq!(recipe.requirements.build, COMPILED_BUILD);
+        assert_eq!(
+            recipe.requirements.host,
+            [
+                "r-base ==4.6.2",
+                "r-summarizedexperiment",
+                "r-rcpp >=0.11.0",
+                "r-rcpparmadillo",
+            ],
+            "r-base brings libblas and liblapack"
+        );
+        assert_eq!(
+            recipe.requirements.run,
+            [
+                "r-base ==4.6.2",
+                "r-summarizedexperiment",
+                "r-rcpp >=0.11.0"
+            ],
+            "LinkingTo is build-time only"
+        );
+        assert_eq!(
+            recipe.build.dynamic_linking,
+            Some(DynamicLinking {
+                rpaths: vec!["lib/R/lib/".to_string(), "lib/".to_string()]
+            })
+        );
+        assert_eq!(recipe.about.license, "LGPL-3.0-or-later");
+        assert_eq!(
+            recipe.about.homepage,
+            "https://bioconductor.org/packages/bioc/DESeq2"
+        );
+        assert!(
+            yaml.contains(
+                "  - https://bioconductor.org/packages/3.24/bioc/src/contrib/DESeq2_1.54.1.tar.gz\n"
+            ),
+            "{yaml}"
+        );
+    }
+
+    #[test]
+    fn a_dash_of_the_version_stays_in_the_archive_name() {
+        let package = package("RcppArmadillo", "14.4.2-1", Origin::Cran);
+        let facts = PackageFacts {
+            package: &package,
+            sha256: None,
+            has_src: true,
+            needs_compilation: Some(true),
+            mapped: &Mapped::default(),
+            license: "GPL (>= 2)",
+            title: "t",
+            description: "d",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        assert!(recipe.to_string().contains("RcppArmadillo_14.4.2-1.tar.gz"));
+        assert_eq!(recipe.package.version, "14.4.2_1");
+    }
+
+    #[test]
+    fn system_requirements_add_host_libraries_and_build_tools() {
+        let package = package("nloptr", "2.1.1", Origin::Cran);
+        let facts = PackageFacts {
+            package: &package,
+            sha256: None,
+            has_src: false,
+            needs_compilation: Some(true),
+            mapped: &map_system_requirements(
+                "cmake (>= 3.2.0) which is used only on Linux, nlopt (>= 2.7.0), pandoc",
+            ),
+            license: "LGPL-3",
+            title: "t",
+            description: "d",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        assert_eq!(
+            recipe.requirements.build,
+            [
+                "${{ compiler('c') }}",
+                "${{ compiler('cxx') }}",
+                "${{ compiler('fortran') }}",
+                "make",
+                "cmake",
+            ],
+            "make of the fixed set is listed once"
+        );
+        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "nlopt"]);
+        assert_eq!(
+            recipe.requirements.run,
+            ["r-base ==4.6.2", "nlopt", "pandoc"]
+        );
+    }
+
+    #[test]
+    fn a_github_source_pins_the_commit_and_enters_the_subdir() {
+        let package = package(
+            "BayesPrism",
+            "2.2.3",
+            Origin::GitHub {
+                repo: "Danko-Lab/BayesPrism".to_string(),
+                subdir: Some("BayesPrism".to_string()),
+                commit: "19052052a6f30833b27e2148294459b0ba2f923e".to_string(),
+            },
+        );
+        let facts = PackageFacts {
+            package: &package,
+            sha256: None,
+            has_src: false,
+            needs_compilation: None,
+            mapped: &Mapped::default(),
+            license: "GPL-2 | GPL-3",
+            title: "t",
+            description: "d",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        assert_eq!(
+            recipe.source,
+            [Source::Git(GitSource {
+                git: "https://github.com/Danko-Lab/BayesPrism".to_string(),
+                rev: "19052052a6f30833b27e2148294459b0ba2f923e".to_string(),
+            })]
+        );
+        assert_eq!(
+            recipe.build.script,
+            ["cd BayesPrism && R CMD INSTALL --build ."]
+        );
+        let v8 = build_recipe(
+            &PackageFacts {
+                package: &super::tests::package("V8", "8.3.0", Origin::Cran),
+                sha256: None,
+                has_src: true,
+                needs_compilation: Some(true),
+                mapped: &Mapped::default(),
+                license: "MIT",
+                title: "t",
+                description: "d",
+                url: None,
+            },
+            &context(),
+        )
+        .expect("the recipe builds");
+        assert_eq!(
+            v8.build.script,
+            [
+                "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"",
+                "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"",
+                "R CMD INSTALL --build .",
+            ]
+        );
+        assert!(recipe.build.noarch.as_deref() == Some("generic"));
+        assert_eq!(
+            recipe.about.homepage,
+            "https://github.com/Danko-Lab/BayesPrism"
+        );
+        assert_eq!(recipe.about.license, "GPL-2.0-only OR GPL-3.0-only");
+    }
+
+    #[test]
+    fn linkingto_without_compiled_sources_still_builds_an_arch_recipe() {
+        let package = Package {
+            linking_to: vec![dep("RcppEigen", None)],
+            ..package("edgeR", "4.4.1", Origin::Bioc(BiocRepo::Software))
+        };
+        let facts = PackageFacts {
+            package: &package,
+            sha256: None,
+            has_src: false,
+            needs_compilation: Some(false),
+            mapped: &Mapped::default(),
+            license: "GPL (>= 3)",
+            title: "t",
+            description: "d",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        assert!(recipe.build.noarch.is_none());
+        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "r-rcppeigen"]);
+        assert_eq!(recipe.requirements.run, ["r-base ==4.6.2"]);
+    }
+
+    #[test]
+    fn a_dependency_of_imports_and_linkingto_is_listed_once() {
+        let package = Package {
+            imports: vec![dep("Rcpp", Some(">=0.12.12"))],
+            linking_to: vec![dep("Rcpp", None), dep("BH", None)],
+            ..package("V8", "8.3.0", Origin::Cran)
+        };
+        let facts = PackageFacts {
+            package: &package,
+            sha256: None,
+            has_src: true,
+            needs_compilation: Some(true),
+            mapped: &map_system_requirements("libv8-dev (Debian) or v8-devel (Fedora)"),
+            license: "MIT",
+            title: "t",
+            description: "d",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        assert_eq!(
+            recipe.requirements.host,
+            ["r-base ==4.6.2", "r-rcpp >=0.12.12", "r-bh"]
+        );
+        assert_eq!(
+            recipe.requirements.run,
+            ["r-base ==4.6.2", "r-rcpp >=0.12.12"]
+        );
+    }
+
+    #[test]
+    fn base_packages_need_no_requirement() {
+        let package = Package {
+            imports: vec![dep("grDevices", None), dep("stats", None), dep("cli", None)],
+            ..package("crayon", "1.5.3", Origin::Cran)
+        };
+        let facts = PackageFacts {
+            package: &package,
+            sha256: None,
+            has_src: false,
+            needs_compilation: Some(false),
+            mapped: &Mapped::default(),
+            license: "MIT",
+            title: "t",
+            description: "d",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "r-cli"]);
+    }
+
+    fn mapped(license: &str, package: &str) -> (String, Vec<String>) {
+        map_license(license, package).expect("the license field maps")
+    }
+
+    #[test]
+    fn license_mapping() {
+        assert_eq!(
+            mapped("GPL-3", "pkg"),
+            (
+                "GPL-3.0-only".to_string(),
+                vec![format!("{R_LICENSE_DIR}GPL-3")]
+            )
+        );
+        assert_eq!(
+            mapped("Unlimited", "pkg"),
+            ("Unlimited".to_string(), vec![])
+        );
+        assert_eq!(
+            mapped("GPL (>= 2) | BSD_3_clause + file LICENSE", "pkg").0,
+            "GPL-2.0-or-later OR BSD-3-Clause"
+        );
+        assert_eq!(
+            mapped("Artistic-2.0", "pkg").1,
+            [format!("{R_LICENSE_DIR}Artistic-2.0")]
+        );
+        assert_eq!(
+            mapped("Apache License (== 2.0) | file LICENSE", "foreach"),
+            (
+                "Apache-2.0".to_string(),
+                vec![format!("{R_LICENSE_DIR}Apache-2.0"), "LICENSE".to_string()]
+            )
+        );
+        assert_eq!(
+            mapped("MPL-2.0 | file LICENSE", "data.table"),
+            ("MPL-2.0".to_string(), vec!["LICENSE".to_string()]),
+            "r-base ships no MPL-2.0 file"
+        );
+        assert_eq!(mapped("CC0", "pkg").1, [format!("{R_LICENSE_DIR}CC0-1.0")]);
+        assert_eq!(
+            mapped("file LICENSE", "stringi"),
+            (
+                "LicenseRef-stringi".to_string(),
+                vec!["LICENSE".to_string()]
+            ),
+            "a file alone names the terms: no empty license"
+        );
+        for (license, file) in [
+            ("MIT + file ../../.git/config", "../../.git/config"),
+            ("MIT + file /etc/passwd", "/etc/passwd"),
+            ("MIT + file LICENSE*", "LICENSE*"),
+        ] {
+            let err = map_license(license, "pkg").expect_err("not a plain file name");
+            assert!(
+                err.to_string().contains(&format!(
+                    "pkg: License {license:?}: {file:?} is not a plain file name"
+                )),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            mapped("MIT + file LICENSE.md", "pkg").1,
+            [format!("{R_LICENSE_DIR}MIT"), "LICENSE.md".to_string()]
+        );
+        for empty in ["", "   ", " | ", "+"] {
+            assert_eq!(
+                mapped(empty, "pkg"),
+                ("LicenseRef-pkg".to_string(), Vec::new()),
+                "an empty field {empty:?} gives a named license: {:?}",
+                mapped(empty, "pkg")
+            );
+        }
+        assert_eq!(
+            mapped("MIT + ", "pkg").0,
+            "MIT",
+            "a dangling separator leaves no empty part"
+        );
+        assert_eq!(
+            mapped(" | MIT", "pkg").0,
+            "MIT",
+            "a leading separator leaves no empty part"
+        );
+    }
+
+    #[test]
+    fn explicit_package_facts_come_from_its_description() {
+        let description = Description::parse(
+            "Package: numbat\nTitle: T\nVersion: 1.5.2\nDescription: D.\nLicense: MIT\nSystemRequirements: GNU make\nNeedsCompilation: yes\n",
+            "DESCRIPTION",
+        )
+        .expect("parses");
+        let explicit = ExplicitPackage {
+            origin: Origin::GitHub {
+                repo: "kharchenkolab/numbat".to_string(),
+                subdir: None,
+                commit: "b444f3c51f1ed38f400b2b8bc435cd40fabe6f4e".to_string(),
+            },
+            description,
+            has_src: true,
+        };
+        let resolver_package = crate::resolve::Resolver {
+            cran: &BTreeMap::new(),
+            bioc: &BTreeMap::new(),
+            explicit: &BTreeMap::from([("numbat".to_string(), explicit)]),
+        }
+        .resolve(&[crate::resolve::Root::Explicit("numbat".to_string())])
+        .expect("resolves")
+        .packages
+        .remove("numbat")
+        .expect("in closure");
+        assert_eq!(resolver_package.name, "numbat");
+    }
+}

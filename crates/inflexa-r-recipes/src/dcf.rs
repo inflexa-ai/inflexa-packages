@@ -1,0 +1,570 @@
+use deb822_fast::{Deb822, FromDeb822Paragraph, Paragraph};
+use r_description::lossy::{Relation, Relations};
+use r_description::{RDescription, Version};
+use serde::Serialize;
+
+use crate::error::{RecipeError, Result};
+
+/// The base packages that ship with `r-base`, in lowercase. A dependency on
+/// one of them needs no recipe.
+pub const R_BASE_PACKAGES: &[&str] = &[
+    "base",
+    "compiler",
+    "datasets",
+    "graphics",
+    "grdevices",
+    "grid",
+    "methods",
+    "parallel",
+    "splines",
+    "stats",
+    "stats4",
+    "tcltk",
+    "tools",
+    "utils",
+];
+
+/// Whether an R package name (in any case) is a base package of `r-base`.
+pub fn is_base_package(name: &str) -> bool {
+    R_BASE_PACKAGES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// One entry of a dependency field, rendered as the suffix of a conda spec.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Dependency {
+    pub name: String,
+    pub constraint: Option<String>,
+}
+
+impl Dependency {
+    pub fn conda_spec(&self) -> String {
+        let mut spec = format!("r-{}", self.name.to_ascii_lowercase());
+        if let Some(constraint) = &self.constraint {
+            spec.push(' ');
+            spec.push_str(constraint);
+        }
+        spec
+    }
+
+    fn from_relation(relation: Relation) -> Self {
+        Self {
+            name: relation.name,
+            constraint: relation
+                .version
+                .map(|(op, version)| format!("{op}{version}")),
+        }
+    }
+}
+
+fn parse_relations(
+    paragraph: &Paragraph,
+    field: &str,
+    file: &str,
+    package: &str,
+) -> Result<Vec<Dependency>> {
+    let raw = paragraph.get(field).unwrap_or("");
+    let relations: Relations = raw
+        .parse()
+        .map_err(|err| parse_error(file, package, format!("{field}: {err}")))?;
+    Ok(relations
+        .0
+        .into_iter()
+        .filter(|relation| relation.name != "R")
+        .map(Dependency::from_relation)
+        .collect())
+}
+
+fn parse_error(file: &str, package: &str, detail: impl std::fmt::Display) -> RecipeError {
+    RecipeError::Parse {
+        file: file.to_string(),
+        detail: format!("record {package:?}: {detail}"),
+    }
+}
+
+/// The conda version of an R version: R separates components with `.` or `-`,
+/// and conda writes `-` as `_` (the conda-forge convention).
+pub fn conda_version(r_version: &str) -> Result<String> {
+    let trimmed = r_version.trim();
+    trimmed
+        .parse::<Version>()
+        .map_err(|_| parse_error("version", trimmed, "not an R version"))?;
+    Ok(trimmed.replace('-', "_"))
+}
+
+fn raw_r_version(paragraph: &Paragraph, file: &str, package: &str) -> Result<String> {
+    let raw = paragraph
+        .get("Version")
+        .ok_or_else(|| parse_error(file, package, "missing Version"))?;
+    let trimmed = raw.trim();
+    trimmed
+        .parse::<Version>()
+        .map_err(|_| parse_error(file, package, "not an R version"))?;
+    Ok(trimmed.to_string())
+}
+
+fn md5sum(raw: &str, file: &str, package: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 32 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(parse_error(file, package, "MD5sum is not 32 hex digits"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn package_name(paragraph: &Paragraph, file: &str) -> Result<String> {
+    let name = paragraph
+        .get("Package")
+        .ok_or_else(|| parse_error(file, "<record>", "missing Package"))?
+        .trim()
+        .to_string();
+    if !inflexa_catalog::r_sources::is_valid_r_name(&name) {
+        return Err(parse_error(file, &name, "not a valid R package name"));
+    }
+    Ok(name)
+}
+
+fn needs_compilation(paragraph: &Paragraph) -> Option<bool> {
+    paragraph
+        .get("NeedsCompilation")
+        .map(|value| value.trim().eq_ignore_ascii_case("yes"))
+}
+
+/// A record of a `PACKAGES` index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub name: String,
+    /// The conda version: `-` is `_`.
+    pub version: String,
+    /// The version as R writes it, for the file name of the source archive.
+    pub r_version: String,
+    pub needs_compilation: bool,
+    pub md5sum: Option<String>,
+    /// The `Path` field of a record of a version-specific subtree of CRAN,
+    /// such as `4.7.0/Recommended` for the recommended packages of the next R
+    /// series. The same package is also listed without `Path` for the current
+    /// R release.
+    pub path: Option<String>,
+    pub depends: Vec<Dependency>,
+    pub imports: Vec<Dependency>,
+    pub linking_to: Vec<Dependency>,
+}
+
+impl IndexEntry {
+    fn from_paragraph(paragraph: &Paragraph, file: &str) -> Result<Self> {
+        let name = package_name(paragraph, file)?;
+        let r_version = raw_r_version(paragraph, file, &name)?;
+        Ok(Self {
+            version: conda_version(&r_version)?,
+            r_version,
+            needs_compilation: needs_compilation(paragraph).unwrap_or(false),
+            md5sum: paragraph
+                .get("MD5sum")
+                .map(|value| md5sum(value, file, &name))
+                .transpose()?,
+            path: paragraph.get("Path").map(|value| value.trim().to_string()),
+            depends: parse_relations(paragraph, "Depends", file, &name)?,
+            imports: parse_relations(paragraph, "Imports", file, &name)?,
+            linking_to: parse_relations(paragraph, "LinkingTo", file, &name)?,
+            name,
+        })
+    }
+}
+
+/// A text with CRLF line endings, as Windows-authored `DESCRIPTION` files
+/// have, in the LF form that the format library reads.
+fn lf_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Parse a `PACKAGES` file in Debian control format.
+pub fn parse_index(text: &str, file: &str) -> Result<Vec<IndexEntry>> {
+    let text = lf_line_endings(text);
+    let doc: Deb822 = text
+        .parse()
+        .map_err(|err| parse_error(file, "<file>", err))?;
+    doc.iter()
+        .map(|paragraph| IndexEntry::from_paragraph(paragraph, file))
+        .collect()
+}
+
+/// A `Remotes:` entry of a GitHub package: `owner/repo`, `owner/repo@ref`,
+/// or `package=owner/repo[@ref]`, where the package name is the name that the
+/// `DESCRIPTION` of the repository must declare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub repo: String,
+    pub reference: Option<String>,
+}
+
+/// A tag, a branch, or a commit SHA. A segment that is empty, `.`, or `..`
+/// is no ref: a URL parser resolves it to another path.
+pub(crate) fn is_github_ref(reference: &str) -> bool {
+    reference.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+fn parse_remotes(raw: &str) -> Vec<Remote> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| {
+            let (repo, reference) = match part.split_once('@') {
+                Some((repo, reference)) => (repo, Some(reference.to_string())),
+                None => (part, None),
+            };
+            let repo = repo.split_once('=').map_or(repo, |(_, repo)| repo);
+            if !inflexa_catalog::r_sources::is_valid_github_repo(repo)
+                || reference.as_deref().is_some_and(|r| !is_github_ref(r))
+            {
+                return None;
+            }
+            Some(Remote {
+                repo: repo.to_string(),
+                reference,
+            })
+        })
+        .collect()
+}
+
+const JINJA_DELIMITERS: [&str; 3] = ["{{", "{%", "{#"];
+
+/// `rattler-build` renders each string of the recipe as a Jinja template on
+/// the build host. The free text of a `DESCRIPTION` reaches `about`, so a
+/// field that holds a Jinja delimiter is refused where the text enters.
+fn refuse_template(paragraph: &Paragraph, file: &str, package: &str) -> Result<()> {
+    for (field, value) in paragraph.iter() {
+        if let Some(delimiter) = JINJA_DELIMITERS.into_iter().find(|d| value.contains(d)) {
+            return Err(parse_error(
+                file,
+                package,
+                format!("{field} holds the Jinja delimiter {delimiter:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A `DESCRIPTION` file of one package source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Description {
+    pub name: String,
+    /// The conda version: `-` is `_`.
+    pub version: String,
+    /// The version as R writes it, for the file name of the source archive.
+    pub r_version: String,
+    pub title: String,
+    pub description: String,
+    pub license: String,
+    pub url: Option<String>,
+    pub needs_compilation: Option<bool>,
+    pub system_requirements: Option<String>,
+    pub remotes: Vec<Remote>,
+    pub depends: Vec<Dependency>,
+    pub imports: Vec<Dependency>,
+    pub linking_to: Vec<Dependency>,
+}
+
+impl Description {
+    pub fn parse(text: &str, file: &str) -> Result<Self> {
+        let text = lf_line_endings(text);
+        let doc: Deb822 = text
+            .parse()
+            .map_err(|err| parse_error(file, "<file>", err))?;
+        let paragraph = doc
+            .iter()
+            .next()
+            .ok_or_else(|| parse_error(file, "<file>", "no record"))?;
+        let parsed: RDescription = RDescription::from_paragraph(paragraph).map_err(|err| {
+            parse_error(file, paragraph.get("Package").unwrap_or("<record>"), err)
+        })?;
+        let name = package_name(paragraph, file)?;
+        refuse_template(paragraph, file, &name)?;
+        if parsed.name != name {
+            return Err(parse_error(
+                file,
+                &name,
+                "Package field disagrees with the parsed name",
+            ));
+        }
+        let r_version = raw_r_version(paragraph, file, &name)?;
+        Ok(Self {
+            version: conda_version(&r_version)?,
+            r_version,
+            depends: parse_relations(paragraph, "Depends", file, &name)?,
+            imports: parse_relations(paragraph, "Imports", file, &name)?,
+            linking_to: parse_relations(paragraph, "LinkingTo", file, &name)?,
+            remotes: parse_remotes(paragraph.get("Remotes").unwrap_or("")),
+            needs_compilation: needs_compilation(paragraph),
+            url: paragraph.get("URL").map(|value| value.trim().to_string()),
+            system_requirements: parsed
+                .system_requirements
+                .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|value| !value.is_empty()),
+            title: parsed.title.trim().to_string(),
+            description: parsed.description.trim().to_string(),
+            license: parsed.license.trim().to_string(),
+            name,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PACKAGES: &str = "\
+Package: rjags
+Version: 5-6
+Depends: R (>= 2.14.0), coda (>= 0.13)
+Suggests: tcltk
+License: GPL (== 2)
+MD5sum: 83054db7f321df161b45ca0befcd3e94
+NeedsCompilation: yes
+
+Package: glue
+Version: 1.8.1
+Depends: R (>= 4.1)
+Imports: methods
+License: MIT + file LICENSE
+MD5sum: 24e3cd382f52015c929538a5208d11aa
+NeedsCompilation: no
+";
+
+    #[test]
+    fn parses_index_records() {
+        let entries = parse_index(PACKAGES, "cran-PACKAGES").expect("fixture must parse");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "rjags");
+        assert_eq!(entries[0].version, "5_6");
+        assert_eq!(entries[0].r_version, "5-6");
+        assert_eq!(
+            entries[0].depends,
+            vec![Dependency {
+                name: "coda".to_string(),
+                constraint: Some(">=0.13".to_string()),
+            }]
+        );
+        assert!(entries[0].needs_compilation);
+        assert_eq!(
+            entries[0].md5sum.as_deref(),
+            Some("83054db7f321df161b45ca0befcd3e94")
+        );
+        assert!(!entries[1].needs_compilation);
+        assert_eq!(entries[1].imports[0].conda_spec(), "r-methods");
+    }
+
+    /// An `MD5sum` is 32 hex digits: a continuation line cannot carry other
+    /// text into an error message.
+    #[test]
+    fn refuses_an_md5sum_that_is_not_32_hex_digits() {
+        for md5sum in ["abc", "83054db7f321df161b45ca0befcd3e9\n ::warning::x"] {
+            let err = parse_index(
+                &format!("Package: foo\nVersion: 1.0\nMD5sum: {md5sum}\n"),
+                "PACKAGES",
+            )
+            .expect_err("not an MD5");
+            assert_eq!(
+                err.to_string(),
+                "invalid PACKAGES: record \"foo\": MD5sum is not 32 hex digits"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_record_without_version() {
+        let err = parse_index("Package: foo\nImports: bar\n", "PACKAGES").expect_err("must fail");
+        assert!(
+            err.to_string().contains("record \"foo\": missing Version"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_bad_dependency_list() {
+        let err = parse_index("Package: foo\nVersion: 1.0\nImports: bar (\n", "PACKAGES")
+            .expect_err("must fail");
+        assert!(err.to_string().contains("Imports"), "{err}");
+    }
+
+    #[test]
+    fn refuses_an_invalid_package_name() {
+        let err = parse_index("Package: -foo\nVersion: 1.0\n", "PACKAGES").expect_err("must fail");
+        assert!(
+            err.to_string().contains("not a valid R package name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parses_a_description() {
+        let description = Description::parse(
+            "Package: V8\nTitle: Embedded JavaScript\nVersion: 8.3.0\n\
+             Description: An R interface to V8.\nLicense: MIT + file LICENSE\n\
+             SystemRequirements: On Linux you can build against libv8-dev (Debian)\n  or v8-devel (Fedora).\n\
+             NeedsCompilation: yes\nImports: Rcpp (>= 0.12.12), jsonlite (>= 1.0), curl (>= 1.0), utils\n\
+             LinkingTo: Rcpp\nRemotes: r-lib/cli, tidyrverse/dplyr@main\n",
+            "V8/DESCRIPTION",
+        )
+        .expect("fixture must parse");
+        assert_eq!(description.name, "V8");
+        assert_eq!(description.version, "8.3.0");
+        assert_eq!(description.r_version, "8.3.0");
+        assert_eq!(
+            description.system_requirements.as_deref(),
+            Some("On Linux you can build against libv8-dev (Debian) or v8-devel (Fedora).")
+        );
+        assert_eq!(description.needs_compilation, Some(true));
+        assert_eq!(
+            description
+                .imports
+                .iter()
+                .map(Dependency::conda_spec)
+                .collect::<Vec<_>>(),
+            [
+                "r-rcpp >=0.12.12",
+                "r-jsonlite >=1.0",
+                "r-curl >=1.0",
+                "r-utils"
+            ]
+        );
+        assert_eq!(description.linking_to[0].conda_spec(), "r-rcpp");
+        assert_eq!(
+            description.remotes,
+            vec![
+                Remote {
+                    repo: "r-lib/cli".to_string(),
+                    reference: None,
+                },
+                Remote {
+                    repo: "tidyrverse/dplyr".to_string(),
+                    reference: Some("main".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn crlf_line_endings_parse() {
+        let description = Description::parse(
+            "Package: EPIC\r\nTitle: T\r\nVersion: 1.1.7\r\nDescription: D.\r\nLicense: GPL-3\r\nImports: stats,\r\n    utils\r\n",
+            "EPIC/DESCRIPTION",
+        )
+        .expect("a DESCRIPTION with CRLF line endings parses");
+        assert_eq!(description.name, "EPIC");
+        assert_eq!(description.version, "1.1.7");
+        assert_eq!(description.license, "GPL-3");
+        assert_eq!(description.imports.len(), 2);
+        let entries = parse_index(
+            "Package: alpha\r\nVersion: 1.0\r\nLicense: MIT\r\n\r\nPackage: beta\r\nVersion: 2.0\r\nLicense: MIT\r\n",
+            "PACKAGES",
+        )
+        .expect("a PACKAGES file with CRLF line endings parses");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].name, "beta");
+    }
+
+    #[test]
+    fn a_remote_can_name_its_package() {
+        let description = Description::parse(
+            "Package: TwoSampleMR\nTitle: T\nVersion: 0.7.10\nDescription: D.\nLicense: GPL-2\nRemotes: gqi/MRMix, MRPRESSO=rondolab/MR-PRESSO, MRMix=gqi/MRMix@main\n",
+            "TwoSampleMR/DESCRIPTION",
+        )
+        .expect("parses");
+        assert_eq!(
+            description.remotes,
+            vec![
+                Remote {
+                    repo: "gqi/MRMix".to_string(),
+                    reference: None
+                },
+                Remote {
+                    repo: "rondolab/MR-PRESSO".to_string(),
+                    reference: None
+                },
+                Remote {
+                    repo: "gqi/MRMix".to_string(),
+                    reference: Some("main".to_string())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_field_that_holds_a_jinja_delimiter_is_refused() {
+        for text in [
+            "Package: pkg\nTitle: {{ x }}\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
+            "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: {% raw %}x{% endraw %}.\nLicense: MIT\n",
+            "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: {# a comment\nLicense: MIT\n",
+        ] {
+            let err = Description::parse(text, "pkg/DESCRIPTION").expect_err("a Jinja delimiter");
+            assert!(
+                err.to_string().contains("holds the Jinja delimiter"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_ref_obeyes_the_rule_of_a_github_ref() {
+        let description = Description::parse(
+            "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nRemotes: o/a@v1.0, o/b@refs/pull/7/head, o/c@../../../../user, o/d@, o/e@refs//head, o/f@./x, g/..@main, -h/r, i/.hidden, i/ok\n",
+            "pkg/DESCRIPTION",
+        )
+        .expect("parses");
+        assert_eq!(
+            description
+                .remotes
+                .iter()
+                .map(|remote| (remote.repo.as_str(), remote.reference.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("o/a", Some("v1.0")),
+                ("o/b", Some("refs/pull/7/head")),
+                ("i/ok", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_description_without_needs_compilation_keeps_none() {
+        let description = Description::parse(
+            "Package: foo\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
+            "DESCRIPTION",
+        )
+        .expect("fixture must parse");
+        assert_eq!(description.needs_compilation, None);
+        assert!(description.remotes.is_empty());
+    }
+
+    #[test]
+    fn conda_versions_replace_dashes() {
+        assert_eq!(conda_version("5-6").expect("valid"), "5_6");
+        assert_eq!(conda_version("7.3-53.1").expect("valid"), "7.3_53.1");
+        assert_eq!(conda_version(" 1.2.3 ").expect("valid"), "1.2.3");
+        assert!(conda_version("").is_err());
+        assert!(conda_version("abc").is_err());
+    }
+
+    #[test]
+    fn conda_reads_underscore_versions_like_r_dots() {
+        use rattler_conda_types::ParseStrictness;
+        use std::str::FromStr;
+        let underscore =
+            rattler_conda_types::Version::from_str("5_6").expect("valid conda version");
+        let dots = rattler_conda_types::Version::from_str("5.6").expect("valid conda version");
+        let bound = rattler_conda_types::VersionSpec::from_str(">=5.6", ParseStrictness::Strict)
+            .expect("valid spec");
+        assert!(
+            bound.matches(&underscore),
+            "a constraint rendered with dots must match the underscore version of the package"
+        );
+        assert_eq!(underscore, dots);
+    }
+}

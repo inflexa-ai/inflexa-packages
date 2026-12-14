@@ -152,20 +152,23 @@ fn check_r_name(
 }
 
 fn validate_subdir(section: &str, label: &str, subdir: &str, errors: &mut Vec<String>) {
-    let bad = subdir.is_empty()
-        || subdir.split('/').any(|seg| {
-            seg.is_empty()
-                || seg.starts_with('-')
-                || seg.starts_with('.')
-                || !seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        });
-    if bad {
+    if !is_valid_subdir(subdir) {
         errors.push(format!(
             "{section} entry {label:?} has invalid subdir {subdir:?}"
         ));
     }
+}
+
+pub fn is_valid_subdir(subdir: &str) -> bool {
+    !subdir.is_empty()
+        && subdir.split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('-')
+                && !seg.starts_with('.')
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
 }
 
 fn is_dotted_numeric(value: &str, segments: usize) -> bool {
@@ -176,7 +179,7 @@ fn is_dotted_numeric(value: &str, segments: usize) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn is_valid_r_name(name: &str) -> bool {
+pub fn is_valid_r_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.len() < 2 {
         return false;
@@ -188,7 +191,7 @@ fn is_valid_r_name(name: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'.')
 }
 
-fn is_valid_github_repo(repo: &str) -> bool {
+pub fn is_valid_github_repo(repo: &str) -> bool {
     let mut parts = repo.split('/');
     let Some(owner) = parts.next() else {
         return false;
@@ -245,7 +248,7 @@ fn is_valid_tag(tag: &str) -> bool {
     )
 }
 
-fn is_commit_sha(value: &str) -> bool {
+pub fn is_commit_sha(value: &str) -> bool {
     value.len() == 40
         && value
             .bytes()

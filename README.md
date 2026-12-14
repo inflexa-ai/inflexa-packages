@@ -13,7 +13,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `sbom`, and the CLI frame for later subcommands).
-- `crates/inflexa-r-recipes`: workspace target for the R-to-conda recipe generator.
+- `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
 ## Run `inflexa-pkg solve`
@@ -55,6 +55,21 @@ cargo run --locked -p inflexa-pkg -- sbom \
 ```
 
 Pass `--platform` or `--environment` to limit the SBOM to specific platforms or environments. If a package has no resolved license, `inflexa-pkg sbom` fails with exit code `2`, names each missing package, and writes no output file.
+
+## Run `inflexa-r-recipes generate`
+
+`inflexa-r-recipes generate` reads the upstream metadata of R packages and writes a `recipe.yaml` for each package of the dependency closure. Each recipe builds with `rattler-build` against `conda-forge` `r-base 4.6.2`:
+
+```bash
+cargo run --locked -p inflexa-r-recipes -- generate \
+  --sources r-sources.toml \
+  --channel https://packages.inflexa.dev \
+  --out recipes
+```
+
+`--sources` reads the pinned sources of the catalog. Without `--sources`, pass ad hoc roots: repeatable `--cran <name>`, `--bioc <name>`, and `--github owner/repo[/subdir][@ref]`. A `--cran` root that the CRAN index lacks resolves to the newest archive of the CRAN `Archive/` directory. A `--github` tag or branch resolves to a commit, and the recipe pins that commit.
+
+`--channel` skips a package whose name and version the channel has. If a channel subdir returns HTTP 404, the generator uses an empty subdir. If a dependency is in no index and no source, the generator fails with exit code `2` and names the dependency and the packages that need it. For a large closure, set `GITHUB_TOKEN` to prevent the anonymous rate limit of the GitHub API. Use a fine-grained token with read-only access to public repositories only. The generator sends the token to `https://api.github.com` only, but the `Remotes:` field of an upstream `DESCRIPTION` selects the repositories that it reads. Run `inflexa-r-recipes --help` to list the exit codes.
 
 ## Update the catalog and lockfile
 

@@ -1,0 +1,3 @@
+Source: https://github.com/rstudio/r-system-requirements/tree/40d58f98d6d5e8d44d8e2a8a80cd72a6ff5fc5c0/rules
+License: MIT (see LICENSE in that repository)
+This file combines every rules/<name>.json of that commit, keyed by rule name.

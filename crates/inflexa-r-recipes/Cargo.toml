@@ -7,5 +7,31 @@ license.workspace = true
 repository.workspace = true
 description = "CRAN, Bioconductor, GitHub, and git R-to-conda recipe generator"
 
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+deb822-fast.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+inflexa-catalog = { path = "../inflexa-catalog" }
+r-description.workspace = true
+rattler_conda_types.workspace = true
+rattler_digest.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+serde-saphyr = { workspace = true, features = ["deserialize"] }
+tokio = { workspace = true, features = ["rt", "macros", "process"] }
+
 [lints]
 workspace = true
