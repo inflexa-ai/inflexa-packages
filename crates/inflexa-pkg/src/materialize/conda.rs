@@ -49,6 +49,7 @@ pub(crate) struct PreflightCustomConda {
     pub(crate) md5: Option<Md5Hash>,
     pub(crate) entry_paths: Vec<PathBuf>,
     pub(crate) is_noarch_python: bool,
+    pub(crate) entry_point_commands: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -189,13 +190,13 @@ pub(crate) fn preflight_custom_conda_archive(
         }
     }
 
+    let mut entry_point_commands = Vec::new();
     if expected.noarch.is_python() {
         match rattler_package_streaming::seek::read_package_file::<LinkJson>(archive_path) {
             Ok(link_json) => {
-                if let NoArchLinks::Python(ref py_links) = link_json.noarch {
-                    for ep in &py_links.entry_points {
-                        validate_entry_point_command(ep, cache_key)?;
-                    }
+                for entry_point in noarch_python_entry_points(&link_json) {
+                    validate_entry_point_command(entry_point, cache_key)?;
+                    entry_point_commands.push(entry_point.command.clone());
                 }
             }
             Err(ExtractError::MissingComponent) => {}
@@ -215,34 +216,67 @@ pub(crate) fn preflight_custom_conda_archive(
         md5: actual_md5,
         entry_paths,
         is_noarch_python: expected.noarch.is_python(),
+        entry_point_commands,
     })
 }
 
-/// The `.dist-info` directory names that a conda package installs into `site-packages`. A
-/// `noarch: python` entry below `site-packages/` links below `site_packages_path`.
-pub(crate) fn conda_dist_info_dirs(
-    entry_paths: impl IntoIterator<Item = PathBuf>,
-    is_noarch_python: bool,
-    site_packages_path: &Path,
-) -> BTreeSet<String> {
-    let mut dist_info_dirs = BTreeSet::new();
-    for entry_path in entry_paths {
-        let entry_path = normalize_lexical_path(&entry_path);
-        let target = match (is_noarch_python, entry_path.strip_prefix("site-packages")) {
-            (true, Ok(rest)) => site_packages_path.join(rest),
-            _ => entry_path,
+/// The prefix-relative paths that a desired conda package writes: each entry through the
+/// `noarch: python` remap of `rattler`, and `bin/<command>` for each `noarch: python` entry
+/// point (`write_unix_python_entry_point`).
+pub(crate) fn conda_destinations(
+    source: &CondaPackageSource,
+    python_info: &PythonInfo,
+) -> Vec<PathBuf> {
+    let (paths, is_noarch_python, commands): (Vec<&Path>, bool, Vec<&str>) = match source {
+        CondaPackageSource::CachedDir(preflight) => (
+            preflight
+                .paths_json
+                .paths
+                .iter()
+                .map(|entry| entry.relative_path.as_path())
+                .collect(),
+            preflight.index_json.noarch.is_python(),
+            preflight
+                .link_json
+                .iter()
+                .flat_map(|link_json| noarch_python_entry_points(link_json))
+                .map(|entry_point| entry_point.command.as_str())
+                .collect(),
+        ),
+        CondaPackageSource::CustomArchive(custom) => (
+            custom
+                .entry_paths
+                .iter()
+                .map(PathBuf::as_path)
+                .collect(),
+            custom.is_noarch_python,
+            custom
+                .entry_point_commands
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        ),
+    };
+    let mut destinations = Vec::with_capacity(paths.len() + commands.len());
+    for path in paths {
+        let target = if is_noarch_python {
+            python_info.get_python_noarch_target_path(path)
+        } else {
+            std::borrow::Cow::Borrowed(path)
         };
-        let Ok(rest) = target.strip_prefix(site_packages_path) else {
-            continue;
-        };
-        if let Some(first) = rest.components().next()
-            && let Some(dir) = first.as_os_str().to_str()
-            && dir.ends_with(".dist-info")
-        {
-            dist_info_dirs.insert(dir.to_string());
-        }
+        destinations.push(normalize_lexical_path(&target));
     }
-    dist_info_dirs
+    for command in commands {
+        destinations.push(normalize_lexical_path(&python_info.bin_dir.join(command)));
+    }
+    destinations
+}
+
+fn noarch_python_entry_points(link_json: &LinkJson) -> &[EntryPoint] {
+    match &link_json.noarch {
+        NoArchLinks::Python(py_links) => &py_links.entry_points,
+        NoArchLinks::Generic => &[],
+    }
 }
 
 fn validate_conda_package_dir(
@@ -963,7 +997,7 @@ fn reject_reserved_bin_entry(
     let mut components = target.components();
     match (components.next(), components.next(), components.next()) {
         (Some(Component::Normal(dir)), Some(Component::Normal(script)), None)
-            if dir.eq_ignore_ascii_case("bin") =>
+            if dir.to_str().is_some_and(|name| is_reserved_name(name, &["bin"])) =>
         {
             reject_reserved_script(&script.to_string_lossy(), context)
         }
@@ -1182,6 +1216,16 @@ fn collect_parent_dirs(path: &Path, out: &mut HashSet<PathBuf>) {
     }
 }
 
+/// Directories that belong to the installer. The comparison ignores ASCII case because APFS
+/// resolves `Conda-Meta` to `conda-meta`, and a package entry must not reach `conda-meta/`.
+pub(crate) const INSTALLER_DIRS: [&str; 2] = ["conda-meta", "__clobbers__"];
+/// Prefix roots that more than one package shares. A wheel `RECORD` entry must not delete one.
+pub(crate) const SHARED_SCHEME_ROOTS: [&str; 6] = ["bin", "lib", "include", "share", "Scripts", "Lib"];
+
+pub(crate) fn is_reserved_name(name: &str, reserved: &[&str]) -> bool {
+    reserved.iter().any(|entry| name.eq_ignore_ascii_case(entry))
+}
+
 pub(crate) fn validate_relative_package_path(path: &Path, context: &str) -> Result<()> {
     let mut first_normal: Option<&std::ffi::OsStr> = None;
     for component in path.components() {
@@ -1205,7 +1249,7 @@ pub(crate) fn validate_relative_package_path(path: &Path, context: &str) -> Resu
             "package `{context}` contains empty relative path"
         )));
     };
-    if first == "conda-meta" || first == "__clobbers__" {
+    if first.to_str().is_some_and(|name| is_reserved_name(name, &INSTALLER_DIRS)) {
         return Err(PkgError::Materialize(format!(
             "package `{context}` path `{}` targets reserved installer directory",
             path.display()
