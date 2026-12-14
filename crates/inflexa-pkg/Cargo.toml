@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Static orchestrator binary for Inflexa package environments"
 
 [dependencies]
+astral-ini.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 cyclonedx-bom.workspace = true

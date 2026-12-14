@@ -451,10 +451,6 @@ pub(crate) async fn link_cached_conda_package(
             let options = InstallOptions {
                 paths_json: Some(preflight.paths_json),
                 index_json: Some(preflight.index_json),
-                // `rattler::install::link_package` calls `.flatten()` on `link_json`, so
-                // `Some(None)` falls back to reading `info/link.json` from disk and truncating
-                // hardlinks via `File::create`. Pass an empty `PythonEntryPoints` to disable
-                // rattler's entry-point writer and emit entry points atomically below.
                 link_json: empty_python_link_json_override(is_noarch_python),
                 allow_symbolic_links: Some(true),
                 allow_hard_links: Some(true),
@@ -901,6 +897,10 @@ fn validate_entry_point_command(entry_point: &EntryPoint, context: &str) -> Resu
     Ok(())
 }
 
+/// `rattler::install::link_package` calls `.flatten()` on `InstallOptions::link_json`, so
+/// `Some(None)` still reads `info/link.json` from disk. An empty `PythonEntryPoints` override
+/// disables rattler's `File::create` entry-point writer, which truncates hardlinked
+/// `pkg-cache/` files in place. Entry points are then written atomically.
 fn empty_python_link_json_override(is_noarch_python: bool) -> Option<Option<LinkJson>> {
     if is_noarch_python {
         Some(Some(LinkJson {
@@ -947,7 +947,6 @@ fn write_unix_python_entry_point(
     entry_point: &EntryPoint,
     python_info: &PythonInfo,
 ) -> Result<prefix_record::PathsEntry> {
-    validate_entry_point_command(entry_point, &entry_point.command)?;
     let relative_path = python_info.bin_dir.join(&entry_point.command);
     let full_path = target_prefix.path().join(&relative_path);
     let parent = full_path.parent().ok_or_else(|| {

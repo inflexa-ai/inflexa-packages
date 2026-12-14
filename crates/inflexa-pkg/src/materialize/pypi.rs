@@ -817,28 +817,20 @@ fn preflight_custom_wheel(
                 && let Some(category) = comps.next()
             {
                 validate_wheel_data_category(category, &raw_name, archive_path)?;
-                match category {
-                    "data" => {
-                        if let Some(third) = comps.next() {
-                            if third == "conda-meta" || third == "__clobbers__" {
-                                return Err(PkgError::Materialize(format!(
-                                    "custom wheel `{}` contains forbidden `.data/data/{third}` entry `{raw_name}`",
-                                    archive_path.display()
-                                )));
-                            }
-                            if third == "bin"
-                                && let (Some(script), None) = (comps.next(), comps.next())
-                            {
-                                reject_reserved_wheel_script(script, &label)?;
-                            }
-                        }
+                if category == "data"
+                    && let Some(third) = comps.next()
+                {
+                    if third == "conda-meta" || third == "__clobbers__" {
+                        return Err(PkgError::Materialize(format!(
+                            "custom wheel `{}` contains forbidden `.data/data/{third}` entry `{raw_name}`",
+                            archive_path.display()
+                        )));
                     }
-                    "scripts" => {
-                        if let (Some(script), None) = (comps.next(), comps.next()) {
-                            reject_reserved_wheel_script(script, &label)?;
-                        }
+                    if third == "bin"
+                        && let (Some(script), None) = (comps.next(), comps.next())
+                    {
+                        reject_reserved_wheel_script(script, &label)?;
                     }
-                    _ => {}
                 }
             }
         }
@@ -983,46 +975,38 @@ fn reject_reserved_wheel_script(script_name: &str, context: &str) -> Result<()> 
 }
 
 fn validate_entry_points_txt(text: &str, context: &str) -> Result<()> {
-    let mut in_scripts_section = false;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let section_name = section.trim();
-            in_scripts_section = section_name == "console_scripts" || section_name == "gui_scripts";
-            continue;
-        }
-        if !in_scripts_section {
-            continue;
-        }
-        let Some((raw_name, raw_val)) = line.split_once('=') else {
-            return Err(PkgError::Materialize(format!(
-                "wheel `{context}` has invalid `entry_points.txt` line `{line}`"
-            )));
-        };
-        let script_name = raw_name.trim();
-        let target = raw_val.trim();
-        if script_name.is_empty()
-            || script_name.chars().any(char::is_control)
-            || script_name.contains('/')
-            || script_name.contains('\\')
-            || script_name == "."
-            || script_name == ".."
+    // Use the same INI parser as `uv_install_wheel::parse_scripts` (`astral_ini`) so `DEFAULT`
+    // inheritance, trailing header text, and continuation lines resolve identically here and
+    // at install time.
+    let ini = astral_ini::Options::default()
+        .case_sensitive(true)
+        .delimiters(astral_ini::Delimiters::Equals)
+        .parse(text)
+        .map_err(|err| {
+            PkgError::Materialize(format!(
+                "wheel `{context}` has invalid `entry_points.txt`: {err}"
+            ))
+        })?;
+    for section in ["console_scripts", "gui_scripts"] {
+        for (script_name, target) in ini
+            .section(section)
+            .into_iter()
+            .flat_map(astral_ini::Section::iter)
         {
-            return Err(PkgError::Materialize(format!(
-                "wheel `{context}` has invalid script name `{script_name}` in `entry_points.txt`"
-            )));
-        }
-        reject_reserved_wheel_script(script_name, context)?;
-        if !target
-            .split_once(':')
-            .is_some_and(|(m, f)| !m.trim().is_empty() && !f.trim().is_empty())
-        {
-            return Err(PkgError::Materialize(format!(
-                "wheel `{context}` has invalid entry point target `{target}` for `{script_name}`"
-            )));
+            if script_name.is_empty() || script_name.chars().any(char::is_control) {
+                return Err(PkgError::Materialize(format!(
+                    "wheel `{context}` has invalid script name `{script_name}` in `entry_points.txt`"
+                )));
+            }
+            reject_reserved_wheel_script(script_name, context)?;
+            if !target
+                .split_once(':')
+                .is_some_and(|(m, f)| !m.trim().is_empty() && !f.trim().is_empty())
+            {
+                return Err(PkgError::Materialize(format!(
+                    "wheel `{context}` has invalid entry point target `{target}` for `{script_name}`"
+                )));
+            }
         }
     }
     Ok(())
@@ -1143,19 +1127,6 @@ fn validate_wheel_data_dir_entries(
             )));
         };
         validate_wheel_data_category(category, category, &data_dir)?;
-        if category == "scripts"
-            && let Ok(script_entries) = fs::read_dir(entry.path())
-        {
-            for script_entry in script_entries {
-                let script_entry = script_entry.map_err(|source| PkgError::Io {
-                    path: entry.path().display().to_string(),
-                    source,
-                })?;
-                if let Some(script_name) = script_entry.file_name().to_str() {
-                    reject_reserved_wheel_script(script_name, context)?;
-                }
-            }
-        }
     }
     let inner_data = data_dir.join("data");
     match fs::symlink_metadata(&inner_data) {
@@ -1424,9 +1395,10 @@ fn resolve_single_locked_pypi(
                 saw_incompatible = true;
                 continue;
             }
-            // Locked sdist hash covers the `.tar.gz`/`.zip`, not a prebuilt wheel; only verify
-            // archive hash when `exact_wheel` is pinned (and here `locked_hash` is `None`).
-            let sha256 = preflight_custom_wheel(path, custom_wf, None, target_tags)?;
+            // A locked sdist hash covers the `.tar.gz`/`.zip`, not a prebuilt wheel, so only verify
+            // the archive hash when the lock pins a `.whl`.
+            let sha256 =
+                preflight_custom_wheel(path, custom_wf, exact_wheel.and(locked_hash), target_tags)?;
             candidates.push((
                 path.display().to_string(),
                 ResolvedWheel {
