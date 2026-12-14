@@ -4,7 +4,7 @@ mod pypi;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use rattler::install::{InstallDriver, Transaction, unlink_package};
 use rattler_conda_types::prefix::Prefix;
@@ -13,7 +13,7 @@ use uv_install_wheel::InstallState;
 
 use crate::config::{is_forbidden_tools_r_package, is_supported_platform};
 use crate::error::{PkgError, Result, format_error_chain};
-use crate::lockfile::{read_lockfile, require_env_records};
+use crate::lockfile::{normalize_lexical_path, read_lockfile, require_env_records};
 use crate::materialize::conda::{
     CondaPackageSource, cache_dir_name, index_custom_conda_archives, link_cached_conda_package,
     preflight_cached_conda, preflight_custom_conda_archive, unpack_and_link_custom_conda,
@@ -325,24 +325,6 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
     })
 }
 
-pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() && !normalized.is_absolute() {
-                    normalized.push(component.as_os_str());
-                }
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
-}
-
 fn resolve_target_prefix(environment: &str, explicit_prefix: Option<PathBuf>) -> Result<PathBuf> {
     let raw = match explicit_prefix {
         Some(prefix) => {
@@ -489,21 +471,39 @@ async fn resolve_conda_packages(
 
         let cached_dir = pkg_cache_dir.join(&key);
         if cached_dir.is_dir() {
-            let preflight = preflight_cached_conda(&cached_dir, &record.package_record, &key)?;
+            let preflight =
+                preflight_cached_conda(&cached_dir, &record.package_record, &key, target_platform)?;
             sources.insert(key, CondaPackageSource::CachedDir(Box::new(preflight)));
             desired.push(record.clone());
             continue;
         }
 
         if let Some((archive_path, index_json)) = custom_conda_map.get(&key) {
-            if !record.package_record.subdir.is_empty()
-                && index_json.subdir.as_deref() != Some(record.package_record.subdir.as_str())
-            {
+            if !record.package_record.subdir.is_empty() {
+                if index_json.subdir.as_deref() != Some(record.package_record.subdir.as_str()) {
+                    return Err(PkgError::Materialize(format!(
+                        "custom conda package `{key}` (`{}`) subdir mismatch: expected `{}`, found `{}`",
+                        archive_path.display(),
+                        record.package_record.subdir,
+                        index_json.subdir.as_deref().unwrap_or("<missing>")
+                    )));
+                }
+            } else if !matches!(
+                index_json.subdir.as_deref(),
+                Some(s) if s == target_platform.as_str() || s == "noarch"
+            ) {
                 return Err(PkgError::Materialize(format!(
-                    "custom conda package `{key}` (`{}`) subdir mismatch: expected `{}`, found `{}`",
+                    "custom conda package `{key}` (`{}`) subdir `{}` is incompatible with target platform `{target_platform}`",
                     archive_path.display(),
-                    record.package_record.subdir,
                     index_json.subdir.as_deref().unwrap_or("<missing>")
+                )));
+            }
+            if index_json.noarch != record.package_record.noarch {
+                return Err(PkgError::Materialize(format!(
+                    "custom conda package `{key}` (`{}`) noarch mismatch: expected `{:?}`, found `{:?}`",
+                    archive_path.display(),
+                    record.package_record.noarch,
+                    index_json.noarch
                 )));
             }
             let preflight =

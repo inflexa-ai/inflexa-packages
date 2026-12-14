@@ -27,7 +27,7 @@ use uv_git::GitResolver;
 use uv_normalize::PackageName;
 use uv_pep440::{Operator, Version, VersionSpecifier, VersionSpecifiers};
 use uv_pep508::{MarkerEnvironment, MarkerEnvironmentBuilder, VerbatimUrl};
-use uv_platform_tags::{Arch, Os, Platform as UvPlatform, Tags, TagsOptions};
+use uv_platform_tags::Tags;
 use uv_pypi_types::{
     Conflicts, HashAlgorithm, HashDigest, ResolutionMetadata, ResolverMarkerEnvironment,
     VerbatimParsedUrl,
@@ -48,6 +48,9 @@ use uv_types::{
 use uv_workspace::WorkspaceCache;
 
 use crate::error::{PkgError, Result, format_error_chain};
+use crate::lockfile::{
+    DEFAULT_GLIBC_VERSION, DEFAULT_OSX_VERSION, build_uv_platform_tags, parse_major_minor_version,
+};
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 static INIT_UV_PREVIEW: Once = Once::new();
@@ -649,71 +652,24 @@ fn build_target_environment(
     })?;
     let py_short = format!("{py_major}.{py_minor}");
 
-    let (glibc_major, glibc_minor) = extract_virtual_version(virtual_packages, "__glibc", (2, 28));
-    let (osx_major, osx_minor) = extract_virtual_version(virtual_packages, "__osx", (14, 0));
+    let glibc = extract_virtual_version(virtual_packages, "__glibc", DEFAULT_GLIBC_VERSION);
+    let osx = extract_virtual_version(virtual_packages, "__osx", DEFAULT_OSX_VERSION);
 
-    let (uv_platform, os_name, platform_machine, platform_system, sys_platform) =
-        if subdir == Subdir::Linux64 {
-            (
-                UvPlatform::new(
-                    Os::Manylinux {
-                        major: glibc_major,
-                        minor: glibc_minor,
-                    },
-                    Arch::X86_64,
-                ),
-                "posix",
-                "x86_64",
-                "Linux",
-                "linux",
-            )
-        } else if subdir == Subdir::LinuxAarch64 {
-            (
-                UvPlatform::new(
-                    Os::Manylinux {
-                        major: glibc_major,
-                        minor: glibc_minor,
-                    },
-                    Arch::Aarch64,
-                ),
-                "posix",
-                "aarch64",
-                "Linux",
-                "linux",
-            )
-        } else if subdir == Subdir::OsxArm64 {
-            (
-                UvPlatform::new(
-                    Os::Macos {
-                        major: osx_major,
-                        minor: osx_minor,
-                    },
-                    Arch::Aarch64,
-                ),
-                "posix",
-                "arm64",
-                "Darwin",
-                "darwin",
-            )
-        } else if subdir == Subdir::Osx64 {
-            (
-                UvPlatform::new(
-                    Os::Macos {
-                        major: osx_major,
-                        minor: osx_minor,
-                    },
-                    Arch::X86_64,
-                ),
-                "posix",
-                "x86_64",
-                "Darwin",
-                "darwin",
-            )
-        } else {
-            return Err(PkgError::Usage(format!(
-                "unsupported platform {subdir:?} for PyPI resolution"
-            )));
-        };
+    let (_uv_platform, tags) = build_uv_platform_tags(subdir, (py_major, py_minor), glibc, osx)?;
+
+    let (os_name, platform_machine, platform_system, sys_platform) = if subdir == Subdir::Linux64 {
+        ("posix", "x86_64", "Linux", "linux")
+    } else if subdir == Subdir::LinuxAarch64 {
+        ("posix", "aarch64", "Linux", "linux")
+    } else if subdir == Subdir::OsxArm64 {
+        ("posix", "arm64", "Darwin", "darwin")
+    } else if subdir == Subdir::Osx64 {
+        ("posix", "x86_64", "Darwin", "darwin")
+    } else {
+        return Err(PkgError::Usage(format!(
+            "unsupported platform {subdir:?} for PyPI resolution"
+        )));
+    };
 
     let markers = MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
         implementation_name: "cpython",
@@ -729,19 +685,6 @@ fn build_target_environment(
         sys_platform,
     })
     .map_err(|err| PkgError::Solve(format!("failed to build PyPI marker environment: {err}")))?;
-
-    let tags = Tags::from_env(
-        uv_platform,
-        (py_major, py_minor),
-        "cpython",
-        (py_major, py_minor),
-        TagsOptions {
-            // `TagsOptions::default()` disables manylinux tags; enable them so Linux wheels match.
-            manylinux_compatible: true,
-            ..TagsOptions::default()
-        },
-    )
-    .map_err(|err| PkgError::Solve(format!("failed to build PyPI platform tags: {err}")))?;
 
     let requires_python =
         RequiresPython::greater_than_equal_version(&py_ver.only_release().without_trailing_zeros());
@@ -779,14 +722,10 @@ fn extract_virtual_version(
     default: (u16, u16),
 ) -> (u16, u16) {
     for vp in virtual_packages {
-        if vp.name.as_normalized() == pkg_name {
-            let ver_str = vp.version.to_string();
-            let mut parts = ver_str.split('.');
-            if let (Some(major_s), Some(minor_s)) = (parts.next(), parts.next())
-                && let (Ok(major), Ok(minor)) = (major_s.parse::<u16>(), minor_s.parse::<u16>())
-            {
-                return (major, minor);
-            }
+        if vp.name.as_normalized() == pkg_name
+            && let Some(parsed) = parse_major_minor_version(&vp.version.to_string())
+        {
+            return parsed;
         }
     }
     default

@@ -2,7 +2,7 @@
 
 ## 1. Dependencies and Shared Lockfile Reader
 
-- [x] 1.1 Add `rattler = "=0.55.13"` (`default-features = false, features = ["rustls"]`), `rattler_package_streaming = "=0.29.2"` (`default-features = false, features = ["rustls"]`), `filetime`, `fs-err`, `reflink-copy`, `uv-extract = "=0.0.107"`, and `uv-install-wheel = "=0.0.107"` (plus `zip` dev-dependency for wheel fixtures) to root `Cargo.toml` and `crates/inflexa-pkg/Cargo.toml`; verify `cargo tree --target all -i openssl-sys` and `cargo tree --target x86_64-unknown-linux-musl -e normal -i libdbus-sys` are empty.
+- [x] 1.1 Add `rattler = "=0.55.13"` (`default-features = false, features = ["rustls"]`), `rattler_package_streaming = "=0.29.2"` (`default-features = false, features = ["rustls"]`), `filetime`, `fs-err`, `reflink-copy`, `uv-extract = "=0.0.107"`, `uv-install-wheel = "=0.0.107"`, and `zip` (`features = ["deflate"]`, already locked via `rattler_package_streaming`, for custom `.whl` preflight inspection and wheel fixtures) to root `Cargo.toml` and `crates/inflexa-pkg/Cargo.toml`; verify `cargo tree --target all -i openssl-sys` and `cargo tree --target x86_64-unknown-linux-musl -e normal -i libdbus-sys` are empty.
 - [x] 1.2 Extract `crates/inflexa-pkg/src/lockfile.rs` for bounded `rattler_lock` V7 reading and environment/platform record extraction, and update `crates/inflexa-pkg/src/solve/mod.rs` to reuse it without changing `solve` behavior.
 
 ## 2. CLI Frame, Error Variant, and Core Materializer
