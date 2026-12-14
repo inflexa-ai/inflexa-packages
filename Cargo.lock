@@ -2373,6 +2373,7 @@ dependencies = [
 name = "inflexa-pkg"
 version = "0.1.0"
 dependencies = [
+ "astral-ini",
  "async-trait",
  "clap",
  "cyclonedx-bom",

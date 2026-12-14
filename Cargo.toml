@@ -14,6 +14,7 @@ license = "Apache-2.0"
 repository = "https://github.com/inflexa-ai/inflexa-packages"
 
 [workspace.dependencies]
+astral-ini = "=0.0.1"
 async-trait = "0.1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 cyclonedx-bom = "0.9"

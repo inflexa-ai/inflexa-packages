@@ -25,9 +25,7 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
             Component::RootDir => normalized.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !normalized.pop() && !normalized.is_absolute() {
-                    normalized.push(component.as_os_str());
-                }
+                let _ = normalized.pop();
             }
             Component::Normal(part) => normalized.push(part),
         }

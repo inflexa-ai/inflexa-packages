@@ -3191,6 +3191,62 @@ fn scenario_pypi_wheel_tag_filtering_digest_checks_and_preflight() {
     );
     assert!(baseline_wheel_mod.is_file());
 
+    // 7e. Custom `.whl` with reserved `python` script inherited from `[DEFAULT]` in
+    //     `entry_points.txt` fails in preflight without mutating existing prefix (KT3-1).
+    let default_ep_custom = work.path().join("default-ep-whl");
+    fs::create_dir_all(&default_ep_custom).expect("create default-ep-whl");
+    {
+        let whl_file =
+            fs::File::create(default_ep_custom.join("default_ep-1.0.0-py3-none-any.whl"))
+                .expect("create default_ep wheel");
+        let mut zip = ZipWriter::new(whl_file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("default_ep/__init__.py", opts)
+            .expect("start __init__.py");
+        zip.write_all(b"OK = 1\n").expect("write __init__.py");
+        zip.start_file("default_ep-1.0.0.dist-info/METADATA", opts)
+            .expect("start METADATA");
+        zip.write_all(b"Metadata-Version: 2.1\nName: default-ep\nVersion: 1.0.0\n")
+            .expect("write METADATA");
+        zip.start_file("default_ep-1.0.0.dist-info/WHEEL", opts)
+            .expect("start WHEEL");
+        zip.write_all(
+            b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        .expect("write WHEEL");
+        zip.start_file("default_ep-1.0.0.dist-info/entry_points.txt", opts)
+            .expect("start entry_points.txt");
+        zip.write_all(b"[DEFAULT]\npython = default_ep:main\n[console_scripts]\n")
+            .expect("write entry_points.txt");
+        zip.start_file("default_ep-1.0.0.dist-info/RECORD", opts)
+            .expect("start RECORD");
+        zip.write_all(
+            b"default_ep/__init__.py,,\ndefault_ep-1.0.0.dist-info/METADATA,,\ndefault_ep-1.0.0.dist-info/WHEEL,,\ndefault_ep-1.0.0.dist-info/entry_points.txt,,\ndefault_ep-1.0.0.dist-info/RECORD,,\n",
+        )
+        .expect("write RECORD");
+        zip.finish().expect("finish default_ep wheel");
+    }
+    let out_default_ep = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            default_ep_custom.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_default_ep.status.code(), Some(i32::from(EXIT_ERROR)));
+    let default_ep_stderr = String::from_utf8_lossy(&out_default_ep.stderr);
+    assert!(
+        default_ep_stderr.contains("reserved") && default_ep_stderr.contains("python"),
+        "expected reserved script error via [DEFAULT] inheritance, got: {default_ep_stderr}"
+    );
+    assert!(baseline_wheel_mod.is_file());
+
     // 8. Custom `.whl` with forged `RECORD` targeting `../../../conda-meta/python-3.12.16-0.json`
     //    is healed/rejected so conda-owned files are NEVER deleted on re-materialization (F4).
     let forged_rec_custom = work.path().join("forged-rec-custom");
@@ -3754,6 +3810,114 @@ fn scenario_duplicate_custom_packages_conflicts_and_subdir_validation() {
     );
     assert!(String::from_utf8_lossy(&out_bad_cached_sub.stderr).contains("subdir"));
     assert!(!bad_cached_prefix.exists());
+
+    // 5c. Cached package with empty lock `subdir` but archive `subdir` of another platform fails
+    //     in preflight (KT2-9 / KT3-6).
+    let (empty_sub_arc, mut empty_sub_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "empty-subdir".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: other_subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/es.txt".to_string(),
+                content: b"x\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&empty_sub_arc, &pkg_cache, &empty_sub_rec);
+    empty_sub_rec.package_record.subdir = String::new();
+    let empty_sub_lock = work.path().join("empty-subdir.lock");
+    write_lockfile(
+        &empty_sub_lock,
+        subdir,
+        &[("default", vec![empty_sub_rec], Vec::new())],
+    );
+    let empty_sub_prefix = work.path().join("empty-subdir-prefix");
+    let out_empty_sub = run_materialize_offline(
+        &[
+            "--lock",
+            empty_sub_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            empty_sub_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_empty_sub.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_empty_sub.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_empty_sub.stderr)
+            .contains("incompatible with target platform"),
+        "got: {}",
+        String::from_utf8_lossy(&out_empty_sub.stderr)
+    );
+    assert!(!empty_sub_prefix.exists());
+
+    // 5d. Locked custom `.conda` with `noarch` mismatch between lock and archive fails in
+    //     preflight (KT2-9 / KT3-6).
+    let noarch_custom = work.path().join("noarch-custom");
+    let (noarch_arc, mut noarch_rec) = build_conda_archive(
+        &noarch_custom,
+        &CondaFixtureSpec {
+            name: "noarch-mismatch".to_string(),
+            version: "1.0.0".to_string(),
+            build: "pyh_0".to_string(),
+            subdir: "noarch".to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/nm.txt".to_string(),
+                content: b"x\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let _ = noarch_arc;
+    noarch_rec.package_record.noarch = NoArchType::python();
+    let noarch_lock = work.path().join("noarch-mismatch.lock");
+    write_lockfile(
+        &noarch_lock,
+        subdir,
+        &[("default", vec![noarch_rec], Vec::new())],
+    );
+    let noarch_prefix = work.path().join("noarch-mismatch-prefix");
+    let out_noarch = run_materialize_offline(
+        &[
+            "--lock",
+            noarch_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            noarch_custom.to_str().expect("utf8"),
+            "--prefix",
+            noarch_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_noarch.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_noarch.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_noarch.stderr).contains("noarch mismatch"),
+        "got: {}",
+        String::from_utf8_lossy(&out_noarch.stderr)
+    );
+    assert!(!noarch_prefix.exists());
 
     // 6. Corrupt `info/index.json` and corrupt `info/paths.json` fail in preflight (KT-8).
     let (corrupt_arc, corrupt_rec) = build_conda_archive(
