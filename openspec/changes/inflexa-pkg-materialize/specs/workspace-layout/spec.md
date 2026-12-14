@@ -11,4 +11,4 @@ The repository root `Cargo.toml` SHALL define a Rust workspace containing `crate
 
 #### Scenario: Placeholder crates for #4 and #6 exist without premature implementation
 - **WHEN** `crates/inflexa-pkg` and `crates/inflexa-r-recipes` are inspected
-- **THEN** `inflexa-pkg` defines library and binary targets implementing only the CLI frame, `solve` (#12), and `materialize` (#13) subcommands with placeholder subcommands for remaining #4 work (`load-check`, `elf-audit`, `sbom`), and `inflexa-r-recipes` remains a placeholder library and binary crate without implementing #6 behavior
+- **THEN** `inflexa-pkg` defines library and binary targets implementing the CLI frame, `solve` (#12), `materialize` (#13), and `sbom` (#15) subcommands with placeholder subcommands for remaining #4 work (`load-check`, `elf-audit`), and `inflexa-r-recipes` remains a placeholder library and binary crate without implementing #6 behavior
