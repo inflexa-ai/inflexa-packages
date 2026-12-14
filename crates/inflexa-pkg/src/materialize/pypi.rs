@@ -29,10 +29,9 @@ use crate::lockfile::{
     extract_virtual_version_from_strs, normalize_lexical_path, redact_url_or_path,
 };
 use crate::materialize::conda::{
-    INSTALLER_DIRS, LinkStrategy, SHARED_SCHEME_ROOTS, atomic_replace_path,
-    create_symlink_replacing_existing, ensure_no_escaping_ancestors, is_reserved_name,
-    is_valid_script_name, probe_link_strategy, reject_reserved_script,
-    validate_relative_package_path, validate_symlink_target_within_root,
+    INSTALLER_DIRS, LinkStrategy, atomic_replace_path, create_symlink_replacing_existing,
+    ensure_no_escaping_ancestors, is_reserved_name, is_valid_script_name, probe_link_strategy,
+    reject_reserved_script, validate_relative_package_path, validate_symlink_target_within_root,
 };
 
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
@@ -54,6 +53,9 @@ pub(crate) struct WheelDestinations {
     /// The `.dist-info` directory. `install_wheel` also writes `INSTALLER`, `RECORD`, and
     /// `REQUESTED` into it, so the wheel owns the whole directory.
     pub(crate) dist_info_dir: PathBuf,
+    /// The `.data` directory below `site-packages`. `install_wheel` links the whole wheel there,
+    /// moves the `.data` files out, and then removes the directory.
+    pub(crate) data_dir: PathBuf,
     pub(crate) files: Vec<PathBuf>,
 }
 
@@ -118,7 +120,7 @@ pub(crate) fn resolve_pypi_wheels(
         )
     })?;
     let target_tags = build_target_tags(target_platform, py_info, virtual_packages)?;
-    let scheme = build_python_layout(Path::new(""), py_info)?.scheme;
+    let layout = build_python_layout(Path::new(""), py_info)?;
 
     let mut custom_by_filename: BTreeMap<String, (PathBuf, WheelFilename)> = BTreeMap::new();
     let mut custom_by_key: BTreeMap<(UvPackageName, UvVersion), Vec<(PathBuf, WheelFilename)>> =
@@ -186,7 +188,7 @@ pub(crate) fn resolve_pypi_wheels(
             &custom_by_filename,
             &custom_by_key,
             &target_tags,
-            &scheme,
+            &layout,
         )?;
         if let WheelSource::CustomArchive { ref path, .. } = choice.source {
             used_custom_archives.insert(path.clone());
@@ -222,7 +224,7 @@ pub(crate) fn resolve_pypi_wheels(
         }
 
         let (sha256, destinations) =
-            preflight_custom_wheel(path, wheel_filename, None, &target_tags, &scheme)?;
+            preflight_custom_wheel(path, wheel_filename, None, &target_tags, &layout)?;
         resolved.push(ResolvedWheel {
             filename: wheel_filename.clone(),
             source: WheelSource::CustomArchive {
@@ -527,7 +529,7 @@ fn inspect_unpacked_wheel_dir(dir: &Path) -> Result<Option<CachedWheelEntry>> {
 fn preflight_cached_wheel(
     entry: &CachedWheelEntry,
     target_tags: &Tags,
-    scheme: &Scheme,
+    layout: &Layout,
 ) -> Result<WheelDestinations> {
     let label = format!("{} {}", entry.name, entry.version);
     if !wheel_tags_compatible(&entry.name, &entry.version, &entry.tags, target_tags)
@@ -626,34 +628,44 @@ fn preflight_cached_wheel(
         &mut files,
     )?;
     Ok(wheel_destinations(
-        scheme,
+        layout,
         &entry.dist_info_name,
         &entry.name,
         files,
-        &scripts,
+        scripts,
     ))
 }
 
 /// Map each file of an unpacked wheel to the path that `install_wheel` writes, by the PEP 427
 /// `.data` categories of `uv_install_wheel` `install_data`.
 fn wheel_destinations(
-    scheme: &Scheme,
+    layout: &Layout,
     dist_info_name: &str,
     dist_name: &UvPackageName,
     files: Vec<PathBuf>,
-    scripts: &[String],
+    mut scripts: Vec<String>,
 ) -> WheelDestinations {
-    let data_dir_name = dist_info_name
+    // The versioned pip launcher rule of `uv_install_wheel` `EntryPoints::parse` (script.rs:88).
+    scripts.retain(|name| {
+        !name
+            .split_once('.')
+            .is_some_and(|(left, right)| left == "pip3" && right.parse::<u8>().is_ok())
+    });
+    if scripts.iter().any(|name| name == "pip3") {
+        scripts.push(format!("pip3.{}", layout.python_version.1));
+    }
+    let scheme = &layout.scheme;
+    // Each caller found `dist_info_name` by its `.dist-info` suffix.
+    let stem = dist_info_name
         .strip_suffix(".dist-info")
-        .map(|stem| format!("{stem}.data"));
+        .unwrap_or(dist_info_name);
+    let data_dir_name = format!("{stem}.data");
     let mut destinations = Vec::with_capacity(files.len() + scripts.len());
     for file in files {
         let mut components = file.components();
-        let in_data_dir = components.next().is_some_and(|first| {
-            data_dir_name
-                .as_deref()
-                .is_some_and(|name| first.as_os_str() == name)
-        });
+        let in_data_dir = components
+            .next()
+            .is_some_and(|first| first.as_os_str() == data_dir_name.as_str());
         let category = components.next().and_then(|c| c.as_os_str().to_str());
         let rest = components.as_path();
         let target = match (in_data_dir, category) {
@@ -678,11 +690,12 @@ fn wheel_destinations(
         };
         destinations.push(normalize_lexical_path(&target));
     }
-    for script in scripts {
+    for script in &scripts {
         destinations.push(normalize_lexical_path(&scheme.scripts.join(script)));
     }
     WheelDestinations {
         dist_info_dir: normalize_lexical_path(&scheme.purelib.join(dist_info_name)),
+        data_dir: normalize_lexical_path(&scheme.purelib.join(data_dir_name)),
         files: destinations,
     }
 }
@@ -774,7 +787,7 @@ fn preflight_custom_wheel(
     wheel_filename: &WheelFilename,
     expected_hash: Option<&PackageHashes>,
     target_tags: &Tags,
-    scheme: &Scheme,
+    layout: &Layout,
 ) -> Result<(Sha256Hash, WheelDestinations)> {
     let label = wheel_filename.to_string();
     if !wheel_filename.is_compatible(target_tags) {
@@ -1050,7 +1063,7 @@ fn preflight_custom_wheel(
         None => Vec::new(),
     };
 
-    let destinations = wheel_destinations(scheme, dist_info_name, &name, files, &scripts);
+    let destinations = wheel_destinations(layout, dist_info_name, &name, files, scripts);
     Ok((actual_sha256, destinations))
 }
 
@@ -1421,7 +1434,7 @@ fn resolve_single_locked_pypi(
     custom_by_filename: &BTreeMap<String, (PathBuf, WheelFilename)>,
     custom_by_key: &BTreeMap<(UvPackageName, UvVersion), Vec<(PathBuf, WheelFilename)>>,
     target_tags: &Tags,
-    scheme: &Scheme,
+    layout: &Layout,
 ) -> Result<ResolvedWheel> {
     if let Some(wf) = exact_wheel {
         let exact_name = wf.to_string();
@@ -1457,7 +1470,7 @@ fn resolve_single_locked_pypi(
                         found.dir.display()
                     )));
                 }
-                let destinations = preflight_cached_wheel(&found, target_tags, scheme)?;
+                let destinations = preflight_cached_wheel(&found, target_tags, layout)?;
                 return Ok(ResolvedWheel {
                     filename: wf.clone(),
                     source: WheelSource::CachedDir {
@@ -1471,7 +1484,7 @@ fn resolve_single_locked_pypi(
 
         if let Some((path, custom_wf)) = custom_by_filename.get(&exact_name) {
             let (sha256, destinations) =
-                preflight_custom_wheel(path, custom_wf, locked_hash, target_tags, scheme)?;
+                preflight_custom_wheel(path, custom_wf, locked_hash, target_tags, layout)?;
             return Ok(ResolvedWheel {
                 filename: custom_wf.clone(),
                 source: WheelSource::CustomArchive {
@@ -1546,7 +1559,7 @@ fn resolve_single_locked_pypi(
 
     let mut candidates: Vec<(String, ResolvedWheel)> = Vec::new();
     for (label, entry) in compatible_cached {
-        let destinations = preflight_cached_wheel(&entry, target_tags, scheme)?;
+        let destinations = preflight_cached_wheel(&entry, target_tags, layout)?;
         candidates.push((
             label,
             ResolvedWheel {
@@ -1584,7 +1597,7 @@ fn resolve_single_locked_pypi(
                 continue;
             }
             let (sha256, destinations) =
-                preflight_custom_wheel(path, custom_wf, None, target_tags, scheme)?;
+                preflight_custom_wheel(path, custom_wf, None, target_tags, layout)?;
             candidates.push((
                 path.display().to_string(),
                 ResolvedWheel {
@@ -2015,7 +2028,9 @@ fn validate_installed_wheel_record(
 fn is_top_level_scheme_root(rel_to_prefix: &Path) -> bool {
     let mut comps = rel_to_prefix.components();
     match (comps.next(), comps.next()) {
-        (Some(Component::Normal(root)), None) => is_reserved_name(root, &SHARED_SCHEME_ROOTS),
+        (Some(Component::Normal(root)), None) => {
+            is_reserved_name(root, &["bin", "lib", "include", "share"])
+        }
         _ => false,
     }
 }

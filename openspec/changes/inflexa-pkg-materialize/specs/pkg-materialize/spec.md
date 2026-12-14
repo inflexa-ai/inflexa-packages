@@ -37,12 +37,12 @@ Defines `inflexa-pkg materialize`, which assembles one flat, self-consistent pre
 - **THEN** `inflexa-pkg materialize` exits with code `1` naming the package and the script before modifying the target prefix
 
 #### Scenario: A wheel and a conda package that write the same path fail before the prefix exists
-- **WHEN** a resolved PyPI wheel (from `pkg-cache/` or `custom-pkgs/`) writes a path that a desired conda package (from `pkg-cache/`, a locked `custom-pkgs/*.conda`, or an unmatched `custom-pkgs/*.conda`) also writes, where the wheel paths are its files below `site-packages`, its `.dist-info` directory with each file below it, its `.data/{data,scripts,headers,purelib,platlib}` files at their scheme roots, and its console and gui scripts in `bin/`, and the conda paths are its `paths.json` entries after the `noarch: python` remap and its `noarch: python` entry points in `bin/`
-- **THEN** `inflexa-pkg materialize` exits with code `1` naming the wheel, the conda package, and the path, before it creates `--prefix` or changes an existing prefix
+- **WHEN** a resolved PyPI wheel (from `pkg-cache/` or `custom-pkgs/`) and a desired conda package (from `pkg-cache/`, a locked `custom-pkgs/*.conda`, or an unmatched `custom-pkgs/*.conda`) overlap: a conda path is at or below a wheel file, at or below the wheel `.dist-info` directory or the transient `site-packages/<stem>.data` directory, a conda file or softlink is above a wheel file, or a conda `__pycache__/` path is in a `site-packages` directory above a wheel file. The wheel paths are its files below `site-packages`, its `.data/{data,scripts,headers,purelib,platlib}` files at their scheme roots, and its console and gui scripts in `bin/` (with `bin/pip3.<minor>` for a `pip3` script). The conda paths are its `paths.json` entries after the `noarch: python` remap and its `noarch: python` entry points in `bin/`
+- **THEN** `inflexa-pkg materialize` exits with code `1` naming the wheel, the conda package, the conda path, and the wheel path, before it creates `--prefix` or changes an existing prefix
 
 #### Scenario: Wheel .data categories land at their scheme roots
-- **WHEN** a wheel has `.data/scripts/<x>`, `.data/data/<x>`, `.data/headers/<x>`, `.data/purelib/<x>` files and a console script, and no conda package writes those paths
-- **THEN** `inflexa-pkg materialize` exits with code `0` and installs them at `bin/<x>`, `<prefix>/<x>`, `include/python<major>.<minor>/<normalized name>/<x>`, `site-packages/<x>`, and `bin/<script>`
+- **WHEN** a wheel has `.data/scripts/<x>`, `.data/data/<x>`, `.data/headers/<x>`, `.data/purelib/<x>`, `.data/platlib/<x>` files and a console script, and no conda package writes those paths
+- **THEN** `inflexa-pkg materialize` exits with code `0` and installs them at `bin/<x>`, `<prefix>/<x>`, `include/python<major>.<minor>/<normalized name>/<x>`, `site-packages/<x>`, `site-packages/<x>`, and `bin/<script>`
 
 #### Scenario: A reserved installer directory in another ASCII case fails before mutation
 - **WHEN** a conda package entry, a wheel archive entry, or a cached wheel `RECORD` entry targets `conda-meta/` or `__clobbers__/` in any ASCII case (for example `Conda-Meta/x.json`), or an installed wheel `RECORD` entry names a shared prefix root in any ASCII case (for example `Bin`)
