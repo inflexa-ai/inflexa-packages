@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use rattler::install::PythonInfo;
-use rattler_conda_types::Subdir;
+use rattler_conda_types::{PrefixRecord, Subdir};
 use rattler_digest::{Md5, Sha256, Sha256Hash, compute_file_digest};
 use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPath};
 use tempfile::Builder;
@@ -1544,7 +1544,11 @@ pub(crate) fn build_python_layout(prefix: &Path, python_info: &PythonInfo) -> Re
     })
 }
 
-pub(crate) fn uninstall_managed_wheels(prefix: &Path) -> Result<()> {
+pub(crate) fn uninstall_managed_wheels(
+    prefix: &Path,
+    conda_records: &[PrefixRecord],
+    removed_records: &[&PrefixRecord],
+) -> Result<()> {
     let lib_dir = prefix.join("lib");
     let lib_meta = match fs::symlink_metadata(&lib_dir) {
         Ok(meta) => meta,
@@ -1702,6 +1706,36 @@ pub(crate) fn uninstall_managed_wheels(prefix: &Path) -> Result<()> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown")
                 .to_string();
+
+            // A conda package can ship a `.dist-info` that carries the `inflexa-pkg` marker, for
+            // example a snapshot of an earlier prefix. Its `RECORD` lists conda-owned files, and
+            // an unchanged conda package is not linked again, so deleting them breaks the prefix.
+            let dist_info_rel = dist_info.strip_prefix(prefix).map_err(|_| {
+                PkgError::Materialize(format!(
+                    "`.dist-info` directory `{}` is outside target prefix",
+                    dist_info.display()
+                ))
+            })?;
+            let dist_info_rel = normalize_lexical_path(dist_info_rel);
+            let owner = conda_records.iter().find(|record| {
+                record.paths_data.paths.iter().any(|path| {
+                    let path = normalize_lexical_path(&path.relative_path);
+                    path == dist_info_rel.join("INSTALLER") || path == dist_info_rel.join("RECORD")
+                })
+            });
+            if let Some(record) = owner {
+                let owner_removed = removed_records.iter().any(|removed| {
+                    removed.repodata_record.identifier == record.repodata_record.identifier
+                });
+                if owner_removed {
+                    // The conda transaction unlinks the package and its `.dist-info` files.
+                    continue;
+                }
+                return Err(PkgError::Materialize(format!(
+                    "refusing to uninstall `{dist_label}`: conda package `{}` owns its `INSTALLER` or `RECORD` file",
+                    record.repodata_record.identifier
+                )));
+            }
 
             validate_installed_wheel_record(
                 &dist_info,
@@ -2018,7 +2052,12 @@ fn unlink_existing_installed_record(site_packages: &Path, dist_info_name: &str) 
                 source,
             })?;
         }
-        Ok(_) => {}
+        Ok(_) => {
+            return Err(PkgError::Materialize(format!(
+                "installed `RECORD` path `{}` is not a regular file",
+                record_path.display()
+            )));
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(source) => {
             return Err(PkgError::Io {

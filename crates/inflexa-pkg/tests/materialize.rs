@@ -2474,6 +2474,23 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     let mut native_py_rec = py_rec.clone();
     native_py_rec.package_record.python_site_packages_path =
         Some("lib/python3.12/site-packages".to_string());
+    let (native_whl, native_whl_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "native-wheel".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![(
+                "native_wheel/__init__.py".to_string(),
+                b"NATIVE = 1\n".to_vec(),
+            )],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(
+        &native_whl,
+        &pkg_cache.join(native_whl_name.strip_suffix(".whl").expect(".whl")),
+    );
     let lock_native = work.path().join("native-site.lock");
     write_lockfile(
         &lock_native,
@@ -2481,7 +2498,7 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
         &[(
             "default",
             vec![native_py_rec, noarch_rec.clone()],
-            Vec::new(),
+            vec![pypi_lock_entry("native-wheel", "1.0.0", &native_whl_name)],
         )],
     );
     let prefix_native = work.path().join("prefix-native");
@@ -2505,6 +2522,16 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     assert!(
         prefix_native
             .join("lib/python3.12/site-packages/orphan/__init__.py")
+            .is_file()
+    );
+    assert!(
+        prefix_native
+            .join("lib/python3.12/site-packages/native_wheel/__init__.py")
+            .is_file()
+    );
+    assert!(
+        prefix_native
+            .join("lib/python3.12/site-packages/native_wheel-1.0.0.dist-info/RECORD")
             .is_file()
     );
 }
@@ -4632,7 +4659,7 @@ fn scenario_security_path_traversal_external_symlinks_and_tampered_metadata() {
     );
 
     // 10. Spec scenario "Reused prefix with a non-directory conda-meta fails before mutation": a
-    //     prefix whose `conda-meta` is a regular file fails before any package links (F34).
+    //     prefix whose `conda-meta` is a regular file fails before any package links.
     let file_meta_prefix = work.path().join("file-meta-prefix");
     fs::create_dir_all(&file_meta_prefix).expect("create prefix");
     fs::write(file_meta_prefix.join("conda-meta"), b"not a directory")
@@ -5040,7 +5067,7 @@ fn scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks() {
 
     // 1b. Spec scenario "Package entry with a reserved Python script name fails before prefix
     //     mutation": a cached `noarch: python` package with `python-scripts/python3.12` and a
-    //     custom archive with `bin/python3.13` fail in preflight (F33).
+    //     custom archive with `bin/python3.13` fail in preflight.
     let (bin_script_arc, bin_script_rec) = build_conda_archive(
         &archives_dir,
         &CondaFixtureSpec {
@@ -5080,7 +5107,9 @@ fn scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks() {
     assert_eq!(out_bin_script.status.code(), Some(i32::from(EXIT_ERROR)));
     let bin_script_stderr = String::from_utf8_lossy(&out_bin_script.stderr);
     assert!(
-        bin_script_stderr.contains("reserved") && bin_script_stderr.contains("python3.12"),
+        bin_script_stderr.contains("reserved")
+            && bin_script_stderr.contains("python3.12")
+            && bin_script_stderr.contains("bin-script-1.0.0-pyh_0"),
         "expected reserved package entry error, got: {bin_script_stderr}"
     );
     assert!(!p_bin_script.exists());
@@ -5126,10 +5155,102 @@ fn scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks() {
     assert_eq!(out_custom_bin.status.code(), Some(i32::from(EXIT_ERROR)));
     let custom_bin_stderr = String::from_utf8_lossy(&out_custom_bin.stderr);
     assert!(
-        custom_bin_stderr.contains("reserved") && custom_bin_stderr.contains("python3.13"),
+        custom_bin_stderr.contains("reserved")
+            && custom_bin_stderr.contains("python3.13")
+            && custom_bin_stderr.contains("custom-bin-script-1.0.0-0"),
         "expected reserved custom package entry error, got: {custom_bin_stderr}"
     );
     assert!(!p_custom_bin.exists());
+
+    // 1c. The same rule holds for the `./bin/python3.13` spelling of the entry.
+    let dot_bin_dir = work.path().join("custom-dot-bin-script");
+    let _ = build_conda_archive(
+        &dot_bin_dir,
+        &CondaFixtureSpec {
+            name: "dot-bin-script".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "./bin/python3.13".to_string(),
+                content: b"#!/bin/sh\necho fake\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let p_dot_bin = work.path().join("p-dot-bin");
+    let out_dot_bin = run_materialize_offline(
+        &[
+            "--lock",
+            py_only_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            dot_bin_dir.to_str().expect("utf8"),
+            "--prefix",
+            p_dot_bin.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_dot_bin.status.code(), Some(i32::from(EXIT_ERROR)));
+    let dot_bin_stderr = String::from_utf8_lossy(&out_dot_bin.stderr);
+    assert!(
+        dot_bin_stderr.contains("reserved")
+            && dot_bin_stderr.contains("python3.13")
+            && dot_bin_stderr.contains("dot-bin-script-1.0.0-0"),
+        "expected reserved package entry error for `./bin/python3.13`, got: {dot_bin_stderr}"
+    );
+    assert!(!p_dot_bin.exists());
+
+    // 1d. A cached non-`noarch` package with a direct `bin/python3.13` entry fails in preflight.
+    let (cached_bin_arc, cached_bin_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "cached-bin-script".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.13".to_string(),
+                content: b"#!/bin/sh\necho fake\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&cached_bin_arc, &pkg_cache, &cached_bin_rec);
+    let cached_bin_lock = work.path().join("cached-bin-script.lock");
+    write_lockfile(
+        &cached_bin_lock,
+        subdir,
+        &[("default", vec![py_rec.clone(), cached_bin_rec], Vec::new())],
+    );
+    let p_cached_bin = work.path().join("p-cached-bin");
+    let out_cached_bin = run_materialize_offline(
+        &[
+            "--lock",
+            cached_bin_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            p_cached_bin.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_cached_bin.status.code(), Some(i32::from(EXIT_ERROR)));
+    let cached_bin_stderr = String::from_utf8_lossy(&out_cached_bin.stderr);
+    assert!(
+        cached_bin_stderr.contains("reserved")
+            && cached_bin_stderr.contains("python3.13")
+            && cached_bin_stderr.contains("cached-bin-script-1.0.0-0"),
+        "expected reserved cached package entry error, got: {cached_bin_stderr}"
+    );
+    assert!(!p_cached_bin.exists());
 
     // 2. Entry point replacing a hardlinked `bin/shared-cmd` file from `pkg-cache/` MUST replace
     //    atomically without mutating the cached `pkg-cache/` source inode (F17).
@@ -5811,5 +5932,244 @@ fn scenario_preflight_rejects_wheel_script_paths_data_scripts_and_ini_rules() {
     assert!(
         !case_prefix.join("bin/python").exists(),
         "[Console_Scripts] must not generate a launcher script"
+    );
+}
+
+#[test]
+fn scenario_conda_owned_dist_info_with_installer_marker_is_never_uninstalled() {
+    // Spec scenario "Conda-owned dist-info with the installer marker is never uninstalled".
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    fs::create_dir_all(&pkg_cache).expect("create pkg-cache");
+
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+
+    // A conda package that ships a `.dist-info` with the `inflexa-pkg` marker, as a snapshot of an
+    // earlier prefix would.
+    let (snap_arc, snap_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "snapshot-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![
+                FixtureFileSpec::Regular {
+                    rel_path: "lib/python3.12/site-packages/snap_tool-1.0.0.dist-info/INSTALLER"
+                        .to_string(),
+                    content: b"inflexa-pkg\n".to_vec(),
+                    executable: false,
+                    placeholder: None,
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "lib/python3.12/site-packages/snap_tool-1.0.0.dist-info/RECORD"
+                        .to_string(),
+                    content:
+                        b"../../../bin/python3.12,,\nlib/python3.12/site-packages/snap_tool.py,,\n"
+                            .to_vec(),
+                    executable: false,
+                    placeholder: None,
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "lib/python3.12/site-packages/snap_tool.py".to_string(),
+                    content: b"X = 1\n".to_vec(),
+                    executable: false,
+                    placeholder: None,
+                },
+            ],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&snap_arc, &pkg_cache, &snap_rec);
+
+    let lock = work.path().join("snapshot.lock");
+    write_lockfile(
+        &lock,
+        subdir,
+        &[("default", vec![py_rec.clone(), snap_rec], Vec::new())],
+    );
+    let prefix = work.path().join("snapshot-prefix");
+    let args = [
+        "--lock",
+        lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        pkg_cache.to_str().expect("utf8"),
+        "--prefix",
+        prefix.to_str().expect("utf8"),
+    ];
+    let out_first = run_materialize_offline(&args, work.path());
+    assert_eq!(
+        out_first.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_first.stderr)
+    );
+    let interpreter = prefix.join("bin/python3.12");
+    assert_eq!(
+        fs::read_to_string(&interpreter).expect("read interpreter"),
+        "#!/bin/sh\n"
+    );
+
+    let out_again = run_materialize_offline(&args, work.path());
+    assert_eq!(out_again.status.code(), Some(i32::from(EXIT_ERROR)));
+    let stderr = String::from_utf8_lossy(&out_again.stderr);
+    assert!(
+        stderr.contains("snapshot-pkg") && stderr.contains("snap_tool-1.0.0.dist-info"),
+        "expected conda-owned dist-info error, got: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&interpreter).expect("read interpreter again"),
+        "#!/bin/sh\n",
+        "conda-owned interpreter must survive re-materialization"
+    );
+    assert!(
+        prefix
+            .join("lib/python3.12/site-packages/snap_tool-1.0.0.dist-info/INSTALLER")
+            .is_file()
+    );
+    assert!(
+        prefix
+            .join("lib/python3.12/site-packages/snap_tool.py")
+            .is_file()
+    );
+
+    // Spec scenario "Conda-owned dist-info of a removed conda package leaves with the package".
+    let lock_without = work.path().join("snapshot-without.lock");
+    write_lockfile(
+        &lock_without,
+        subdir,
+        &[("default", vec![py_rec], Vec::new())],
+    );
+    let out_removed = run_materialize_offline(
+        &[
+            "--lock",
+            lock_without.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_removed.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_removed.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&interpreter).expect("read interpreter after removal"),
+        "#!/bin/sh\n",
+        "conda-owned interpreter must survive removal of the package that ships the marker"
+    );
+    assert!(
+        !prefix
+            .join("lib/python3.12/site-packages/snap_tool-1.0.0.dist-info")
+            .exists()
+    );
+    assert!(
+        !prefix
+            .join("lib/python3.12/site-packages/snap_tool.py")
+            .exists()
+    );
+}
+
+#[test]
+fn scenario_planted_non_regular_record_in_prefix_fails_before_wheel_links() {
+    // Spec scenario "Planted non-regular RECORD in a reused prefix fails before that wheel links".
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    fs::create_dir_all(&pkg_cache).expect("create pkg-cache");
+
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+    let (whl, whl_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "planted-wheel".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("planted_wheel/__init__.py".to_string(), b"X = 1\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(
+        &whl,
+        &pkg_cache.join(whl_name.strip_suffix(".whl").expect(".whl")),
+    );
+    let lock = work.path().join("planted.lock");
+    write_lockfile(
+        &lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec],
+            vec![pypi_lock_entry("planted-wheel", "1.0.0", &whl_name)],
+        )],
+    );
+    let prefix = work.path().join("planted-prefix");
+    let planted_record =
+        prefix.join("lib/python3.12/site-packages/planted_wheel-1.0.0.dist-info/RECORD");
+    fs::create_dir_all(&planted_record).expect("plant RECORD directory");
+    let out = run_materialize_offline(
+        &[
+            "--lock",
+            lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("RECORD") && stderr.contains("not a regular file"),
+        "got: {stderr}"
+    );
+    assert!(
+        !prefix
+            .join("lib/python3.12/site-packages/planted_wheel/__init__.py")
+            .exists(),
+        "no file of the wheel may link into the prefix"
     );
 }
