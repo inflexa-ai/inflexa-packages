@@ -127,6 +127,8 @@ class CostTest(unittest.TestCase):
             ([op("DeleteObject", 10**9)], 0),
             ([op("GetBucketNotificationConfiguration", 10_000_000)], 0),
             ([op("GetBucketNotificationConfiguration", 10_000_001)], decimal.Decimal("0.36")),
+            ([op("GetBucketSippyConfiguration", 10_000_000)], 0),
+            ([op("GetBucketSippyConfiguration", 10_000_001)], decimal.Decimal("0.36")),
         ]
         for operations, expected in cases:
             with self.subTest(operations=operations):

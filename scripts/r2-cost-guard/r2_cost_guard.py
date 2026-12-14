@@ -53,6 +53,7 @@ CLASS_B = frozenset(
         "GetBucketCors",
         "GetBucketLifecycleConfiguration",
         "GetBucketNotificationConfiguration",
+        "GetBucketSippyConfiguration",
     }
 )
 FREE = frozenset({"DeleteObject", "DeleteBucket", "AbortMultipartUpload"})
