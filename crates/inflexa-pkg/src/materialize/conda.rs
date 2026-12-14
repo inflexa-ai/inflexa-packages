@@ -12,7 +12,7 @@ use rattler::install::{
 };
 use rattler_conda_types::package::{
     AboutJson, EntryPoint, Files, IndexJson, LinkJson, NoArchLinks, PackageFile, PathType,
-    PathsEntry, PathsJson,
+    PathsEntry, PathsJson, PythonEntryPoints,
 };
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::prefix_record::{self, Link, LinkType};
@@ -451,9 +451,11 @@ pub(crate) async fn link_cached_conda_package(
             let options = InstallOptions {
                 paths_json: Some(preflight.paths_json),
                 index_json: Some(preflight.index_json),
-                // Suppress rattler's non-atomic `File::create` entry-point writer (which truncates
-                // hardlinked `pkg-cache/` files in place) and emit entry points atomically below.
-                link_json: Some(None),
+                // `rattler::install::link_package` calls `.flatten()` on `link_json`, so
+                // `Some(None)` falls back to reading `info/link.json` from disk and truncating
+                // hardlinks via `File::create`. Pass an empty `PythonEntryPoints` to disable
+                // rattler's entry-point writer and emit entry points atomically below.
+                link_json: empty_python_link_json_override(is_noarch_python),
                 allow_symbolic_links: Some(true),
                 allow_hard_links: Some(true),
                 allow_ref_links: Some(prefer_reflink),
@@ -579,7 +581,7 @@ pub(crate) async fn unpack_and_link_custom_conda(
     let options = InstallOptions {
         paths_json: Some(validated.paths_json),
         index_json: Some(validated.index_json),
-        link_json: Some(None),
+        link_json: empty_python_link_json_override(is_noarch_python),
         allow_symbolic_links: Some(true),
         allow_hard_links: Some(true),
         allow_ref_links: None,
@@ -897,6 +899,19 @@ fn validate_entry_point_command(entry_point: &EntryPoint, context: &str) -> Resu
         )));
     }
     Ok(())
+}
+
+fn empty_python_link_json_override(is_noarch_python: bool) -> Option<Option<LinkJson>> {
+    if is_noarch_python {
+        Some(Some(LinkJson {
+            noarch: NoArchLinks::Python(PythonEntryPoints {
+                entry_points: Vec::new(),
+            }),
+            package_metadata_version: 1,
+        }))
+    } else {
+        Some(None)
+    }
 }
 
 fn append_atomic_python_entry_points(
