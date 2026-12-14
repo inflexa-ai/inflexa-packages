@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -239,16 +239,12 @@ pub(crate) fn conda_destinations(
             preflight
                 .link_json
                 .iter()
-                .flat_map(|link_json| noarch_python_entry_points(link_json))
+                .flat_map(noarch_python_entry_points)
                 .map(|entry_point| entry_point.command.as_str())
                 .collect(),
         ),
         CondaPackageSource::CustomArchive(custom) => (
-            custom
-                .entry_paths
-                .iter()
-                .map(PathBuf::as_path)
-                .collect(),
+            custom.entry_paths.iter().map(PathBuf::as_path).collect(),
             custom.is_noarch_python,
             custom
                 .entry_point_commands
@@ -399,10 +395,8 @@ fn validate_conda_package_dir(
     let link_json = if index_json.noarch.is_python() {
         match LinkJson::from_package_directory(&canonical_dir) {
             Ok(link_json) => {
-                if let NoArchLinks::Python(ref py_links) = link_json.noarch {
-                    for ep in &py_links.entry_points {
-                        validate_entry_point_command(ep, cache_key)?;
-                    }
+                for entry_point in noarch_python_entry_points(&link_json) {
+                    validate_entry_point_command(entry_point, cache_key)?;
                 }
                 Some(link_json)
             }
@@ -997,7 +991,7 @@ fn reject_reserved_bin_entry(
     let mut components = target.components();
     match (components.next(), components.next(), components.next()) {
         (Some(Component::Normal(dir)), Some(Component::Normal(script)), None)
-            if dir.to_str().is_some_and(|name| is_reserved_name(name, &["bin"])) =>
+            if is_reserved_name(dir, &["bin"]) =>
         {
             reject_reserved_script(&script.to_string_lossy(), context)
         }
@@ -1216,14 +1210,18 @@ fn collect_parent_dirs(path: &Path, out: &mut HashSet<PathBuf>) {
     }
 }
 
-/// Directories that belong to the installer. The comparison ignores ASCII case because APFS
-/// resolves `Conda-Meta` to `conda-meta`, and a package entry must not reach `conda-meta/`.
 pub(crate) const INSTALLER_DIRS: [&str; 2] = ["conda-meta", "__clobbers__"];
 /// Prefix roots that more than one package shares. A wheel `RECORD` entry must not delete one.
-pub(crate) const SHARED_SCHEME_ROOTS: [&str; 6] = ["bin", "lib", "include", "share", "Scripts", "Lib"];
+pub(crate) const SHARED_SCHEME_ROOTS: [&str; 6] =
+    ["bin", "lib", "include", "share", "Scripts", "Lib"];
 
-pub(crate) fn is_reserved_name(name: &str, reserved: &[&str]) -> bool {
-    reserved.iter().any(|entry| name.eq_ignore_ascii_case(entry))
+/// A reserved name matches in each ASCII case, because a case-insensitive filesystem (APFS on
+/// macOS) resolves `Conda-Meta/x` into `conda-meta/`. Package paths stay byte-exact.
+pub(crate) fn is_reserved_name(name: impl AsRef<std::ffi::OsStr>, reserved: &[&str]) -> bool {
+    let name = name.as_ref();
+    reserved
+        .iter()
+        .any(|entry| name.eq_ignore_ascii_case(entry))
 }
 
 pub(crate) fn validate_relative_package_path(path: &Path, context: &str) -> Result<()> {
@@ -1249,7 +1247,7 @@ pub(crate) fn validate_relative_package_path(path: &Path, context: &str) -> Resu
             "package `{context}` contains empty relative path"
         )));
     };
-    if first.to_str().is_some_and(|name| is_reserved_name(name, &INSTALLER_DIRS)) {
+    if is_reserved_name(first, &INSTALLER_DIRS) {
         return Err(PkgError::Materialize(format!(
             "package `{context}` path `{}` targets reserved installer directory",
             path.display()
