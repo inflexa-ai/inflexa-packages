@@ -1,2 +1,11 @@
-// TODO(https://github.com/inflexa-ai/inflexa-packages/issues/6): implement CRAN,
-// Bioconductor 3.24, GitHub, and git R-to-conda recipe generation.
+pub mod builder;
+pub mod cli;
+pub mod dcf;
+pub mod error;
+pub mod fetch;
+pub mod generate;
+pub mod recipe;
+pub mod resolve;
+pub mod sysreqs;
+
+pub use cli::run_args;
