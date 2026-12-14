@@ -6,3 +6,4 @@
 *.log
 /target/
 /.pixi/
+__pycache__/

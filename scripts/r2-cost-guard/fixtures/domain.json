@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": {
+    "domain": "packages.inflexa.dev",
+    "enabled": true,
+    "status": {"ownership": "active", "ssl": "active"},
+    "minTLS": "1.2"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "data": {
+    "viewer": {
+      "accounts": [
+        {
+          "operations": [
+            {"sum": {"requests": 1000001}, "dimensions": {"actionType": "PutObject"}},
+            {"sum": {"requests": 12000000}, "dimensions": {"actionType": "GetObject"}},
+            {"sum": {"requests": 500000}, "dimensions": {"actionType": "HeadObject"}},
+            {"sum": {"requests": 42}, "dimensions": {"actionType": "DeleteObject"}}
+          ],
+          "storage": [
+            {"max": {"payloadSize": 160000000000, "metadataSize": 1000000}, "dimensions": {"date": "2026-12-01", "storageClass": "Standard"}},
+            {"max": {"payloadSize": 176000000000, "metadataSize": 1000000}, "dimensions": {"date": "2026-12-02", "storageClass": "Standard"}}
+          ]
+        }
+      ]
+    }
+  },
+  "errors": null
+}

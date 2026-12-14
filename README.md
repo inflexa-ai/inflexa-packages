@@ -14,7 +14,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `sbom`, and the CLI frame for later subcommands).
 - `crates/inflexa-r-recipes`: workspace target for the R-to-conda recipe generator.
-- `scripts/`: public R2 channel index and release binary verification scripts.
+- `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
 ## Run `inflexa-pkg solve`
 

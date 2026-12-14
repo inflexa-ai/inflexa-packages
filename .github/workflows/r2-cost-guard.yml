@@ -1,0 +1,105 @@
+name: R2 Cost Guard
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Read and compute, change nothing
+        type: boolean
+        default: true
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/r2-cost-guard.yml"
+      - "scripts/r2-cost-guard/**"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/r2-cost-guard.yml"
+      - "scripts/r2-cost-guard/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test the cost guard and run the fixture dry run
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: r2-cost-guard-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests
+        run: python3 -I -B scripts/r2-cost-guard/test_r2_cost_guard.py
+
+      - name: Run the dry run with recorded API answers
+        env:
+          R2_MONTHLY_LIMIT_USD: "15"
+        run: python3 -I -B scripts/r2-cost-guard/r2_cost_guard.py --fixtures scripts/r2-cost-guard/fixtures
+
+  guard:
+    name: Turn off public access when the monthly cost passes the limit
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    environment: r2-guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # A run that turns off access must finish and open its issue.
+    concurrency:
+      group: r2-cost-guard
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute the month-to-date cost and decide
+        id: guard
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_MONTHLY_LIMIT_USD: ${{ vars.R2_MONTHLY_LIMIT_USD }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # A hang must fail the step: a job stopped by timeout-minutes ends cancelled, which can send no alert.
+          case "${DRY_RUN}" in
+            true) timeout 120 python3 -I -B scripts/r2-cost-guard/r2_cost_guard.py --dry-run ;;
+            false) timeout 120 python3 -I -B scripts/r2-cost-guard/r2_cost_guard.py ;;
+            *) echo "DRY_RUN must be true or false" >&2; exit 1 ;;
+          esac
+
+      - name: Open an issue for the shutdown
+        if: steps.guard.outputs.decision == 'disable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COST: ${{ steps.guard.outputs.cost }}
+          LIMIT: ${{ steps.guard.outputs.limit }}
+          TIME: ${{ steps.guard.outputs.time }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          body="$(printf '%s\n' \
+            "The R2 cost guard turned off public access at \`packages.inflexa.dev\`." \
+            "" \
+            "- Month-to-date cost: ${COST} USD" \
+            "- Limit (\`R2_MONTHLY_LIMIT_USD\`): ${LIMIT} USD" \
+            "- Time: ${TIME}" \
+            "- Run: ${RUN_URL}" \
+            "" \
+            "A person turns access on again in the Cloudflare dashboard. If the cost is still above the limit, the next run turns access off again. To keep access on, raise \`R2_MONTHLY_LIMIT_USD\` first.")"
+          gh issue create \
+            --title "R2 cost guard turned off public access at packages.inflexa.dev (${COST} USD)" \
+            --body "${body}"
