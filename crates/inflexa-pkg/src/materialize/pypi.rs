@@ -1,20 +1,19 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use rattler::install::PythonInfo;
-use rattler_conda_types::{PrefixRecord, Subdir};
+use rattler_conda_types::Subdir;
 use rattler_digest::{Md5, Sha256, Sha256Hash, compute_file_digest};
 use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPath};
 use tempfile::Builder;
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::RemoteSource;
 use uv_install_wheel::{
-    InstallState, Layout, LinkMode, WheelFile, install_wheel, read_record, uninstall_wheel,
-    validate_and_heal_record,
+    InstallState, Layout, LinkMode, WheelFile, install_wheel, read_record, validate_and_heal_record,
 };
 use uv_normalize::PackageName as UvPackageName;
 use uv_pep440::Version as UvVersion;
@@ -37,7 +36,6 @@ use crate::materialize::conda::{
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
 const MAX_WHEEL_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WHEEL_RECORD_BYTES: usize = 16 * 1024 * 1024;
-const MAX_INSTALLER_BYTES: usize = 4 * 1024;
 const MAX_WHEEL_TREE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -1688,368 +1686,6 @@ pub(crate) fn build_python_layout(prefix: &Path, python_info: &PythonInfo) -> Re
     })
 }
 
-pub(crate) fn uninstall_managed_wheels(
-    prefix: &Path,
-    conda_records: &[PrefixRecord],
-    removed_records: &[&PrefixRecord],
-) -> Result<()> {
-    let lib_dir = prefix.join("lib");
-    let lib_meta = match fs::symlink_metadata(&lib_dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(PkgError::Io {
-                path: lib_dir.display().to_string(),
-                source,
-            });
-        }
-    };
-    if lib_meta.file_type().is_symlink() {
-        return Err(PkgError::Materialize(format!(
-            "refusing to traverse symlinked prefix `lib` directory `{}`",
-            lib_dir.display()
-        )));
-    }
-    if !lib_meta.file_type().is_dir() {
-        return Ok(());
-    }
-
-    let canonical_prefix = fs::canonicalize(prefix).map_err(|source| PkgError::Io {
-        path: prefix.display().to_string(),
-        source,
-    })?;
-
-    let mut py_dirs = Vec::new();
-    for entry in fs::read_dir(&lib_dir).map_err(|source| PkgError::Io {
-        path: lib_dir.display().to_string(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| PkgError::Io {
-            path: lib_dir.display().to_string(),
-            source,
-        })?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if let Some((major, minor)) = parse_python_lib_dir(name_str) {
-            let py_path = entry.path();
-            let py_meta = fs::symlink_metadata(&py_path).map_err(|source| PkgError::Io {
-                path: py_path.display().to_string(),
-                source,
-            })?;
-            if py_meta.file_type().is_symlink() {
-                return Err(PkgError::Materialize(format!(
-                    "refusing to traverse symlinked Python directory `{}`",
-                    py_path.display()
-                )));
-            }
-            if py_meta.file_type().is_dir() {
-                py_dirs.push((py_path, major, minor));
-            }
-        }
-    }
-    py_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut pending_uninstalls: Vec<(PathBuf, String, Layout)> = Vec::new();
-    // Prefix-relative path of each conda-owned file: the owning record and whether the
-    // transaction removes that record.
-    let mut conda_owned: HashMap<PathBuf, (&PrefixRecord, bool)> = HashMap::new();
-    for record in conda_records {
-        let removed = removed_records
-            .iter()
-            .any(|removed| removed.repodata_record.identifier == record.repodata_record.identifier);
-        for path in &record.paths_data.paths {
-            conda_owned.insert(
-                normalize_lexical_path(&path.relative_path),
-                (record, removed),
-            );
-        }
-    }
-    for (py_dir, major, minor) in py_dirs {
-        let site_packages = py_dir.join("site-packages");
-        let sp_meta = match fs::symlink_metadata(&site_packages) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(PkgError::Io {
-                    path: site_packages.display().to_string(),
-                    source,
-                });
-            }
-        };
-        if sp_meta.file_type().is_symlink() {
-            return Err(PkgError::Materialize(format!(
-                "refusing to traverse symlinked `site-packages` directory `{}`",
-                site_packages.display()
-            )));
-        }
-        if !sp_meta.file_type().is_dir() {
-            continue;
-        }
-
-        let layout = Layout {
-            sys_executable: prefix.join(format!("bin/python{major}.{minor}")),
-            python_version: (major, minor),
-            os_name: "posix".to_string(),
-            scheme: Scheme {
-                purelib: site_packages.clone(),
-                platlib: site_packages.clone(),
-                scripts: prefix.join("bin"),
-                data: prefix.to_path_buf(),
-                include: prefix.join(format!("include/python{major}.{minor}")),
-            },
-        };
-
-        let mut dist_infos = Vec::new();
-        for entry in fs::read_dir(&site_packages).map_err(|source| PkgError::Io {
-            path: site_packages.display().to_string(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| PkgError::Io {
-                path: site_packages.display().to_string(),
-                source,
-            })?;
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".dist-info"))
-            {
-                let meta = fs::symlink_metadata(&path).map_err(|source| PkgError::Io {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(PkgError::Materialize(format!(
-                        "refusing to traverse symlinked `.dist-info` directory `{}`",
-                        path.display()
-                    )));
-                }
-                if meta.file_type().is_dir() {
-                    dist_infos.push(path);
-                }
-            }
-        }
-        dist_infos.sort();
-
-        for dist_info in dist_infos {
-            let installer_path = dist_info.join("INSTALLER");
-            let installer_meta = match fs::symlink_metadata(&installer_path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(PkgError::Io {
-                        path: installer_path.display().to_string(),
-                        source,
-                    });
-                }
-            };
-            if installer_meta.file_type().is_symlink() {
-                return Err(PkgError::Materialize(format!(
-                    "refusing to read symlinked `INSTALLER` file `{}`",
-                    installer_path.display()
-                )));
-            }
-            if !installer_meta.file_type().is_file() {
-                continue;
-            }
-            let installer_raw = read_file_bounded(&installer_path, MAX_INSTALLER_BYTES)?;
-            if installer_raw.trim() != INFLEXA_INSTALLER_TAG {
-                continue;
-            }
-
-            let dist_label = dist_info
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-
-            // A conda package can ship a `.dist-info` that carries the `inflexa-pkg` marker, for
-            // example a snapshot of an earlier prefix. Its `RECORD` lists conda-owned files, and
-            // an unchanged conda package is not linked again, so deleting them breaks the prefix.
-            let dist_info_rel = dist_info.strip_prefix(prefix).map_err(|_| {
-                PkgError::Materialize(format!(
-                    "`.dist-info` directory `{}` is outside target prefix",
-                    dist_info.display()
-                ))
-            })?;
-            let dist_info_rel = normalize_lexical_path(dist_info_rel);
-            let owner = conda_owned
-                .get(&dist_info_rel.join("INSTALLER"))
-                .or_else(|| conda_owned.get(&dist_info_rel.join("RECORD")));
-            if let Some((record, owner_removed)) = owner {
-                if *owner_removed {
-                    // The conda transaction unlinks the package and its `.dist-info` files.
-                    continue;
-                }
-                return Err(PkgError::Materialize(format!(
-                    "refusing to uninstall `{dist_label}`: conda package `{}` owns its `INSTALLER` or `RECORD` file",
-                    record.repodata_record.identifier
-                )));
-            }
-
-            validate_installed_wheel_record(
-                &dist_info,
-                &dist_label,
-                &site_packages,
-                prefix,
-                &canonical_prefix,
-                &conda_owned,
-            )?;
-
-            pending_uninstalls.push((dist_info, dist_label, layout.clone()));
-        }
-    }
-
-    for (dist_info, dist_label, layout) in pending_uninstalls {
-        uninstall_wheel(&dist_info, &dist_label, &layout).map_err(|err| {
-            PkgError::Materialize(format!(
-                "failed to uninstall previous wheel `{dist_label}`: {}",
-                format_error_chain(&err)
-            ))
-        })?;
-    }
-
-    Ok(())
-}
-
-fn validate_installed_wheel_record(
-    dist_info: &Path,
-    dist_label: &str,
-    site_packages: &Path,
-    prefix: &Path,
-    canonical_prefix: &Path,
-    conda_owned: &HashMap<PathBuf, (&PrefixRecord, bool)>,
-) -> Result<()> {
-    let record_path = dist_info.join("RECORD");
-    let record_meta = fs::symlink_metadata(&record_path).map_err(|source| PkgError::Io {
-        path: record_path.display().to_string(),
-        source,
-    })?;
-    if !record_meta.file_type().is_file() {
-        return Err(PkgError::Materialize(format!(
-            "installed wheel `{dist_label}` `RECORD` is not a regular file"
-        )));
-    }
-    let record_text = read_file_bounded(&record_path, MAX_WHEEL_RECORD_BYTES)?;
-    let records = read_record(&mut record_text.as_bytes()).map_err(|err| {
-        PkgError::Materialize(format!(
-            "installed wheel `{dist_label}` has invalid `RECORD`: {err}"
-        ))
-    })?;
-
-    let site_packages_rel = site_packages.strip_prefix(prefix).map_err(|_| {
-        PkgError::Materialize(format!(
-            "installed wheel `{dist_label}` `site-packages` is outside target prefix"
-        ))
-    })?;
-    let max_parent_dirs = site_packages_rel.components().count();
-
-    for rec in &records {
-        if rec.path.ends_with('/') || rec.path.ends_with('\\') {
-            return Err(PkgError::Materialize(format!(
-                "installed wheel `{dist_label}` `RECORD` contains directory entry `{}`",
-                rec.path
-            )));
-        }
-        // Reject `..` after any normal path segment, more leading `..` than `site-packages`
-        // depth, or entries with zero normal segments (`.`, `..`, `../..`).
-        let mut saw_normal = false;
-        let mut leading_parents = 0usize;
-        for component in Path::new(&rec.path).components() {
-            match component {
-                Component::Normal(_) => saw_normal = true,
-                Component::CurDir => {}
-                Component::ParentDir if !saw_normal => {
-                    leading_parents += 1;
-                    if leading_parents > max_parent_dirs {
-                        return Err(PkgError::Materialize(format!(
-                            "installed wheel `{dist_label}` `RECORD` entry `{}` escapes target prefix",
-                            rec.path
-                        )));
-                    }
-                }
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(PkgError::Materialize(format!(
-                        "installed wheel `{dist_label}` `RECORD` entry `{}` has unsafe path components",
-                        rec.path
-                    )));
-                }
-            }
-        }
-        if !saw_normal {
-            return Err(PkgError::Materialize(format!(
-                "installed wheel `{dist_label}` `RECORD` entry `{}` targets a directory root",
-                rec.path
-            )));
-        }
-        let joined = site_packages.join(&rec.path);
-        let normalized = normalize_lexical_path(&joined);
-        let rel_to_prefix = normalized.strip_prefix(prefix).map_err(|_| {
-            PkgError::Materialize(format!(
-                "installed wheel `{dist_label}` `RECORD` entry `{}` escapes target prefix",
-                rec.path
-            ))
-        })?;
-        validate_relative_package_path(rel_to_prefix, dist_label)?;
-        // A wheel that installed over a file of a conda package that stays must not delete it on
-        // uninstall: the conda package is unchanged and is not linked again.
-        if let Some((record, false)) = conda_owned.get(rel_to_prefix) {
-            return Err(PkgError::Materialize(format!(
-                "refusing to uninstall `{dist_label}`: its `RECORD` entry `{}` belongs to conda package `{}`",
-                rec.path, record.repodata_record.identifier
-            )));
-        }
-        // Reject entries resolving to `site-packages`, its ancestors, or top-level shared scheme
-        // roots (`bin`, `lib`, `include`, `share`) so `uninstall_wheel`'s `remove_dir_all`
-        // fallback cannot wipe shared prefix directories.
-        if site_packages_rel.starts_with(rel_to_prefix) || is_top_level_scheme_root(rel_to_prefix) {
-            return Err(PkgError::Materialize(format!(
-                "installed wheel `{dist_label}` `RECORD` entry `{}` targets shared prefix directory `{}`",
-                rec.path,
-                rel_to_prefix.display()
-            )));
-        }
-        ensure_no_escaping_ancestors(canonical_prefix, rel_to_prefix, dist_label)?;
-        if let Ok(meta) = fs::symlink_metadata(&normalized)
-            && meta.file_type().is_dir()
-        {
-            return Err(PkgError::Materialize(format!(
-                "installed wheel `{dist_label}` `RECORD` entry `{}` targets a directory",
-                rec.path
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-fn is_top_level_scheme_root(rel_to_prefix: &Path) -> bool {
-    let mut comps = rel_to_prefix.components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(root)), None) => {
-            is_reserved_name(root, &["bin", "lib", "include", "share"])
-        }
-        _ => false,
-    }
-}
-
-fn parse_python_lib_dir(name: &str) -> Option<(u8, u8)> {
-    let rest = name.strip_prefix("python")?;
-    let (major_raw, minor_raw) = rest.split_once('.')?;
-    let minor_digits: String = minor_raw
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if minor_digits.is_empty() {
-        return None;
-    }
-    let major = major_raw.parse::<u8>().ok()?;
-    let minor = minor_digits.parse::<u8>().ok()?;
-    Some((major, minor))
-}
-
 pub(crate) fn install_resolved_wheel(
     wheel: &ResolvedWheel,
     layout: &Layout,
@@ -2064,13 +1700,6 @@ pub(crate) fn install_resolved_wheel(
     match &wheel.source {
         WheelSource::CachedDir { dir, wheel_file } => {
             let strategy = probe_link_strategy(wheel_file, prefix)?;
-            if let Some(dist_info_name) = wheel_file
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-            {
-                unlink_existing_installed_record(&layout.scheme.purelib, dist_info_name)?;
-            }
             if cached_wheel_needs_writable_metadata_staging(dir, wheel_file) {
                 install_readonly_cached_wheel(
                     dir,
@@ -2174,7 +1803,6 @@ pub(crate) fn install_resolved_wheel(
                 &dist_info_name,
                 &wheel.filename.to_string(),
             )?;
-            unlink_existing_installed_record(&layout.scheme.purelib, &dist_info_name)?;
 
             install_wheel::<(), ()>(
                 layout,
@@ -2199,35 +1827,6 @@ pub(crate) fn install_resolved_wheel(
             Ok(None)
         }
     }
-}
-
-/// Remove any pre-existing `RECORD` file in `site-packages/<dist-info>/` before `install_wheel`
-/// rewrites it with `File::create`, preventing in-place truncation of a hardlinked `pkg-cache/`
-/// inode when a wheel collides with a conda-installed `.dist-info`.
-fn unlink_existing_installed_record(site_packages: &Path, dist_info_name: &str) -> Result<()> {
-    let record_path = site_packages.join(dist_info_name).join("RECORD");
-    match fs::symlink_metadata(&record_path) {
-        Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
-            fs::remove_file(&record_path).map_err(|source| PkgError::Io {
-                path: record_path.display().to_string(),
-                source,
-            })?;
-        }
-        Ok(_) => {
-            return Err(PkgError::Materialize(format!(
-                "installed `RECORD` path `{}` is not a regular file",
-                record_path.display()
-            )));
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(PkgError::Io {
-                path: record_path.display().to_string(),
-                source,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// `uv_install_wheel` copies `RECORD` preserving source mode bits and then rewrites it with

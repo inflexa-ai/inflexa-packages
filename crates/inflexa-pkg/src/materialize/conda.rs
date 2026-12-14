@@ -427,43 +427,6 @@ fn validate_conda_package_dir(
     })
 }
 
-pub(crate) fn validate_existing_prefix_records(
-    records: &[PrefixRecord],
-    target_prefix: &Path,
-) -> Result<()> {
-    if records.is_empty() {
-        return Ok(());
-    }
-    let canonical_prefix = fs::canonicalize(target_prefix).map_err(|source| PkgError::Io {
-        path: target_prefix.display().to_string(),
-        source,
-    })?;
-    for record in records {
-        let key = cache_dir_name(&record.repodata_record.package_record).map_err(|err| {
-            PkgError::Materialize(format!("invalid installed prefix record: {err}"))
-        })?;
-        let pkg_name = record.repodata_record.package_record.name.as_normalized();
-        let clobber_prefix = Path::new("__clobbers__").join(pkg_name);
-        for entry in &record.paths_data.paths {
-            if let Some(ref original_path) = entry.original_path {
-                validate_relative_package_path(original_path, &key)?;
-                ensure_no_escaping_ancestors(&canonical_prefix, original_path, &key)?;
-                // `rattler`'s `ClobberRegistry` rewrites clobbered paths to
-                // `__clobbers__/<pkg_normalized>/<original_path>`.
-                if let Ok(rest) = entry.relative_path.strip_prefix(&clobber_prefix) {
-                    validate_relative_package_path(rest, &key)?;
-                } else {
-                    validate_relative_package_path(&entry.relative_path, &key)?;
-                }
-            } else {
-                validate_relative_package_path(&entry.relative_path, &key)?;
-            }
-            ensure_no_escaping_ancestors(&canonical_prefix, &entry.relative_path, &key)?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn probe_link_strategy(
     sample_file: &Path,
     target_prefix: &Path,
