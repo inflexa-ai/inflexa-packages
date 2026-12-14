@@ -2376,6 +2376,55 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
     assert!(String::from_utf8_lossy(&out.stderr).contains("python"));
     assert!(!prefix_no_py.exists());
+
+    // 6. A lockfile `python` record that sets `python_site_packages_path` fails with EXIT_USAGE (2)
+    //    before prefix creation, because the field would redirect `noarch: python` and wheel
+    //    destinations (F28).
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+    let mut redirected_py_rec = py_rec.clone();
+    redirected_py_rec.package_record.python_site_packages_path = Some("conda-meta".to_string());
+    let lock_redirect = work.path().join("redirect-site.lock");
+    write_lockfile(
+        &lock_redirect,
+        subdir,
+        &[("default", vec![redirected_py_rec], Vec::new())],
+    );
+    let prefix_redirect = work.path().join("prefix-redirect");
+    let out = run_materialize_offline(
+        &[
+            "--lock",
+            lock_redirect.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix_redirect.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("python_site_packages_path") && stderr.contains("python"),
+        "got: {stderr}"
+    );
+    assert!(!prefix_redirect.exists());
 }
 
 #[test]
