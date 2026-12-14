@@ -14,7 +14,7 @@ The repository root `Cargo.toml` SHALL define a Rust workspace containing `crate
 
 #### Scenario: Placeholder crates for #4 and #6 exist without premature implementation
 - **WHEN** `crates/inflexa-pkg` and `crates/inflexa-r-recipes` are inspected
-- **THEN** `inflexa-pkg` defines library and binary targets implementing the CLI frame, `solve` (#12), and `sbom` (#15) with placeholder subcommands for remaining #4 work (`materialize`, `load-check`, `elf-audit`), and `inflexa-r-recipes` remains a placeholder library and binary crate without implementing #6 behavior
+- **THEN** `inflexa-pkg` defines library and binary targets implementing the CLI frame, `solve` (#12), `materialize` (#13), and `sbom` (#15) subcommands with placeholder subcommands for remaining #4 work (`load-check`, `elf-audit`), and `inflexa-r-recipes` remains a placeholder library and binary crate without implementing #6 behavior
 
 ### Requirement: Public architecture document records settled contracts without private internals
 `ARCHITECTURE.md` SHALL document the settled architecture decisions, shared interface contracts (including `/opt/env` and `/opt/tools` invariants, sandbox-owned Debian Chromium for `kaleido`, SquashFS `/base-env/` and `/base-tools/` layout, per-project storage layout, Tier 1 through Tier 4 conflict ladder, and static `libv8` recipe guidance for #6), and critical traps in Simplified Technical English, while excluding all private cloud identifiers and private repository internals.
