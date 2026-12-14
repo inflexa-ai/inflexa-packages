@@ -569,5 +569,17 @@ async fn resolve_conda_packages(
         desired.push(record);
     }
 
+    // `python_site_packages_path` becomes the `site-packages` prefix for `noarch: python` entries
+    // and wheels. Neither `solve` nor pixi emits it for supported platforms, so refuse it rather
+    // than let a lockfile field choose the destination directory.
+    for record in &desired {
+        if record.package_record.python_site_packages_path.is_some() {
+            return Err(PkgError::Lock(format!(
+                "conda package `{}` sets `python_site_packages_path`, which is not supported",
+                record.package_record.name.as_normalized()
+            )));
+        }
+    }
+
     Ok((desired, sources, custom_conda_count))
 }
