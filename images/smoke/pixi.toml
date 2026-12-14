@@ -1,0 +1,15 @@
+# Fixture of the offline `materialize` and `load-check` check of the `runtime`
+# image (`images/check-runtime.sh`). `jq` is a CLI that links `libonig`.
+# `less` and `xorg-libx11` are here because `load-check` runs `zstdless` and
+# `wish` of the `python` dependencies, which need them.
+[workspace]
+name = "runtime-smoke"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+[dependencies]
+python = "3.12.*"
+pyyaml = "*"
+jq = "*"
+less = "*"
+xorg-libx11 = "*"

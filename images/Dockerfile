@@ -1,0 +1,70 @@
+# Build context: the repository root.
+#   docker build -f images/Dockerfile --target runtime .
+#   docker build -f images/Dockerfile --target provisioner .
+# The provisioner target starts FROM the runtime stage of the same build, so
+# its layers start with the exact layers of the runtime image.
+
+ARG TARGETARCH
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
+
+FROM base AS fetch-amd64
+ADD --checksum=sha256:4e72c5db9d2baeb84354e26647092e95ed5c950d3801c997bc95bf8ba4fb7833 \
+    https://github.com/inflexa-ai/inflexa-packages/releases/download/inflexa-pkg-v0.1.0/inflexa-pkg-linux-amd64 /fetch/inflexa-pkg
+ADD --checksum=sha256:7aed9ee27a0570cd53b7d59d213a303fbe0a61b879928393ce394951bae4b1c7 \
+    https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-x86_64-unknown-linux-musl /fetch/pixi
+
+FROM base AS fetch-arm64
+ADD --checksum=sha256:552e8f8fac6197e859ebfcccab78b330e49f2250ed699ef6f15771c0dd3690bb \
+    https://github.com/inflexa-ai/inflexa-packages/releases/download/inflexa-pkg-v0.1.0/inflexa-pkg-linux-arm64 /fetch/inflexa-pkg
+ADD --checksum=sha256:65cd4fd19239ca084d44cf00fbc2c9e49e84ef17dacd2276340bac220789f940 \
+    https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-aarch64-unknown-linux-musl /fetch/pixi
+
+FROM fetch-${TARGETARCH} AS fetch
+
+FROM base AS runtime-common
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --gid 1000 sandbox; \
+    useradd --uid 1000 --gid 1000 --home-dir /home/sandbox --no-create-home --shell /bin/bash sandbox; \
+    install -d -m 1777 -o 1000 -g 1000 /home/sandbox; \
+    install -d -m 0755 /opt/env /opt/tools
+COPY --from=fetch --chmod=0755 /fetch/inflexa-pkg /usr/local/bin/inflexa-pkg
+ENV PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin \
+    R_LIBS_SITE=/opt/env/lib/R/library \
+    HOME=/home/sandbox \
+    RGL_USE_NULL=TRUE
+WORKDIR /home/sandbox
+USER 1000:1000
+
+FROM runtime-common AS runtime-amd64
+
+FROM runtime-common AS runtime-arm64
+ENV NUMBA_CPU_NAME=generic
+
+FROM runtime-${TARGETARCH} AS runtime
+LABEL org.opencontainers.image.source=https://github.com/inflexa-ai/inflexa-packages \
+      org.opencontainers.image.licenses=Apache-2.0 \
+      org.opencontainers.image.description="Barebone Inflexa runtime: /opt/env contract and inflexa-pkg, no compilers"
+
+FROM runtime AS toolchain
+USER 0:0
+COPY --from=fetch --chmod=0755 /fetch/pixi /usr/local/bin/pixi
+COPY pixi.toml pixi.lock /src/
+RUN set -eux; \
+    PIXI_CACHE_DIR=/tmp/pixi-cache pixi install --manifest-path /src/pixi.toml --frozen --environment build; \
+    inflexa-pkg materialize --lock /src/pixi.lock --env build --prefix /opt/build --pkg-cache /tmp/pixi-cache/pkgs
+
+FROM rust:slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS r-recipes
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+RUN cargo build --locked --release -p inflexa-r-recipes
+
+FROM runtime AS provisioner
+COPY --from=toolchain /opt/build /opt/build
+COPY --from=r-recipes /src/target/release/inflexa-r-recipes /usr/local/bin/inflexa-r-recipes
+ENV PATH=/opt/env/bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin
+LABEL org.opencontainers.image.description="Inflexa provisioner: runtime plus the pinned conda build toolchain, rattler-build, uv, and inflexa-r-recipes"
