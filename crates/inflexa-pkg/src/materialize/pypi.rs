@@ -13,8 +13,8 @@ use tempfile::Builder;
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::RemoteSource;
 use uv_install_wheel::{
-    InstallState, Layout, LinkMode, WheelFile, install_wheel, read_record, reserved_script_name,
-    uninstall_wheel, validate_and_heal_record,
+    InstallState, Layout, LinkMode, WheelFile, install_wheel, read_record, uninstall_wheel,
+    validate_and_heal_record,
 };
 use uv_normalize::PackageName as UvPackageName;
 use uv_pep440::Version as UvVersion;
@@ -30,8 +30,8 @@ use crate::lockfile::{
 };
 use crate::materialize::conda::{
     LinkStrategy, atomic_replace_path, create_symlink_replacing_existing,
-    ensure_no_escaping_ancestors, probe_link_strategy, validate_relative_package_path,
-    validate_symlink_target_within_root,
+    ensure_no_escaping_ancestors, is_valid_script_name, probe_link_strategy,
+    reject_reserved_script, validate_relative_package_path, validate_symlink_target_within_root,
 };
 
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
@@ -766,16 +766,13 @@ fn preflight_custom_wheel(
                     } else if first.ends_with(".data")
                         && let Some(category) = comps.next()
                     {
-                        validate_wheel_data_category(category, &raw_name, archive_path)?;
-                        if category == "data"
-                            && let Some(third) = comps.next()
-                            && (third == "conda-meta" || third == "__clobbers__")
-                        {
-                            return Err(PkgError::Materialize(format!(
-                                "custom wheel `{}` contains forbidden `.data/data/{third}` entry `{raw_name}`",
-                                archive_path.display()
-                            )));
-                        }
+                        validate_wheel_data_zip_entry(
+                            category,
+                            &mut comps,
+                            &raw_name,
+                            archive_path,
+                            &label,
+                        )?;
                     }
                 }
             }
@@ -813,25 +810,28 @@ fn preflight_custom_wheel(
                         _ => {}
                     }
                 }
-            } else if first.ends_with(".data")
-                && let Some(category) = comps.next()
-            {
-                validate_wheel_data_category(category, &raw_name, archive_path)?;
-                if category == "data"
-                    && let Some(third) = comps.next()
-                {
-                    if third == "conda-meta" || third == "__clobbers__" {
-                        return Err(PkgError::Materialize(format!(
-                            "custom wheel `{}` contains forbidden `.data/data/{third}` entry `{raw_name}`",
-                            archive_path.display()
-                        )));
-                    }
-                    if third == "bin"
-                        && let (Some(script), None) = (comps.next(), comps.next())
-                    {
-                        reject_reserved_wheel_script(script, &label)?;
-                    }
+            } else if first.ends_with(".data") {
+                let Some(category) = comps.next() else {
+                    return Err(PkgError::Materialize(format!(
+                        "custom wheel `{}` contains non-directory `.data` entry `{raw_name}`",
+                        archive_path.display()
+                    )));
+                };
+                let mut rest = comps.peekable();
+                if rest.peek().is_none() {
+                    validate_wheel_data_category(category, &raw_name, archive_path)?;
+                    return Err(PkgError::Materialize(format!(
+                        "custom wheel `{}` contains non-directory `.data/{category}` entry `{raw_name}`",
+                        archive_path.display()
+                    )));
                 }
+                validate_wheel_data_zip_entry(
+                    category,
+                    &mut rest,
+                    &raw_name,
+                    archive_path,
+                    &label,
+                )?;
             }
         }
     }
@@ -946,6 +946,40 @@ fn preflight_custom_wheel(
     Ok(actual_sha256)
 }
 
+fn validate_wheel_data_zip_entry<'a>(
+    category: &str,
+    rest: &mut impl Iterator<Item = &'a str>,
+    raw_name: &str,
+    archive_path: &Path,
+    label: &str,
+) -> Result<()> {
+    validate_wheel_data_category(category, raw_name, archive_path)?;
+    match category {
+        "data" => {
+            if let Some(next) = rest.next() {
+                if next == "conda-meta" || next == "__clobbers__" {
+                    return Err(PkgError::Materialize(format!(
+                        "custom wheel `{}` contains forbidden `.data/data/{next}` entry `{raw_name}`",
+                        archive_path.display()
+                    )));
+                }
+                if next == "bin"
+                    && let Some(script) = rest.next()
+                {
+                    reject_reserved_script(script, label)?;
+                }
+            }
+        }
+        "scripts" => {
+            if let Some(script) = rest.next() {
+                reject_reserved_script(script, label)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_wheel_data_category(
     category: &str,
     entry_name: &str,
@@ -963,21 +997,44 @@ fn validate_wheel_data_category(
     Ok(())
 }
 
-fn reject_reserved_wheel_script(script_name: &str, context: &str) -> Result<()> {
-    let lower = script_name.to_ascii_lowercase();
-    let normalized = lower.strip_suffix(".exe").unwrap_or(&lower);
-    if let Some(reserved) = reserved_script_name(normalized) {
-        return Err(PkgError::Materialize(format!(
-            "wheel `{context}` script `{script_name}` conflicts with reserved Python script `{reserved}`"
-        )));
+fn is_entry_point_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn is_valid_entry_point_target(value: &str) -> bool {
+    let value = value.trim_end();
+    let Some((raw_module, rest)) = value.split_once(':') else {
+        return false;
+    };
+    let module = raw_module.trim_end();
+    if module.is_empty() || !module.chars().all(is_entry_point_ident_char) {
+        return false;
     }
-    Ok(())
+    let rest = rest.trim_start();
+    let func_end = rest
+        .find(|c: char| !is_entry_point_ident_char(c))
+        .unwrap_or(rest.len());
+    if func_end == 0 {
+        return false;
+    }
+    let tail = rest[func_end..].trim_start();
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(inner) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let inner = inner.trim_start();
+    !inner.is_empty()
+        && !inner.starts_with(',')
+        && !inner.contains(",,")
+        && !inner.contains('[')
+        && !inner.contains(']')
 }
 
 fn validate_entry_points_txt(text: &str, context: &str) -> Result<()> {
-    // Use the same INI parser as `uv_install_wheel::parse_scripts` (`astral_ini`) so `DEFAULT`
-    // inheritance, trailing header text, and continuation lines resolve identically here and
-    // at install time.
+    // Use the installer's INI parser (`astral_ini`) with case-sensitive `=` parsing so
+    // `[DEFAULT]` inheritance and continuations resolve identically in preflight and install.
     let ini = astral_ini::Options::default()
         .case_sensitive(true)
         .delimiters(astral_ini::Delimiters::Equals)
@@ -993,16 +1050,13 @@ fn validate_entry_points_txt(text: &str, context: &str) -> Result<()> {
             .into_iter()
             .flat_map(astral_ini::Section::iter)
         {
-            if script_name.is_empty() || script_name.chars().any(char::is_control) {
+            if !is_valid_script_name(script_name) {
                 return Err(PkgError::Materialize(format!(
                     "wheel `{context}` has invalid script name `{script_name}` in `entry_points.txt`"
                 )));
             }
-            reject_reserved_wheel_script(script_name, context)?;
-            if !target
-                .split_once(':')
-                .is_some_and(|(m, f)| !m.trim().is_empty() && !f.trim().is_empty())
-            {
+            reject_reserved_script(script_name, context)?;
+            if !is_valid_entry_point_target(target) {
                 return Err(PkgError::Materialize(format!(
                     "wheel `{context}` has invalid entry point target `{target}` for `{script_name}`"
                 )));
@@ -1127,45 +1181,50 @@ fn validate_wheel_data_dir_entries(
             )));
         };
         validate_wheel_data_category(category, category, &data_dir)?;
-    }
-    let inner_data = data_dir.join("data");
-    match fs::symlink_metadata(&inner_data) {
-        Ok(inner_meta) => {
-            if !inner_meta.file_type().is_dir() {
-                return Err(PkgError::Materialize(format!(
-                    "wheel `{context}` `.data/data` path `{}` is not a real directory",
-                    inner_data.display()
-                )));
-            }
-            for reserved in ["conda-meta", "__clobbers__"] {
-                if fs::symlink_metadata(inner_data.join(reserved)).is_ok() {
-                    return Err(PkgError::Materialize(format!(
-                        "wheel `{context}` contains forbidden `.data/data/{reserved}` directory"
-                    )));
-                }
-            }
-            let bin_dir = inner_data.join("bin");
-            if fs::symlink_metadata(&bin_dir).is_ok_and(|m| m.file_type().is_dir()) {
-                for bin_entry in fs::read_dir(&bin_dir).map_err(|source| PkgError::Io {
-                    path: bin_dir.display().to_string(),
-                    source,
-                })? {
-                    let bin_entry = bin_entry.map_err(|source| PkgError::Io {
-                        path: bin_dir.display().to_string(),
-                        source,
-                    })?;
-                    if let Some(script_name) = bin_entry.file_name().to_str() {
-                        reject_reserved_wheel_script(script_name, context)?;
+        let category_path = entry.path();
+        let category_meta =
+            fs::symlink_metadata(&category_path).map_err(|source| PkgError::Io {
+                path: category_path.display().to_string(),
+                source,
+            })?;
+        if !category_meta.file_type().is_dir() {
+            return Err(PkgError::Materialize(format!(
+                "wheel `{context}` `.data/{category}` path `{}` is not a real directory",
+                category_path.display()
+            )));
+        }
+        match category {
+            "scripts" => validate_reserved_scripts_in_dir(&category_path, context)?,
+            "data" => {
+                for reserved in ["conda-meta", "__clobbers__"] {
+                    if fs::symlink_metadata(category_path.join(reserved)).is_ok() {
+                        return Err(PkgError::Materialize(format!(
+                            "wheel `{context}` contains forbidden `.data/data/{reserved}` directory"
+                        )));
                     }
                 }
+                let bin_dir = category_path.join("bin");
+                if fs::symlink_metadata(&bin_dir).is_ok_and(|m| m.file_type().is_dir()) {
+                    validate_reserved_scripts_in_dir(&bin_dir, context)?;
+                }
             }
+            _ => {}
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(PkgError::Io {
-                path: inner_data.display().to_string(),
-                source,
-            });
+    }
+    Ok(())
+}
+
+fn validate_reserved_scripts_in_dir(dir: &Path, context: &str) -> Result<()> {
+    for entry in fs::read_dir(dir).map_err(|source| PkgError::Io {
+        path: dir.display().to_string(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PkgError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        if let Some(script_name) = entry.file_name().to_str() {
+            reject_reserved_script(script_name, context)?;
         }
     }
     Ok(())
@@ -1395,10 +1454,7 @@ fn resolve_single_locked_pypi(
                 saw_incompatible = true;
                 continue;
             }
-            // A locked sdist hash covers the `.tar.gz`/`.zip`, not a prebuilt wheel, so only verify
-            // the archive hash when the lock pins a `.whl`.
-            let sha256 =
-                preflight_custom_wheel(path, custom_wf, exact_wheel.and(locked_hash), target_tags)?;
+            let sha256 = preflight_custom_wheel(path, custom_wf, None, target_tags)?;
             candidates.push((
                 path.display().to_string(),
                 ResolvedWheel {

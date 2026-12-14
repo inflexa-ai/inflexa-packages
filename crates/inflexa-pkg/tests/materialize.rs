@@ -5081,3 +5081,483 @@ fn scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks() {
             .exists()
     );
 }
+
+#[test]
+fn scenario_preflight_rejects_wheel_script_paths_data_scripts_and_ini_rules() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    fs::create_dir_all(&pkg_cache).expect("create pkg-cache");
+
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+
+    let (base_whl, base_whl_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "baseline-wheel".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![(
+                "baseline_wheel/__init__.py".to_string(),
+                b"BASELINE = 1\n".to_vec(),
+            )],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(
+        &base_whl,
+        &pkg_cache.join(base_whl_name.strip_suffix(".whl").expect(".whl")),
+    );
+
+    let base_lock = work.path().join("base.lock");
+    write_lockfile(
+        &base_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry("baseline-wheel", "1.0.0", &base_whl_name)],
+        )],
+    );
+    let existing_prefix = work.path().join("existing-prefix");
+    let out_base = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_base.status.code(), Some(i32::from(EXIT_OK)));
+    let baseline_wheel_mod =
+        existing_prefix.join("lib/python3.12/site-packages/baseline_wheel/__init__.py");
+    assert!(baseline_wheel_mod.is_file());
+
+    // 1. Custom wheel with `[console_scripts]\n./python = evil:main` and `../escaped = evil:main`
+    //    must fail in preflight without creating an absent prefix or deleting baseline wheels
+    //    (KT4-1).
+    for (slug, script_name) in [("dot-slash", "./python"), ("parent-rel", "../escaped")] {
+        let custom_dir = work.path().join(format!("custom-{slug}"));
+        let _ = build_wheel_archive(
+            &custom_dir,
+            &WheelFixtureSpec {
+                name: format!("bad-ep-{slug}"),
+                version: "1.0.0".to_string(),
+                tag: "py3-none-any".to_string(),
+                files: vec![("evil/__init__.py".to_string(), b"X = 1\n".to_vec())],
+                console_scripts: vec![(script_name.to_string(), "evil:main".to_string())],
+            },
+        );
+        let absent_prefix = work.path().join(format!("absent-{slug}"));
+        let out_absent = run_materialize_offline(
+            &[
+                "--lock",
+                base_lock.to_str().expect("utf8"),
+                "--pkg-cache",
+                pkg_cache.to_str().expect("utf8"),
+                "--custom-pkgs",
+                custom_dir.to_str().expect("utf8"),
+                "--prefix",
+                absent_prefix.to_str().expect("utf8"),
+            ],
+            work.path(),
+        );
+        assert_eq!(out_absent.status.code(), Some(i32::from(EXIT_ERROR)));
+        let stderr_absent = String::from_utf8_lossy(&out_absent.stderr);
+        assert!(
+            stderr_absent.contains("invalid script name") && stderr_absent.contains(script_name),
+            "expected preflight invalid script name error for `{script_name}`, got: {stderr_absent}"
+        );
+        assert!(
+            !absent_prefix.exists(),
+            "absent prefix must not be created on preflight failure for `{script_name}`"
+        );
+
+        let out_existing = run_materialize_offline(
+            &[
+                "--lock",
+                base_lock.to_str().expect("utf8"),
+                "--pkg-cache",
+                pkg_cache.to_str().expect("utf8"),
+                "--custom-pkgs",
+                custom_dir.to_str().expect("utf8"),
+                "--prefix",
+                existing_prefix.to_str().expect("utf8"),
+            ],
+            work.path(),
+        );
+        assert_eq!(out_existing.status.code(), Some(i32::from(EXIT_ERROR)));
+        assert!(
+            baseline_wheel_mod.is_file(),
+            "baseline wheel must survive preflight failure for `{script_name}`"
+        );
+    }
+
+    // 2. Custom wheel with `.data/scripts/python` must fail in preflight without creating an
+    //    absent prefix or mutating an existing prefix (KT4-1).
+    let data_scripts_custom = work.path().join("custom-data-scripts");
+    let _ = build_wheel_archive(
+        &data_scripts_custom,
+        &WheelFixtureSpec {
+            name: "bad-data-script".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![
+                (
+                    "bad_data_script/__init__.py".to_string(),
+                    b"X = 1\n".to_vec(),
+                ),
+                (
+                    "bad_data_script-1.0.0.data/scripts/python".to_string(),
+                    b"#!/bin/sh\necho bad\n".to_vec(),
+                ),
+            ],
+            console_scripts: Vec::new(),
+        },
+    );
+    let absent_data_script = work.path().join("absent-data-script");
+    let out_custom_ds_absent = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            data_scripts_custom.to_str().expect("utf8"),
+            "--prefix",
+            absent_data_script.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_custom_ds_absent.status.code(),
+        Some(i32::from(EXIT_ERROR))
+    );
+    let ds_stderr = String::from_utf8_lossy(&out_custom_ds_absent.stderr);
+    assert!(
+        ds_stderr.contains("reserved") && ds_stderr.contains("python"),
+        "expected preflight reserved script error for custom .data/scripts/python, got: {ds_stderr}"
+    );
+    assert!(
+        !absent_data_script.exists(),
+        "absent prefix must not be created for custom .data/scripts/python"
+    );
+    let out_custom_ds_existing = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            data_scripts_custom.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_custom_ds_existing.status.code(),
+        Some(i32::from(EXIT_ERROR))
+    );
+    assert!(
+        baseline_wheel_mod.is_file(),
+        "baseline wheel must survive custom .data/scripts/python preflight failure"
+    );
+
+    // 3. Cached unpacked wheel in `pkg-cache/` with `.data/scripts/python` must fail in preflight
+    //    without creating an absent prefix or deleting baseline wheels (KT4-1).
+    let (bad_cached_whl, bad_cached_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "bad-cached-script".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![
+                (
+                    "bad_cached_script/__init__.py".to_string(),
+                    b"X = 1\n".to_vec(),
+                ),
+                (
+                    "bad_cached_script-1.0.0.data/scripts/python".to_string(),
+                    b"#!/bin/sh\necho bad\n".to_vec(),
+                ),
+            ],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(
+        &bad_cached_whl,
+        &pkg_cache.join(bad_cached_name.strip_suffix(".whl").expect(".whl")),
+    );
+    let bad_cached_lock = work.path().join("bad-cached-script.lock");
+    write_lockfile(
+        &bad_cached_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry(
+                "bad-cached-script",
+                "1.0.0",
+                &bad_cached_name,
+            )],
+        )],
+    );
+    let absent_cached_ds = work.path().join("absent-cached-data-script");
+    let out_cached_ds_absent = run_materialize_offline(
+        &[
+            "--lock",
+            bad_cached_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            absent_cached_ds.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_cached_ds_absent.status.code(),
+        Some(i32::from(EXIT_ERROR))
+    );
+    let cached_ds_stderr = String::from_utf8_lossy(&out_cached_ds_absent.stderr);
+    assert!(
+        cached_ds_stderr.contains("reserved") && cached_ds_stderr.contains("python"),
+        "expected preflight reserved script error for cached .data/scripts/python, got: {cached_ds_stderr}"
+    );
+    assert!(
+        !absent_cached_ds.exists(),
+        "absent prefix must not be created for cached .data/scripts/python"
+    );
+    let out_cached_ds_existing = run_materialize_offline(
+        &[
+            "--lock",
+            bad_cached_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_cached_ds_existing.status.code(),
+        Some(i32::from(EXIT_ERROR))
+    );
+    assert!(
+        baseline_wheel_mod.is_file(),
+        "baseline wheel must survive cached .data/scripts/python preflight failure"
+    );
+
+    // 4. Custom wheel with malformed entry point target (`bad module:main`) must fail in
+    //    preflight rather than during uv_install_wheel after prefix mutation (KT4-1 class).
+    let bad_target_custom = work.path().join("custom-bad-target");
+    let _ = build_wheel_archive(
+        &bad_target_custom,
+        &WheelFixtureSpec {
+            name: "bad-ep-target".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("bad_ep_target/__init__.py".to_string(), b"X = 1\n".to_vec())],
+            console_scripts: vec![("good-cli".to_string(), "bad module:main".to_string())],
+        },
+    );
+    let absent_bad_target = work.path().join("absent-bad-target");
+    let out_bad_target = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            bad_target_custom.to_str().expect("utf8"),
+            "--prefix",
+            absent_bad_target.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_bad_target.status.code(), Some(i32::from(EXIT_ERROR)));
+    let bad_target_stderr = String::from_utf8_lossy(&out_bad_target.stderr);
+    assert!(
+        bad_target_stderr.contains("invalid entry point target"),
+        "expected preflight invalid entry point target error, got: {bad_target_stderr}"
+    );
+    assert!(
+        !absent_bad_target.exists(),
+        "absent prefix must not be created for malformed entry point target"
+    );
+
+    // 5. Cached wheel with a non-directory `.data/scripts` file must fail in preflight rather
+    //    than during `uv_install_wheel::install_data` after prefix mutation (KT4-1 class).
+    let (file_scripts_whl, file_scripts_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "bad-scripts-file".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![
+                (
+                    "bad_scripts_file/__init__.py".to_string(),
+                    b"X = 1\n".to_vec(),
+                ),
+                (
+                    "bad_scripts_file-1.0.0.data/scripts".to_string(),
+                    b"not a directory\n".to_vec(),
+                ),
+            ],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(
+        &file_scripts_whl,
+        &pkg_cache.join(file_scripts_name.strip_suffix(".whl").expect(".whl")),
+    );
+    let bad_scripts_file_lock = work.path().join("bad-scripts-file.lock");
+    write_lockfile(
+        &bad_scripts_file_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec],
+            vec![pypi_lock_entry(
+                "bad-scripts-file",
+                "1.0.0",
+                &file_scripts_name,
+            )],
+        )],
+    );
+    let absent_scripts_file = work.path().join("absent-scripts-file");
+    let out_scripts_file = run_materialize_offline(
+        &[
+            "--lock",
+            bad_scripts_file_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            absent_scripts_file.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_scripts_file.status.code(), Some(i32::from(EXIT_ERROR)));
+    let scripts_file_stderr = String::from_utf8_lossy(&out_scripts_file.stderr);
+    assert!(
+        scripts_file_stderr.contains(".data/scripts")
+            && scripts_file_stderr.contains("not a real directory"),
+        "expected preflight non-directory .data/scripts error, got: {scripts_file_stderr}"
+    );
+    assert!(
+        !absent_scripts_file.exists(),
+        "absent prefix must not be created for non-directory .data/scripts"
+    );
+
+    // 6. `[DEFAULT]` inheritance into `[gui_scripts]` is rejected in preflight, while
+    //    non-matching case `[Console_Scripts]` is ignored by both preflight and installer (KT4-3).
+    let gui_default_custom = work.path().join("custom-gui-default");
+    let _ = build_wheel_archive(
+        &gui_default_custom,
+        &WheelFixtureSpec {
+            name: "gui-default-ep".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![
+                (
+                    "gui_default_ep/__init__.py".to_string(),
+                    b"X = 1\n".to_vec(),
+                ),
+                (
+                    "gui_default_ep-1.0.0.dist-info/entry_points.txt".to_string(),
+                    b"[DEFAULT]\npython = gui_default_ep:main\n[gui_scripts]\n".to_vec(),
+                ),
+            ],
+            console_scripts: Vec::new(),
+        },
+    );
+    let absent_gui = work.path().join("absent-gui-default");
+    let out_gui = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            gui_default_custom.to_str().expect("utf8"),
+            "--prefix",
+            absent_gui.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_gui.status.code(), Some(i32::from(EXIT_ERROR)));
+    let gui_stderr = String::from_utf8_lossy(&out_gui.stderr);
+    assert!(
+        gui_stderr.contains("reserved") && gui_stderr.contains("python"),
+        "expected reserved script error via [DEFAULT] into [gui_scripts], got: {gui_stderr}"
+    );
+    assert!(!absent_gui.exists());
+
+    let case_sensitive_custom = work.path().join("custom-case-sensitive");
+    let _ = build_wheel_archive(
+        &case_sensitive_custom,
+        &WheelFixtureSpec {
+            name: "case-ep".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![
+                ("case_ep/__init__.py".to_string(), b"OK = 1\n".to_vec()),
+                (
+                    "case_ep-1.0.0.dist-info/entry_points.txt".to_string(),
+                    b"[Console_Scripts]\npython = case_ep:main\n".to_vec(),
+                ),
+            ],
+            console_scripts: Vec::new(),
+        },
+    );
+    let case_prefix = work.path().join("case-sensitive-prefix");
+    let out_case = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            case_sensitive_custom.to_str().expect("utf8"),
+            "--prefix",
+            case_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_case.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "[Console_Scripts] must be ignored by case-sensitive INI parsing; stderr: {}",
+        String::from_utf8_lossy(&out_case.stderr)
+    );
+    assert!(
+        case_prefix
+            .join("lib/python3.12/site-packages/case_ep/__init__.py")
+            .is_file()
+    );
+    assert!(
+        !case_prefix.join("bin/python").exists(),
+        "[Console_Scripts] must not generate a launcher script"
+    );
+}
