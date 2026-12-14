@@ -17,8 +17,8 @@ use url::Url;
 
 use crate::config::{ChannelConfig, is_forbidden_tools_r_package, is_supported_platform};
 use crate::error::{PkgError, Result, write_atomic};
-pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 pub(crate) use crate::lockfile::strip_url_credentials;
+pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, build_gateway, solve_conda};
