@@ -5,21 +5,6 @@ Defines the static `inflexa-pkg` command-line frame, unified error and exit-code
 
 ## Requirements
 
-### Requirement: Subcommand frame and version reporting
-`inflexa-pkg` SHALL expose a static command-line interface with `--version`, `--help`, the implemented `solve`, `materialize`, and `sbom` subcommands, and reserved placeholder subcommands (`load-check`, `elf-audit`) that report their tracking issue and exit with the not-implemented exit code.
-
-#### Scenario: Version and help succeed
-- **WHEN** `inflexa-pkg --version` or `inflexa-pkg --help` runs
-- **THEN** it prints version or usage output to stdout and exits with code `0`
-
-#### Scenario: Reserved subcommand exits cleanly with not-implemented status
-- **WHEN** `inflexa-pkg load-check` or `elf-audit` runs
-- **THEN** it prints a clear message naming the subcommand and tracking issue to stderr and exits with code `5`
-
-#### Scenario: Invalid CLI usage fails with usage status
-- **WHEN** an unknown subcommand, unknown flag, or missing required argument is passed
-- **THEN** `inflexa-pkg` prints usage diagnostics to stderr and exits with code `2`
-
 ### Requirement: Documented exit codes and sanitized diagnostics
 `inflexa-pkg` SHALL map every failure mode through one error type to documented exit codes (`0` success, `1` general error, `2` usage or validation error, `3` unsatisfiable dependency conflict, `4` network or channel error, `5` not implemented) and SHALL escape terminal control characters (other than newline and tab) in external parse and network error diagnostics.
 
@@ -52,3 +37,14 @@ All network clients in the workspace SHALL use `rustls` exclusively and SHALL di
 #### Scenario: Dependency graph contains no OpenSSL crate
 - **WHEN** `cargo tree --target all -i openssl-sys` runs across the workspace
 - **THEN** no `openssl-sys` package appears in the dependency graph
+
+### Requirement: Subcommand frame with implemented subcommands
+`inflexa-pkg` SHALL expose a static command-line interface with `--version`, `--help`, and the implemented `solve`, `materialize`, `load-check`, `elf-audit`, and `sbom` subcommands.
+
+#### Scenario: Version and help succeed
+- **WHEN** `inflexa-pkg --version` or `inflexa-pkg --help` runs
+- **THEN** it prints version or usage output to stdout and exits with code `0`
+
+#### Scenario: Invalid CLI usage fails with usage status
+- **WHEN** an unknown subcommand, unknown flag, or missing required argument is passed
+- **THEN** `inflexa-pkg` prints usage diagnostics to stderr and exits with code `2`
