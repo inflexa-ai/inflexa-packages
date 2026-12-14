@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use rattler::install::{InstallDriver, PythonInfo, Transaction, unlink_package};
+use rattler::install::{InstallDriver, PythonInfo, Transaction};
 use rattler_conda_types::package::PathType;
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::{PackageName, PrefixRecord, RepoDataRecord, Subdir};
@@ -19,11 +19,11 @@ use crate::lockfile::{normalize_lexical_path, read_lockfile, require_env_records
 use crate::materialize::conda::{
     CondaPackageSource, cache_dir_name, conda_destinations, index_custom_conda_archives,
     link_cached_conda_package, preflight_cached_conda, preflight_custom_conda_archive,
-    unpack_and_link_custom_conda, validate_existing_prefix_records,
+    unpack_and_link_custom_conda,
 };
 use crate::materialize::pypi::{
     ResolvedWheel, WheelDestinations, build_python_layout, index_custom_wheels,
-    install_resolved_wheel, resolve_pypi_wheels, uninstall_managed_wheels,
+    install_resolved_wheel, resolve_pypi_wheels,
 };
 
 pub use crate::materialize::conda::LinkStrategy;
@@ -65,7 +65,7 @@ impl MaterializeSummary {
             }) => "hardlink",
             Some(LinkStrategy::Symlink) => "symlink",
             None if self.did_unpack_custom => "unpack",
-            None => "unchanged",
+            None => "none",
         };
         format!(
             "materialized `{}` ({}) -> {} ({} conda, {} custom conda, {} pypi, mode: {mode})\n",
@@ -82,6 +82,7 @@ impl MaterializeSummary {
 pub async fn materialize_prefix(request: MaterializeRequest) -> Result<MaterializeSummary> {
     let target_prefix_path = resolve_target_prefix(&request.environment, request.prefix)?;
     let target_platform = resolve_target_platform(request.platform)?;
+    refuse_existing_prefix(&target_prefix_path)?;
 
     if !request.pkg_cache_dir.is_dir() {
         return Err(PkgError::Materialize(format!(
@@ -124,44 +125,8 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
     )
     .await?;
 
-    // Collect and validate existing `conda-meta` records and build the transaction before any
-    // prefix mutation so corrupt metadata, path traversal, or missing Python fail cleanly.
-    let conda_meta_dir = target_prefix_path.join("conda-meta");
-    let installed = match fs::symlink_metadata(&conda_meta_dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(PkgError::Materialize(format!(
-                "refusing to read symlinked `conda-meta` directory `{}`",
-                conda_meta_dir.display()
-            )));
-        }
-        Ok(meta) if meta.file_type().is_dir() => {
-            let records =
-                PrefixRecord::collect_from_prefix(&target_prefix_path).map_err(|source| {
-                    PkgError::Io {
-                        path: conda_meta_dir.display().to_string(),
-                        source,
-                    }
-                })?;
-            validate_existing_prefix_records(&records, &target_prefix_path)?;
-            records
-        }
-        Ok(_) => {
-            return Err(PkgError::Materialize(format!(
-                "refusing non-directory `conda-meta` path `{}`",
-                conda_meta_dir.display()
-            )));
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(source) => {
-            return Err(PkgError::Io {
-                path: conda_meta_dir.display().to_string(),
-                source,
-            });
-        }
-    };
-
     let transaction = Transaction::from_current_and_desired(
-        installed.iter(),
+        std::iter::empty::<&PrefixRecord>(),
         desired_conda.iter(),
         None,
         None,
@@ -201,13 +166,6 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
     )?;
     refuse_shared_wheel_conda_paths(&resolved_wheels, &conda_sources, python_info.as_ref())?;
 
-    // Remove previously materialized `inflexa-pkg` wheels before running the conda transaction so
-    // obsolete wheel files and console scripts do not linger across re-materializations.
-    if target_prefix_path.is_dir() {
-        let removed_records: Vec<&PrefixRecord> = transaction.removed_packages().collect();
-        uninstall_managed_wheels(&target_prefix_path, &installed, &removed_records)?;
-    }
-
     let prefix = Prefix::create(&target_prefix_path).map_err(|source| PkgError::Io {
         path: target_prefix_path.display().to_string(),
         source,
@@ -216,39 +174,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
     let driver = InstallDriver::builder()
         .execute_link_scripts(false)
         .with_io_concurrency_limit(INSTALL_IO_CONCURRENCY_LIMIT)
-        .with_prefix_records(
-            transaction
-                .unchanged_packages()
-                .iter()
-                .chain(transaction.removed_packages()),
-        )
         .finish();
-
-    for operation in &transaction.operations {
-        if let Some(old_record) = operation.record_to_remove() {
-            driver.clobber_registry().unregister_paths(old_record);
-            unlink_package(&prefix, old_record).await.map_err(|err| {
-                PkgError::Materialize(format!(
-                    "failed to unlink `{}`: {}",
-                    old_record.repodata_record.identifier,
-                    format_error_chain(&err)
-                ))
-            })?;
-        }
-    }
-
-    driver
-        .remove_empty_directories(
-            &transaction.operations,
-            transaction.unchanged_packages(),
-            &prefix,
-        )
-        .map_err(|err| {
-            PkgError::Materialize(format!(
-                "failed to remove obsolete directories before linking: {}",
-                format_error_chain(&err)
-            ))
-        })?;
 
     let mut observed_strategy: Option<LinkStrategy> = None;
     let mut did_unpack_custom = false;
@@ -381,6 +307,35 @@ fn resolve_target_prefix(environment: &str, explicit_prefix: Option<PathBuf>) ->
     Ok(normalized)
 }
 
+// `materialize` only creates a prefix: each generation is built fresh (`ARCHITECTURE.md`), so it
+// never reads or reconciles the files of an earlier run.
+fn refuse_existing_prefix(target_prefix: &Path) -> Result<()> {
+    let is_empty_dir = match fs::symlink_metadata(target_prefix) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: target_prefix.display().to_string(),
+                source,
+            });
+        }
+        Ok(meta) if meta.file_type().is_dir() => fs::read_dir(target_prefix)
+            .map_err(|source| PkgError::Io {
+                path: target_prefix.display().to_string(),
+                source,
+            })?
+            .next()
+            .is_none(),
+        Ok(_) => false,
+    };
+    if is_empty_dir {
+        return Ok(());
+    }
+    Err(PkgError::Usage(format!(
+        "`--prefix` `{}` already exists and is not an empty directory; `materialize` only creates a new prefix",
+        target_prefix.display()
+    )))
+}
+
 fn validate_prefix_for_python_scripts(target_prefix: &Path) -> Result<()> {
     let prefix_str = target_prefix
         .to_str()
@@ -469,10 +424,9 @@ fn refuse_shared_wheel_conda_paths(
             owners.insert(path, (key, path_type));
         }
     }
-    let site_packages = normalize_lexical_path(&python_info.site_packages_path);
     for wheel in wheels {
         if let Some((conda_path, key, wheel_path)) =
-            first_conda_overlap(&wheel.destinations, &owners, &site_packages)
+            first_conda_overlap(&wheel.destinations, &owners)
         {
             return Err(PkgError::Materialize(format!(
                 "PyPI wheel `{}` and conda package `{key}` both install `{}` (wheel path `{}`)",
@@ -491,12 +445,9 @@ fn refuse_shared_wheel_conda_paths(
 ///   below a wheel file
 /// - a conda file or softlink above a wheel file: the wheel writes through the softlink, or
 ///   fails on the file after the prefix changed
-/// - a conda `__pycache__/` path in a directory above a wheel file below `site-packages`:
-///   `uninstall_wheel` removes `__pycache__` of each such directory on the next run
 fn first_conda_overlap<'a>(
     wheel: &'a WheelDestinations,
     owners: &'a BTreeMap<PathBuf, (&'a str, PathType)>,
-    site_packages: &Path,
 ) -> Option<(&'a Path, &'a str, &'a Path)> {
     // `Path` orders by component, so each path below `dir` follows `dir` at once.
     let at_or_below = |dir: &Path| {
@@ -521,12 +472,6 @@ fn first_conda_overlap<'a>(
             }
             if let Some((path, (key, path_type))) = owners.get_key_value(ancestor)
                 && *path_type != PathType::Directory
-            {
-                return Some((path, key, file));
-            }
-            if ancestor.starts_with(site_packages)
-                && ancestor != site_packages
-                && let Some((path, key)) = at_or_below(&ancestor.join("__pycache__"))
             {
                 return Some((path, key, file));
             }

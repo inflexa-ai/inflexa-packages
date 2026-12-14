@@ -42,7 +42,7 @@ cargo run --locked -p inflexa-pkg -- materialize \
   --prefix /opt/env
 ```
 
-Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package.
+Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package. `materialize` only makes a new prefix. If `--prefix` exists and is not an empty directory, `materialize` exits with code `2` and writes nothing.
 
 ## Run `inflexa-pkg sbom`
 
