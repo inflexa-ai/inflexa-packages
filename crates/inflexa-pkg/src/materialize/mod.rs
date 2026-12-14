@@ -201,7 +201,8 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
     // Remove previously materialized `inflexa-pkg` wheels before running the conda transaction so
     // obsolete wheel files and console scripts do not linger across re-materializations.
     if target_prefix_path.is_dir() {
-        uninstall_managed_wheels(&target_prefix_path)?;
+        let removed_records: Vec<&PrefixRecord> = transaction.removed_packages().collect();
+        uninstall_managed_wheels(&target_prefix_path, &installed, &removed_records)?;
     }
 
     let prefix = Prefix::create(&target_prefix_path).map_err(|source| PkgError::Io {

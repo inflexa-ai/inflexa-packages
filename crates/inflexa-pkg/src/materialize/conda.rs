@@ -24,6 +24,7 @@ use tempfile::{Builder, NamedTempFile};
 use uv_install_wheel::reserved_script_name;
 
 use crate::error::{PkgError, Result, format_error_chain};
+use crate::lockfile::normalize_lexical_path;
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -917,11 +918,13 @@ fn reject_reserved_bin_entry(
     if package_name.as_normalized() == "python" {
         return Ok(());
     }
+    // `paths.json` may spell the entry `./bin/<name>`; `Path::components` keeps a leading `.`.
+    let relative_path = normalize_lexical_path(relative_path);
     let target = if is_noarch_python && let Ok(rest) = relative_path.strip_prefix("python-scripts")
     {
         Path::new("bin").join(rest)
     } else {
-        relative_path.to_path_buf()
+        relative_path
     };
     let mut components = target.components();
     match (components.next(), components.next(), components.next()) {

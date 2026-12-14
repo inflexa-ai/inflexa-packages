@@ -33,7 +33,7 @@ Defines `inflexa-pkg materialize`, which assembles one flat, self-consistent pre
 - **THEN** `inflexa-pkg materialize` exits with code `1` naming the incomplete cached package before modifying the target prefix
 
 #### Scenario: Package entry with a reserved Python script name fails before prefix mutation
-- **WHEN** a locked conda package other than `python`, from `pkg-cache/` or `custom-pkgs/`, has a file entry that lands directly in `bin/` with a reserved Python script name (`python`, `pythonw`, `python3`, `python<major>.<minor>`), including a `noarch: python` entry below `python-scripts/`
+- **WHEN** a conda package other than `python`, locked in the lockfile or present in `custom-pkgs/`, has a file entry that lands directly in `bin/` with a name from the reserved Python script set of `uv_install_wheel::reserved_script_name` (`python`, `pythonw`, `python3`, `python<major>.<minor>`, and their `.py`, `.exe`, and free-threaded forms, plus the PyPy and GraalPy launchers), including a `noarch: python` entry below `python-scripts/`
 - **THEN** `inflexa-pkg materialize` exits with code `1` naming the package and the script before modifying the target prefix
 
 #### Scenario: Reused prefix with a non-directory conda-meta fails before mutation
@@ -54,6 +54,18 @@ When a cached package directory and the target prefix reside on the same filesys
 #### Scenario: Re-materializing an existing prefix removes obsolete conda packages and wheels
 - **WHEN** `inflexa-pkg materialize` runs again against an already-populated `--prefix` with a lockfile that removes a previously installed conda package and PyPI wheel
 - **THEN** `inflexa-pkg materialize` unlinks the obsolete conda package and uninstalls the obsolete `inflexa-pkg`-installed wheel and its console scripts before installing the new package set
+
+#### Scenario: Conda-owned dist-info with the installer marker is never uninstalled
+- **WHEN** a conda package in `--prefix` that stays in the lockfile ships a `.dist-info` whose `INSTALLER` carries the `inflexa-pkg` marker and `inflexa-pkg materialize` runs again on that prefix
+- **THEN** `inflexa-pkg materialize` exits with code `1` naming the `.dist-info` and the conda package, and leaves each conda-owned file in place
+
+#### Scenario: Conda-owned dist-info of a removed conda package leaves with the package
+- **WHEN** the lockfile removes the conda package that ships a `.dist-info` with the `inflexa-pkg` marker and `inflexa-pkg materialize` runs again on that prefix
+- **THEN** `inflexa-pkg materialize` exits with code `0`, unlinks that package with its `.dist-info`, and leaves each file of the other packages in place
+
+#### Scenario: Planted non-regular RECORD in a reused prefix fails before that wheel links
+- **WHEN** `--prefix` holds a `.dist-info` whose `RECORD` path is not a regular file and the lockfile installs a wheel with that `.dist-info` name
+- **THEN** `inflexa-pkg materialize` exits with code `1` naming the path before it links a file of that wheel
 
 ### Requirement: Cross-filesystem and read-only cache linking uses symlinks without EXDEV
 When `pkg-cache/` resides on a different filesystem or a read-only mount where hardlinks fail with `EXDEV` or `EROFS`, `inflexa-pkg materialize` SHALL never write to `pkg-cache/` and SHALL link unpatched regular files into the target prefix using symlinks pointing to the canonical cache paths, while copying and patching prefix-placeholder files, preserving intra-package softlinks, and generating `noarch: python` entry points.
