@@ -52,6 +52,7 @@ CLASS_B = frozenset(
         "GetBucketLocation",
         "GetBucketCors",
         "GetBucketLifecycleConfiguration",
+        "GetBucketNotificationConfiguration",
     }
 )
 FREE = frozenset({"DeleteObject", "DeleteBucket", "AbortMultipartUpload"})
@@ -238,10 +239,12 @@ def standard(row, node):
 
 def count_operations(op_rows):
     totals = {"A": 0, "B": 0, "free": 0}
+    unknown = set()
     for row in op_rows:
         action = dig(row, "dimensions", "actionType")
         if not isinstance(action, str):
-            raise GuardError(f"graphql: operation type {shown_name(action)} has no price class")
+            unknown.add(shown_name(action))
+            continue
         if action in CLASS_A:
             key = "A"
         elif action in CLASS_B:
@@ -249,8 +252,14 @@ def count_operations(op_rows):
         elif action in FREE:
             key = "free"
         else:
-            raise GuardError(f"graphql: operation type {shown_name(action)} has no price class")
+            unknown.add(shown_name(action))
+            continue
         totals[key] += count(row, "sum", "requests", "operations")
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        if len(unknown) == 1:
+            raise GuardError(f"graphql: operation type {names} has no price class")
+        raise GuardError(f"graphql: operation types {names} have no price class")
     return totals
 
 
