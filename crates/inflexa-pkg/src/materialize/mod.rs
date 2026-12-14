@@ -6,7 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use rattler::install::{InstallDriver, Transaction, unlink_package};
+use rattler::install::{InstallDriver, PythonInfo, Transaction, unlink_package};
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::{PackageName, PrefixRecord, RepoDataRecord, Subdir};
 use uv_install_wheel::InstallState;
@@ -569,14 +569,30 @@ async fn resolve_conda_packages(
         desired.push(record);
     }
 
-    // `python_site_packages_path` becomes the `site-packages` prefix for `noarch: python` entries
-    // and wheels. Neither `solve` nor pixi emits it for supported platforms, so refuse it rather
-    // than let a lockfile field choose the destination directory.
+    // `python_site_packages_path` becomes the `site-packages` destination for `noarch: python`
+    // entries and wheels. conda-forge sets it to the native path from Python 3.13 on, so accept
+    // that value and refuse any other, because a different value would redirect package files.
     for record in &desired {
-        if record.package_record.python_site_packages_path.is_some() {
+        if record.package_record.name.as_normalized() != "python" {
+            continue;
+        }
+        let Some(site_packages_path) = record.package_record.python_site_packages_path.as_deref()
+        else {
+            continue;
+        };
+        let native =
+            PythonInfo::from_version(&record.package_record.version, None, target_platform)
+                .map_err(|err| {
+                    PkgError::Lock(format!(
+                        "conda package `python` has an unsupported version `{}`: {err}",
+                        record.package_record.version
+                    ))
+                })?
+                .site_packages_path;
+        if Path::new(site_packages_path) != native.as_path() {
             return Err(PkgError::Lock(format!(
-                "conda package `{}` sets `python_site_packages_path`, which is not supported",
-                record.package_record.name.as_normalized()
+                "conda package `python` sets `python_site_packages_path` to `{site_packages_path}`, expected `{}`",
+                native.display()
             )));
         }
     }

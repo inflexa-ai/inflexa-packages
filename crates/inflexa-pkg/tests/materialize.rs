@@ -2359,7 +2359,7 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     write_lockfile(
         &lock_no_py,
         subdir,
-        &[("default", vec![noarch_rec], Vec::new())],
+        &[("default", vec![noarch_rec.clone()], Vec::new())],
     );
     let prefix_no_py = work.path().join("prefix-no-py");
     let out = run_materialize_offline(
@@ -2377,9 +2377,9 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("python"));
     assert!(!prefix_no_py.exists());
 
-    // 6. A lockfile `python` record that sets `python_site_packages_path` fails with EXIT_USAGE (2)
-    //    before prefix creation, because the field would redirect `noarch: python` and wheel
-    //    destinations (F28).
+    // 6. Spec scenario "Lockfile python_site_packages_path away from the native directory fails
+    //    before the prefix exists" (F28): a lockfile `python` record that redirects the field
+    //    fails with EXIT_USAGE (2) and names the package and the expected path.
     let (py_arc, py_rec) = build_conda_archive(
         &archives_dir,
         &CondaFixtureSpec {
@@ -2421,10 +2421,53 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("python_site_packages_path") && stderr.contains("python"),
+        stderr.contains("conda package `python` sets `python_site_packages_path` to `conda-meta`"),
+        "got: {stderr}"
+    );
+    assert!(
+        stderr.contains("lib/python3.12/site-packages"),
         "got: {stderr}"
     );
     assert!(!prefix_redirect.exists());
+
+    // 7. The conda-forge value equal to the native path is accepted, and `noarch: python`
+    //    files land in the native `site-packages` (KT6-1).
+    let mut native_py_rec = py_rec.clone();
+    native_py_rec.package_record.python_site_packages_path =
+        Some("lib/python3.12/site-packages".to_string());
+    let lock_native = work.path().join("native-site.lock");
+    write_lockfile(
+        &lock_native,
+        subdir,
+        &[(
+            "default",
+            vec![native_py_rec, noarch_rec.clone()],
+            Vec::new(),
+        )],
+    );
+    let prefix_native = work.path().join("prefix-native");
+    let out = run_materialize_offline(
+        &[
+            "--lock",
+            lock_native.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix_native.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        prefix_native
+            .join("lib/python3.12/site-packages/orphan/__init__.py")
+            .is_file()
+    );
 }
 
 #[test]

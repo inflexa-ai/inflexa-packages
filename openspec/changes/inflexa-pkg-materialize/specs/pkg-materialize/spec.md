@@ -75,3 +75,7 @@ When `--custom-pkgs` is provided, `inflexa-pkg materialize` SHALL unpack `custom
 #### Scenario: Materialize does not set PYTHONPATH or LD_LIBRARY_PATH and protects tools isolation
 - **WHEN** `inflexa-pkg materialize` runs for `default` or `tools`
 - **THEN** it never sets `PYTHONPATH` or `LD_LIBRARY_PATH`, and for `--env tools` it rejects any lockfile entry that is a PyPI package or a forbidden R package (`r`, `r-*`, `_r-*`, `bioconductor-*`) with exit code `2`
+
+#### Scenario: Lockfile python_site_packages_path away from the native directory fails before the prefix exists
+- **WHEN** the lockfile `python` record sets `python_site_packages_path` to a path other than the native `lib/python<major>.<minor>/site-packages` for its version
+- **THEN** `inflexa-pkg materialize` exits with code `2`, names the package, the locked path, and the expected path, and does not create `--prefix`; a record whose value equals the native path installs normally
