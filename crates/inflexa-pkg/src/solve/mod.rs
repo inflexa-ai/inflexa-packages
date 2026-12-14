@@ -2,7 +2,7 @@ mod conda;
 mod pypi;
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rattler_conda_types::{GenericVirtualPackage, RepoDataRecord, Subdir};
@@ -19,7 +19,7 @@ use crate::config::{ChannelConfig, is_forbidden_tools_r_package, is_supported_pl
 use crate::error::{PkgError, Result, write_atomic};
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 pub(crate) use crate::lockfile::strip_url_credentials;
-use crate::lockfile::extract_env_records;
+use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, build_gateway, solve_conda};
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
@@ -474,18 +474,7 @@ fn normalize_output_path(path: &Path) -> PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let mut cleaned = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(prefix) => cleaned.push(prefix.as_os_str()),
-            Component::RootDir => cleaned.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = cleaned.pop();
-            }
-            Component::Normal(part) => cleaned.push(part),
-        }
-    }
+    let cleaned = normalize_lexical_path(&abs);
     if let (Some(parent), Some(file_name)) = (cleaned.parent(), cleaned.file_name())
         && let Ok(canonical_parent) = parent.canonicalize()
     {

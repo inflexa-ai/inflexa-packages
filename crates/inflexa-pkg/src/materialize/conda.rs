@@ -21,6 +21,7 @@ use rattler_conda_types::{PackageRecord, PrefixRecord, RepoDataRecord, Subdir};
 use rattler_digest::{Md5, Md5Hash, Sha256, Sha256Hash, compute_bytes_digest, compute_file_digest};
 use rattler_package_streaming::ExtractError;
 use tempfile::{Builder, NamedTempFile};
+use uv_install_wheel::reserved_script_name;
 
 use crate::error::{PkgError, Result, format_error_chain};
 
@@ -87,8 +88,15 @@ pub(crate) fn preflight_cached_conda(
     package_dir: &Path,
     expected: &PackageRecord,
     cache_key: &str,
+    target_platform: Subdir,
 ) -> Result<PreflightCondaPackage> {
-    validate_conda_package_dir(package_dir, expected, cache_key, "cached conda package")
+    validate_conda_package_dir(
+        package_dir,
+        expected,
+        cache_key,
+        target_platform,
+        "cached conda package",
+    )
 }
 
 pub(crate) fn preflight_custom_conda_archive(
@@ -194,6 +202,7 @@ fn validate_conda_package_dir(
     package_dir: &Path,
     expected: &PackageRecord,
     cache_key: &str,
+    target_platform: Subdir,
     label: &str,
 ) -> Result<PreflightCondaPackage> {
     let canonical_dir = fs::canonicalize(package_dir).map_err(|source| PkgError::Io {
@@ -218,11 +227,20 @@ fn validate_conda_package_dir(
             index_json.build
         )));
     }
-    if !expected.subdir.is_empty() && index_json.subdir.as_deref() != Some(expected.subdir.as_str())
-    {
+    if !expected.subdir.is_empty() {
+        if index_json.subdir.as_deref() != Some(expected.subdir.as_str()) {
+            return Err(PkgError::Materialize(format!(
+                "{label} `{cache_key}` subdir mismatch: expected `{}`, found `{}`",
+                expected.subdir,
+                index_json.subdir.as_deref().unwrap_or("<missing>")
+            )));
+        }
+    } else if !matches!(
+        index_json.subdir.as_deref(),
+        Some(s) if s == target_platform.as_str() || s == "noarch"
+    ) {
         return Err(PkgError::Materialize(format!(
-            "{label} `{cache_key}` subdir mismatch: expected `{}`, found `{}`",
-            expected.subdir,
+            "{label} `{cache_key}` subdir `{}` is incompatible with target platform `{target_platform}`",
             index_json.subdir.as_deref().unwrap_or("<missing>")
         )));
     }
@@ -335,13 +353,23 @@ pub(crate) fn validate_existing_prefix_records(
         let key = cache_dir_name(&record.repodata_record.package_record).map_err(|err| {
             PkgError::Materialize(format!("invalid installed prefix record: {err}"))
         })?;
+        let pkg_name = record.repodata_record.package_record.name.as_normalized();
+        let clobber_prefix = Path::new("__clobbers__").join(pkg_name);
         for entry in &record.paths_data.paths {
-            validate_relative_package_path(&entry.relative_path, &key)?;
-            ensure_no_escaping_ancestors(&canonical_prefix, &entry.relative_path, &key)?;
             if let Some(ref original_path) = entry.original_path {
                 validate_relative_package_path(original_path, &key)?;
                 ensure_no_escaping_ancestors(&canonical_prefix, original_path, &key)?;
+                // `rattler`'s `ClobberRegistry` rewrites clobbered paths to
+                // `__clobbers__/<pkg_normalized>/<original_path>`.
+                if let Ok(rest) = entry.relative_path.strip_prefix(&clobber_prefix) {
+                    validate_relative_package_path(rest, &key)?;
+                } else {
+                    validate_relative_package_path(&entry.relative_path, &key)?;
+                }
+            } else {
+                validate_relative_package_path(&entry.relative_path, &key)?;
             }
+            ensure_no_escaping_ancestors(&canonical_prefix, &entry.relative_path, &key)?;
         }
     }
     Ok(())
@@ -418,10 +446,14 @@ pub(crate) async fn link_cached_conda_package(
 
     match strategy {
         LinkStrategy::SameFilesystem { prefer_reflink } => {
+            let link_json = preflight.link_json;
+            let is_noarch_python = preflight.index_json.noarch.is_python();
             let options = InstallOptions {
                 paths_json: Some(preflight.paths_json),
                 index_json: Some(preflight.index_json),
-                link_json: Some(preflight.link_json),
+                // Suppress rattler's non-atomic `File::create` entry-point writer (which truncates
+                // hardlinked `pkg-cache/` files in place) and emit entry points atomically below.
+                link_json: Some(None),
                 allow_symbolic_links: Some(true),
                 allow_hard_links: Some(true),
                 allow_ref_links: Some(prefer_reflink),
@@ -431,7 +463,7 @@ pub(crate) async fn link_cached_conda_package(
                 ..InstallOptions::default()
             };
 
-            let paths = link_package(&package_dir, target_prefix, driver, options)
+            let mut paths = link_package(&package_dir, target_prefix, driver, options)
                 .await
                 .map_err(|err| {
                     PkgError::Materialize(format!(
@@ -440,6 +472,13 @@ pub(crate) async fn link_cached_conda_package(
                         format_error_chain(&err)
                     ))
                 })?;
+
+            if is_noarch_python
+                && let Some(link_json) = link_json
+                && let Some(py_info) = python_info
+            {
+                append_atomic_python_entry_points(target_prefix, &link_json, py_info, &mut paths)?;
+            }
 
             write_prefix_record(
                 target_prefix,
@@ -531,13 +570,16 @@ pub(crate) async fn unpack_and_link_custom_conda(
         staging.path(),
         &record.package_record,
         &key,
+        target_platform,
         "custom conda package",
     )?;
+    let link_json = validated.link_json;
+    let is_noarch_python = validated.index_json.noarch.is_python();
 
     let options = InstallOptions {
         paths_json: Some(validated.paths_json),
         index_json: Some(validated.index_json),
-        link_json: Some(validated.link_json),
+        link_json: Some(None),
         allow_symbolic_links: Some(true),
         allow_hard_links: Some(true),
         allow_ref_links: None,
@@ -547,7 +589,7 @@ pub(crate) async fn unpack_and_link_custom_conda(
         ..InstallOptions::default()
     };
 
-    let paths = link_package(staging.path(), target_prefix, driver, options)
+    let mut paths = link_package(staging.path(), target_prefix, driver, options)
         .await
         .map_err(|err| {
             PkgError::Materialize(format!(
@@ -556,6 +598,13 @@ pub(crate) async fn unpack_and_link_custom_conda(
                 format_error_chain(&err)
             ))
         })?;
+
+    if is_noarch_python
+        && let Some(link_json) = link_json
+        && let Some(py_info) = python_info
+    {
+        append_atomic_python_entry_points(target_prefix, &link_json, py_info, &mut paths)?;
+    }
 
     let canonical_archive =
         fs::canonicalize(&custom.archive_path).unwrap_or_else(|_| custom.archive_path.clone());
@@ -822,15 +871,59 @@ fn link_entry_via_rattler(
 }
 
 fn validate_entry_point_command(entry_point: &EntryPoint, context: &str) -> Result<()> {
+    if entry_point.command.chars().any(char::is_control) {
+        return Err(PkgError::Materialize(format!(
+            "package `{context}` entry point command `{}` contains control characters",
+            entry_point.command
+        )));
+    }
     let path = Path::new(&entry_point.command);
     let mut components = path.components();
     match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
-        _ => Err(PkgError::Materialize(format!(
-            "package `{context}` has invalid entry point command `{}`",
-            entry_point.command
-        ))),
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(PkgError::Materialize(format!(
+                "package `{context}` has invalid entry point command `{}`",
+                entry_point.command
+            )));
+        }
     }
+    let lower = entry_point.command.to_ascii_lowercase();
+    let normalized = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if let Some(reserved) = reserved_script_name(normalized) {
+        return Err(PkgError::Materialize(format!(
+            "package `{context}` entry point command `{}` conflicts with reserved Python script `{reserved}`",
+            entry_point.command
+        )));
+    }
+    Ok(())
+}
+
+fn append_atomic_python_entry_points(
+    target_prefix: &Prefix,
+    link_json: &LinkJson,
+    python_info: &PythonInfo,
+    paths: &mut Vec<prefix_record::PathsEntry>,
+) -> Result<()> {
+    let target_prefix_str = target_prefix.path().to_str().ok_or_else(|| {
+        PkgError::Materialize("target prefix path is not valid UTF-8".to_string())
+    })?;
+    match &link_json.noarch {
+        NoArchLinks::Python(py_links) => {
+            for entry_point in &py_links.entry_points {
+                let ep_entry = write_unix_python_entry_point(
+                    target_prefix,
+                    target_prefix_str,
+                    entry_point,
+                    python_info,
+                )?;
+                paths.push(ep_entry);
+            }
+            paths.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        }
+        NoArchLinks::Generic => {}
+    }
+    Ok(())
 }
 
 fn write_unix_python_entry_point(
