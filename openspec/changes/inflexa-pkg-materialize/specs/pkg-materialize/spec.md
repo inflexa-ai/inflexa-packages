@@ -32,6 +32,14 @@ Defines `inflexa-pkg materialize`, which assembles one flat, self-consistent pre
 - **WHEN** `pkg-cache/<name>-<version>-<build>/` lacks valid `info/index.json`, lacks valid `info/paths.json` (or `info/files`), or omits a payload file listed in `info/paths.json`
 - **THEN** `inflexa-pkg materialize` exits with code `1` naming the incomplete cached package before modifying the target prefix
 
+#### Scenario: Package entry with a reserved Python script name fails before prefix mutation
+- **WHEN** a locked conda package other than `python`, from `pkg-cache/` or `custom-pkgs/`, has a file entry that lands directly in `bin/` with a reserved Python script name (`python`, `pythonw`, `python3`, `python<major>.<minor>`), including a `noarch: python` entry below `python-scripts/`
+- **THEN** `inflexa-pkg materialize` exits with code `1` naming the package and the script before modifying the target prefix
+
+#### Scenario: Reused prefix with a non-directory conda-meta fails before mutation
+- **WHEN** `--prefix` exists and its `conda-meta` path is not a directory
+- **THEN** `inflexa-pkg materialize` exits with code `1` naming the path before it links any package file into `--prefix`
+
 ### Requirement: Single-filesystem linking uses hardlinks or reflinks
 When a cached package directory and the target prefix reside on the same filesystem and support reflinks or hardlinks, `inflexa-pkg materialize` SHALL install unpatched regular package files from `pkg-cache/<name>-<version>-<build>/` using reflinks or hardlinks rather than symlinks, while copying and patching files with prefix placeholders and preserving intra-package softlinks.
 
@@ -78,4 +86,8 @@ When `--custom-pkgs` is provided, `inflexa-pkg materialize` SHALL unpack `custom
 
 #### Scenario: Lockfile python_site_packages_path away from the native directory fails before the prefix exists
 - **WHEN** the lockfile `python` record sets `python_site_packages_path` to a path other than the native `lib/python<major>.<minor>/site-packages` for its version
-- **THEN** `inflexa-pkg materialize` exits with code `2`, names the package, the locked path, and the expected path, and does not create `--prefix`; a record whose value equals the native path installs normally
+- **THEN** `inflexa-pkg materialize` exits with code `2`, names the package, the locked path, and the expected path, and does not create `--prefix`
+
+#### Scenario: Lockfile python_site_packages_path equal to the native directory installs normally
+- **WHEN** the lockfile `python` record sets `python_site_packages_path` to the native `lib/python<major>.<minor>/site-packages` for its version
+- **THEN** `inflexa-pkg materialize` exits with code `0` and places `noarch: python` package files and wheels into that directory
