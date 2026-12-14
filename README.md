@@ -14,6 +14,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `load-check`, `elf-audit`, `sbom`, and the CLI frame for later subcommands).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
+- `images/`: the `Dockerfile` of the `runtime` and `provisioner` container images, their checks, and the offline check fixture (`images/smoke/`).
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
 ## Run `inflexa-pkg solve`
@@ -90,11 +91,32 @@ pixi lock
 cargo run -p inflexa-catalog -- check-lock --path pixi.lock
 ```
 
-On macOS, run `pixi lock` inside the Linux `pixi` container so PyPI source distributions resolve against Linux platforms:
+On macOS, run `pixi lock` inside the Linux `pixi` container so PyPI source distributions resolve against Linux platforms. Run it on the file system of the container: the `default` environment holds `kernel-headers`, which has file names that differ only in case, and a macOS bind mount does not keep them apart.
 
 ```bash
-docker run --rm -v "$PWD:/work" -w /work ghcr.io/prefix-dev/pixi:0.86.0 pixi lock
+docker run --rm -v "$PWD:/src:ro" \
+  ghcr.io/prefix-dev/pixi:0.86.0@sha256:6cfb5a02a0574a627495fd4b31e639342f8888d4fd54430072e09307c10f8a50 sh -ec \
+  'mkdir /work && cp /src/pixi.toml /src/pixi.lock /work && cd /work && pixi lock >&2 && cat pixi.lock' > pixi.lock.new &&
+  mv pixi.lock.new pixi.lock || { rm -f pixi.lock.new; false; }
 ```
+
+## Build and check the container images
+
+`images/Dockerfile` builds two images from the repository root:
+
+- `runtime` (`ghcr.io/inflexa-ai/runtime`): digest-pinned `debian:trixie-slim`, `ca-certificates`, the user `sandbox` (uid `1000`), the empty mount points `/opt/env` and `/opt/tools`, and the `inflexa-pkg` release binary. It has no compiler.
+- `provisioner` (`ghcr.io/inflexa-ai/provisioner`): `runtime`, plus the `build` environment of `pixi.lock` at `/opt/build` (conda GCC, G++, `gfortran`, `cmake`, `make`, `git`, `rattler-build`, and `uv`) and `inflexa-r-recipes`.
+
+```bash
+images/test-check-tools.sh
+images/check-pins.sh images/Dockerfile
+docker build -f images/Dockerfile --target runtime -t inflexa-runtime:dev .
+docker build -f images/Dockerfile --target provisioner -t inflexa-provisioner:dev .
+images/check-runtime.sh inflexa-runtime:dev
+images/check-provisioner.sh inflexa-provisioner:dev inflexa-runtime:dev
+```
+
+`.github/workflows/images.yml` builds and checks both images on `linux/amd64` and `linux/arm64` for each pull request. A push to `main` publishes the checked images with a CycloneDX SBOM and a provenance attestation. Pin the digest of the manifest list `:<commit sha>` that the job summary gives. The tag `:latest` is for persons only.
 
 ## Contribute
 

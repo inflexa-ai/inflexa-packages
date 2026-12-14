@@ -1,0 +1,6 @@
+*
+!pixi.toml
+!pixi.lock
+!Cargo.toml
+!Cargo.lock
+!crates/

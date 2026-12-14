@@ -8,7 +8,7 @@ This document gives the settled architecture decisions, shared interface contrac
 - **Public package channel:** Cloudflare R2 at `https://packages.inflexa.dev` serves `.conda` archives publicly. CI publishes archives with `rattler-build publish --to s3://...` and updates repodata with `rattler-index s3` (CEP-16 sharded repodata).
 - **Base OS and image ownership:**
   - `ghcr.io/inflexa-ai/runtime` (`inflexa-packages`, under 100 MB): digest-pinned barebone glibc Linux (`debian:trixie-slim` or `debian:bookworm-slim`), non-root `uid 1000`, `/opt/env` and `/opt/tools` environment contracts, and `inflexa-pkg`. It contains zero compilers, zero `rocker/r-ver`, zero apt science libraries, zero browser, and zero Node, Java, Tailwind, `uv`, `ruff`, or fonts.
-  - `ghcr.io/inflexa-ai/provisioner` (`inflexa-packages`): built `FROM ghcr.io/inflexa-ai/runtime` with `rattler-build`, conda GCC, G++, `gfortran`, and `cmake` pinned to `base.lock`, `uv`, and `inflexa-r-recipes`.
+  - `ghcr.io/inflexa-ai/provisioner` (`inflexa-packages`): built `FROM ghcr.io/inflexa-ai/runtime` (the `runtime` stage of the same `images/Dockerfile` build) with `inflexa-r-recipes` and the `build` environment of `pixi.lock` at `/opt/build`: conda GCC, G++, `gfortran`, `cmake`, `make`, `git`, `rattler-build`, and `uv`. `build` is in the solve group of `default`, thus its compiler records equal the records of `default` (`base.lock`).
   - `ghcr.io/inflexa-ai/sandbox` (`inflexa`): built `FROM ghcr.io/inflexa-ai/runtime@sha256:...` with the static Go `sandbox-server`, `provtrack.so`, `sitecustomize.py`, `Rprofile.site`, `inflexa-seed-caches.sh`, `sandbox-entrypoint.sh`, and official signed Debian `chromium-headless-shell` (or `chromium`) for `kaleido` static Plotly export.
 - **Package sources:**
 
@@ -45,6 +45,13 @@ Keep these contracts identical across repositories.
 - `RGL_USE_NULL=TRUE`
 - `NUMBA_CPU_NAME=generic` on `arm64`
 - Omit `PYTHONPATH`. `/opt/env/bin/python` is the conda Python interpreter, thus `/opt/env/lib/python3.12/site-packages` is its native `site-packages` and `.pth` files execute automatically.
+
+### Environment variables in `provisioner`
+
+- The variables of `runtime`, with `PATH=/opt/env/bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin`. `/opt/build` holds no `python` and no `R`, thus `/opt/env/bin` keeps the Python and R of the contract.
+- The image sets no `CC`, `CXX`, `FC`, or `CONDA_PREFIX`. The caller of a build sets them for its target prefix.
+- Each compiler driver of `/opt/build` (`gcc`, and the prefixed names such as `x86_64-conda-linux-gnu-gcc`) adds `-rpath /opt/build/lib` to each link, through the `conda-gcc-specs` of `build`. `/opt/build` is absent in `runtime` and `sandbox`. Thus build for `/opt/env` or a project prefix with the compilers of `/opt/env` (first on `PATH`, without `conda-gcc-specs`) or with `rattler-build`, which makes its own build environment.
+- Egress goes through `HTTP_PROXY` and `HTTPS_PROXY` only.
 
 ### SquashFS internal layout
 

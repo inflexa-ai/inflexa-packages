@@ -251,5 +251,19 @@ plink2 = { version = "*", channel = "bioconda" }
 # installs executable as `eagle`).
 eagle2 = { version = "*", channel = "bioconda" }
 
+# The `provisioner` image toolchain at `/opt/build`. The solve group pins the
+# compiler runtime libraries to the versions of `default` (`/opt/env`).
+[feature.build.dependencies]
+gcc = "*"
+gxx = "*"
+gfortran = "*"
+cmake = "*"
+make = "*"
+git = "*"
+rattler-build = "*"
+uv = "*"
+
 [environments]
+default = { solve-group = "default" }
+build = { features = ["build"], no-default-feature = true, solve-group = "default" }
 tools = { features = ["tools"], no-default-feature = true }
