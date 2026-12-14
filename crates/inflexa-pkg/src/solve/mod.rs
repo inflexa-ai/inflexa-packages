@@ -18,6 +18,7 @@ use url::Url;
 use crate::config::{ChannelConfig, is_forbidden_tools_r_package, is_supported_platform};
 use crate::error::{PkgError, Result, write_atomic};
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
+pub(crate) use crate::lockfile::strip_url_credentials;
 use crate::lockfile::extract_env_records;
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, build_gateway, solve_conda};
@@ -505,16 +506,6 @@ fn paths_collide(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&fb.to_string_lossy()),
         _ => false,
     }
-}
-
-pub(crate) fn strip_url_credentials(url: &Url) -> Url {
-    let mut clean = url.clone();
-    if !clean.username().is_empty() || clean.password().is_some() {
-        // `Url::set_username` and `set_password` fail only on cannot-be-a-base URLs without host authority.
-        clean.set_username("").ok();
-        clean.set_password(None).ok();
-    }
-    clean
 }
 
 fn render_lockfile(

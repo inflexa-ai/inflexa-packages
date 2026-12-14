@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use filetime::FileTime;
@@ -10,16 +11,20 @@ use rattler::install::{
     PythonInfo, link_file, link_package, python_entry_point_template,
 };
 use rattler_conda_types::package::{
-    AboutJson, IndexJson, LinkJson, NoArchLinks, PackageFile, PathType, PathsEntry, PathsJson,
+    AboutJson, EntryPoint, Files, IndexJson, LinkJson, NoArchLinks, PackageFile, PathType,
+    PathsEntry, PathsJson,
 };
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::prefix_record::{self, Link, LinkType};
 use rattler_conda_types::utils::ensure_safe_path_component;
 use rattler_conda_types::{PackageRecord, PrefixRecord, RepoDataRecord, Subdir};
-use rattler_digest::{Sha256, compute_bytes_digest};
-use tempfile::Builder;
+use rattler_digest::{Md5, Md5Hash, Sha256, Sha256Hash, compute_bytes_digest, compute_file_digest};
+use rattler_package_streaming::ExtractError;
+use tempfile::{Builder, NamedTempFile};
 
 use crate::error::{PkgError, Result, format_error_chain};
+
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkStrategy {
@@ -36,9 +41,16 @@ pub(crate) struct PreflightCondaPackage {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PreflightCustomConda {
+    pub(crate) archive_path: PathBuf,
+    pub(crate) sha256: Sha256Hash,
+    pub(crate) md5: Option<Md5Hash>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum CondaPackageSource {
     CachedDir(Box<PreflightCondaPackage>),
-    CustomArchive(PathBuf),
+    CustomArchive(PreflightCustomConda),
 }
 
 pub(crate) fn cache_dir_name(record: &PackageRecord) -> Result<String> {
@@ -76,6 +88,114 @@ pub(crate) fn preflight_cached_conda(
     expected: &PackageRecord,
     cache_key: &str,
 ) -> Result<PreflightCondaPackage> {
+    validate_conda_package_dir(package_dir, expected, cache_key, "cached conda package")
+}
+
+pub(crate) fn preflight_custom_conda_archive(
+    archive_path: &Path,
+    expected: &PackageRecord,
+    cache_key: &str,
+) -> Result<PreflightCustomConda> {
+    let actual_sha256 =
+        compute_file_digest::<Sha256>(archive_path).map_err(|source| PkgError::Io {
+            path: archive_path.display().to_string(),
+            source,
+        })?;
+    if let Some(expected_sha256) = expected.sha256
+        && actual_sha256 != expected_sha256
+    {
+        return Err(PkgError::Materialize(format!(
+            "custom conda package `{cache_key}` (`{}`) sha256 digest mismatch",
+            archive_path.display()
+        )));
+    }
+
+    let actual_md5 = if let Some(expected_md5) = expected.md5 {
+        let computed = compute_file_digest::<Md5>(archive_path).map_err(|source| PkgError::Io {
+            path: archive_path.display().to_string(),
+            source,
+        })?;
+        if computed != expected_md5 {
+            return Err(PkgError::Materialize(format!(
+                "custom conda package `{cache_key}` (`{}`) md5 digest mismatch",
+                archive_path.display()
+            )));
+        }
+        Some(computed)
+    } else {
+        None
+    };
+
+    match rattler_package_streaming::seek::read_package_file::<PathsJson>(archive_path) {
+        Ok(paths_json) => {
+            for entry in &paths_json.paths {
+                validate_relative_package_path(&entry.relative_path, cache_key)?;
+            }
+        }
+        Err(ExtractError::MissingComponent) => {
+            match rattler_package_streaming::seek::read_package_file::<Files>(archive_path) {
+                Ok(files) => {
+                    for path in &files.files {
+                        validate_relative_package_path(path, cache_key)?;
+                    }
+                }
+                Err(ExtractError::MissingComponent) => {
+                    return Err(PkgError::Materialize(format!(
+                        "custom conda package `{cache_key}` (`{}`) is missing `info/paths.json` and `info/files`",
+                        archive_path.display()
+                    )));
+                }
+                Err(err) => {
+                    return Err(PkgError::Materialize(format!(
+                        "custom conda package `{cache_key}` (`{}`) has invalid `info/files`: {}",
+                        archive_path.display(),
+                        format_error_chain(&err)
+                    )));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(PkgError::Materialize(format!(
+                "custom conda package `{cache_key}` (`{}`) has invalid `info/paths.json`: {}",
+                archive_path.display(),
+                format_error_chain(&err)
+            )));
+        }
+    }
+
+    if expected.noarch.is_python() {
+        match rattler_package_streaming::seek::read_package_file::<LinkJson>(archive_path) {
+            Ok(link_json) => {
+                if let NoArchLinks::Python(ref py_links) = link_json.noarch {
+                    for ep in &py_links.entry_points {
+                        validate_entry_point_command(ep, cache_key)?;
+                    }
+                }
+            }
+            Err(ExtractError::MissingComponent) => {}
+            Err(err) => {
+                return Err(PkgError::Materialize(format!(
+                    "custom conda package `{cache_key}` (`{}`) has invalid `info/link.json`: {}",
+                    archive_path.display(),
+                    format_error_chain(&err)
+                )));
+            }
+        }
+    }
+
+    Ok(PreflightCustomConda {
+        archive_path: archive_path.to_path_buf(),
+        sha256: actual_sha256,
+        md5: actual_md5,
+    })
+}
+
+fn validate_conda_package_dir(
+    package_dir: &Path,
+    expected: &PackageRecord,
+    cache_key: &str,
+    label: &str,
+) -> Result<PreflightCondaPackage> {
     let canonical_dir = fs::canonicalize(package_dir).map_err(|source| PkgError::Io {
         path: package_dir.display().to_string(),
         source,
@@ -83,7 +203,7 @@ pub(crate) fn preflight_cached_conda(
 
     let index_json = IndexJson::from_package_directory(&canonical_dir).map_err(|err| {
         PkgError::Materialize(format!(
-            "cached conda package `{cache_key}` is incomplete or invalid (`info/index.json`): {err}"
+            "{label} `{cache_key}` is incomplete or invalid (`info/index.json`): {err}"
         ))
     })?;
 
@@ -92,40 +212,99 @@ pub(crate) fn preflight_cached_conda(
         || index_json.build != expected.build
     {
         return Err(PkgError::Materialize(format!(
-            "cached conda package `{cache_key}` metadata mismatch: found `{}-{}-{}`",
+            "{label} `{cache_key}` metadata mismatch: found `{}-{}-{}`",
             index_json.name.as_normalized(),
             index_json.version,
             index_json.build
+        )));
+    }
+    if !expected.subdir.is_empty() && index_json.subdir.as_deref() != Some(expected.subdir.as_str())
+    {
+        return Err(PkgError::Materialize(format!(
+            "{label} `{cache_key}` subdir mismatch: expected `{}`, found `{}`",
+            expected.subdir,
+            index_json.subdir.as_deref().unwrap_or("<missing>")
+        )));
+    }
+    if index_json.noarch != expected.noarch {
+        return Err(PkgError::Materialize(format!(
+            "{label} `{cache_key}` noarch mismatch: expected `{:?}`, found `{:?}`",
+            expected.noarch, index_json.noarch
         )));
     }
 
     let paths_json = PathsJson::from_package_directory_with_deprecated_fallback(&canonical_dir)
         .map_err(|err| {
             PkgError::Materialize(format!(
-                "cached conda package `{cache_key}` is incomplete or invalid (`info/paths.json`): {err}"
+                "{label} `{cache_key}` is incomplete or invalid (`info/paths.json`): {err}"
             ))
         })?;
 
     for entry in &paths_json.paths {
         validate_relative_package_path(&entry.relative_path, cache_key)?;
-        if entry.path_type != PathType::Directory {
-            let source_path = canonical_dir.join(&entry.relative_path);
-            if fs::symlink_metadata(&source_path).is_err() {
-                return Err(PkgError::Materialize(format!(
-                    "cached conda package `{cache_key}` is incomplete: missing payload file `{}`",
-                    entry.relative_path.display()
-                )));
+        ensure_no_escaping_ancestors(&canonical_dir, &entry.relative_path, cache_key)?;
+        let source_path = canonical_dir.join(&entry.relative_path);
+        match entry.path_type {
+            PathType::HardLink => {
+                let meta = fs::symlink_metadata(&source_path).map_err(|_| {
+                    PkgError::Materialize(format!(
+                        "{label} `{cache_key}` is incomplete: missing payload file `{}`",
+                        entry.relative_path.display()
+                    ))
+                })?;
+                if !meta.file_type().is_file() {
+                    return Err(PkgError::Materialize(format!(
+                        "{label} `{cache_key}` entry `{}` declared as regular file is not a regular file",
+                        entry.relative_path.display()
+                    )));
+                }
+            }
+            PathType::SoftLink => {
+                let meta = fs::symlink_metadata(&source_path).map_err(|_| {
+                    PkgError::Materialize(format!(
+                        "{label} `{cache_key}` is incomplete: missing softlink `{}`",
+                        entry.relative_path.display()
+                    ))
+                })?;
+                if !meta.file_type().is_symlink() {
+                    return Err(PkgError::Materialize(format!(
+                        "{label} `{cache_key}` entry `{}` declared as softlink is not a symlink",
+                        entry.relative_path.display()
+                    )));
+                }
+                let link_target = fs::read_link(&source_path).map_err(|source| PkgError::Io {
+                    path: source_path.display().to_string(),
+                    source,
+                })?;
+                validate_symlink_target_within_root(&entry.relative_path, &link_target, cache_key)?;
+            }
+            PathType::Directory => {
+                if let Ok(meta) = fs::symlink_metadata(&source_path)
+                    && !meta.file_type().is_dir()
+                {
+                    return Err(PkgError::Materialize(format!(
+                        "{label} `{cache_key}` directory entry `{}` is not a real directory",
+                        entry.relative_path.display()
+                    )));
+                }
             }
         }
     }
 
     let link_json = if index_json.noarch.is_python() {
         match LinkJson::from_package_directory(&canonical_dir) {
-            Ok(link_json) => Some(link_json),
+            Ok(link_json) => {
+                if let NoArchLinks::Python(ref py_links) = link_json.noarch {
+                    for ep in &py_links.entry_points {
+                        validate_entry_point_command(ep, cache_key)?;
+                    }
+                }
+                Some(link_json)
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => {
                 return Err(PkgError::Materialize(format!(
-                    "cached conda package `{cache_key}` has invalid `info/link.json`: {err}"
+                    "{label} `{cache_key}` has invalid `info/link.json`: {err}"
                 )));
             }
         }
@@ -139,6 +318,33 @@ pub(crate) fn preflight_cached_conda(
         paths_json,
         link_json,
     })
+}
+
+pub(crate) fn validate_existing_prefix_records(
+    records: &[PrefixRecord],
+    target_prefix: &Path,
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let canonical_prefix = fs::canonicalize(target_prefix).map_err(|source| PkgError::Io {
+        path: target_prefix.display().to_string(),
+        source,
+    })?;
+    for record in records {
+        let key = cache_dir_name(&record.repodata_record.package_record).map_err(|err| {
+            PkgError::Materialize(format!("invalid installed prefix record: {err}"))
+        })?;
+        for entry in &record.paths_data.paths {
+            validate_relative_package_path(&entry.relative_path, &key)?;
+            ensure_no_escaping_ancestors(&canonical_prefix, &entry.relative_path, &key)?;
+            if let Some(ref original_path) = entry.original_path {
+                validate_relative_package_path(original_path, &key)?;
+                ensure_no_escaping_ancestors(&canonical_prefix, original_path, &key)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn probe_link_strategy(
@@ -221,6 +427,7 @@ pub(crate) async fn link_cached_conda_package(
                 allow_ref_links: Some(prefer_reflink),
                 platform: Some(target_platform),
                 python_info: python_info.cloned(),
+                external_symlink_policy: ExternalSymlinkPolicy::Deny,
                 ..InstallOptions::default()
             };
 
@@ -273,7 +480,7 @@ pub(crate) async fn link_cached_conda_package(
 
 pub(crate) async fn unpack_and_link_custom_conda(
     record: &RepoDataRecord,
-    archive_path: &Path,
+    custom: &PreflightCustomConda,
     target_prefix: &Prefix,
     driver: &InstallDriver,
     target_platform: Subdir,
@@ -289,9 +496,9 @@ pub(crate) async fn unpack_and_link_custom_conda(
             source,
         })?;
 
-    let archive_for_extract = archive_path.to_path_buf();
+    let archive_for_extract = custom.archive_path.clone();
     let staging_path = staging.path().to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    let extract_result = tokio::task::spawn_blocking(move || {
         rattler_package_streaming::fs::extract_conda(&archive_for_extract, &staging_path)
     })
     .await
@@ -299,17 +506,44 @@ pub(crate) async fn unpack_and_link_custom_conda(
     .map_err(|err| {
         PkgError::Materialize(format!(
             "failed to extract `{}`: {}",
-            archive_path.display(),
+            custom.archive_path.display(),
             format_error_chain(&err)
         ))
     })?;
 
+    if extract_result.sha256 != custom.sha256 {
+        return Err(PkgError::Materialize(format!(
+            "custom conda archive `{}` changed sha256 digest between preflight and extraction",
+            custom.archive_path.display()
+        )));
+    }
+    if let Some(expected_md5) = custom.md5
+        && extract_result.md5 != expected_md5
+    {
+        return Err(PkgError::Materialize(format!(
+            "custom conda archive `{}` changed md5 digest between preflight and extraction",
+            custom.archive_path.display()
+        )));
+    }
+
+    let key = cache_dir_name(&record.package_record)?;
+    let validated = validate_conda_package_dir(
+        staging.path(),
+        &record.package_record,
+        &key,
+        "custom conda package",
+    )?;
+
     let options = InstallOptions {
+        paths_json: Some(validated.paths_json),
+        index_json: Some(validated.index_json),
+        link_json: Some(validated.link_json),
         allow_symbolic_links: Some(true),
         allow_hard_links: Some(true),
         allow_ref_links: None,
         platform: Some(target_platform),
         python_info: python_info.cloned(),
+        external_symlink_policy: ExternalSymlinkPolicy::Deny,
         ..InstallOptions::default()
     };
 
@@ -318,13 +552,13 @@ pub(crate) async fn unpack_and_link_custom_conda(
         .map_err(|err| {
             PkgError::Materialize(format!(
                 "failed to install custom package `{}`: {}",
-                archive_path.display(),
+                custom.archive_path.display(),
                 format_error_chain(&err)
             ))
         })?;
 
     let canonical_archive =
-        fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
+        fs::canonicalize(&custom.archive_path).unwrap_or_else(|_| custom.archive_path.clone());
     write_prefix_record(
         target_prefix,
         record,
@@ -412,68 +646,6 @@ fn link_conda_cross_fs(
         let is_clobber = clobber_dest.is_some();
         let dest_rel = clobber_dest.unwrap_or_else(|| computed_path.clone());
 
-        if entry.prefix_placeholder.is_some()
-            || entry.path_type == PathType::SoftLink
-            || entry.no_link
-        {
-            let linked = link_file(
-                &entry,
-                dest_rel,
-                &package_dir,
-                target_prefix,
-                target_prefix_str,
-                !entry.no_link,
-                false,
-                false,
-                target_platform,
-                AppleCodeSignBehavior::default(),
-                mod_time,
-                ExternalSymlinkPolicy::Warn,
-            )
-            .map_err(|err| {
-                PkgError::Materialize(format!(
-                    "failed to link `{}` from `{}`: {}",
-                    entry.relative_path.display(),
-                    record.identifier,
-                    format_error_chain(&err)
-                ))
-            })?;
-
-            if let Some(linked_file) = linked {
-                let file_mode = match linked_file.method {
-                    LinkMethod::Patched(mode) => Some(mode),
-                    LinkMethod::Reflink
-                    | LinkMethod::Hardlink
-                    | LinkMethod::Softlink
-                    | LinkMethod::Copy => None,
-                };
-                let sha256_in_prefix = if entry.path_type == PathType::SoftLink
-                    || entry.path_type == PathType::Directory
-                    || Some(linked_file.sha256) == entry.sha256
-                {
-                    None
-                } else {
-                    Some(linked_file.sha256)
-                };
-                installed_paths.push(prefix_record::PathsEntry {
-                    relative_path: linked_file.relative_path,
-                    original_path: if is_clobber {
-                        Some(computed_path)
-                    } else {
-                        None
-                    },
-                    path_type: entry.path_type.into(),
-                    no_link: entry.no_link,
-                    sha256: entry.sha256,
-                    sha256_in_prefix,
-                    size_in_bytes: Some(linked_file.file_size),
-                    file_mode,
-                    prefix_placeholder: entry.prefix_placeholder.map(|p| p.placeholder),
-                });
-            }
-            continue;
-        }
-
         match entry.path_type {
             PathType::Directory => {
                 let full_dir = target_prefix.path().join(&dest_rel);
@@ -497,6 +669,38 @@ fn link_conda_cross_fs(
                     prefix_placeholder: None,
                 });
             }
+            PathType::SoftLink => {
+                if let Some(installed) = link_entry_via_rattler(
+                    record,
+                    entry,
+                    computed_path,
+                    dest_rel,
+                    is_clobber,
+                    &package_dir,
+                    target_prefix,
+                    target_prefix_str,
+                    target_platform,
+                    mod_time,
+                )? {
+                    installed_paths.push(installed);
+                }
+            }
+            PathType::HardLink if entry.prefix_placeholder.is_some() || entry.no_link => {
+                if let Some(installed) = link_entry_via_rattler(
+                    record,
+                    entry,
+                    computed_path,
+                    dest_rel,
+                    is_clobber,
+                    &package_dir,
+                    target_prefix,
+                    target_prefix_str,
+                    target_platform,
+                    mod_time,
+                )? {
+                    installed_paths.push(installed);
+                }
+            }
             PathType::HardLink => {
                 let source_path = package_dir.join(&entry.relative_path);
                 let dest_path = target_prefix.path().join(&dest_rel);
@@ -516,10 +720,6 @@ fn link_conda_cross_fs(
                     file_mode: None,
                     prefix_placeholder: None,
                 });
-            }
-            PathType::SoftLink => {
-                // `PathType::SoftLink` always enters the `link_file` branch immediately above.
-                unreachable!("PathType::SoftLink handled via rattler::install::link_file above");
             }
         }
     }
@@ -547,50 +747,129 @@ fn link_conda_cross_fs(
     Ok(installed_paths)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps rattler::install::link_file parameters for SoftLink, no_link, and prefix_placeholder entries"
+)]
+fn link_entry_via_rattler(
+    record: &RepoDataRecord,
+    entry: PathsEntry,
+    computed_path: PathBuf,
+    dest_rel: PathBuf,
+    is_clobber: bool,
+    package_dir: &Path,
+    target_prefix: &Prefix,
+    target_prefix_str: &str,
+    target_platform: Subdir,
+    mod_time: FileTime,
+) -> Result<Option<prefix_record::PathsEntry>> {
+    let linked = link_file(
+        &entry,
+        dest_rel,
+        package_dir,
+        target_prefix,
+        target_prefix_str,
+        !entry.no_link,
+        false,
+        false,
+        target_platform,
+        AppleCodeSignBehavior::default(),
+        mod_time,
+        ExternalSymlinkPolicy::Deny,
+    )
+    .map_err(|err| {
+        PkgError::Materialize(format!(
+            "failed to link `{}` from `{}`: {}",
+            entry.relative_path.display(),
+            record.identifier,
+            format_error_chain(&err)
+        ))
+    })?;
+
+    let Some(linked_file) = linked else {
+        return Ok(None);
+    };
+
+    let file_mode = match linked_file.method {
+        LinkMethod::Patched(mode) => Some(mode),
+        LinkMethod::Reflink | LinkMethod::Hardlink | LinkMethod::Softlink | LinkMethod::Copy => {
+            None
+        }
+    };
+    let sha256_in_prefix = if entry.path_type == PathType::SoftLink
+        || entry.path_type == PathType::Directory
+        || Some(linked_file.sha256) == entry.sha256
+    {
+        None
+    } else {
+        Some(linked_file.sha256)
+    };
+    Ok(Some(prefix_record::PathsEntry {
+        relative_path: linked_file.relative_path,
+        original_path: if is_clobber {
+            Some(computed_path)
+        } else {
+            None
+        },
+        path_type: entry.path_type.into(),
+        no_link: entry.no_link,
+        sha256: entry.sha256,
+        sha256_in_prefix,
+        size_in_bytes: Some(linked_file.file_size),
+        file_mode,
+        prefix_placeholder: entry.prefix_placeholder.map(|p| p.placeholder),
+    }))
+}
+
+fn validate_entry_point_command(entry_point: &EntryPoint, context: &str) -> Result<()> {
+    let path = Path::new(&entry_point.command);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(PkgError::Materialize(format!(
+            "package `{context}` has invalid entry point command `{}`",
+            entry_point.command
+        ))),
+    }
+}
+
 fn write_unix_python_entry_point(
     target_prefix: &Prefix,
     target_prefix_str: &str,
-    entry_point: &rattler_conda_types::package::EntryPoint,
+    entry_point: &EntryPoint,
     python_info: &PythonInfo,
 ) -> Result<prefix_record::PathsEntry> {
-    validate_relative_package_path(Path::new(&entry_point.command), &entry_point.command)?;
+    validate_entry_point_command(entry_point, &entry_point.command)?;
     let relative_path = python_info.bin_dir.join(&entry_point.command);
     let full_path = target_prefix.path().join(&relative_path);
-    if let Some(parent) = full_path.parent() {
-        fs::create_dir_all(parent).map_err(|source| PkgError::Io {
-            path: parent.display().to_string(),
-            source,
-        })?;
-    }
+    let parent = full_path.parent().ok_or_else(|| {
+        PkgError::Materialize(format!(
+            "entry point `{}` has no parent directory",
+            full_path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent).map_err(|source| PkgError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
 
     let script = python_entry_point_template(target_prefix_str, false, entry_point, python_info);
     let bytes = script.as_bytes();
-    if fs::symlink_metadata(&full_path).is_ok() {
-        fs::remove_file(&full_path).map_err(|source| PkgError::Io {
-            path: full_path.display().to_string(),
-            source,
-        })?;
-    }
-    let mut file = fs::File::create(&full_path).map_err(|source| PkgError::Io {
+    let io_err = |source| PkgError::Io {
         path: full_path.display().to_string(),
         source,
-    })?;
-    file.write_all(bytes).map_err(|source| PkgError::Io {
-        path: full_path.display().to_string(),
-        source,
-    })?;
-    drop(file);
+    };
 
+    let mut tmp = NamedTempFile::new_in(parent).map_err(io_err)?;
+    tmp.write_all(bytes).map_err(io_err)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&full_path, fs::Permissions::from_mode(0o755)).map_err(|source| {
-            PkgError::Io {
-                path: full_path.display().to_string(),
-                source,
-            }
-        })?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(io_err)?;
     }
+    tmp.persist(&full_path).map_err(|err| io_err(err.error))?;
 
     let size_in_bytes = u64::try_from(bytes.len()).map_err(|_| {
         PkgError::Materialize(format!(
@@ -613,27 +892,46 @@ fn write_unix_python_entry_point(
     })
 }
 
+pub(crate) fn atomic_replace_path<F>(destination: &Path, create_at: F) -> std::io::Result<()>
+where
+    F: Fn(&Path) -> std::io::Result<()>,
+{
+    match create_at(destination) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+            let pid = std::process::id();
+            loop {
+                let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = parent.join(format!(".inflexa-linktmp-{pid}-{seq}"));
+                match create_at(&tmp_path) {
+                    Ok(()) => {
+                        if let Err(rename_err) = fs::rename(&tmp_path, destination) {
+                            // Best-effort cleanup of the temporary path so we return the primary rename error.
+                            let _cleanup = fs::remove_file(&tmp_path);
+                            return Err(rename_err);
+                        }
+                        return Ok(());
+                    }
+                    Err(tmp_err) if tmp_err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(tmp_err) => return Err(tmp_err),
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn create_symlink_replacing_existing(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        match symlink(source, destination) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                fs::remove_file(destination).map_err(|source_err| PkgError::Io {
-                    path: destination.display().to_string(),
-                    source: source_err,
-                })?;
-                symlink(source, destination).map_err(|source_err| PkgError::Io {
-                    path: destination.display().to_string(),
-                    source: source_err,
-                })
-            }
-            Err(source_err) => Err(PkgError::Io {
+        atomic_replace_path(destination, |dst| symlink(source, dst)).map_err(|source_err| {
+            PkgError::Io {
                 path: destination.display().to_string(),
                 source: source_err,
-            }),
-        }
+            }
+        })
     }
     #[cfg(not(unix))]
     {
@@ -694,10 +992,14 @@ fn collect_parent_dirs(path: &Path, out: &mut HashSet<PathBuf>) {
 }
 
 pub(crate) fn validate_relative_package_path(path: &Path, context: &str) -> Result<()> {
-    let mut saw_normal = false;
+    let mut first_normal: Option<&std::ffi::OsStr> = None;
     for component in path.components() {
         match component {
-            Component::Normal(_) => saw_normal = true,
+            Component::Normal(part) => {
+                if first_normal.is_none() {
+                    first_normal = Some(part);
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(PkgError::Materialize(format!(
@@ -707,10 +1009,113 @@ pub(crate) fn validate_relative_package_path(path: &Path, context: &str) -> Resu
             }
         }
     }
-    if !saw_normal {
+    let Some(first) = first_normal else {
         return Err(PkgError::Materialize(format!(
             "package `{context}` contains empty relative path"
         )));
+    };
+    if first == "conda-meta" || first == "__clobbers__" {
+        return Err(PkgError::Materialize(format!(
+            "package `{context}` path `{}` targets reserved installer directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_no_escaping_ancestors(
+    root_canonical: &Path,
+    rel_path: &Path,
+    context: &str,
+) -> Result<()> {
+    let mut cur = root_canonical.to_path_buf();
+    let Some(parent) = rel_path.parent() else {
+        return Ok(());
+    };
+    for component in parent.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let resolved = fs::canonicalize(&cur).map_err(|_| {
+                        PkgError::Materialize(format!(
+                            "package `{context}` traverses broken ancestor symlink `{}`",
+                            cur.display()
+                        ))
+                    })?;
+                    if !resolved.starts_with(root_canonical) {
+                        return Err(PkgError::Materialize(format!(
+                            "package `{context}` traverses symlink `{}` escaping `{}`",
+                            cur.display(),
+                            root_canonical.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(PkgError::Io {
+                    path: cur.display().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_symlink_target_within_root(
+    dest_rel: &Path,
+    link_target: &Path,
+    context: &str,
+) -> Result<()> {
+    if link_target.is_absolute() {
+        return Err(PkgError::Materialize(format!(
+            "package `{context}` symlink `{}` has absolute target `{}` escaping prefix",
+            dest_rel.display(),
+            link_target.display()
+        )));
+    }
+    let mut depth: usize = 0;
+    if let Some(parent) = dest_rel.parent() {
+        for component in parent.components() {
+            match component {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(PkgError::Materialize(format!(
+                        "package `{context}` symlink `{}` has invalid parent path",
+                        dest_rel.display()
+                    )));
+                }
+            }
+        }
+    }
+    for component in link_target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(PkgError::Materialize(format!(
+                        "package `{context}` symlink `{}` target `{}` escapes prefix",
+                        dest_rel.display(),
+                        link_target.display()
+                    )));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(PkgError::Materialize(format!(
+                    "package `{context}` symlink `{}` has non-relative target `{}`",
+                    dest_rel.display(),
+                    link_target.display()
+                )));
+            }
+        }
     }
     Ok(())
 }
