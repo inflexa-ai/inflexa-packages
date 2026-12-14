@@ -868,33 +868,34 @@ fn link_entry_via_rattler(
     }))
 }
 
-fn validate_entry_point_command(entry_point: &EntryPoint, context: &str) -> Result<()> {
-    if entry_point.command.chars().any(char::is_control) {
-        return Err(PkgError::Materialize(format!(
-            "package `{context}` entry point command `{}` contains control characters",
-            entry_point.command
-        )));
-    }
-    let path = Path::new(&entry_point.command);
-    let mut components = path.components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => {}
-        _ => {
-            return Err(PkgError::Materialize(format!(
-                "package `{context}` has invalid entry point command `{}`",
-                entry_point.command
-            )));
-        }
-    }
-    let lower = entry_point.command.to_ascii_lowercase();
+pub(crate) fn is_valid_script_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(char::is_control)
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+}
+
+pub(crate) fn reject_reserved_script(script_name: &str, context: &str) -> Result<()> {
+    let lower = script_name.to_ascii_lowercase();
     let normalized = lower.strip_suffix(".exe").unwrap_or(&lower);
     if let Some(reserved) = reserved_script_name(normalized) {
         return Err(PkgError::Materialize(format!(
-            "package `{context}` entry point command `{}` conflicts with reserved Python script `{reserved}`",
-            entry_point.command
+            "package `{context}` script `{script_name}` conflicts with reserved Python script `{reserved}`"
         )));
     }
     Ok(())
+}
+
+fn validate_entry_point_command(entry_point: &EntryPoint, context: &str) -> Result<()> {
+    if !is_valid_script_name(&entry_point.command) {
+        return Err(PkgError::Materialize(format!(
+            "package `{context}` has invalid entry point command `{}`",
+            entry_point.command
+        )));
+    }
+    reject_reserved_script(&entry_point.command, context)
 }
 
 /// `rattler::install::link_package` calls `.flatten()` on `InstallOptions::link_json`, so
