@@ -633,7 +633,7 @@ class WorkflowTest(unittest.TestCase):
             "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')\n",
             guard_job,
         )
-        self.assertIn("    environment: r2-guard\n", guard_job)
+        self.assertIn("    environment:\n      name: r2-guard\n      deployment: false\n", guard_job)
         self.assertIn("    permissions:\n      contents: read\n      issues: write\n", guard_job)
         runs = re.findall(r"python3 -I -B scripts/r2-cost-guard/r2_cost_guard\.py", guard_job)
         bounded = re.findall(r"timeout 120 python3 -I -B scripts/r2-cost-guard/r2_cost_guard\.py", guard_job)
