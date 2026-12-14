@@ -36,9 +36,17 @@ Defines `inflexa-pkg materialize`, which assembles one flat, self-consistent pre
 - **WHEN** a conda package other than `python`, locked in the lockfile or present in `custom-pkgs/`, has a file entry that lands directly in `bin/` with a name from the reserved Python script set of `uv_install_wheel::reserved_script_name` (`python`, `pythonw`, `python3`, `python3.<minor>`, and their `.py`, `.exe`, and free-threaded forms, plus the PyPy and GraalPy launchers), including a `noarch: python` entry below `python-scripts/`
 - **THEN** `inflexa-pkg materialize` exits with code `1` naming the package and the script before modifying the target prefix
 
-#### Scenario: A wheel and a conda package that install the same dist-info directory fail before the prefix exists
-- **WHEN** the lockfile has a PyPI wheel whose `.dist-info` directory name equals the `.dist-info` directory name that a desired conda package installs into `site-packages`, directly or through `noarch: python` remapping
-- **THEN** `inflexa-pkg materialize` exits with code `1` naming the wheel and the conda package before creating `--prefix`
+#### Scenario: A wheel and a conda package that write the same path fail before the prefix exists
+- **WHEN** a resolved PyPI wheel (from `pkg-cache/` or `custom-pkgs/`) writes a path that a desired conda package (from `pkg-cache/`, a locked `custom-pkgs/*.conda`, or an unmatched `custom-pkgs/*.conda`) also writes, where the wheel paths are its files below `site-packages`, its `.dist-info` directory with each file below it, its `.data/{data,scripts,headers,purelib,platlib}` files at their scheme roots, and its console and gui scripts in `bin/`, and the conda paths are its `paths.json` entries after the `noarch: python` remap and its `noarch: python` entry points in `bin/`
+- **THEN** `inflexa-pkg materialize` exits with code `1` naming the wheel, the conda package, and the path, before it creates `--prefix` or changes an existing prefix
+
+#### Scenario: Wheel .data categories land at their scheme roots
+- **WHEN** a wheel has `.data/scripts/<x>`, `.data/data/<x>`, `.data/headers/<x>`, `.data/purelib/<x>` files and a console script, and no conda package writes those paths
+- **THEN** `inflexa-pkg materialize` exits with code `0` and installs them at `bin/<x>`, `<prefix>/<x>`, `include/python<major>.<minor>/<normalized name>/<x>`, `site-packages/<x>`, and `bin/<script>`
+
+#### Scenario: A reserved installer directory in another ASCII case fails before mutation
+- **WHEN** a conda package entry, a wheel archive entry, or a cached wheel `RECORD` entry targets `conda-meta/` or `__clobbers__/` in any ASCII case (for example `Conda-Meta/x.json`), or an installed wheel `RECORD` entry names a shared prefix root in any ASCII case (for example `Bin`)
+- **THEN** `inflexa-pkg materialize` exits with code `1` naming the entry before it changes `--prefix`
 
 #### Scenario: Reused prefix with a non-directory conda-meta fails before mutation
 - **WHEN** `--prefix` exists and its `conda-meta` path is not a directory
@@ -68,7 +76,7 @@ When a cached package directory and the target prefix reside on the same filesys
 - **THEN** `inflexa-pkg materialize` exits with code `0`, unlinks that package with its `.dist-info`, and leaves each file of the other packages in place
 
 #### Scenario: Wheel RECORD entry owned by a staying conda package is never deleted
-- **WHEN** the `RECORD` of an `inflexa-pkg`-installed wheel in `--prefix` lists a file that a conda package of the lockfile owns, and that wheel leaves the lockfile
+- **WHEN** a prefix that another tool made holds an `inflexa-pkg`-marked wheel whose `RECORD` lists a file that a conda package of the lockfile owns, and the lockfile does not have that wheel
 - **THEN** `inflexa-pkg materialize` exits with code `1` naming the `RECORD` entry and the conda package, and leaves the file in place
 
 #### Scenario: Planted non-regular RECORD in a reused prefix fails before that wheel links

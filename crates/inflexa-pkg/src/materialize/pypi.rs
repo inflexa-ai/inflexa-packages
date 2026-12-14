@@ -29,9 +29,10 @@ use crate::lockfile::{
     extract_virtual_version_from_strs, normalize_lexical_path, redact_url_or_path,
 };
 use crate::materialize::conda::{
-    LinkStrategy, atomic_replace_path, create_symlink_replacing_existing,
-    ensure_no_escaping_ancestors, is_valid_script_name, probe_link_strategy,
-    reject_reserved_script, validate_relative_package_path, validate_symlink_target_within_root,
+    INSTALLER_DIRS, LinkStrategy, SHARED_SCHEME_ROOTS, atomic_replace_path,
+    create_symlink_replacing_existing, ensure_no_escaping_ancestors, is_reserved_name,
+    is_valid_script_name, probe_link_strategy, reject_reserved_script,
+    validate_relative_package_path, validate_symlink_target_within_root,
 };
 
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
@@ -44,6 +45,16 @@ const MAX_WHEEL_TREE_DEPTH: usize = 64;
 pub(crate) struct ResolvedWheel {
     pub(crate) filename: WheelFilename,
     pub(crate) source: WheelSource,
+    pub(crate) destinations: WheelDestinations,
+}
+
+/// The prefix-relative paths that `install_wheel` writes for one wheel.
+#[derive(Debug, Clone)]
+pub(crate) struct WheelDestinations {
+    /// The `.dist-info` directory. `install_wheel` also writes `INSTALLER`, `RECORD`, and
+    /// `REQUESTED` into it, so the wheel owns the whole directory.
+    pub(crate) dist_info_dir: PathBuf,
+    pub(crate) files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +118,7 @@ pub(crate) fn resolve_pypi_wheels(
         )
     })?;
     let target_tags = build_target_tags(target_platform, py_info, virtual_packages)?;
+    let scheme = build_python_layout(Path::new(""), py_info)?.scheme;
 
     let mut custom_by_filename: BTreeMap<String, (PathBuf, WheelFilename)> = BTreeMap::new();
     let mut custom_by_key: BTreeMap<(UvPackageName, UvVersion), Vec<(PathBuf, WheelFilename)>> =
@@ -174,6 +186,7 @@ pub(crate) fn resolve_pypi_wheels(
             &custom_by_filename,
             &custom_by_key,
             &target_tags,
+            &scheme,
         )?;
         if let WheelSource::CustomArchive { ref path, .. } = choice.source {
             used_custom_archives.insert(path.clone());
@@ -208,13 +221,15 @@ pub(crate) fn resolve_pypi_wheels(
             )));
         }
 
-        let sha256 = preflight_custom_wheel(path, wheel_filename, None, &target_tags)?;
+        let (sha256, destinations) =
+            preflight_custom_wheel(path, wheel_filename, None, &target_tags, &scheme)?;
         resolved.push(ResolvedWheel {
             filename: wheel_filename.clone(),
             source: WheelSource::CustomArchive {
                 path: path.clone(),
                 sha256,
             },
+            destinations,
         });
     }
 
@@ -509,7 +524,11 @@ fn inspect_unpacked_wheel_dir(dir: &Path) -> Result<Option<CachedWheelEntry>> {
     }))
 }
 
-fn preflight_cached_wheel(entry: &CachedWheelEntry, target_tags: &Tags) -> Result<()> {
+fn preflight_cached_wheel(
+    entry: &CachedWheelEntry,
+    target_tags: &Tags,
+    scheme: &Scheme,
+) -> Result<WheelDestinations> {
     let label = format!("{} {}", entry.name, entry.version);
     if !wheel_tags_compatible(&entry.name, &entry.version, &entry.tags, target_tags)
         || (entry.dir_has_wheel_tags && !entry.filename.is_compatible(target_tags))
@@ -573,12 +592,13 @@ fn preflight_cached_wheel(entry: &CachedWheelEntry, target_tags: &Tags) -> Resul
         }
     }
 
+    let mut scripts = Vec::new();
     if let Some(dist_info_dir) = entry.wheel_file.parent() {
         let ep_path = dist_info_dir.join("entry_points.txt");
         match fs::symlink_metadata(&ep_path) {
             Ok(meta) if meta.file_type().is_file() => {
                 let ep_text = read_file_bounded(&ep_path, MAX_WHEEL_METADATA_BYTES)?;
-                validate_entry_points_txt(&ep_text, &label)?;
+                scripts = validate_entry_points_txt(&ep_text, &label)?;
             }
             Ok(_) => {
                 return Err(PkgError::Materialize(format!(
@@ -596,8 +616,75 @@ fn preflight_cached_wheel(entry: &CachedWheelEntry, target_tags: &Tags) -> Resul
     }
 
     validate_wheel_data_dir_entries(&entry.dir, &entry.dist_info_name, &label)?;
-    validate_cached_wheel_tree(&entry.dir, &entry.dir, &entry.dist_info_name, &label, 0)?;
-    Ok(())
+    let mut files = Vec::new();
+    validate_cached_wheel_tree(
+        &entry.dir,
+        &entry.dir,
+        &entry.dist_info_name,
+        &label,
+        0,
+        &mut files,
+    )?;
+    Ok(wheel_destinations(
+        scheme,
+        &entry.dist_info_name,
+        &entry.name,
+        files,
+        &scripts,
+    ))
+}
+
+/// Map each file of an unpacked wheel to the path that `install_wheel` writes, by the PEP 427
+/// `.data` categories of `uv_install_wheel` `install_data`.
+fn wheel_destinations(
+    scheme: &Scheme,
+    dist_info_name: &str,
+    dist_name: &UvPackageName,
+    files: Vec<PathBuf>,
+    scripts: &[String],
+) -> WheelDestinations {
+    let data_dir_name = dist_info_name
+        .strip_suffix(".dist-info")
+        .map(|stem| format!("{stem}.data"));
+    let mut destinations = Vec::with_capacity(files.len() + scripts.len());
+    for file in files {
+        let mut components = file.components();
+        let in_data_dir = components.next().is_some_and(|first| {
+            data_dir_name
+                .as_deref()
+                .is_some_and(|name| first.as_os_str() == name)
+        });
+        let category = components.next().and_then(|c| c.as_os_str().to_str());
+        let rest = components.as_path();
+        let target = match (in_data_dir, category) {
+            (true, Some("data")) => scheme.data.join(rest),
+            (true, Some("scripts")) => {
+                let name = rest.to_string_lossy();
+                let match_name = name
+                    .strip_suffix(".exe")
+                    .or_else(|| name.strip_suffix("-script.py"))
+                    .or_else(|| name.strip_suffix(".pya"))
+                    .unwrap_or(&name);
+                // `install_data` skips a script that an entry point writes.
+                if scripts.iter().any(|script| script == match_name) {
+                    continue;
+                }
+                scheme.scripts.join(rest)
+            }
+            (true, Some("headers")) => scheme.include.join(dist_name.as_str()).join(rest),
+            (true, Some("purelib")) => scheme.purelib.join(rest),
+            (true, Some("platlib")) => scheme.platlib.join(rest),
+            _ => scheme.purelib.join(&file),
+        };
+        destinations.push(normalize_lexical_path(&target));
+    }
+    for script in scripts {
+        destinations.push(normalize_lexical_path(&scheme.scripts.join(script)));
+    }
+    WheelDestinations {
+        dist_info_dir: normalize_lexical_path(&scheme.purelib.join(dist_info_name)),
+        files: destinations,
+    }
 }
 
 fn validate_cached_wheel_tree(
@@ -606,6 +693,7 @@ fn validate_cached_wheel_tree(
     dist_info_name: &str,
     context: &str,
     depth: usize,
+    files: &mut Vec<PathBuf>,
 ) -> Result<()> {
     if depth > MAX_WHEEL_TREE_DEPTH {
         return Err(PkgError::Materialize(format!(
@@ -659,9 +747,19 @@ fn validate_cached_wheel_tree(
                 source,
             })?;
             validate_symlink_target_within_root(rel, &target, context)?;
+            files.push(rel.to_path_buf());
         } else if meta.file_type().is_dir() {
-            validate_cached_wheel_tree(wheel_root, &path, dist_info_name, context, depth + 1)?;
-        } else if !meta.file_type().is_file() {
+            validate_cached_wheel_tree(
+                wheel_root,
+                &path,
+                dist_info_name,
+                context,
+                depth + 1,
+                files,
+            )?;
+        } else if meta.file_type().is_file() {
+            files.push(rel.to_path_buf());
+        } else {
             return Err(PkgError::Materialize(format!(
                 "cached wheel `{context}` contains non-regular file `{}`",
                 rel.display()
@@ -676,7 +774,8 @@ fn preflight_custom_wheel(
     wheel_filename: &WheelFilename,
     expected_hash: Option<&PackageHashes>,
     target_tags: &Tags,
-) -> Result<Sha256Hash> {
+    scheme: &Scheme,
+) -> Result<(Sha256Hash, WheelDestinations)> {
     let label = wheel_filename.to_string();
     if !wheel_filename.is_compatible(target_tags) {
         return Err(PkgError::Materialize(format!(
@@ -726,6 +825,7 @@ fn preflight_custom_wheel(
     })?;
 
     let mut seen_files: HashSet<String> = HashSet::new();
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut dist_info_dirs: BTreeSet<String> = BTreeSet::new();
     let mut metadata_idx: Option<usize> = None;
     let mut wheel_idx: Option<usize> = None;
@@ -781,15 +881,14 @@ fn preflight_custom_wheel(
         let rel_path = Path::new(&raw_name);
         validate_relative_package_path(rel_path, &label)?;
 
-        let normalized_str = normalize_lexical_path(rel_path)
-            .to_string_lossy()
-            .into_owned();
-        if !seen_files.insert(normalized_str) {
+        let normalized = normalize_lexical_path(rel_path);
+        if !seen_files.insert(normalized.to_string_lossy().into_owned()) {
             return Err(PkgError::Materialize(format!(
                 "custom wheel `{}` contains duplicate archive entry `{raw_name}`",
                 archive_path.display()
             )));
         }
+        files.push(normalized);
 
         let mut comps = rel_path.components().filter_map(|c| match c {
             Component::Normal(part) => part.to_str(),
@@ -836,13 +935,14 @@ fn preflight_custom_wheel(
         }
     }
 
-    if dist_info_dirs.len() != 1 {
+    let mut dist_info_iter = dist_info_dirs.iter();
+    let (Some(dist_info_name), None) = (dist_info_iter.next(), dist_info_iter.next()) else {
         return Err(PkgError::Materialize(format!(
             "custom wheel `{}` must contain exactly one `.dist-info` directory (found {})",
             archive_path.display(),
             dist_info_dirs.len()
         )));
-    }
+    };
     let metadata_idx = metadata_idx.ok_or_else(|| {
         PkgError::Materialize(format!(
             "custom wheel `{}` is missing `.dist-info/METADATA`",
@@ -937,13 +1037,21 @@ fn preflight_custom_wheel(
         ))
     })?;
 
-    if let Some(ep_idx) = entry_points_idx {
-        let ep_text =
-            read_zip_entry_bounded(&mut archive, ep_idx, MAX_WHEEL_METADATA_BYTES, archive_path)?;
-        validate_entry_points_txt(&ep_text, &label)?;
-    }
+    let scripts = match entry_points_idx {
+        Some(ep_idx) => {
+            let ep_text = read_zip_entry_bounded(
+                &mut archive,
+                ep_idx,
+                MAX_WHEEL_METADATA_BYTES,
+                archive_path,
+            )?;
+            validate_entry_points_txt(&ep_text, &label)?
+        }
+        None => Vec::new(),
+    };
 
-    Ok(actual_sha256)
+    let destinations = wheel_destinations(scheme, dist_info_name, &name, files, &scripts);
+    Ok((actual_sha256, destinations))
 }
 
 fn validate_wheel_data_zip_entry<'a>(
@@ -957,13 +1065,13 @@ fn validate_wheel_data_zip_entry<'a>(
     match category {
         "data" => {
             if let Some(next) = rest.next() {
-                if next == "conda-meta" || next == "__clobbers__" {
+                if is_reserved_name(next, &INSTALLER_DIRS) {
                     return Err(PkgError::Materialize(format!(
                         "custom wheel `{}` contains forbidden `.data/data/{next}` entry `{raw_name}`",
                         archive_path.display()
                     )));
                 }
-                if next == "bin"
+                if is_reserved_name(next, &["bin"])
                     && let Some(script) = rest.next()
                 {
                     reject_reserved_script(script, label)?;
@@ -1032,7 +1140,8 @@ fn is_valid_entry_point_target(value: &str) -> bool {
         && !inner.contains(']')
 }
 
-fn validate_entry_points_txt(text: &str, context: &str) -> Result<()> {
+/// Validate `entry_points.txt` and return the console and gui script names.
+fn validate_entry_points_txt(text: &str, context: &str) -> Result<Vec<String>> {
     // Use the installer's INI parser (`astral_ini`) with case-sensitive `=` parsing so
     // `[DEFAULT]` inheritance and continuations resolve identically in preflight and install.
     let ini = astral_ini::Options::default()
@@ -1044,6 +1153,7 @@ fn validate_entry_points_txt(text: &str, context: &str) -> Result<()> {
                 "wheel `{context}` has invalid `entry_points.txt`: {err}"
             ))
         })?;
+    let mut scripts = Vec::new();
     for section in ["console_scripts", "gui_scripts"] {
         for (script_name, target) in ini
             .section(section)
@@ -1061,9 +1171,10 @@ fn validate_entry_points_txt(text: &str, context: &str) -> Result<()> {
                     "wheel `{context}` has invalid entry point target `{target}` for `{script_name}`"
                 )));
             }
+            scripts.push(script_name.to_string());
         }
     }
-    Ok(())
+    Ok(scripts)
 }
 
 fn read_zip_entry_bounded(
@@ -1130,7 +1241,9 @@ fn validate_wheel_record_entry_path(
         });
         if comps.next() == Some(data_dir_name.as_str())
             && comps.next() == Some("data")
-            && matches!(comps.next(), Some("conda-meta" | "__clobbers__"))
+            && comps
+                .next()
+                .is_some_and(|name| is_reserved_name(name, &INSTALLER_DIRS))
         {
             return Err(PkgError::Materialize(format!(
                 "wheel `{context}` RECORD targets reserved directory via `{raw}`"
@@ -1196,16 +1309,27 @@ fn validate_wheel_data_dir_entries(
         match category {
             "scripts" => validate_reserved_scripts_in_dir(&category_path, context)?,
             "data" => {
-                for reserved in ["conda-meta", "__clobbers__"] {
-                    if fs::symlink_metadata(category_path.join(reserved)).is_ok() {
+                for data_entry in fs::read_dir(&category_path).map_err(|source| PkgError::Io {
+                    path: category_path.display().to_string(),
+                    source,
+                })? {
+                    let data_entry = data_entry.map_err(|source| PkgError::Io {
+                        path: category_path.display().to_string(),
+                        source,
+                    })?;
+                    let data_name = data_entry.file_name();
+                    if is_reserved_name(&data_name, &INSTALLER_DIRS) {
                         return Err(PkgError::Materialize(format!(
-                            "wheel `{context}` contains forbidden `.data/data/{reserved}` directory"
+                            "wheel `{context}` contains forbidden `.data/data/{}` directory",
+                            data_name.to_string_lossy()
                         )));
                     }
-                }
-                let bin_dir = category_path.join("bin");
-                if fs::symlink_metadata(&bin_dir).is_ok_and(|m| m.file_type().is_dir()) {
-                    validate_reserved_scripts_in_dir(&bin_dir, context)?;
+                    if is_reserved_name(&data_name, &["bin"])
+                        && fs::symlink_metadata(data_entry.path())
+                            .is_ok_and(|meta| meta.file_type().is_dir())
+                    {
+                        validate_reserved_scripts_in_dir(&data_entry.path(), context)?;
+                    }
                 }
             }
             _ => {}
@@ -1297,6 +1421,7 @@ fn resolve_single_locked_pypi(
     custom_by_filename: &BTreeMap<String, (PathBuf, WheelFilename)>,
     custom_by_key: &BTreeMap<(UvPackageName, UvVersion), Vec<(PathBuf, WheelFilename)>>,
     target_tags: &Tags,
+    scheme: &Scheme,
 ) -> Result<ResolvedWheel> {
     if let Some(wf) = exact_wheel {
         let exact_name = wf.to_string();
@@ -1332,25 +1457,28 @@ fn resolve_single_locked_pypi(
                         found.dir.display()
                     )));
                 }
-                preflight_cached_wheel(&found, target_tags)?;
+                let destinations = preflight_cached_wheel(&found, target_tags, scheme)?;
                 return Ok(ResolvedWheel {
                     filename: wf.clone(),
                     source: WheelSource::CachedDir {
                         dir: found.dir,
                         wheel_file: found.wheel_file,
                     },
+                    destinations,
                 });
             }
         }
 
         if let Some((path, custom_wf)) = custom_by_filename.get(&exact_name) {
-            let sha256 = preflight_custom_wheel(path, custom_wf, locked_hash, target_tags)?;
+            let (sha256, destinations) =
+                preflight_custom_wheel(path, custom_wf, locked_hash, target_tags, scheme)?;
             return Ok(ResolvedWheel {
                 filename: custom_wf.clone(),
                 source: WheelSource::CustomArchive {
                     path: path.clone(),
                     sha256,
                 },
+                destinations,
             });
         }
     }
@@ -1418,7 +1546,7 @@ fn resolve_single_locked_pypi(
 
     let mut candidates: Vec<(String, ResolvedWheel)> = Vec::new();
     for (label, entry) in compatible_cached {
-        preflight_cached_wheel(&entry, target_tags)?;
+        let destinations = preflight_cached_wheel(&entry, target_tags, scheme)?;
         candidates.push((
             label,
             ResolvedWheel {
@@ -1427,6 +1555,7 @@ fn resolve_single_locked_pypi(
                     dir: entry.dir,
                     wheel_file: entry.wheel_file,
                 },
+                destinations,
             },
         ));
     }
@@ -1454,7 +1583,8 @@ fn resolve_single_locked_pypi(
                 saw_incompatible = true;
                 continue;
             }
-            let sha256 = preflight_custom_wheel(path, custom_wf, None, target_tags)?;
+            let (sha256, destinations) =
+                preflight_custom_wheel(path, custom_wf, None, target_tags, scheme)?;
             candidates.push((
                 path.display().to_string(),
                 ResolvedWheel {
@@ -1463,6 +1593,7 @@ fn resolve_single_locked_pypi(
                         path: path.clone(),
                         sha256,
                     },
+                    destinations,
                 },
             ));
         }
@@ -1884,10 +2015,7 @@ fn validate_installed_wheel_record(
 fn is_top_level_scheme_root(rel_to_prefix: &Path) -> bool {
     let mut comps = rel_to_prefix.components();
     match (comps.next(), comps.next()) {
-        (Some(Component::Normal(root)), None) => matches!(
-            root.to_str(),
-            Some("bin" | "lib" | "include" | "share" | "Scripts" | "Lib")
-        ),
+        (Some(Component::Normal(root)), None) => is_reserved_name(root, &SHARED_SCHEME_ROOTS),
         _ => false,
     }
 }

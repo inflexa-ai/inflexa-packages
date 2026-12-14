@@ -479,8 +479,9 @@ fn refusal_gap(
             out.status.code()
         ));
     }
+    // The message names the wheel by its normalized filename, as each wheel message does.
     if !(stderr.contains("both install")
-        && stderr.contains(wheel)
+        && stderr.contains(&wheel.to_ascii_lowercase())
         && stderr.contains(package_key)
         && stderr.contains(path))
     {
@@ -497,8 +498,11 @@ fn refusal_gap(
 fn conda_meta_record_names(prefix: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(prefix.join("conda-meta")).expect("read conda-meta") {
-        let entry = entry.expect("conda-meta entry");
-        names.insert(entry.file_name().to_string_lossy().into_owned());
+        let name = entry.expect("conda-meta entry").file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".json") {
+            names.insert(name.into_owned());
+        }
     }
     names
 }
@@ -6806,7 +6810,7 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
     let stderr_v2 = stderr_of(&out_v2);
     if out_v2.status.code() != Some(i32::from(EXIT_ERROR))
         || !stderr_v2.contains("both install")
-        || !stderr_v2.contains(&payload_whl)
+        || !stderr_v2.contains(&payload_whl.to_ascii_lowercase())
         || !stderr_v2.contains("shared-mod-1.0.0-pyh_0")
         || !stderr_v2.contains(&shared_path)
     {
@@ -7016,7 +7020,7 @@ fn scenario_reserved_installer_directory_names_ignore_ascii_case() {
     let dist_info = prefix.join("lib/python3.12/site-packages/planted-1.0.0.dist-info");
     fs::create_dir_all(&dist_info).expect("plant dist-info");
     fs::write(dist_info.join("INSTALLER"), b"inflexa-pkg\n").expect("plant INSTALLER");
-    fs::write(dist_info.join("RECORD"), b"../../Bin,,\n").expect("plant RECORD");
+    fs::write(dist_info.join("RECORD"), b"../../../Bin,,\n").expect("plant RECORD");
     let out = run_materialize(&py_only_lock, &pkg_cache, None, &prefix, work.path());
     let stderr = stderr_of(&out);
     if out.status.code() != Some(i32::from(EXIT_ERROR))
