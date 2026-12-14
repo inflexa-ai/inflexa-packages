@@ -125,6 +125,8 @@ class CostTest(unittest.TestCase):
             ([op("HeadBucket", 10_000_000)], 0),
             ([op("HeadBucket", 10_000_001)], decimal.Decimal("0.36")),
             ([op("DeleteObject", 10**9)], 0),
+            ([op("GetBucketNotificationConfiguration", 10_000_000)], 0),
+            ([op("GetBucketNotificationConfiguration", 10_000_001)], decimal.Decimal("0.36")),
         ]
         for operations, expected in cases:
             with self.subTest(operations=operations):
@@ -276,6 +278,13 @@ class FailClosedTest(unittest.TestCase):
 
     def test_an_unknown_operation_type_fails_the_run(self):
         self.assert_fails(usage([op("PutObject", 5_000_000), op("RenameObject", 1)]), "operation type 'RenameObject' has no price class")
+
+    def test_one_error_names_all_unknown_operation_types(self):
+        answer = usage([op("RenameObject", 1), op("PutObject", 1), op("MoveObject", 1), op("RenameObject", 2), op("A b", 1), op(7, 1)])
+        self.assert_fails(answer, "operation types 'MoveObject', 'RenameObject', (a malformed value) have no price class")
+
+    def test_a_bad_request_count_on_a_known_type_fails_at_once(self):
+        self.assert_fails(usage([op("RenameObject", 1), op("PutObject", -1)]), "a row of operations has no valid sum.requests")
 
     def test_a_malformed_operation_type_is_not_echoed(self):
         for action in (f"Get{ACCOUNT}", "Get Object", "Get_Object", None, 7, "A" * 65, {}, []):
