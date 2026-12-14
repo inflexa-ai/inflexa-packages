@@ -1,25 +1,40 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use rattler::install::PythonInfo;
-use rattler_lock::{PypiDistributionData, PypiPackageData};
+use rattler_conda_types::Subdir;
+use rattler_digest::{Md5, Sha256, Sha256Hash, compute_file_digest};
+use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData};
 use tempfile::Builder;
 use uv_distribution_filename::WheelFilename;
-use uv_install_wheel::{InstallState, Layout, LinkMode, install_wheel, uninstall_wheel};
+use uv_install_wheel::{
+    InstallState, Layout, LinkMode, WheelFile, install_wheel, read_record, uninstall_wheel,
+    validate_and_heal_record,
+};
 use uv_normalize::PackageName as UvPackageName;
 use uv_pep440::Version as UvVersion;
+use uv_platform_tags::{Arch, Os, Platform as UvPlatform, Tags, TagsOptions};
 use uv_pypi_types::{Metadata10, Scheme};
+use zip::ZipArchive;
 
-use crate::error::{PkgError, Result, format_error_chain};
+use crate::error::{PkgError, Result, format_error_chain, read_file_bounded};
+use crate::lockfile::redact_url_or_path;
 use crate::materialize::conda::{
-    LinkStrategy, create_symlink_replacing_existing, probe_link_strategy,
+    LinkStrategy, atomic_replace_path, create_symlink_replacing_existing,
+    ensure_no_escaping_ancestors, probe_link_strategy, validate_relative_package_path,
+    validate_symlink_target_within_root,
 };
+use crate::materialize::normalize_lexical_path;
 
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
+const MAX_WHEEL_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WHEEL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INSTALLER_BYTES: usize = 4 * 1024;
+const MAX_WHEEL_TREE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedWheel {
@@ -30,7 +45,7 @@ pub(crate) struct ResolvedWheel {
 #[derive(Debug, Clone)]
 pub(crate) enum WheelSource {
     CachedDir { dir: PathBuf, wheel_file: PathBuf },
-    CustomArchive(PathBuf),
+    CustomArchive { path: PathBuf, sha256: Sha256Hash },
 }
 
 pub(crate) fn index_custom_wheels(custom_dir: &Path) -> Result<Vec<(PathBuf, WheelFilename)>> {
@@ -74,12 +89,35 @@ pub(crate) fn resolve_pypi_wheels(
     locked_pypi: &[PypiPackageData],
     pkg_cache_dir: &Path,
     custom_wheels: &[(PathBuf, WheelFilename)],
+    target_platform: Subdir,
+    python_info: Option<&PythonInfo>,
+    virtual_packages: &[String],
 ) -> Result<Vec<ResolvedWheel>> {
+    if locked_pypi.is_empty() && custom_wheels.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let py_info = python_info.ok_or_else(|| {
+        PkgError::Materialize(
+            "environment contains PyPI packages but no `python` conda package".to_string(),
+        )
+    })?;
+    let target_tags = build_target_tags(target_platform, py_info, virtual_packages)?;
+
     let mut custom_by_filename: BTreeMap<String, (PathBuf, WheelFilename)> = BTreeMap::new();
     let mut custom_by_key: BTreeMap<(UvPackageName, UvVersion), Vec<(PathBuf, WheelFilename)>> =
         BTreeMap::new();
     for (path, wf) in custom_wheels {
-        custom_by_filename.insert(wf.to_string(), (path.clone(), wf.clone()));
+        let normalized_name = wf.to_string();
+        if let Some((prev_path, _)) =
+            custom_by_filename.insert(normalized_name.clone(), (path.clone(), wf.clone()))
+        {
+            return Err(PkgError::Materialize(format!(
+                "duplicate custom wheel `{normalized_name}`: `{}` and `{}`",
+                prev_path.display(),
+                path.display()
+            )));
+        }
         custom_by_key
             .entry((wf.name.clone(), wf.version.clone()))
             .or_default()
@@ -98,7 +136,7 @@ pub(crate) fn resolve_pypi_wheels(
             PypiPackageData::Source(source) => {
                 return Err(PkgError::Lock(format!(
                     "unsupported PyPI source entry {:?}",
-                    source.location.inner().as_str()
+                    redact_url_or_path(source.location.inner())
                 )));
             }
         };
@@ -112,24 +150,34 @@ pub(crate) fn resolve_pypi_wheels(
                 dist.name, dist.version
             ))
         })?;
-        locked_versions.insert(name.clone(), version.clone());
+        if locked_versions
+            .insert(name.clone(), version.clone())
+            .is_some()
+        {
+            return Err(PkgError::Lock(format!(
+                "duplicate PyPI package `{name}` in lockfile"
+            )));
+        }
 
         let exact_wheel_filename = extract_locked_wheel_filename(dist);
         let choice = resolve_single_locked_pypi(
             &name,
             &version,
             exact_wheel_filename.as_ref(),
+            dist.hash.as_ref(),
             pkg_cache_dir,
             &cached_index_cell,
             &custom_by_filename,
             &custom_by_key,
+            &target_tags,
         )?;
-        if let WheelSource::CustomArchive(ref path) = choice.source {
+        if let WheelSource::CustomArchive { ref path, .. } = choice.source {
             used_custom_archives.insert(path.clone());
         }
         resolved.push(choice);
     }
 
+    let mut seen_unmatched_custom_names: BTreeMap<UvPackageName, PathBuf> = BTreeMap::new();
     for (path, wheel_filename) in custom_wheels {
         if used_custom_archives.contains(path) {
             continue;
@@ -145,22 +193,177 @@ pub(crate) fn resolve_pypi_wheels(
             }
             continue;
         }
+        if let Some(prev_path) =
+            seen_unmatched_custom_names.insert(wheel_filename.name.clone(), path.clone())
+        {
+            return Err(PkgError::Materialize(format!(
+                "duplicate custom wheel for package `{}`: `{}` and `{}`",
+                wheel_filename.name,
+                prev_path.display(),
+                path.display()
+            )));
+        }
+
+        let sha256 = preflight_custom_wheel(path, wheel_filename, None, &target_tags)?;
         resolved.push(ResolvedWheel {
             filename: wheel_filename.clone(),
-            source: WheelSource::CustomArchive(path.clone()),
+            source: WheelSource::CustomArchive {
+                path: path.clone(),
+                sha256,
+            },
         });
     }
 
     Ok(resolved)
 }
 
+fn build_target_tags(
+    subdir: Subdir,
+    python_info: &PythonInfo,
+    virtual_packages: &[String],
+) -> Result<Tags> {
+    let py_major = u8::try_from(python_info.short_version.0).map_err(|_| {
+        PkgError::Materialize(format!(
+            "unsupported Python major version `{}`",
+            python_info.short_version.0
+        ))
+    })?;
+    let py_minor = u8::try_from(python_info.short_version.1).map_err(|_| {
+        PkgError::Materialize(format!(
+            "unsupported Python minor version `{}`",
+            python_info.short_version.1
+        ))
+    })?;
+
+    let (glibc_major, glibc_minor) =
+        extract_virtual_version_str(virtual_packages, "__glibc", (2, 31));
+    let (osx_major, osx_minor) = extract_virtual_version_str(virtual_packages, "__osx", (15, 0));
+
+    let uv_platform = if subdir == Subdir::Linux64 {
+        UvPlatform::new(
+            Os::Manylinux {
+                major: glibc_major,
+                minor: glibc_minor,
+            },
+            Arch::X86_64,
+        )
+    } else if subdir == Subdir::LinuxAarch64 {
+        UvPlatform::new(
+            Os::Manylinux {
+                major: glibc_major,
+                minor: glibc_minor,
+            },
+            Arch::Aarch64,
+        )
+    } else if subdir == Subdir::OsxArm64 {
+        UvPlatform::new(
+            Os::Macos {
+                major: osx_major,
+                minor: osx_minor,
+            },
+            Arch::Aarch64,
+        )
+    } else if subdir == Subdir::Osx64 {
+        UvPlatform::new(
+            Os::Macos {
+                major: osx_major,
+                minor: osx_minor,
+            },
+            Arch::X86_64,
+        )
+    } else {
+        return Err(PkgError::Usage(format!(
+            "unsupported platform `{subdir}` for PyPI wheel materialization"
+        )));
+    };
+
+    Tags::from_env(
+        uv_platform,
+        (py_major, py_minor),
+        "cpython",
+        (py_major, py_minor),
+        TagsOptions {
+            manylinux_compatible: true,
+            ..TagsOptions::default()
+        },
+    )
+    .map_err(|err| PkgError::Materialize(format!("failed to build PyPI platform tags: {err}")))
+}
+
+fn extract_virtual_version_str(
+    virtual_packages: &[String],
+    pkg_name: &str,
+    default: (u16, u16),
+) -> (u16, u16) {
+    let prefix = format!("{pkg_name}=");
+    for spec in virtual_packages {
+        if let Some(rest) = spec.strip_prefix(&prefix) {
+            let ver_part = rest.split('=').next().unwrap_or(rest);
+            let mut parts = ver_part.split('.');
+            if let (Some(major_s), Some(minor_s)) = (parts.next(), parts.next())
+                && let (Ok(major), Ok(minor)) = (major_s.parse::<u16>(), minor_s.parse::<u16>())
+            {
+                return (major, minor);
+            }
+        }
+    }
+    default
+}
+
+fn parse_wheel_tag_filename(
+    name: &UvPackageName,
+    version: &UvVersion,
+    tag: &str,
+) -> Option<WheelFilename> {
+    WheelFilename::from_str(&format!(
+        "{}-{}-{tag}.whl",
+        name.as_dist_info_name(),
+        version
+    ))
+    .ok()
+}
+
+fn wheel_tags_compatible(
+    name: &UvPackageName,
+    version: &UvVersion,
+    tags: &[String],
+    target_tags: &Tags,
+) -> bool {
+    tags.iter().any(|tag| {
+        parse_wheel_tag_filename(name, version, tag).is_some_and(|wf| wf.is_compatible(target_tags))
+    })
+}
+
+fn wheel_tags_match_locked(
+    name: &UvPackageName,
+    version: &UvVersion,
+    tags: &[String],
+    locked: &WheelFilename,
+) -> bool {
+    tags.iter().any(|tag| {
+        parse_wheel_tag_filename(name, version, tag).is_some_and(|wf| {
+            wf.python_tags()
+                .iter()
+                .any(|p| locked.python_tags().contains(p))
+                && wf.abi_tags().iter().any(|a| locked.abi_tags().contains(a))
+                && wf
+                    .platform_tags()
+                    .iter()
+                    .any(|pl| locked.platform_tags().contains(pl))
+        })
+    })
+}
+
 #[derive(Debug, Clone)]
 struct CachedWheelEntry {
     dir: PathBuf,
     wheel_file: PathBuf,
+    dist_info_name: String,
     name: UvPackageName,
     version: UvVersion,
     filename: WheelFilename,
+    tags: Vec<String>,
+    dir_has_wheel_tags: bool,
 }
 
 type CachedWheelIndex = BTreeMap<(UvPackageName, UvVersion), Vec<CachedWheelEntry>>;
@@ -214,7 +417,9 @@ fn scan_cached_wheel_dirs(pkg_cache_dir: &Path) -> Result<CachedWheelIndex> {
             if !seen_dirs.insert(canonical.clone()) {
                 continue;
             }
-            if let Some(parsed) = inspect_unpacked_wheel_dir(&canonical)? {
+            // Skip unrelated corrupt directories during fallback indexing so an unreferenced
+            // broken directory in `pkg-cache/` does not abort resolution of valid packages.
+            if let Ok(Some(parsed)) = inspect_unpacked_wheel_dir(&canonical) {
                 by_key
                     .entry((parsed.name.clone(), parsed.version.clone()))
                     .or_default()
@@ -237,7 +442,11 @@ fn inspect_unpacked_wheel_dir(dir: &Path) -> Result<Option<CachedWheelEntry>> {
             source,
         })?;
         let path = entry.path();
-        if path.is_dir()
+        let meta = fs::symlink_metadata(&path).map_err(|source| PkgError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if meta.file_type().is_dir()
             && path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -251,19 +460,36 @@ fn inspect_unpacked_wheel_dir(dir: &Path) -> Result<Option<CachedWheelEntry>> {
         return Ok(None);
     }
     let dist_info = &dist_infos[0];
+    let dist_info_name = dist_info
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            PkgError::Materialize(format!(
+                "cached wheel `{}` has non-UTF-8 `.dist-info` name",
+                dir.display()
+            ))
+        })?
+        .to_string();
+
     let wheel_file = dist_info.join("WHEEL");
     let metadata_file = dist_info.join("METADATA");
     let record_file = dist_info.join("RECORD");
-    if !wheel_file.is_file() || !metadata_file.is_file() || !record_file.is_file() {
-        return Ok(None);
+
+    for required in [&wheel_file, &metadata_file, &record_file] {
+        let Ok(meta) = fs::symlink_metadata(required) else {
+            return Ok(None);
+        };
+        if !meta.file_type().is_file() {
+            return Err(PkgError::Materialize(format!(
+                "cached wheel metadata `{}` is not a regular file",
+                required.display()
+            )));
+        }
     }
 
-    let metadata_bytes = fs::read(&metadata_file).map_err(|source| PkgError::Io {
-        path: metadata_file.display().to_string(),
-        source,
-    })?;
-    let Metadata10 { name, version } =
-        Metadata10::parse_pkg_info(&metadata_bytes).map_err(|err| {
+    let metadata_text = read_file_bounded(&metadata_file, MAX_WHEEL_METADATA_BYTES)?;
+    let Metadata10 { name, version } = Metadata10::parse_pkg_info(metadata_text.as_bytes())
+        .map_err(|err| {
             PkgError::Materialize(format!(
                 "invalid wheel metadata in `{}`: {err}",
                 metadata_file.display()
@@ -276,23 +502,535 @@ fn inspect_unpacked_wheel_dir(dir: &Path) -> Result<Option<CachedWheelEntry>> {
         ))
     })?;
 
+    let wheel_text = read_file_bounded(&wheel_file, MAX_WHEEL_METADATA_BYTES)?;
+    let parsed_wheel = WheelFile::parse(&wheel_text).map_err(|err| {
+        PkgError::Materialize(format!(
+            "invalid `WHEEL` file in `{}`: {err}",
+            wheel_file.display()
+        ))
+    })?;
+    let tags: Vec<String> = parsed_wheel
+        .tags()
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .collect();
+    if tags.is_empty() {
+        return Err(PkgError::Materialize(format!(
+            "cached wheel `{}` has no `Tag:` entries in `WHEEL`",
+            wheel_file.display()
+        )));
+    }
+
     let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let filename = WheelFilename::from_str(&format!("{dir_name}.whl")).unwrap_or_else(|_| {
-        // Fallback when a prebuilt sdist wheel is cached under `<name>-<version>/` rather than
-        // `<wheel-stem>/`; `uv-install-wheel` validates `name` and `version` against METADATA and
-        // reads `Root-Is-Purelib` from `WHEEL`.
-        let fallback = format!("{}-{}-py3-none-any.whl", name.as_dist_info_name(), version);
-        WheelFilename::from_str(&fallback)
-            .expect("normalized package name and version form a valid wheel filename")
-    });
+    let (filename, dir_has_wheel_tags) = match WheelFilename::from_str(&format!("{dir_name}.whl")) {
+        Ok(wf) => (wf, true),
+        Err(_) => {
+            let derived = tags
+                .iter()
+                .find_map(|tag| parse_wheel_tag_filename(&name, &version, tag))
+                .ok_or_else(|| {
+                    PkgError::Materialize(format!(
+                        "cached wheel `{}` has no valid wheel tag in `WHEEL`",
+                        wheel_file.display()
+                    ))
+                })?;
+            (derived, false)
+        }
+    };
 
     Ok(Some(CachedWheelEntry {
         dir: dir.to_path_buf(),
         wheel_file,
+        dist_info_name,
         name,
         version,
         filename,
+        tags,
+        dir_has_wheel_tags,
     }))
+}
+
+fn preflight_cached_wheel(entry: &CachedWheelEntry, target_tags: &Tags) -> Result<()> {
+    let label = format!("{} {}", entry.name, entry.version);
+    if !wheel_tags_compatible(&entry.name, &entry.version, &entry.tags, target_tags)
+        || (entry.dir_has_wheel_tags && !entry.filename.is_compatible(target_tags))
+    {
+        return Err(PkgError::Materialize(format!(
+            "cached wheel `{}` (`{}`) is not compatible with target platform/Python ABI",
+            label,
+            entry.dir.display()
+        )));
+    }
+
+    let record_path = entry
+        .wheel_file
+        .parent()
+        .ok_or_else(|| {
+            PkgError::Materialize(format!(
+                "cached wheel `{}` has invalid `.dist-info` path",
+                entry.dir.display()
+            ))
+        })?
+        .join("RECORD");
+    let record_text = read_file_bounded(&record_path, MAX_WHEEL_RECORD_BYTES)?;
+    let records = read_record(&mut record_text.as_bytes()).map_err(|err| {
+        PkgError::Materialize(format!(
+            "cached wheel `{}` has invalid `RECORD` (`{}`): {err}",
+            label,
+            record_path.display()
+        ))
+    })?;
+
+    for rec in &records {
+        let rel_path = validate_wheel_record_entry_path(&rec.path, &entry.dist_info_name, &label)?;
+        ensure_no_escaping_ancestors(&entry.dir, &rel_path, &label)?;
+        let full = entry.dir.join(&rel_path);
+        let meta = fs::symlink_metadata(&full).map_err(|_| {
+            PkgError::Materialize(format!(
+                "cached wheel `{}` (`{}`) is incomplete: missing payload file `{}`",
+                label,
+                entry.dir.display(),
+                rel_path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&full).map_err(|source| PkgError::Io {
+                path: full.display().to_string(),
+                source,
+            })?;
+            validate_symlink_target_within_root(&rel_path, &link_target, &label)?;
+        }
+    }
+
+    validate_wheel_data_dir_entries(&entry.dir, &entry.dist_info_name, &label)?;
+    validate_cached_wheel_tree(&entry.dir, &entry.dir, &entry.dist_info_name, &label, 0)?;
+    Ok(())
+}
+
+fn validate_cached_wheel_tree(
+    wheel_root: &Path,
+    current: &Path,
+    dist_info_name: &str,
+    context: &str,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_WHEEL_TREE_DEPTH {
+        return Err(PkgError::Materialize(format!(
+            "cached wheel `{context}` exceeds maximum directory depth at `{}`",
+            current.display()
+        )));
+    }
+    let data_dir_name = dist_info_name
+        .strip_suffix(".dist-info")
+        .map(|stem| format!("{stem}.data"));
+
+    for entry in fs::read_dir(current).map_err(|source| PkgError::Io {
+        path: current.display().to_string(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PkgError::Io {
+            path: current.display().to_string(),
+            source,
+        })?;
+        let path = entry.path();
+        let rel = path.strip_prefix(wheel_root).map_err(|_| {
+            PkgError::Materialize(format!(
+                "cached wheel `{context}` entry `{}` is outside wheel root",
+                path.display()
+            ))
+        })?;
+        let meta = fs::symlink_metadata(&path).map_err(|source| PkgError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+
+        let in_metadata_or_data = rel.components().next().is_some_and(|first| {
+            let Component::Normal(part) = first else {
+                return false;
+            };
+            part == dist_info_name
+                || data_dir_name
+                    .as_deref()
+                    .is_some_and(|data_name| part == data_name)
+        });
+
+        if meta.file_type().is_symlink() {
+            if in_metadata_or_data {
+                return Err(PkgError::Materialize(format!(
+                    "cached wheel `{context}` contains forbidden symlink `{}` in metadata/data",
+                    rel.display()
+                )));
+            }
+            let target = fs::read_link(&path).map_err(|source| PkgError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            validate_symlink_target_within_root(rel, &target, context)?;
+        } else if meta.file_type().is_dir() {
+            validate_cached_wheel_tree(wheel_root, &path, dist_info_name, context, depth + 1)?;
+        } else if !meta.file_type().is_file() {
+            return Err(PkgError::Materialize(format!(
+                "cached wheel `{context}` contains non-regular file `{}`",
+                rel.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn preflight_custom_wheel(
+    archive_path: &Path,
+    wheel_filename: &WheelFilename,
+    expected_hash: Option<&PackageHashes>,
+    target_tags: &Tags,
+) -> Result<Sha256Hash> {
+    let label = wheel_filename.to_string();
+    if !wheel_filename.is_compatible(target_tags) {
+        return Err(PkgError::Materialize(format!(
+            "custom wheel `{}` (`{label}`) is not compatible with target platform/Python ABI",
+            archive_path.display()
+        )));
+    }
+
+    let actual_sha256 =
+        compute_file_digest::<Sha256>(archive_path).map_err(|source| PkgError::Io {
+            path: archive_path.display().to_string(),
+            source,
+        })?;
+    if let Some(hashes) = expected_hash {
+        if let Some(expected_sha256) = hashes.sha256()
+            && &actual_sha256 != expected_sha256
+        {
+            return Err(PkgError::Materialize(format!(
+                "custom wheel `{label}` (`{}`) sha256 digest mismatch",
+                archive_path.display()
+            )));
+        }
+        if let Some(expected_md5) = hashes.md5() {
+            let actual_md5 =
+                compute_file_digest::<Md5>(archive_path).map_err(|source| PkgError::Io {
+                    path: archive_path.display().to_string(),
+                    source,
+                })?;
+            if &actual_md5 != expected_md5 {
+                return Err(PkgError::Materialize(format!(
+                    "custom wheel `{label}` (`{}`) md5 digest mismatch",
+                    archive_path.display()
+                )));
+            }
+        }
+    }
+
+    let file = fs::File::open(archive_path).map_err(|source| PkgError::Io {
+        path: archive_path.display().to_string(),
+        source,
+    })?;
+    let mut archive = ZipArchive::new(file).map_err(|err| {
+        PkgError::Materialize(format!(
+            "custom wheel `{}` is not a valid zip archive: {err}",
+            archive_path.display()
+        ))
+    })?;
+
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut dist_info_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut metadata_idx: Option<usize> = None;
+    let mut wheel_idx: Option<usize> = None;
+    let mut record_idx: Option<usize> = None;
+
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx).map_err(|err| {
+            PkgError::Materialize(format!(
+                "failed to read entry #{idx} in custom wheel `{}`: {err}",
+                archive_path.display()
+            ))
+        })?;
+        let raw_name = entry
+            .name()
+            .map_err(|err| {
+                PkgError::Materialize(format!(
+                    "custom wheel `{}` entry #{idx} has invalid filename: {err}",
+                    archive_path.display()
+                ))
+            })?
+            .into_owned();
+        if entry.is_dir() {
+            continue;
+        }
+        let rel_path = Path::new(&raw_name);
+        validate_relative_package_path(rel_path, &label)?;
+
+        let normalized_str = normalize_lexical_path(rel_path)
+            .to_string_lossy()
+            .into_owned();
+        if !seen_files.insert(normalized_str) {
+            return Err(PkgError::Materialize(format!(
+                "custom wheel `{}` contains duplicate archive entry `{raw_name}`",
+                archive_path.display()
+            )));
+        }
+
+        let mut comps = rel_path.components().filter_map(|c| match c {
+            Component::Normal(part) => part.to_str(),
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => None,
+        });
+        if let Some(first) = comps.next() {
+            if first.ends_with(".dist-info") {
+                dist_info_dirs.insert(first.to_string());
+                if let (Some(second), None) = (comps.next(), comps.next()) {
+                    match second {
+                        "METADATA" => metadata_idx = Some(idx),
+                        "WHEEL" => wheel_idx = Some(idx),
+                        "RECORD" => record_idx = Some(idx),
+                        _ => {}
+                    }
+                }
+            } else if first.ends_with(".data")
+                && let (Some("data"), Some(third)) = (comps.next(), comps.next())
+                && (third == "conda-meta" || third == "__clobbers__")
+            {
+                return Err(PkgError::Materialize(format!(
+                    "custom wheel `{}` contains forbidden `.data/data/{third}` entry `{raw_name}`",
+                    archive_path.display()
+                )));
+            }
+        }
+    }
+
+    if dist_info_dirs.len() != 1 {
+        return Err(PkgError::Materialize(format!(
+            "custom wheel `{}` must contain exactly one `.dist-info` directory (found {})",
+            archive_path.display(),
+            dist_info_dirs.len()
+        )));
+    }
+    let metadata_idx = metadata_idx.ok_or_else(|| {
+        PkgError::Materialize(format!(
+            "custom wheel `{}` is missing `.dist-info/METADATA`",
+            archive_path.display()
+        ))
+    })?;
+    let wheel_idx = wheel_idx.ok_or_else(|| {
+        PkgError::Materialize(format!(
+            "custom wheel `{}` is missing `.dist-info/WHEEL`",
+            archive_path.display()
+        ))
+    })?;
+    let record_idx = record_idx.ok_or_else(|| {
+        PkgError::Materialize(format!(
+            "custom wheel `{}` is missing `.dist-info/RECORD`",
+            archive_path.display()
+        ))
+    })?;
+
+    let metadata_text = read_zip_entry_bounded(
+        &mut archive,
+        metadata_idx,
+        MAX_WHEEL_METADATA_BYTES,
+        archive_path,
+    )?;
+    let Metadata10 { name, version } = Metadata10::parse_pkg_info(metadata_text.as_bytes())
+        .map_err(|err| {
+            PkgError::Materialize(format!(
+                "invalid `METADATA` in custom wheel `{}`: {err}",
+                archive_path.display()
+            ))
+        })?;
+    let version = UvVersion::from_str(&version).map_err(|err| {
+        PkgError::Materialize(format!(
+            "invalid version in custom wheel `{}`: {err}",
+            archive_path.display()
+        ))
+    })?;
+    if name != wheel_filename.name {
+        return Err(PkgError::Materialize(format!(
+            "custom wheel `{}` metadata name `{name}` does not match filename `{}`",
+            archive_path.display(),
+            wheel_filename.name
+        )));
+    }
+    if version != wheel_filename.version
+        && version != wheel_filename.version.clone().without_local()
+    {
+        return Err(PkgError::Materialize(format!(
+            "custom wheel `{}` metadata version `{version}` does not match filename `{}`",
+            archive_path.display(),
+            wheel_filename.version
+        )));
+    }
+
+    let wheel_text = read_zip_entry_bounded(
+        &mut archive,
+        wheel_idx,
+        MAX_WHEEL_METADATA_BYTES,
+        archive_path,
+    )?;
+    let parsed_wheel = WheelFile::parse(&wheel_text).map_err(|err| {
+        PkgError::Materialize(format!(
+            "invalid `WHEEL` file in custom wheel `{}`: {err}",
+            archive_path.display()
+        ))
+    })?;
+    let tags: Vec<String> = parsed_wheel
+        .tags()
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .collect();
+    if !wheel_tags_compatible(&name, &version, &tags, target_tags) {
+        return Err(PkgError::Materialize(format!(
+            "custom wheel `{}` `WHEEL` tags are not compatible with target platform/Python ABI",
+            archive_path.display()
+        )));
+    }
+
+    let record_text = read_zip_entry_bounded(
+        &mut archive,
+        record_idx,
+        MAX_WHEEL_RECORD_BYTES,
+        archive_path,
+    )?;
+    let _records = read_record(&mut record_text.as_bytes()).map_err(|err| {
+        PkgError::Materialize(format!(
+            "invalid `RECORD` in custom wheel `{}`: {err}",
+            archive_path.display()
+        ))
+    })?;
+
+    Ok(actual_sha256)
+}
+
+fn read_zip_entry_bounded(
+    archive: &mut ZipArchive<fs::File>,
+    idx: usize,
+    max_bytes: usize,
+    archive_path: &Path,
+) -> Result<String> {
+    let entry = archive.by_index(idx).map_err(|err| {
+        PkgError::Materialize(format!(
+            "failed to open entry #{idx} in custom wheel `{}`: {err}",
+            archive_path.display()
+        ))
+    })?;
+    let entry_name = entry
+        .name()
+        .map_err(|err| {
+            PkgError::Materialize(format!(
+                "custom wheel `{}` entry #{idx} has invalid filename: {err}",
+                archive_path.display()
+            ))
+        })?
+        .into_owned();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    entry
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|source| PkgError::Io {
+            path: format!("{}:{entry_name}", archive_path.display()),
+            source,
+        })?;
+    if buf.len() > max_bytes {
+        return Err(PkgError::Materialize(format!(
+            "custom wheel `{}` entry `{entry_name}` exceeds maximum size of {max_bytes} bytes",
+            archive_path.display()
+        )));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        PkgError::Materialize(format!(
+            "custom wheel `{}` entry `{entry_name}` is not valid UTF-8: {err}",
+            archive_path.display()
+        ))
+    })
+}
+
+fn validate_wheel_record_entry_path(
+    raw: &str,
+    dist_info_name: &str,
+    context: &str,
+) -> Result<PathBuf> {
+    let rel = Path::new(raw);
+    validate_relative_package_path(rel, context)?;
+    if let Some(stem) = dist_info_name.strip_suffix(".dist-info") {
+        let data_dir_name = format!("{stem}.data");
+        let mut comps = rel.components().filter_map(|c| match c {
+            Component::Normal(part) => part.to_str(),
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => None,
+        });
+        if comps.next() == Some(data_dir_name.as_str())
+            && comps.next() == Some("data")
+            && matches!(comps.next(), Some("conda-meta" | "__clobbers__"))
+        {
+            return Err(PkgError::Materialize(format!(
+                "wheel `{context}` RECORD targets reserved directory via `{raw}`"
+            )));
+        }
+    }
+    Ok(rel.to_path_buf())
+}
+
+fn validate_wheel_data_dir_entries(
+    wheel_dir: &Path,
+    dist_info_name: &str,
+    context: &str,
+) -> Result<()> {
+    let Some(stem) = dist_info_name.strip_suffix(".dist-info") else {
+        return Ok(());
+    };
+    let data_dir = wheel_dir.join(format!("{stem}.data"));
+    let meta = match fs::symlink_metadata(&data_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: data_dir.display().to_string(),
+                source,
+            });
+        }
+    };
+    if !meta.file_type().is_dir() {
+        return Err(PkgError::Materialize(format!(
+            "wheel `{context}` `.data` path `{}` is not a real directory",
+            data_dir.display()
+        )));
+    }
+    let inner_data = data_dir.join("data");
+    match fs::symlink_metadata(&inner_data) {
+        Ok(inner_meta) => {
+            if !inner_meta.file_type().is_dir() {
+                return Err(PkgError::Materialize(format!(
+                    "wheel `{context}` `.data/data` path `{}` is not a real directory",
+                    inner_data.display()
+                )));
+            }
+            for reserved in ["conda-meta", "__clobbers__"] {
+                if fs::symlink_metadata(inner_data.join(reserved)).is_ok() {
+                    return Err(PkgError::Materialize(format!(
+                        "wheel `{context}` contains forbidden `.data/data/{reserved}` directory"
+                    )));
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: inner_data.display().to_string(),
+                source,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn extract_locked_wheel_filename(dist: &PypiDistributionData) -> Option<WheelFilename> {
@@ -307,14 +1045,20 @@ fn extract_locked_wheel_filename(dist: &PypiDistributionData) -> Option<WheelFil
     WheelFilename::from_str(&decoded).ok()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "resolves one locked PyPI package across exact cache, custom archives, and compatible fallback scans"
+)]
 fn resolve_single_locked_pypi(
     name: &UvPackageName,
     version: &UvVersion,
     exact_wheel: Option<&WheelFilename>,
+    locked_hash: Option<&PackageHashes>,
     pkg_cache_dir: &Path,
     cached_index_cell: &OnceCell<CachedWheelIndex>,
     custom_by_filename: &BTreeMap<String, (PathBuf, WheelFilename)>,
     custom_by_key: &BTreeMap<(UvPackageName, UvVersion), Vec<(PathBuf, WheelFilename)>>,
+    target_tags: &Tags,
 ) -> Result<ResolvedWheel> {
     if let Some(wf) = exact_wheel {
         let exact_name = wf.to_string();
@@ -336,70 +1080,172 @@ fn resolve_single_locked_pypi(
                         canonical.display()
                     ))
                 })?;
-                if &found.name == name && &found.version == version {
-                    return Ok(ResolvedWheel {
-                        filename: wf.clone(),
-                        source: WheelSource::CachedDir {
-                            dir: found.dir,
-                            wheel_file: found.wheel_file,
-                        },
-                    });
+                if &found.name != name || &found.version != version {
+                    return Err(PkgError::Materialize(format!(
+                        "cached wheel `{}` metadata mismatch: expected `{name} {version}`, found `{} {}`",
+                        found.dir.display(),
+                        found.name,
+                        found.version
+                    )));
                 }
-                return Err(PkgError::Materialize(format!(
-                    "cached wheel `{}` metadata mismatch: expected `{name} {version}`, found `{} {}`",
-                    found.dir.display(),
-                    found.name,
-                    found.version
-                )));
+                if !wheel_tags_match_locked(&found.name, &found.version, &found.tags, wf) {
+                    return Err(PkgError::Materialize(format!(
+                        "cached wheel `{}` `WHEEL` tags do not match locked wheel `{exact_name}`",
+                        found.dir.display()
+                    )));
+                }
+                preflight_cached_wheel(&found, target_tags)?;
+                return Ok(ResolvedWheel {
+                    filename: wf.clone(),
+                    source: WheelSource::CachedDir {
+                        dir: found.dir,
+                        wheel_file: found.wheel_file,
+                    },
+                });
             }
         }
 
         if let Some((path, custom_wf)) = custom_by_filename.get(&exact_name) {
+            let sha256 = preflight_custom_wheel(path, custom_wf, locked_hash, target_tags)?;
             return Ok(ResolvedWheel {
                 filename: custom_wf.clone(),
-                source: WheelSource::CustomArchive(path.clone()),
+                source: WheelSource::CustomArchive {
+                    path: path.clone(),
+                    sha256,
+                },
             });
         }
     }
 
-    let key = (name.clone(), version.clone());
-    let cached_index = get_or_scan_cached_wheel_index(cached_index_cell, pkg_cache_dir)?;
-
-    let mut candidates: Vec<(String, ResolvedWheel)> = Vec::new();
-    if let Some(entries) = cached_index.get(&key) {
-        for entry in entries {
-            let filename = exact_wheel
-                .cloned()
-                .unwrap_or_else(|| entry.filename.clone());
-            candidates.push((
-                entry.dir.display().to_string(),
-                ResolvedWheel {
-                    filename,
-                    source: WheelSource::CachedDir {
-                        dir: entry.dir.clone(),
-                        wheel_file: entry.wheel_file.clone(),
-                    },
-                },
-            ));
+    // Direct-probe `<name>-<version>/` (and `<dist_name>-<version>/`) before scanning `pkg-cache/`.
+    let mut direct_candidates: Vec<(String, CachedWheelEntry)> = Vec::new();
+    let mut probed_canonical = BTreeSet::new();
+    let dir_names = [
+        format!("{name}-{version}"),
+        format!("{}-{version}", name.as_dist_info_name()),
+    ];
+    for dir_name in &dir_names {
+        for candidate_root in [
+            pkg_cache_dir.join(dir_name),
+            pkg_cache_dir.join("wheels").join(dir_name),
+        ] {
+            if !candidate_root.is_dir() {
+                continue;
+            }
+            let canonical = fs::canonicalize(&candidate_root).map_err(|source| PkgError::Io {
+                path: candidate_root.display().to_string(),
+                source,
+            })?;
+            if !probed_canonical.insert(canonical.clone()) {
+                continue;
+            }
+            if let Some(found) = inspect_unpacked_wheel_dir(&canonical)?
+                && &found.name == name
+                && &found.version == version
+            {
+                direct_candidates.push((canonical.display().to_string(), found));
+            }
         }
     }
-    if let Some(custom_entries) = custom_by_key.get(&key) {
+
+    let key = (name.clone(), version.clone());
+    let mut compatible_cached: Vec<(String, CachedWheelEntry)> = Vec::new();
+    let mut saw_incompatible = false;
+    let mut seen_cached_dirs = BTreeSet::new();
+
+    for (label, entry) in direct_candidates {
+        seen_cached_dirs.insert(entry.dir.clone());
+        if cached_candidate_is_compatible(&entry, exact_wheel, target_tags) {
+            compatible_cached.push((label, entry));
+        } else {
+            saw_incompatible = true;
+        }
+    }
+
+    if compatible_cached.is_empty() {
+        let cached_index = get_or_scan_cached_wheel_index(cached_index_cell, pkg_cache_dir)?;
+        if let Some(entries) = cached_index.get(&key) {
+            for entry in entries {
+                if !seen_cached_dirs.insert(entry.dir.clone()) {
+                    continue;
+                }
+                if cached_candidate_is_compatible(entry, exact_wheel, target_tags) {
+                    compatible_cached.push((entry.dir.display().to_string(), entry.clone()));
+                } else {
+                    saw_incompatible = true;
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<(String, ResolvedWheel)> = Vec::new();
+    for (label, entry) in compatible_cached {
+        preflight_cached_wheel(&entry, target_tags)?;
+        candidates.push((
+            label,
+            ResolvedWheel {
+                filename: entry.filename,
+                source: WheelSource::CachedDir {
+                    dir: entry.dir,
+                    wheel_file: entry.wheel_file,
+                },
+            },
+        ));
+    }
+
+    // Disallow falling back from a hash-pinned locked `.whl` to a differently-named custom `.whl`.
+    let allow_custom_fallback = !(exact_wheel.is_some() && locked_hash.is_some());
+    if allow_custom_fallback && let Some(custom_entries) = custom_by_key.get(&key) {
         for (path, custom_wf) in custom_entries {
+            let tag_ok = custom_wf.is_compatible(target_tags)
+                && exact_wheel.is_none_or(|locked| {
+                    custom_wf
+                        .python_tags()
+                        .iter()
+                        .any(|p| locked.python_tags().contains(p))
+                        && custom_wf
+                            .abi_tags()
+                            .iter()
+                            .any(|a| locked.abi_tags().contains(a))
+                        && custom_wf
+                            .platform_tags()
+                            .iter()
+                            .any(|pl| locked.platform_tags().contains(pl))
+                });
+            if !tag_ok {
+                saw_incompatible = true;
+                continue;
+            }
+            // Locked sdist hash covers the `.tar.gz`/`.zip`, not a prebuilt wheel; only verify
+            // archive hash when `exact_wheel` is pinned (and here `locked_hash` is `None`).
+            let sha256 = preflight_custom_wheel(path, custom_wf, None, target_tags)?;
             candidates.push((
                 path.display().to_string(),
                 ResolvedWheel {
                     filename: custom_wf.clone(),
-                    source: WheelSource::CustomArchive(path.clone()),
+                    source: WheelSource::CustomArchive {
+                        path: path.clone(),
+                        sha256,
+                    },
                 },
             ));
         }
     }
 
     match candidates.len() {
-        0 => Err(PkgError::Materialize(format!(
-            "PyPI package `{name} {version}` is absent from `pkg-cache` (`{}`) and `custom-pkgs` (offline mode never downloads)",
-            pkg_cache_dir.display()
-        ))),
+        0 => {
+            if saw_incompatible {
+                Err(PkgError::Materialize(format!(
+                    "no compatible wheel for PyPI package `{name} {version}` matched target platform/Python ABI in `pkg-cache` (`{}`) or `custom-pkgs`",
+                    pkg_cache_dir.display()
+                )))
+            } else {
+                Err(PkgError::Materialize(format!(
+                    "PyPI package `{name} {version}` is absent from `pkg-cache` (`{}`) and `custom-pkgs` (offline mode never downloads)",
+                    pkg_cache_dir.display()
+                )))
+            }
+        }
         1 => Ok(candidates.remove(0).1),
         _ => {
             let labels: Vec<&str> = candidates.iter().map(|(label, _)| label.as_str()).collect();
@@ -409,6 +1255,25 @@ fn resolve_single_locked_pypi(
             )))
         }
     }
+}
+
+fn cached_candidate_is_compatible(
+    entry: &CachedWheelEntry,
+    exact_wheel: Option<&WheelFilename>,
+    target_tags: &Tags,
+) -> bool {
+    if !wheel_tags_compatible(&entry.name, &entry.version, &entry.tags, target_tags) {
+        return false;
+    }
+    if entry.dir_has_wheel_tags && !entry.filename.is_compatible(target_tags) {
+        return false;
+    }
+    if let Some(locked) = exact_wheel
+        && !wheel_tags_match_locked(&entry.name, &entry.version, &entry.tags, locked)
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn build_python_layout(prefix: &Path, python_info: &PythonInfo) -> Result<Layout> {
@@ -445,9 +1310,30 @@ pub(crate) fn build_python_layout(prefix: &Path, python_info: &PythonInfo) -> Re
 
 pub(crate) fn uninstall_managed_wheels(prefix: &Path) -> Result<()> {
     let lib_dir = prefix.join("lib");
-    if !lib_dir.is_dir() {
+    let lib_meta = match fs::symlink_metadata(&lib_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: lib_dir.display().to_string(),
+                source,
+            });
+        }
+    };
+    if lib_meta.file_type().is_symlink() {
+        return Err(PkgError::Materialize(format!(
+            "refusing to traverse symlinked prefix `lib` directory `{}`",
+            lib_dir.display()
+        )));
+    }
+    if !lib_meta.file_type().is_dir() {
         return Ok(());
     }
+
+    let canonical_prefix = fs::canonicalize(prefix).map_err(|source| PkgError::Io {
+        path: prefix.display().to_string(),
+        source,
+    })?;
 
     let mut py_dirs = Vec::new();
     for entry in fs::read_dir(&lib_dir).map_err(|source| PkgError::Io {
@@ -463,16 +1349,46 @@ pub(crate) fn uninstall_managed_wheels(prefix: &Path) -> Result<()> {
             continue;
         };
         if let Some((major, minor)) = parse_python_lib_dir(name_str) {
-            py_dirs.push((entry.path(), major, minor));
+            let py_path = entry.path();
+            let py_meta = fs::symlink_metadata(&py_path).map_err(|source| PkgError::Io {
+                path: py_path.display().to_string(),
+                source,
+            })?;
+            if py_meta.file_type().is_symlink() {
+                return Err(PkgError::Materialize(format!(
+                    "refusing to traverse symlinked Python directory `{}`",
+                    py_path.display()
+                )));
+            }
+            if py_meta.file_type().is_dir() {
+                py_dirs.push((py_path, major, minor));
+            }
         }
     }
     py_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (py_dir, major, minor) in py_dirs {
         let site_packages = py_dir.join("site-packages");
-        if !site_packages.is_dir() {
+        let sp_meta = match fs::symlink_metadata(&site_packages) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(PkgError::Io {
+                    path: site_packages.display().to_string(),
+                    source,
+                });
+            }
+        };
+        if sp_meta.file_type().is_symlink() {
+            return Err(PkgError::Materialize(format!(
+                "refusing to traverse symlinked `site-packages` directory `{}`",
+                site_packages.display()
+            )));
+        }
+        if !sp_meta.file_type().is_dir() {
             continue;
         }
+
         let layout = Layout {
             sys_executable: prefix.join(format!("bin/python{major}.{minor}")),
             python_version: (major, minor),
@@ -496,29 +1412,67 @@ pub(crate) fn uninstall_managed_wheels(prefix: &Path) -> Result<()> {
                 source,
             })?;
             let path = entry.path();
-            if path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".dist-info"))
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".dist-info"))
             {
-                dist_infos.push(path);
+                let meta = fs::symlink_metadata(&path).map_err(|source| PkgError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(PkgError::Materialize(format!(
+                        "refusing to traverse symlinked `.dist-info` directory `{}`",
+                        path.display()
+                    )));
+                }
+                if meta.file_type().is_dir() {
+                    dist_infos.push(path);
+                }
             }
         }
         dist_infos.sort();
 
         for dist_info in dist_infos {
             let installer_path = dist_info.join("INSTALLER");
-            let Ok(installer_raw) = fs::read_to_string(&installer_path) else {
-                continue;
+            let installer_meta = match fs::symlink_metadata(&installer_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(PkgError::Io {
+                        path: installer_path.display().to_string(),
+                        source,
+                    });
+                }
             };
+            if installer_meta.file_type().is_symlink() {
+                return Err(PkgError::Materialize(format!(
+                    "refusing to read symlinked `INSTALLER` file `{}`",
+                    installer_path.display()
+                )));
+            }
+            if !installer_meta.file_type().is_file() {
+                continue;
+            }
+            let installer_raw = read_file_bounded(&installer_path, MAX_INSTALLER_BYTES)?;
             if installer_raw.trim() != INFLEXA_INSTALLER_TAG {
                 continue;
             }
+
             let dist_label = dist_info
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown");
+
+            validate_installed_wheel_record(
+                &dist_info,
+                dist_label,
+                &site_packages,
+                prefix,
+                &canonical_prefix,
+            )?;
+
             uninstall_wheel(&dist_info, dist_label, &layout).map_err(|err| {
                 PkgError::Materialize(format!(
                     "failed to uninstall previous wheel `{dist_label}`: {}",
@@ -526,6 +1480,62 @@ pub(crate) fn uninstall_managed_wheels(prefix: &Path) -> Result<()> {
                 ))
             })?;
         }
+    }
+
+    Ok(())
+}
+
+fn validate_installed_wheel_record(
+    dist_info: &Path,
+    dist_label: &str,
+    site_packages: &Path,
+    prefix: &Path,
+    canonical_prefix: &Path,
+) -> Result<()> {
+    let record_path = dist_info.join("RECORD");
+    let record_meta = fs::symlink_metadata(&record_path).map_err(|source| PkgError::Io {
+        path: record_path.display().to_string(),
+        source,
+    })?;
+    if !record_meta.file_type().is_file() {
+        return Err(PkgError::Materialize(format!(
+            "installed wheel `{dist_label}` `RECORD` is not a regular file"
+        )));
+    }
+    let record_text = read_file_bounded(&record_path, MAX_WHEEL_RECORD_BYTES)?;
+    let records = read_record(&mut record_text.as_bytes()).map_err(|err| {
+        PkgError::Materialize(format!(
+            "installed wheel `{dist_label}` has invalid `RECORD`: {err}"
+        ))
+    })?;
+
+    for rec in &records {
+        // Reject `..` after any normal path segment so lexical normalization cannot mask a
+        // symlink directory followed by `..` during `uninstall_wheel`.
+        let mut saw_normal = false;
+        for component in Path::new(&rec.path).components() {
+            match component {
+                Component::Normal(_) => saw_normal = true,
+                Component::CurDir => {}
+                Component::ParentDir if !saw_normal => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(PkgError::Materialize(format!(
+                        "installed wheel `{dist_label}` `RECORD` entry `{}` has unsafe path components",
+                        rec.path
+                    )));
+                }
+            }
+        }
+        let joined = site_packages.join(&rec.path);
+        let normalized = normalize_lexical_path(&joined);
+        let rel_to_prefix = normalized.strip_prefix(prefix).map_err(|_| {
+            PkgError::Materialize(format!(
+                "installed wheel `{dist_label}` `RECORD` entry `{}` escapes target prefix",
+                rec.path
+            ))
+        })?;
+        validate_relative_package_path(rel_to_prefix, dist_label)?;
+        ensure_no_escaping_ancestors(canonical_prefix, rel_to_prefix, dist_label)?;
     }
 
     Ok(())
@@ -560,7 +1570,7 @@ pub(crate) fn install_resolved_wheel(
     match &wheel.source {
         WheelSource::CachedDir { dir, wheel_file } => {
             let strategy = probe_link_strategy(wheel_file, prefix)?;
-            if cached_wheel_needs_writable_metadata_staging(wheel_file) {
+            if cached_wheel_needs_writable_metadata_staging(dir, wheel_file) {
                 install_readonly_cached_wheel(
                     dir,
                     wheel_file,
@@ -604,7 +1614,19 @@ pub(crate) fn install_resolved_wheel(
             })?;
             Ok(Some(strategy))
         }
-        WheelSource::CustomArchive(archive_path) => {
+        WheelSource::CustomArchive { path, sha256 } => {
+            let current_sha256 =
+                compute_file_digest::<Sha256>(path).map_err(|source| PkgError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+            if &current_sha256 != sha256 {
+                return Err(PkgError::Materialize(format!(
+                    "custom wheel `{}` changed sha256 digest between preflight and extraction",
+                    path.display()
+                )));
+            }
+
             let staging = Builder::new()
                 .prefix(".inflexa-wheel-unpack-")
                 .tempdir_in(prefix)
@@ -613,17 +1635,38 @@ pub(crate) fn install_resolved_wheel(
                     source,
                 })?;
 
-            let file = fs_err::File::open(archive_path).map_err(|source| PkgError::Io {
-                path: archive_path.display().to_string(),
+            let file = fs_err::File::open(path).map_err(|source| PkgError::Io {
+                path: path.display().to_string(),
                 source,
             })?;
-            uv_extract::unzip(file, staging.path()).map_err(|err| {
+            let (hashed_files, _) =
+                uv_extract::unzip_and_hash(file, staging.path()).map_err(|err| {
+                    PkgError::Materialize(format!(
+                        "failed to unpack custom wheel `{}`: {}",
+                        path.display(),
+                        format_error_chain(&err)
+                    ))
+                })?;
+
+            let _healed = validate_and_heal_record(
+                staging.path(),
+                hashed_files.iter().map(|f| (f.path(), f.size())),
+                &wheel.filename,
+            )
+            .map_err(|err| {
                 PkgError::Materialize(format!(
-                    "failed to unpack custom wheel `{}`: {}",
-                    archive_path.display(),
+                    "failed to validate `RECORD` for custom wheel `{}`: {}",
+                    path.display(),
                     format_error_chain(&err)
                 ))
             })?;
+
+            let dist_info_name = find_single_dist_info_name(staging.path())?;
+            validate_wheel_data_dir_entries(
+                staging.path(),
+                &dist_info_name,
+                &wheel.filename.to_string(),
+            )?;
 
             install_wheel::<(), ()>(
                 layout,
@@ -641,7 +1684,7 @@ pub(crate) fn install_resolved_wheel(
             .map_err(|err| {
                 PkgError::Materialize(format!(
                     "failed to install custom wheel `{}`: {}",
-                    archive_path.display(),
+                    path.display(),
                     format_error_chain(&err)
                 ))
             })?;
@@ -650,9 +1693,41 @@ pub(crate) fn install_resolved_wheel(
     }
 }
 
+fn find_single_dist_info_name(dir: &Path) -> Result<String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|source| PkgError::Io {
+        path: dir.display().to_string(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PkgError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|source| PkgError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if meta.file_type().is_dir()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.ends_with(".dist-info")
+        {
+            names.push(name.to_string());
+        }
+    }
+    if names.len() != 1 {
+        return Err(PkgError::Materialize(format!(
+            "unpacked wheel `{}` must contain exactly one `.dist-info` directory",
+            dir.display()
+        )));
+    }
+    Ok(names.remove(0))
+}
+
 /// `uv_install_wheel` copies `RECORD` preserving source mode bits and then rewrites it with
-/// `File::create`, which fails with `EACCES` when a read-only cache stores `0o444` metadata files.
-fn cached_wheel_needs_writable_metadata_staging(wheel_file: &Path) -> bool {
+/// `File::create`, and moves/removes `.data/` entries; any `0o444`/`0o555` metadata or `.data/`
+/// path fails with `EACCES` without writable metadata staging.
+fn cached_wheel_needs_writable_metadata_staging(wheel_dir: &Path, wheel_file: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -660,19 +1735,61 @@ fn cached_wheel_needs_writable_metadata_staging(wheel_file: &Path) -> bool {
             return false;
         };
         let record_file = dist_info_dir.join("RECORD");
-        let dir_ro = fs::metadata(dist_info_dir)
+        let dir_ro = fs::symlink_metadata(dist_info_dir)
             .map(|m| m.permissions().mode() & 0o200 == 0)
             .unwrap_or(false);
-        let record_ro = fs::metadata(&record_file)
+        let record_ro = fs::symlink_metadata(&record_file)
             .map(|m| m.permissions().mode() & 0o200 == 0)
             .unwrap_or(false);
-        dir_ro || record_ro
+        if dir_ro || record_ro {
+            return true;
+        }
+        if let Some(stem) = dist_info_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".dist-info"))
+        {
+            let data_dir = wheel_dir.join(format!("{stem}.data"));
+            if fs::symlink_metadata(&data_dir).is_ok_and(|m| m.file_type().is_dir())
+                && tree_has_readonly_entry(&data_dir, 0)
+            {
+                return true;
+            }
+        }
+        false
     }
     #[cfg(not(unix))]
     {
-        let _ = wheel_file;
+        let _ = (wheel_dir, wheel_file);
         false
     }
+}
+
+#[cfg(unix)]
+fn tree_has_readonly_entry(path: &Path, depth: usize) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if depth > MAX_WHEEL_TREE_DEPTH {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if meta.permissions().mode() & 0o200 == 0 {
+        return true;
+    }
+    if meta.file_type().is_dir()
+        && let Ok(read_dir) = fs::read_dir(path)
+    {
+        for entry in read_dir.flatten() {
+            if tree_has_readonly_entry(&entry.path(), depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn install_readonly_cached_wheel(
@@ -711,11 +1828,27 @@ fn install_readonly_cached_wheel(
             source,
         })?;
 
-    copy_tree_writable(dist_info_dir, &staging.path().join(dist_info_name))?;
+    copy_tree_writable(dist_info_dir, &staging.path().join(dist_info_name), 0)?;
     if let Some(ref data_name) = data_dir_name {
         let src_data = wheel_dir.join(data_name);
-        if src_data.is_dir() {
-            copy_tree_writable(&src_data, &staging.path().join(data_name))?;
+        match fs::symlink_metadata(&src_data) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                copy_tree_writable(&src_data, &staging.path().join(data_name), 0)?;
+            }
+            Ok(_) => {
+                return Err(PkgError::Materialize(format!(
+                    "cached wheel `{}` `.data` path `{}` is not a real directory",
+                    wheel_dir.display(),
+                    src_data.display()
+                )));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(PkgError::Io {
+                    path: src_data.display().to_string(),
+                    source,
+                });
+            }
         }
     }
 
@@ -729,7 +1862,7 @@ fn install_readonly_cached_wheel(
         None,
         Some(&format!("{INFLEXA_INSTALLER_TAG}\n")),
         true,
-        LinkMode::Copy,
+        LinkMode::Clone,
         state,
     )
     .map_err(|err| {
@@ -762,18 +1895,30 @@ fn install_readonly_cached_wheel(
     top_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (src, dst) in top_entries {
-        link_wheel_payload_tree(&src, &dst, strategy)?;
+        link_wheel_payload_tree(&src, &dst, strategy, prefix, 0)?;
     }
 
     Ok(())
 }
 
-fn copy_tree_writable(src: &Path, dst: &Path) -> Result<()> {
+fn copy_tree_writable(src: &Path, dst: &Path, depth: usize) -> Result<()> {
+    if depth > MAX_WHEEL_TREE_DEPTH {
+        return Err(PkgError::Materialize(format!(
+            "cached wheel metadata tree exceeds maximum recursion depth at `{}`",
+            src.display()
+        )));
+    }
     let meta = fs::symlink_metadata(src).map_err(|source| PkgError::Io {
         path: src.display().to_string(),
         source,
     })?;
-    if meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        return Err(PkgError::Materialize(format!(
+            "refusing to copy symlink `{}` inside cached wheel metadata",
+            src.display()
+        )));
+    }
+    if meta.file_type().is_dir() {
         fs::create_dir_all(dst).map_err(|source| PkgError::Io {
             path: dst.display().to_string(),
             source,
@@ -796,9 +1941,9 @@ fn copy_tree_writable(src: &Path, dst: &Path) -> Result<()> {
                 path: src.display().to_string(),
                 source,
             })?;
-            copy_tree_writable(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_tree_writable(&entry.path(), &dst.join(entry.file_name()), depth + 1)?;
         }
-    } else {
+    } else if meta.file_type().is_file() {
         fs::copy(src, dst).map_err(|source| PkgError::Io {
             path: dst.display().to_string(),
             source,
@@ -806,7 +1951,7 @@ fn copy_tree_writable(src: &Path, dst: &Path) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() | 0o200;
+            let mode = (meta.permissions().mode() & 0o755) | 0o200;
             fs::set_permissions(dst, fs::Permissions::from_mode(mode)).map_err(|source| {
                 PkgError::Io {
                     path: dst.display().to_string(),
@@ -814,20 +1959,55 @@ fn copy_tree_writable(src: &Path, dst: &Path) -> Result<()> {
                 }
             })?;
         }
+    } else {
+        return Err(PkgError::Materialize(format!(
+            "refusing to copy non-regular file `{}` inside cached wheel metadata",
+            src.display()
+        )));
     }
     Ok(())
 }
 
-fn link_wheel_payload_tree(src: &Path, dst: &Path, strategy: LinkStrategy) -> Result<()> {
+fn link_wheel_payload_tree(
+    src: &Path,
+    dst: &Path,
+    strategy: LinkStrategy,
+    prefix: &Path,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_WHEEL_TREE_DEPTH {
+        return Err(PkgError::Materialize(format!(
+            "cached wheel payload tree exceeds maximum recursion depth at `{}`",
+            src.display()
+        )));
+    }
     let meta = fs::symlink_metadata(src).map_err(|source| PkgError::Io {
         path: src.display().to_string(),
         source,
     })?;
-    if meta.is_dir() {
-        fs::create_dir_all(dst).map_err(|source| PkgError::Io {
-            path: dst.display().to_string(),
-            source,
-        })?;
+    if meta.file_type().is_dir() {
+        match fs::symlink_metadata(dst) {
+            Ok(dst_meta) => {
+                if !dst_meta.file_type().is_dir() {
+                    return Err(PkgError::Materialize(format!(
+                        "refusing to descend through non-directory target `{}`",
+                        dst.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(dst).map_err(|source| PkgError::Io {
+                    path: dst.display().to_string(),
+                    source,
+                })?;
+            }
+            Err(source) => {
+                return Err(PkgError::Io {
+                    path: dst.display().to_string(),
+                    source,
+                });
+            }
+        }
         for entry in fs::read_dir(src).map_err(|source| PkgError::Io {
             path: src.display().to_string(),
             source,
@@ -836,7 +2016,13 @@ fn link_wheel_payload_tree(src: &Path, dst: &Path, strategy: LinkStrategy) -> Re
                 path: src.display().to_string(),
                 source,
             })?;
-            link_wheel_payload_tree(&entry.path(), &dst.join(entry.file_name()), strategy)?;
+            link_wheel_payload_tree(
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                strategy,
+                prefix,
+                depth + 1,
+            )?;
         }
         return Ok(());
     }
@@ -845,43 +2031,33 @@ fn link_wheel_payload_tree(src: &Path, dst: &Path, strategy: LinkStrategy) -> Re
             path: src.display().to_string(),
             source,
         })?;
+        let dst_rel = dst.strip_prefix(prefix).map_err(|_| {
+            PkgError::Materialize(format!(
+                "wheel payload destination `{}` is outside target prefix",
+                dst.display()
+            ))
+        })?;
+        validate_symlink_target_within_root(dst_rel, &target, &src.display().to_string())?;
         return create_symlink_replacing_existing(&target, dst);
+    }
+    if !meta.file_type().is_file() {
+        return Err(PkgError::Materialize(format!(
+            "refusing to link non-regular file `{}` from cached wheel",
+            src.display()
+        )));
     }
 
     match strategy {
         LinkStrategy::Symlink => create_symlink_replacing_existing(src, dst),
         LinkStrategy::SameFilesystem { prefer_reflink } => {
-            if prefer_reflink && try_reflink_replacing_existing(src, dst).is_ok() {
+            if prefer_reflink && atomic_replace_path(dst, |p| reflink_copy::reflink(src, p)).is_ok()
+            {
                 return Ok(());
             }
-            match fs::hard_link(src, dst) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    fs::remove_file(dst).map_err(|source| PkgError::Io {
-                        path: dst.display().to_string(),
-                        source,
-                    })?;
-                    fs::hard_link(src, dst).map_err(|source| PkgError::Io {
-                        path: dst.display().to_string(),
-                        source,
-                    })
-                }
-                Err(source) => Err(PkgError::Io {
-                    path: dst.display().to_string(),
-                    source,
-                }),
-            }
+            atomic_replace_path(dst, |p| fs::hard_link(src, p)).map_err(|source| PkgError::Io {
+                path: dst.display().to_string(),
+                source,
+            })
         }
-    }
-}
-
-fn try_reflink_replacing_existing(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match reflink_copy::reflink(src, dst) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            fs::remove_file(dst)?;
-            reflink_copy::reflink(src, dst)
-        }
-        Err(err) => Err(err),
     }
 }

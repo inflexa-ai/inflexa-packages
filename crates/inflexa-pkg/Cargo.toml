@@ -56,10 +56,10 @@ uv-resolver-types.workspace = true
 uv-static.workspace = true
 uv-types.workspace = true
 uv-workspace.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }
-zip.workspace = true
 
 [lints]
 workspace = true

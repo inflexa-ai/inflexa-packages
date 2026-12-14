@@ -108,6 +108,51 @@ fn scenario_invalid_cli_usage_and_escaped_diagnostics() {
         ),
         (vec!["solve", "--platform", "noarch"], "unsupported"),
         (vec!["solve", "--platform", "win-64"], "unsupported"),
+        (vec!["materialize"], "--pkg-cache"),
+        (
+            vec![
+                "materialize",
+                "--pkg-cache",
+                "cache",
+                "--platform",
+                "not-a-platform",
+            ],
+            "invalid --platform",
+        ),
+        (
+            vec![
+                "materialize",
+                "--pkg-cache",
+                "cache",
+                "--platform",
+                "noarch",
+            ],
+            "unsupported",
+        ),
+        (
+            vec![
+                "materialize",
+                "--pkg-cache",
+                "cache",
+                "--platform",
+                "win-64",
+            ],
+            "unsupported",
+        ),
+        (
+            vec!["materialize", "--pkg-cache", "cache", "--prefix", ""],
+            "--prefix",
+        ),
+        (
+            vec![
+                "materialize",
+                "--pkg-cache",
+                "cache",
+                "--prefix",
+                "/tmp/bad\nprefix",
+            ],
+            "--prefix",
+        ),
     ] {
         let out = Command::new(bin)
             .args(&args)

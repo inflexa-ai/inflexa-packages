@@ -63,7 +63,7 @@ uv-resolver-types = "=0.0.107"
 uv-static = "=0.0.107"
 uv-types = "=0.0.107"
 uv-workspace = "=0.0.107"
-zip = { version = "9", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

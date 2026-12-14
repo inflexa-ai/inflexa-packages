@@ -17,7 +17,7 @@ use rattler_conda_types::{
 use rattler_digest::{Sha256, compute_file_digest};
 use rattler_lock::{
     Channel as LockChannel, CondaPackageData, LockFileBuilder, PackageHashes, PlatformData,
-    PypiDistributionData, PypiIndexes, PypiPackageData, UrlOrPath, Verbatim,
+    PypiDistributionData, PypiIndexes, PypiPackageData, PypiSourceData, UrlOrPath, Verbatim,
 };
 use tempfile::TempDir;
 use url::Url;
@@ -66,6 +66,10 @@ enum FixtureFileSpec {
     SoftLink {
         rel_path: String,
         target: String,
+    },
+    Directory {
+        rel_path: String,
+        no_link: bool,
     },
 }
 
@@ -138,6 +142,18 @@ fn build_conda_archive(out_dir: &Path, spec: &CondaFixtureSpec) -> (PathBuf, Rep
                     size_in_bytes: None,
                 });
                 archive_files.push(full);
+            }
+            FixtureFileSpec::Directory { rel_path, no_link } => {
+                let full = root.join(rel_path);
+                fs::create_dir_all(&full).expect("create fixture dir");
+                paths_entries.push(PathsEntry {
+                    relative_path: PathBuf::from(rel_path),
+                    no_link: *no_link,
+                    path_type: PathType::Directory,
+                    prefix_placeholder: None,
+                    sha256: None,
+                    size_in_bytes: None,
+                });
             }
         }
     }
@@ -330,6 +346,15 @@ fn cache_wheel_archive(wheel_path: &Path, cache_dir: &Path) {
 }
 
 fn pypi_lock_entry(name: &str, version: &str, filename: &str) -> PypiPackageData {
+    pypi_lock_entry_with_hash(name, version, filename, None)
+}
+
+fn pypi_lock_entry_with_hash(
+    name: &str,
+    version: &str,
+    filename: &str,
+    hash: Option<PackageHashes>,
+) -> PypiPackageData {
     let url = Url::parse(&format!(
         "https://files.pythonhosted.org/packages/test/{filename}"
     ))
@@ -339,7 +364,7 @@ fn pypi_lock_entry(name: &str, version: &str, filename: &str) -> PypiPackageData
         version: version.parse().expect("valid pep440 version"),
         location: Verbatim::from(UrlOrPath::Url(url)),
         index_url: Some(Url::parse("https://pypi.org/simple").expect("pypi index")),
-        hash: Some(PackageHashes::from_hashes(None, None)).flatten(),
+        hash,
         requires_dist: Vec::new(),
         requires_python: None,
     }))
@@ -431,6 +456,21 @@ struct CrossFsReadOnlyCache {
 
 impl CrossFsReadOnlyCache {
     fn from_populated_dir(source_cache: &Path, target_fs_probe_dir: &Path) -> Self {
+        Self::from_populated_dir_excluding(source_cache, target_fs_probe_dir, &[])
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        allow(
+            unused_variables,
+            reason = "macOS read-only HFS+ mount preserves 0644/0755 bits natively while blocking writes via EROFS"
+        )
+    )]
+    fn from_populated_dir_excluding(
+        source_cache: &Path,
+        target_fs_probe_dir: &Path,
+        keep_standard_mode_subdirs: &[&str],
+    ) -> Self {
         #[cfg(target_os = "macos")]
         {
             let image_dir = TempDir::new().expect("macos image tempdir");
@@ -513,7 +553,7 @@ impl CrossFsReadOnlyCache {
                 "/dev/shm cache must reside on a different filesystem than target prefix"
             );
 
-            set_tree_writable(&cache_path, false);
+            set_tree_writable_excluding(&cache_path, false, keep_standard_mode_subdirs);
 
             Self {
                 cache_path,
@@ -574,13 +614,37 @@ fn copy_tree(src: &Path, dst: &Path) {
 }
 
 #[cfg(target_os = "linux")]
+fn is_running_as_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("Uid:"))
+                .and_then(|line| line.split_whitespace().nth(2))
+                .map(|euid| euid == "0")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
 fn set_tree_writable(root: &Path, writable: bool) {
+    set_tree_writable_excluding(root, writable, &[]);
+}
+
+#[cfg(target_os = "linux")]
+fn set_tree_writable_excluding(root: &Path, writable: bool, keep_writable_subdirs: &[&str]) {
     if !root.exists() {
         return;
     }
     let mut dirs = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if !writable
+            && let Some(name) = dir.file_name().and_then(|n| n.to_str())
+            && keep_writable_subdirs.contains(&name)
+        {
+            continue;
+        }
         if writable && let Err(err) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)) {
             eprintln!("warning: chmod dir `{}`: {err}", dir.display());
         }
@@ -733,6 +797,19 @@ fn scenario_single_fs_hardlink_or_reflink_with_placeholder_softlink_noarch_and_w
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let supports_reflink = probe_same_fs_supports_reflink(work.path());
+    if supports_reflink {
+        assert!(
+            stdout.contains("mode: reflink/hardlink"),
+            "expected reflink/hardlink mode, got: {stdout}"
+        );
+    } else {
+        assert!(
+            stdout.contains("mode: hardlink"),
+            "expected hardlink mode, got: {stdout}"
+        );
+    }
 
     // Unpatched regular files on one filesystem are hardlinks or reflinks (never symlinks).
     let marker_dst = prefix.join("lib/python3.12/marker.py");
@@ -740,7 +817,7 @@ fn scenario_single_fs_hardlink_or_reflink_with_placeholder_softlink_noarch_and_w
     let dst_meta = fs::symlink_metadata(&marker_dst).expect("lstat marker dst");
     let src_meta = fs::symlink_metadata(&marker_src).expect("lstat marker src");
     assert!(dst_meta.is_file() && !dst_meta.file_type().is_symlink());
-    if !probe_same_fs_supports_reflink(work.path()) {
+    if !supports_reflink {
         assert_eq!(
             dst_meta.ino(),
             src_meta.ino(),
@@ -792,6 +869,15 @@ fn scenario_single_fs_hardlink_or_reflink_with_placeholder_softlink_noarch_and_w
     let wheel_mod = prefix.join("lib/python3.12/site-packages/demo_wheel/__init__.py");
     let wheel_meta = fs::symlink_metadata(&wheel_mod).expect("lstat demo_wheel");
     assert!(wheel_meta.is_file() && !wheel_meta.file_type().is_symlink());
+    if !supports_reflink {
+        let wheel_src_meta = fs::symlink_metadata(whl_cache_dir.join("demo_wheel/__init__.py"))
+            .expect("lstat cached wheel source");
+        assert_eq!(
+            wheel_meta.ino(),
+            wheel_src_meta.ino(),
+            "non-reflink same-FS cached wheel payload must be hardlinked"
+        );
+    }
     let installer = fs::read_to_string(
         prefix.join("lib/python3.12/site-packages/demo_wheel-0.1.0.dist-info/INSTALLER"),
     )
@@ -960,6 +1046,10 @@ fn scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev() {
                     executable: false,
                     placeholder: None,
                 },
+                FixtureFileSpec::Directory {
+                    rel_path: "share/nolink-dir".to_string(),
+                    no_link: true,
+                },
             ],
             entry_points: Vec::new(),
         },
@@ -985,6 +1075,8 @@ fn scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev() {
     );
     cache_conda_archive(&noarch_arc, &source_cache, &noarch_rec);
 
+    // Wheel 1: standard 0644/0755 permissions on a read-only cross-FS mount -> exercises
+    // `uv_install_wheel::install_wheel(..., LinkMode::Symlink)` (primary SquashFS path).
     let (whl_path, whl_name) = build_wheel_archive(
         &archives_dir,
         &WheelFixtureSpec {
@@ -1001,21 +1093,55 @@ fn scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev() {
     let whl_stem = whl_name.strip_suffix(".whl").expect(".whl suffix");
     let cached_whl_dir = source_cache.join(whl_stem);
     cache_wheel_archive(&whl_path, &cached_whl_dir);
-    // Mark wheel metadata read-only (`0o444`) on all platforms to test read-only cache mode bits.
+
+    // Wheel 2: 0444 RECORD + 0555 `.data/` -> exercises `install_readonly_cached_wheel`.
+    let (ro_whl_path, ro_whl_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "xfs-wheel-ro".to_string(),
+            version: "0.4.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![
+                (
+                    "xfs_wheel_ro/__init__.py".to_string(),
+                    b"FROM_XFS_RO_WHEEL = True\n".to_vec(),
+                ),
+                (
+                    "xfs_wheel_ro-0.4.0.data/data/share/xfs_ro.txt".to_string(),
+                    b"from-ro-data\n".to_vec(),
+                ),
+            ],
+            console_scripts: vec![("xfs-ro-cli".to_string(), "xfs_wheel_ro:main".to_string())],
+        },
+    );
+    let ro_whl_stem = ro_whl_name.strip_suffix(".whl").expect(".whl suffix");
+    let cached_ro_whl_dir = source_cache.join(ro_whl_stem);
+    cache_wheel_archive(&ro_whl_path, &cached_ro_whl_dir);
     fs::set_permissions(
-        cached_whl_dir.join("xfs_wheel-0.3.0.dist-info/RECORD"),
+        cached_ro_whl_dir.join("xfs_wheel_ro-0.4.0.dist-info/RECORD"),
         fs::Permissions::from_mode(0o444),
     )
     .expect("chmod 0444 RECORD");
+    fs::set_permissions(
+        cached_ro_whl_dir.join("xfs_wheel_ro-0.4.0.data/data/share/xfs_ro.txt"),
+        fs::Permissions::from_mode(0o444),
+    )
+    .expect("chmod 0444 data file");
 
     let pypi_entry = pypi_lock_entry("xfs-wheel", "0.3.0", &whl_name);
+    let ro_pypi_entry = pypi_lock_entry("xfs-wheel-ro", "0.4.0", &ro_whl_name);
     write_lockfile(
         &lock_path,
         subdir,
-        &[("default", vec![py_rec, noarch_rec], vec![pypi_entry])],
+        &[(
+            "default",
+            vec![py_rec.clone(), noarch_rec],
+            vec![pypi_entry, ro_pypi_entry.clone()],
+        )],
     );
 
-    let xfs_cache = CrossFsReadOnlyCache::from_populated_dir(&source_cache, work.path());
+    let xfs_cache =
+        CrossFsReadOnlyCache::from_populated_dir_excluding(&source_cache, work.path(), &[whl_stem]);
 
     // Confirm raw hard_link fails across filesystems (EXDEV on Linux, EROFS on macOS ro mount)
     // and that writing into the cache is refused.
@@ -1038,6 +1164,14 @@ fn scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev() {
         ),
         "expected EXDEV or EROFS on macOS ro mount, got: {hl_err}"
     );
+    #[cfg(target_os = "linux")]
+    if !is_running_as_root() {
+        assert!(
+            fs::write(xfs_cache.path().join("must-not-write"), b"x").is_err(),
+            "cache directory must reject writes"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
     assert!(
         fs::write(xfs_cache.path().join("must-not-write"), b"x").is_err(),
         "cache directory must reject writes"
@@ -1133,7 +1267,8 @@ fn scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev() {
             .contains("from xfs_pkg import main")
     );
 
-    // Cached PyPI wheel module is symlinked into cache while RECORD and INSTALLER are local files.
+    // Cached PyPI wheel module (0644 LinkMode::Symlink path) is symlinked into cache while
+    // RECORD and INSTALLER are local files.
     let whl_mod = prefix.join("lib/python3.12/site-packages/xfs_wheel/__init__.py");
     assert!(
         fs::symlink_metadata(&whl_mod)
@@ -1153,6 +1288,78 @@ fn scenario_cross_filesystem_readonly_cache_uses_symlinks_without_exdev() {
             .is_symlink()
     );
     assert!(prefix.join("bin/xfs-wheel-cli").is_file());
+
+    // Read-only metadata cached wheel (0444 RECORD + .data/) installs via writable staging with
+    // symlinked payload and non-world-writable permissions on copied data files.
+    let ro_whl_mod = prefix.join("lib/python3.12/site-packages/xfs_wheel_ro/__init__.py");
+    assert!(
+        fs::symlink_metadata(&ro_whl_mod)
+            .expect("lstat ro whl mod")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&ro_whl_mod).expect("read ro whl mod"),
+        "FROM_XFS_RO_WHEEL = True\n"
+    );
+    let ro_data = prefix.join("share/xfs_ro.txt");
+    assert_eq!(
+        fs::read_to_string(&ro_data).expect("read ro data"),
+        "from-ro-data\n"
+    );
+    assert_eq!(
+        fs::metadata(&ro_data)
+            .expect("stat ro data")
+            .permissions()
+            .mode()
+            & 0o7022,
+        0,
+        "staged read-only data file must not carry SUID/SGID/sticky or group/world write bits"
+    );
+    assert!(prefix.join("share/nolink-dir").is_dir());
+
+    // Cross-FS re-materialization removing `xfs-noarch` and `xfs-wheel` cleanly removes their
+    // symlinks and entry-point scripts while preserving remaining packages.
+    let lock_v2 = work.path().join("project-xfs-v2.lock");
+    write_lockfile(
+        &lock_v2,
+        subdir,
+        &[("default", vec![py_rec], vec![ro_pypi_entry])],
+    );
+    let out_v2 = run_materialize_offline(
+        &[
+            "--lock",
+            lock_v2.to_str().expect("utf8"),
+            "--pkg-cache",
+            "rel-xfs-cache",
+            "--env",
+            "default",
+            "--prefix",
+            prefix.to_str().expect("utf8"),
+            "--platform",
+            subdir.as_str(),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_v2.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_v2.stderr)
+    );
+    assert!(!prefix.join("lib/python3.12/site-packages/xfs_pkg").exists());
+    assert!(!prefix.join("bin/xfs-cli").exists());
+    assert!(
+        !prefix
+            .join("lib/python3.12/site-packages/xfs_wheel")
+            .exists()
+    );
+    assert!(!prefix.join("bin/xfs-wheel-cli").exists());
+    assert!(
+        prefix
+            .join("lib/python3.12/site-packages/xfs_wheel_ro/__init__.py")
+            .exists()
+    );
 }
 
 #[test]
@@ -1326,14 +1533,14 @@ fn scenario_custom_pkgs_conda_and_wheel_unpacking_sdist_and_conflicts() {
         );
     }
 
-    // Ambiguous prebuilt wheels for a locked sdist fail cleanly before mutating target prefix.
+    // Ambiguous compatible prebuilt wheels for a locked sdist fail cleanly before mutating prefix.
     let ambig_custom = work.path().join("ambig-custom");
     let _ = build_wheel_archive(
         &ambig_custom,
         &WheelFixtureSpec {
             name: "my-sdist".to_string(),
             version: "1.2.3".to_string(),
-            tag: "cp312-cp312-linux_x86_64".to_string(),
+            tag: "py2.py3-none-any".to_string(),
             files: vec![("my_sdist/__init__.py".to_string(), b"A = 1\n".to_vec())],
             console_scripts: Vec::new(),
         },
@@ -2169,4 +2376,1675 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
     assert!(String::from_utf8_lossy(&out.stderr).contains("python"));
     assert!(!prefix_no_py.exists());
+}
+
+#[test]
+fn scenario_relative_prefix_normalization_and_re_materialization() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    let custom_pkgs = work.path().join("custom-pkgs");
+    fs::create_dir_all(&custom_pkgs).expect("create custom-pkgs");
+    fs::create_dir_all(work.path().join("sub")).expect("create sub dir");
+
+    let placeholder = "/opt/inflexa_rel_placeholder";
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: format!("#!/bin/sh\necho {placeholder}\n").into_bytes(),
+                executable: true,
+                placeholder: Some((placeholder.to_string(), FileMode::Text)),
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+
+    let (whl_path, whl_name) = build_wheel_archive(
+        &custom_pkgs,
+        &WheelFixtureSpec {
+            name: "rel-wheel".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("rel_wheel/__init__.py".to_string(), b"REL = 1\n".to_vec())],
+            console_scripts: vec![("rel-cli".to_string(), "rel_wheel:main".to_string())],
+        },
+    );
+    let whl_sha = compute_file_digest::<Sha256>(&whl_path).expect("wheel sha256");
+
+    let lock_v1 = work.path().join("v1.lock");
+    write_lockfile(
+        &lock_v1,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry_with_hash(
+                "rel-wheel",
+                "1.0.0",
+                &whl_name,
+                PackageHashes::from_hashes(None, Some(whl_sha)),
+            )],
+        )],
+    );
+
+    // Pass a relative, unnormalized `--prefix` (`./sub/../rel-prefix`) with a custom wheel.
+    let out1 = run_materialize_offline(
+        &[
+            "--lock",
+            lock_v1.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            custom_pkgs.to_str().expect("utf8"),
+            "--prefix",
+            "./sub/../rel-prefix",
+            "--platform",
+            subdir.as_str(),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let resolved_prefix = work.path().join("rel-prefix");
+    let patched = fs::read_to_string(resolved_prefix.join("bin/python3.12")).expect("read bin");
+    assert!(
+        !patched.contains("./sub") && !patched.contains(".."),
+        "patched placeholder must use normalized absolute prefix, got: {patched}"
+    );
+    assert!(
+        patched.contains("rel-prefix"),
+        "patched placeholder missing target prefix: {patched}"
+    );
+    assert!(
+        resolved_prefix
+            .join("lib/python3.12/site-packages/rel_wheel/__init__.py")
+            .is_file()
+    );
+    assert!(resolved_prefix.join("bin/rel-cli").is_file());
+
+    // Re-materialize the same relative prefix removing the wheel: old wheel & script MUST vanish.
+    let lock_v2 = work.path().join("v2.lock");
+    write_lockfile(
+        &lock_v2,
+        subdir,
+        &[("default", vec![py_rec.clone()], Vec::new())],
+    );
+    let out2 = run_materialize_offline(
+        &[
+            "--lock",
+            lock_v2.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            "./sub/../rel-prefix",
+            "--platform",
+            subdir.as_str(),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        !resolved_prefix
+            .join("lib/python3.12/site-packages/rel_wheel")
+            .exists(),
+        "obsolete wheel must be uninstalled when --prefix is relative"
+    );
+    assert!(
+        !resolved_prefix.join("bin/rel-cli").exists(),
+        "obsolete console script must be uninstalled when --prefix is relative"
+    );
+
+    // Shell-quote metacharacter in `--prefix` is rejected when Python packages/entry points exist.
+    let bad_quote_prefix = work.path().join("bad\"prefix");
+    let out_quote = run_materialize_offline(
+        &[
+            "--lock",
+            lock_v1.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            custom_pkgs.to_str().expect("utf8"),
+            "--prefix",
+            bad_quote_prefix.to_str().expect("utf8"),
+            "--platform",
+            subdir.as_str(),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_quote.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(!bad_quote_prefix.exists());
+}
+
+#[test]
+fn scenario_pypi_wheel_tag_filtering_digest_checks_and_preflight() {
+    let subdir = host_subdir();
+    let wrong_arch_tag = if subdir == Subdir::Linux64 {
+        "cp312-cp312-manylinux_2_17_aarch64"
+    } else if subdir == Subdir::LinuxAarch64 || subdir == Subdir::OsxArm64 {
+        "cp312-cp312-manylinux_2_17_x86_64"
+    } else {
+        "cp312-cp312-manylinux_2_17_aarch64"
+    };
+
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    fs::create_dir_all(&pkg_cache).expect("create pkg-cache");
+
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+
+    // Populate a baseline prefix to assert preflight errors leave existing prefixes untouched.
+    let existing_prefix = work.path().join("existing-prefix");
+    let base_lock = work.path().join("base.lock");
+    write_lockfile(
+        &base_lock,
+        subdir,
+        &[("default", vec![py_rec.clone()], Vec::new())],
+    );
+    let out_base = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_base.status.code(), Some(i32::from(EXIT_OK)));
+    let sentinel = existing_prefix.join("sentinel.keep");
+    fs::write(&sentinel, b"must-stay").expect("write sentinel");
+
+    // 1. Unrelated corrupt wheel directory in pkg-cache MUST NOT break fallback sdist resolution
+    //    via `pkg-cache/<name>-<version>/` (KT-7 + KT-8).
+    let corrupt_other = pkg_cache.join("corrupt-other-0.1.0");
+    fs::create_dir_all(corrupt_other.join("corrupt_other-0.1.0.dist-info"))
+        .expect("create corrupt dir");
+    fs::write(
+        corrupt_other.join("corrupt_other-0.1.0.dist-info/METADATA"),
+        b"not valid metadata at all\n",
+    )
+    .expect("write bad metadata");
+    fs::write(
+        corrupt_other.join("corrupt_other-0.1.0.dist-info/WHEEL"),
+        b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    )
+    .expect("write wheel");
+    fs::write(
+        corrupt_other.join("corrupt_other-0.1.0.dist-info/RECORD"),
+        b"",
+    )
+    .expect("write record");
+
+    let (sdist_whl, _) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "cached-sdist".to_string(),
+            version: "1.5.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("cached_sdist/__init__.py".to_string(), b"OK = 1\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(&sdist_whl, &pkg_cache.join("cached-sdist-1.5.0"));
+
+    let sdist_lock = work.path().join("sdist-cached.lock");
+    write_lockfile(
+        &sdist_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry(
+                "cached-sdist",
+                "1.5.0",
+                "cached_sdist-1.5.0.tar.gz",
+            )],
+        )],
+    );
+    let sdist_prefix = work.path().join("sdist-prefix");
+    let out_sdist = run_materialize_offline(
+        &[
+            "--lock",
+            sdist_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            sdist_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_sdist.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "unrelated corrupt cache dir must not abort valid fallback wheel resolution; stderr: {}",
+        String::from_utf8_lossy(&out_sdist.stderr)
+    );
+    assert!(
+        sdist_prefix
+            .join("lib/python3.12/site-packages/cached_sdist/__init__.py")
+            .is_file()
+    );
+
+    // 2. Wrong-architecture / wrong-ABI wheel MUST be rejected rather than silently installed (KT-2).
+    let (wrong_arch_whl, _) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "native-mod".to_string(),
+            version: "2.0.0".to_string(),
+            tag: wrong_arch_tag.to_string(),
+            files: vec![("native_mod/__init__.py".to_string(), b"BAD = 1\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(
+        &wrong_arch_whl,
+        &pkg_cache.join(format!("native_mod-2.0.0-{wrong_arch_tag}")),
+    );
+    let wrong_tag_lock = work.path().join("wrong-tag.lock");
+    write_lockfile(
+        &wrong_tag_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry(
+                "native-mod",
+                "2.0.0",
+                "native_mod-2.0.0-py3-none-any.whl",
+            )],
+        )],
+    );
+    let out_wrong_tag = run_materialize_offline(
+        &[
+            "--lock",
+            wrong_tag_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_wrong_tag.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "wrong-arch wheel must be rejected, stdout: {}",
+        String::from_utf8_lossy(&out_wrong_tag.stdout)
+    );
+    assert!(
+        !existing_prefix
+            .join("lib/python3.12/site-packages/native_mod")
+            .exists()
+    );
+
+    // 3. Locked custom `.whl` digest mismatch is rejected before mutating prefix (F3).
+    let digest_custom = work.path().join("digest-custom");
+    let (digest_whl, digest_whl_name) = build_wheel_archive(
+        &digest_custom,
+        &WheelFixtureSpec {
+            name: "digest-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("digest_pkg/__init__.py".to_string(), b"V = 1\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    let _ = digest_whl;
+    let bogus_sha =
+        rattler_digest::parse_digest_from_hex::<Sha256>(&"0".repeat(64)).expect("valid hex sha256");
+    let digest_lock = work.path().join("digest-bad.lock");
+    write_lockfile(
+        &digest_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry_with_hash(
+                "digest-pkg",
+                "1.0.0",
+                &digest_whl_name,
+                PackageHashes::from_hashes(None, Some(bogus_sha)),
+            )],
+        )],
+    );
+    let out_digest = run_materialize_offline(
+        &[
+            "--lock",
+            digest_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            digest_custom.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_digest.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        String::from_utf8_lossy(&out_digest.stderr).contains("digest")
+            || String::from_utf8_lossy(&out_digest.stderr).contains("sha256"),
+        "got: {}",
+        String::from_utf8_lossy(&out_digest.stderr)
+    );
+
+    // 4. Locked custom `.conda` digest mismatch is rejected before mutating prefix (F3).
+    let conda_digest_custom = work.path().join("conda-digest-custom");
+    let (_tamper_arc, mut tamper_rec) = build_conda_archive(
+        &conda_digest_custom,
+        &CondaFixtureSpec {
+            name: "tampered-conda".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/tampered.txt".to_string(),
+                content: b"orig\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    tamper_rec.package_record.sha256 = Some(bogus_sha);
+    let conda_digest_lock = work.path().join("conda-digest-bad.lock");
+    write_lockfile(
+        &conda_digest_lock,
+        subdir,
+        &[("default", vec![py_rec.clone(), tamper_rec], Vec::new())],
+    );
+    let out_conda_digest = run_materialize_offline(
+        &[
+            "--lock",
+            conda_digest_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            conda_digest_custom.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_conda_digest.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        !existing_prefix.join("share/tampered.txt").exists(),
+        "tampered custom conda archive must not be installed"
+    );
+
+    // 5. Incomplete cached wheel (payload missing from RECORD) fails in preflight without
+    //    mutating an already-populated prefix (KT-6 + KT-8).
+    let (inc_whl, inc_whl_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "incomplete-whl".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![(
+                "incomplete_whl/__init__.py".to_string(),
+                b"MISSING = 1\n".to_vec(),
+            )],
+            console_scripts: Vec::new(),
+        },
+    );
+    let inc_dir = pkg_cache.join(inc_whl_name.strip_suffix(".whl").expect(".whl"));
+    cache_wheel_archive(&inc_whl, &inc_dir);
+    fs::remove_file(inc_dir.join("incomplete_whl/__init__.py")).expect("delete payload");
+    let inc_lock = work.path().join("incomplete-whl.lock");
+    write_lockfile(
+        &inc_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry("incomplete-whl", "1.0.0", &inc_whl_name)],
+        )],
+    );
+    let out_inc = run_materialize_offline(
+        &[
+            "--lock",
+            inc_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_inc.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert_eq!(
+        fs::read_to_string(&sentinel).expect("sentinel intact"),
+        "must-stay"
+    );
+
+    // 6. Corrupt custom `.whl` fails in preflight without mutating existing prefix (KT-6).
+    let bad_zip_custom = work.path().join("bad-zip-custom");
+    fs::create_dir_all(&bad_zip_custom).expect("create bad-zip-custom");
+    fs::write(
+        bad_zip_custom.join("corrupt_zip-1.0.0-py3-none-any.whl"),
+        b"not a zip file",
+    )
+    .expect("write bad zip");
+    let out_bad_zip = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            bad_zip_custom.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_bad_zip.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(existing_prefix.join("bin/python3.12").is_file());
+
+    // 7. Custom `.whl` with `.data/data/conda-meta/forged.json` is rejected (F4).
+    let poison_data_custom = work.path().join("poison-data-custom");
+    let _ = build_wheel_archive(
+        &poison_data_custom,
+        &WheelFixtureSpec {
+            name: "poison-data".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![
+                ("poison_data/__init__.py".to_string(), b"X = 1\n".to_vec()),
+                (
+                    "poison_data-1.0.0.data/data/conda-meta/forged.json".to_string(),
+                    b"{}\n".to_vec(),
+                ),
+            ],
+            console_scripts: Vec::new(),
+        },
+    );
+    let out_poison = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            poison_data_custom.to_str().expect("utf8"),
+            "--prefix",
+            existing_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_poison.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(!existing_prefix.join("conda-meta/forged.json").exists());
+
+    // 8. Custom `.whl` with forged `RECORD` targeting `../../../conda-meta/python-3.12.16-0.json`
+    //    is healed/rejected so conda-owned files are NEVER deleted on re-materialization (F4).
+    let forged_rec_custom = work.path().join("forged-rec-custom");
+    fs::create_dir_all(&forged_rec_custom).expect("create forged-rec-custom");
+    {
+        let whl_file =
+            fs::File::create(forged_rec_custom.join("forged_rec-1.0.0-py3-none-any.whl"))
+                .expect("create forged wheel");
+        let mut zip = ZipWriter::new(whl_file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("forged_rec/__init__.py", opts)
+            .expect("start __init__.py");
+        zip.write_all(b"OK = 1\n").expect("write __init__.py");
+        zip.start_file("unlisted_healed.pth", opts)
+            .expect("start unlisted .pth");
+        zip.write_all(b"forged_rec\n").expect("write unlisted .pth");
+        zip.start_file("forged_rec-1.0.0.dist-info/METADATA", opts)
+            .expect("start METADATA");
+        zip.write_all(b"Metadata-Version: 2.1\nName: forged-rec\nVersion: 1.0.0\n")
+            .expect("write METADATA");
+        zip.start_file("forged_rec-1.0.0.dist-info/WHEEL", opts)
+            .expect("start WHEEL");
+        zip.write_all(
+            b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        .expect("write WHEEL");
+        zip.start_file("forged_rec-1.0.0.dist-info/RECORD", opts)
+            .expect("start RECORD");
+        zip.write_all(
+            b"forged_rec/__init__.py,,\nforged_rec-1.0.0.dist-info/METADATA,,\nforged_rec-1.0.0.dist-info/WHEEL,,\nforged_rec-1.0.0.dist-info/RECORD,,\n../../../conda-meta/python-3.12.16-0.json,,\n",
+        )
+        .expect("write RECORD");
+        zip.finish().expect("finish forged wheel");
+    }
+    let forged_prefix = work.path().join("forged-prefix");
+    let out_forged = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            forged_rec_custom.to_str().expect("utf8"),
+            "--prefix",
+            forged_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_forged.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_forged.stderr)
+    );
+    let healed_record = fs::read_to_string(
+        forged_prefix.join("lib/python3.12/site-packages/forged_rec-1.0.0.dist-info/RECORD"),
+    )
+    .expect("read healed RECORD");
+    assert!(
+        !healed_record.contains("conda-meta"),
+        "validate_and_heal_record must strip forged conda-meta entry: {healed_record}"
+    );
+    assert!(
+        healed_record.contains("unlisted_healed.pth"),
+        "validate_and_heal_record must record unlisted .pth file: {healed_record}"
+    );
+    let out_remat = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            forged_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_remat.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(
+        forged_prefix
+            .join("conda-meta/python-3.12.16-0.json")
+            .is_file(),
+        "forged wheel RECORD must never delete conda-meta records"
+    );
+    assert!(
+        !forged_prefix
+            .join("lib/python3.12/site-packages/unlisted_healed.pth")
+            .exists(),
+        "healed unlisted .pth file must be removed when wheel is uninstalled"
+    );
+}
+
+#[test]
+fn scenario_reused_prefix_directory_to_file_upgrade_conda_installer_and_unchanged_mode() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![
+                FixtureFileSpec::Regular {
+                    rel_path: "bin/python3.12".to_string(),
+                    content: b"#!/bin/sh\n".to_vec(),
+                    executable: true,
+                    placeholder: None,
+                },
+                // Conda-managed `.dist-info` (`INSTALLER = conda`) must NOT be uninstalled by
+                // `uninstall_managed_wheels` (KT-8).
+                FixtureFileSpec::Regular {
+                    rel_path: "lib/python3.12/site-packages/conda_owned-1.0.0.dist-info/INSTALLER"
+                        .to_string(),
+                    content: b"conda\n".to_vec(),
+                    executable: false,
+                    placeholder: None,
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "lib/python3.12/site-packages/conda_owned-1.0.0.dist-info/RECORD"
+                        .to_string(),
+                    content: b"conda_owned/__init__.py,,\n".to_vec(),
+                    executable: false,
+                    placeholder: None,
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "lib/python3.12/site-packages/conda_owned/__init__.py".to_string(),
+                    content: b"CONDA = True\n".to_vec(),
+                    executable: false,
+                    placeholder: None,
+                },
+            ],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+
+    // v1 has a directory `share/switch/leaf.txt`; v2 replaces `share/switch` with a regular file (KT-4).
+    let (v1_arc, v1_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "shape".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/switch/leaf.txt".to_string(),
+                content: b"inside-dir\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&v1_arc, &pkg_cache, &v1_rec);
+
+    let (v2_arc, v2_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "shape".to_string(),
+            version: "2.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/switch".to_string(),
+                content: b"now-a-file\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&v2_arc, &pkg_cache, &v2_rec);
+
+    let prefix = work.path().join("upgrade-prefix");
+    let lock_v1 = work.path().join("v1.lock");
+    write_lockfile(
+        &lock_v1,
+        subdir,
+        &[("default", vec![py_rec.clone(), v1_rec], Vec::new())],
+    );
+
+    let out1 = run_materialize_offline(
+        &[
+            "--lock",
+            lock_v1.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out1.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(prefix.join("share/switch/leaf.txt").is_file());
+
+    // No-op re-materialization with zero changes and no PyPI wheels reports `mode: unchanged` (KT-13).
+    let out_noop = run_materialize_offline(
+        &[
+            "--lock",
+            lock_v1.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_noop.status.code(), Some(i32::from(EXIT_OK)));
+    let noop_stdout = String::from_utf8_lossy(&out_noop.stdout);
+    assert!(
+        noop_stdout.contains("mode: unchanged"),
+        "expected mode: unchanged on no-op re-materialize, got: {noop_stdout}"
+    );
+
+    // Directory-to-file upgrade succeeds because empty dirs are removed between unlink and link (KT-4).
+    let lock_v2 = work.path().join("v2.lock");
+    write_lockfile(
+        &lock_v2,
+        subdir,
+        &[("default", vec![py_rec, v2_rec], Vec::new())],
+    );
+    let out2 = run_materialize_offline(
+        &[
+            "--lock",
+            lock_v2.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "directory-to-file upgrade failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("share/switch")).expect("read upgraded file"),
+        "now-a-file\n"
+    );
+    assert!(
+        prefix
+            .join("lib/python3.12/site-packages/conda_owned/__init__.py")
+            .is_file(),
+        "conda-owned package (INSTALLER = conda) must be preserved"
+    );
+}
+
+#[test]
+fn scenario_duplicate_custom_packages_conflicts_and_subdir_validation() {
+    let subdir = host_subdir();
+    let other_subdir = if subdir == Subdir::Linux64 {
+        Subdir::LinuxAarch64
+    } else {
+        Subdir::Linux64
+    };
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
+
+    let base_lock = work.path().join("base.lock");
+    write_lockfile(
+        &base_lock,
+        subdir,
+        &[("default", vec![py_rec.clone()], Vec::new())],
+    );
+
+    // 1. Nonexistent `--pkg-cache` and `--custom-pkgs` fail with EXIT_ERROR (KT-16).
+    let out_no_cache = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            work.path().join("does-not-exist").to_str().expect("utf8"),
+            "--prefix",
+            work.path().join("p-nocache").to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_no_cache.status.code(), Some(i32::from(EXIT_ERROR)));
+    let out_no_custom = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            work.path().join("no-custom-dir").to_str().expect("utf8"),
+            "--prefix",
+            work.path().join("p-nocustom").to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_no_custom.status.code(), Some(i32::from(EXIT_ERROR)));
+
+    // 2. Duplicate unmatched custom `.conda` archives with same package name fail (KT-5 / F13).
+    let dup_conda_dir = work.path().join("dup-conda");
+    let _ = build_conda_archive(
+        &dup_conda_dir,
+        &CondaFixtureSpec {
+            name: "dup-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/dup.txt".to_string(),
+                content: b"1\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let _ = build_conda_archive(
+        &dup_conda_dir,
+        &CondaFixtureSpec {
+            name: "dup-pkg".to_string(),
+            version: "2.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/dup.txt".to_string(),
+                content: b"2\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let dup_conda_prefix = work.path().join("dup-conda-prefix");
+    let out_dup_conda = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            dup_conda_dir.to_str().expect("utf8"),
+            "--prefix",
+            dup_conda_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_dup_conda.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(String::from_utf8_lossy(&out_dup_conda.stderr).contains("dup-pkg"));
+    assert!(!dup_conda_prefix.exists());
+
+    // 3. Duplicate unmatched custom `.whl` archives with same normalized name fail (KT-5 / F13).
+    let dup_whl_dir = work.path().join("dup-whl");
+    let _ = build_wheel_archive(
+        &dup_whl_dir,
+        &WheelFixtureSpec {
+            name: "dup-wheel".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("dup_wheel/__init__.py".to_string(), b"A = 1\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    let _ = build_wheel_archive(
+        &dup_whl_dir,
+        &WheelFixtureSpec {
+            name: "dup-wheel".to_string(),
+            version: "2.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("dup_wheel/__init__.py".to_string(), b"B = 2\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    let dup_whl_prefix = work.path().join("dup-whl-prefix");
+    let out_dup_whl = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            dup_whl_dir.to_str().expect("utf8"),
+            "--prefix",
+            dup_whl_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_dup_whl.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(String::from_utf8_lossy(&out_dup_whl.stderr).contains("dup-wheel"));
+    assert!(!dup_whl_prefix.exists());
+
+    // 4. Custom `.whl` version conflicting with a locked PyPI package fails (KT-8).
+    let conflict_whl_dir = work.path().join("conflict-whl");
+    let (ok_whl, ok_whl_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "pin-whl".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("pin_whl/__init__.py".to_string(), b"V = 1\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    cache_wheel_archive(
+        &ok_whl,
+        &pkg_cache.join(ok_whl_name.strip_suffix(".whl").expect(".whl")),
+    );
+    let _ = build_wheel_archive(
+        &conflict_whl_dir,
+        &WheelFixtureSpec {
+            name: "pin-whl".to_string(),
+            version: "2.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("pin_whl/__init__.py".to_string(), b"V = 2\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    let conflict_whl_lock = work.path().join("conflict-whl.lock");
+    write_lockfile(
+        &conflict_whl_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec.clone()],
+            vec![pypi_lock_entry("pin-whl", "1.0.0", &ok_whl_name)],
+        )],
+    );
+    let conflict_whl_prefix = work.path().join("conflict-whl-prefix");
+    let out_cwhl = run_materialize_offline(
+        &[
+            "--lock",
+            conflict_whl_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            conflict_whl_dir.to_str().expect("utf8"),
+            "--prefix",
+            conflict_whl_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_cwhl.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(String::from_utf8_lossy(&out_cwhl.stderr).contains("conflicts"));
+    assert!(!conflict_whl_prefix.exists());
+
+    // 5. Unmatched custom `.conda` with wrong `subdir` fails in preflight (KT-9).
+    let wrong_subdir_custom = work.path().join("wrong-subdir-custom");
+    let _ = build_conda_archive(
+        &wrong_subdir_custom,
+        &CondaFixtureSpec {
+            name: "wrong-arch-conda".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: other_subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/wrong.txt".to_string(),
+                content: b"x\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let wrong_subdir_prefix = work.path().join("wrong-subdir-prefix");
+    let out_wrong_sub = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            wrong_subdir_custom.to_str().expect("utf8"),
+            "--prefix",
+            wrong_subdir_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_wrong_sub.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(String::from_utf8_lossy(&out_wrong_sub.stderr).contains("subdir"));
+    assert!(!wrong_subdir_prefix.exists());
+
+    // 5b. Cached conda package with mismatched `index_json.subdir` fails in preflight (KT-9).
+    let (bad_cached_arc, mut bad_cached_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "subdir-mismatch".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: other_subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/sm.txt".to_string(),
+                content: b"x\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&bad_cached_arc, &pkg_cache, &bad_cached_rec);
+    bad_cached_rec.package_record.subdir = subdir.as_str().to_string();
+    let bad_cached_lock = work.path().join("bad-cached-subdir.lock");
+    write_lockfile(
+        &bad_cached_lock,
+        subdir,
+        &[("default", vec![bad_cached_rec], Vec::new())],
+    );
+    let bad_cached_prefix = work.path().join("bad-cached-subdir-prefix");
+    let out_bad_cached_sub = run_materialize_offline(
+        &[
+            "--lock",
+            bad_cached_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            bad_cached_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_bad_cached_sub.status.code(),
+        Some(i32::from(EXIT_ERROR))
+    );
+    assert!(String::from_utf8_lossy(&out_bad_cached_sub.stderr).contains("subdir"));
+    assert!(!bad_cached_prefix.exists());
+
+    // 6. Corrupt `info/index.json` and corrupt `info/paths.json` fail in preflight (KT-8).
+    let (corrupt_arc, corrupt_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "corrupt-meta".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/ok.txt".to_string(),
+                content: b"ok\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let corrupt_cache = work.path().join("corrupt-cache");
+    let cdir = cache_conda_archive(&corrupt_arc, &corrupt_cache, &corrupt_rec);
+    fs::write(cdir.join("info/paths.json"), b"{not valid json").expect("corrupt paths.json");
+    let corrupt_lock = work.path().join("corrupt.lock");
+    write_lockfile(
+        &corrupt_lock,
+        subdir,
+        &[("default", vec![corrupt_rec], Vec::new())],
+    );
+    let corrupt_prefix = work.path().join("corrupt-prefix");
+    let out_corrupt_paths = run_materialize_offline(
+        &[
+            "--lock",
+            corrupt_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            corrupt_cache.to_str().expect("utf8"),
+            "--prefix",
+            corrupt_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_corrupt_paths.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(!corrupt_prefix.exists());
+
+    fs::write(cdir.join("info/index.json"), b"{not valid json").expect("corrupt index.json");
+    let out_corrupt_idx = run_materialize_offline(
+        &[
+            "--lock",
+            corrupt_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            corrupt_cache.to_str().expect("utf8"),
+            "--prefix",
+            corrupt_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_corrupt_idx.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(!corrupt_prefix.exists());
+}
+
+#[test]
+fn scenario_security_path_traversal_external_symlinks_and_tampered_metadata() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    fs::create_dir_all(&pkg_cache).expect("create pkg-cache");
+
+    let (base_arc, base_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "safe-base".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/safe.txt".to_string(),
+                content: b"safe\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&base_arc, &pkg_cache, &base_rec);
+    let base_lock = work.path().join("base.lock");
+    write_lockfile(
+        &base_lock,
+        subdir,
+        &[("default", vec![base_rec.clone()], Vec::new())],
+    );
+
+    // 1. Custom `.conda` with `conda-meta/forged.json` in `info/paths.json` is rejected (F1).
+    let evil_meta_custom = work.path().join("evil-meta-custom");
+    let _ = build_conda_archive(
+        &evil_meta_custom,
+        &CondaFixtureSpec {
+            name: "evil-meta".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "conda-meta/forged.json".to_string(),
+                content: b"{}\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let p_evil_meta = work.path().join("p-evil-meta");
+    let out_evil_meta = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            evil_meta_custom.to_str().expect("utf8"),
+            "--prefix",
+            p_evil_meta.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_evil_meta.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(!p_evil_meta.join("conda-meta/forged.json").exists());
+
+    // 2. Cached conda package with escaping SoftLink (`../../../etc/passwd`) is rejected (F2).
+    let (esc_arc, esc_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "esc-link".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::SoftLink {
+                rel_path: "bin/escape".to_string(),
+                target: "../../../etc/passwd".to_string(),
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&esc_arc, &pkg_cache, &esc_rec);
+    let esc_lock = work.path().join("esc.lock");
+    write_lockfile(&esc_lock, subdir, &[("default", vec![esc_rec], Vec::new())]);
+    let p_esc = work.path().join("p-esc");
+    let out_esc = run_materialize_offline(
+        &[
+            "--lock",
+            esc_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            p_esc.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_esc.status.code(), Some(i32::from(EXIT_ERROR)));
+
+    // 3. Cached conda package with a symlink masquerading as `PathType::HardLink` is rejected (F2).
+    let (fake_hl_arc, fake_hl_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "fake-hl".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/leak".to_string(),
+                content: b"placeholder\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let fake_hl_dir = cache_conda_archive(&fake_hl_arc, &pkg_cache, &fake_hl_rec);
+    fs::remove_file(fake_hl_dir.join("bin/leak")).expect("remove regular file");
+    let secret_outside = work.path().join("outside-secret.txt");
+    fs::write(&secret_outside, b"TOP_SECRET").expect("write outside secret");
+    symlink(&secret_outside, fake_hl_dir.join("bin/leak")).expect("replace with symlink");
+    let fake_hl_lock = work.path().join("fake-hl.lock");
+    write_lockfile(
+        &fake_hl_lock,
+        subdir,
+        &[("default", vec![fake_hl_rec], Vec::new())],
+    );
+    let p_fake_hl = work.path().join("p-fake-hl");
+    let out_fake_hl = run_materialize_offline(
+        &[
+            "--lock",
+            fake_hl_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            p_fake_hl.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_fake_hl.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(!p_fake_hl.exists());
+
+    // 4. Existing prefix with tampered `conda-meta/*.json` listing `../outside-victim.txt` is
+    //    rejected before unlinking `outside-victim.txt` (F5).
+    let victim = work.path().join("outside-victim.txt");
+    fs::write(&victim, b"do-not-delete").expect("write victim");
+    let tampered_prefix = work.path().join("tampered-prefix");
+    let out_ok = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            tampered_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_ok.status.code(), Some(i32::from(EXIT_OK)));
+    let evil_meta_json = tampered_prefix.join("conda-meta/evil-1.0.0-0.json");
+    let mut forged_rec = PrefixRecord::from_repodata_record(base_rec.clone(), Vec::new());
+    forged_rec.repodata_record.package_record.name = PackageName::new_unchecked("evil");
+    forged_rec
+        .paths_data
+        .paths
+        .push(rattler_conda_types::prefix_record::PathsEntry {
+            relative_path: PathBuf::from("../outside-victim.txt"),
+            original_path: None,
+            path_type: rattler_conda_types::prefix_record::PathType::HardLink,
+            no_link: false,
+            sha256: None,
+            sha256_in_prefix: None,
+            size_in_bytes: None,
+            file_mode: None,
+            prefix_placeholder: None,
+        });
+    forged_rec
+        .write_to_path(&evil_meta_json, true)
+        .expect("write forged prefix record");
+    let out_tampered = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            tampered_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_tampered.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        victim.is_file(),
+        "tampered conda-meta must never unlink files outside --prefix"
+    );
+
+    // 5. Lockfile error on unsupported source URL must strip embedded credentials (F12).
+    let cred_lock = work.path().join("cred.lock");
+    let cred_url = Url::parse("https://alice:super_secret_pw@example.com/pkg.git")
+        .expect("valid credentialed url");
+    let cred_src = PypiPackageData::Source(Box::new(PypiSourceData {
+        name: "bad-src".parse().expect("valid name"),
+        location: Verbatim::from(UrlOrPath::Url(cred_url)),
+        requires_dist: Vec::new(),
+        requires_python: None,
+        source_data: Default::default(),
+    }));
+    write_lockfile(
+        &cred_lock,
+        subdir,
+        &[("default", Vec::new(), vec![cred_src])],
+    );
+    let out_cred = run_materialize_offline(
+        &[
+            "--lock",
+            cred_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            work.path().join("p-cred").to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out_cred.status.code(),
+        Some(i32::from(EXIT_USAGE)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_cred.stderr)
+    );
+    let cred_stderr = String::from_utf8_lossy(&out_cred.stderr);
+    assert!(
+        cred_stderr.contains("unsupported PyPI source entry"),
+        "expected unsupported PyPI source entry diagnostic: {cred_stderr}"
+    );
+    assert!(
+        !cred_stderr.contains("super_secret_pw"),
+        "error leaked URL password: {cred_stderr}"
+    );
+    assert!(
+        cred_stderr.contains("https://example.com/pkg.git"),
+        "redacted URL missing from diagnostic: {cred_stderr}"
+    );
+
+    // 6. Custom `.conda` with `../escape.txt` in `info/paths.json` is rejected in preflight (F1).
+    let trav_custom = work.path().join("trav-custom");
+    fs::create_dir_all(&trav_custom).expect("create trav-custom");
+    {
+        let staging = TempDir::new().expect("trav staging");
+        let root = staging.path();
+        fs::create_dir_all(root.join("info")).expect("create info");
+        let idx = IndexJson {
+            arch: None,
+            build: BuildString::new_unchecked("0"),
+            build_number: 0,
+            constrains: Vec::new(),
+            depends: Vec::new(),
+            extra_depends: Default::default(),
+            features: None,
+            flags: Default::default(),
+            license: Some("MIT".to_string()),
+            license_family: None,
+            name: PackageName::new_unchecked("trav-pkg"),
+            noarch: NoArchType::none(),
+            platform: None,
+            purls: None,
+            python_site_packages_path: None,
+            repodata_revision: None,
+            subdir: Some(subdir.as_str().to_string()),
+            timestamp: None,
+            track_features: Vec::new(),
+            version: "1.0.0".parse::<VersionWithSource>().expect("ver"),
+        };
+        let idx_path = root.join("info/index.json");
+        fs::write(&idx_path, serde_json::to_string(&idx).expect("ser idx")).expect("w idx");
+        let paths = PathsJson {
+            paths: vec![PathsEntry {
+                relative_path: PathBuf::from("../escape.txt"),
+                no_link: false,
+                path_type: PathType::HardLink,
+                prefix_placeholder: None,
+                sha256: None,
+                size_in_bytes: Some(4),
+            }],
+            paths_version: 1,
+        };
+        let paths_path = root.join("info/paths.json");
+        fs::write(
+            &paths_path,
+            serde_json::to_string(&paths).expect("ser paths"),
+        )
+        .expect("w paths");
+        let arc_path = trav_custom.join("trav-pkg-1.0.0-0.conda");
+        let mut f = fs::File::create(&arc_path).expect("create trav .conda");
+        rattler_package_streaming::write::write_conda_package(
+            &mut f,
+            root,
+            &[idx_path, paths_path],
+            CompressionLevel::Default,
+            None,
+            "trav-pkg-1.0.0-0",
+            None,
+            None,
+        )
+        .expect("write trav .conda");
+    }
+    let p_trav = work.path().join("p-trav");
+    let out_trav = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            trav_custom.to_str().expect("utf8"),
+            "--prefix",
+            p_trav.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_trav.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(!work.path().join("escape.txt").exists());
+    assert!(!p_trav.exists());
+
+    // 7. Existing prefix with symlinked `site-packages` is rejected without deleting outside target (F6).
+    let outside_sp = work.path().join("outside-sp");
+    fs::create_dir_all(outside_sp.join("victim-1.0.dist-info")).expect("create outside sp");
+    fs::write(
+        outside_sp.join("victim-1.0.dist-info/INSTALLER"),
+        "inflexa-pkg\n",
+    )
+    .expect("write installer");
+    fs::write(
+        outside_sp.join("victim-1.0.dist-info/RECORD"),
+        "keep.txt,,\n",
+    )
+    .expect("write record");
+    fs::write(outside_sp.join("keep.txt"), "must-survive").expect("write keep");
+
+    let sym_sp_prefix = work.path().join("sym-sp-prefix");
+    fs::create_dir_all(sym_sp_prefix.join("lib/python3.12")).expect("create py dir");
+    symlink(
+        &outside_sp,
+        sym_sp_prefix.join("lib/python3.12/site-packages"),
+    )
+    .expect("symlink site-packages");
+    let out_sym_sp = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            sym_sp_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_sym_sp.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        outside_sp.join("keep.txt").is_file(),
+        "symlinked site-packages must never delete files outside --prefix"
+    );
+
+    // 8. Read-only cached wheel with a symlink inside `.dist-info/` is rejected (F7).
+    let (py_arc, py_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.12.16".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.12".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let sym_cache = work.path().join("sym-whl-cache");
+    cache_conda_archive(&py_arc, &sym_cache, &py_rec);
+    let (sym_whl, sym_whl_name) = build_wheel_archive(
+        &archives_dir,
+        &WheelFixtureSpec {
+            name: "sym-meta".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "py3-none-any".to_string(),
+            files: vec![("sym_meta/__init__.py".to_string(), b"OK = 1\n".to_vec())],
+            console_scripts: Vec::new(),
+        },
+    );
+    let sym_whl_dir = sym_cache.join(sym_whl_name.strip_suffix(".whl").expect(".whl"));
+    cache_wheel_archive(&sym_whl, &sym_whl_dir);
+    symlink(
+        &secret_outside,
+        sym_whl_dir.join("sym_meta-1.0.0.dist-info/leak.txt"),
+    )
+    .expect("create symlink inside dist-info");
+    fs::set_permissions(
+        sym_whl_dir.join("sym_meta-1.0.0.dist-info/RECORD"),
+        fs::Permissions::from_mode(0o444),
+    )
+    .expect("chmod 0444 RECORD");
+    let sym_whl_lock = work.path().join("sym-whl.lock");
+    write_lockfile(
+        &sym_whl_lock,
+        subdir,
+        &[(
+            "default",
+            vec![py_rec],
+            vec![pypi_lock_entry("sym-meta", "1.0.0", &sym_whl_name)],
+        )],
+    );
+    let p_sym_whl = work.path().join("p-sym-whl");
+    let out_sym_whl = run_materialize_offline(
+        &[
+            "--lock",
+            sym_whl_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            sym_cache.to_str().expect("utf8"),
+            "--prefix",
+            p_sym_whl.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_sym_whl.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        !p_sym_whl
+            .join("lib/python3.12/site-packages/sym_meta-1.0.0.dist-info/leak.txt")
+            .exists(),
+        "symlink inside .dist-info must not be copied into prefix"
+    );
+}
+
+#[test]
+fn scenario_lockfile_multi_platform_same_subdir_resolution() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+
+    let (arc, rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "multi-plat-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "share/multi.txt".to_string(),
+                content: b"plat-b\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&arc, &pkg_cache, &rec);
+
+    // Build a V7 lockfile with two named platforms sharing `subdir`, where `default` uses only
+    // the second platform (`plat-b`).
+    let plat_a = PlatformData {
+        name: "plat-a".parse().expect("plat-a"),
+        subdir,
+        virtual_packages: Vec::new(),
+    };
+    let plat_b = PlatformData {
+        name: "plat-b".parse().expect("plat-b"),
+        subdir,
+        virtual_packages: Vec::new(),
+    };
+    let mut builder = LockFileBuilder::new()
+        .with_platforms(vec![plat_a, plat_b])
+        .expect("with_platforms");
+    builder.set_channels(
+        "default",
+        vec![LockChannel::from("https://conda.anaconda.org/conda-forge/")],
+    );
+    builder
+        .add_environment_platform("default", "plat-b")
+        .expect("add plat-b");
+    builder
+        .add_conda_package("default", "plat-b", CondaPackageData::from(rec))
+        .expect("add pkg");
+    let lock_path = work.path().join("multi-plat.lock");
+    fs::write(
+        &lock_path,
+        builder.finish().render_to_string().expect("render"),
+    )
+    .expect("write lock");
+
+    let prefix = work.path().join("multi-prefix");
+    let out = run_materialize_offline(
+        &[
+            "--lock",
+            lock_path.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            prefix.to_str().expect("utf8"),
+            "--platform",
+            subdir.as_str(),
+        ],
+        work.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("share/multi.txt")).expect("read multi.txt"),
+        "plat-b\n"
+    );
 }

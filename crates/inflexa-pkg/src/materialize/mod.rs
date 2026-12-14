@@ -2,9 +2,11 @@ mod conda;
 mod pypi;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
-use rattler::install::{InstallDriver, PythonInfo, Transaction, unlink_package};
+use rattler::install::{InstallDriver, Transaction, unlink_package};
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::{PackageName, PrefixRecord, RepoDataRecord, Subdir};
 use uv_install_wheel::InstallState;
@@ -14,7 +16,8 @@ use crate::error::{PkgError, Result, format_error_chain};
 use crate::lockfile::{read_lockfile, require_env_records};
 use crate::materialize::conda::{
     CondaPackageSource, cache_dir_name, index_custom_conda_archives, link_cached_conda_package,
-    preflight_cached_conda, unpack_and_link_custom_conda,
+    preflight_cached_conda, preflight_custom_conda_archive, unpack_and_link_custom_conda,
+    validate_existing_prefix_records,
 };
 use crate::materialize::pypi::{
     build_python_layout, index_custom_wheels, install_resolved_wheel, resolve_pypi_wheels,
@@ -25,6 +28,7 @@ pub use crate::materialize::conda::LinkStrategy;
 
 pub const DEFAULT_ENV_PREFIX: &str = "/opt/env";
 pub const TOOLS_ENV_PREFIX: &str = "/opt/tools";
+const INSTALL_IO_CONCURRENCY_LIMIT: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct MaterializeRequest {
@@ -45,6 +49,7 @@ pub struct MaterializeSummary {
     pub custom_conda_packages: usize,
     pub pypi_packages: usize,
     pub link_strategy: Option<LinkStrategy>,
+    pub did_unpack_custom: bool,
 }
 
 impl MaterializeSummary {
@@ -57,7 +62,8 @@ impl MaterializeSummary {
                 prefer_reflink: false,
             }) => "hardlink",
             Some(LinkStrategy::Symlink) => "symlink",
-            None => "unpack",
+            None if self.did_unpack_custom => "unpack",
+            None => "unchanged",
         };
         format!(
             "materialized `{}` ({}) -> {} ({} conda, {} custom conda, {} pypi, mode: {mode})\n",
@@ -83,8 +89,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
     }
 
     let lock = read_lockfile(&request.lock_path)?;
-    let (locked_conda, locked_pypi) =
-        require_env_records(&lock, &request.environment, target_platform)?;
+    let env_records = require_env_records(&lock, &request.environment, target_platform)?;
 
     let (custom_conda_map, custom_wheels) = match request.custom_pkgs_dir.as_deref() {
         Some(dir) => {
@@ -101,41 +106,51 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
 
     if request.environment == "tools" {
         validate_tools_environment(
-            &locked_conda,
-            &locked_pypi,
+            &env_records.conda,
+            &env_records.pypi,
             &custom_conda_map,
             &custom_wheels,
         )?;
     }
 
-    // Resolve and validate every conda and PyPI package before creating or mutating the prefix.
-    let (desired_conda, conda_sources, custom_conda_count) =
-        resolve_conda_packages(&locked_conda, &request.pkg_cache_dir, &custom_conda_map).await?;
+    // Resolve and validate every conda package before creating or mutating the prefix.
+    let (desired_conda, conda_sources, custom_conda_count) = resolve_conda_packages(
+        &env_records.conda,
+        &request.pkg_cache_dir,
+        &custom_conda_map,
+        target_platform,
+    )
+    .await?;
 
-    let resolved_wheels =
-        resolve_pypi_wheels(&locked_pypi, &request.pkg_cache_dir, &custom_wheels)?;
-
-    let needs_python_info = !resolved_wheels.is_empty()
-        || desired_conda
-            .iter()
-            .any(|record| record.package_record.noarch.is_python());
-    let python_info = compute_python_info(&desired_conda, target_platform)?;
-    if needs_python_info && python_info.is_none() {
-        return Err(PkgError::Materialize(
-            "environment contains `noarch: python` or PyPI packages but no `python` conda package"
-                .to_string(),
-        ));
-    }
-
-    // Build the conda transaction before mutating an existing prefix so corrupt `conda-meta`
-    // records or transaction errors fail before uninstalling wheels.
-    let installed = if target_prefix_path.join("conda-meta").is_dir() {
-        PrefixRecord::collect_from_prefix(&target_prefix_path).map_err(|source| PkgError::Io {
-            path: target_prefix_path.join("conda-meta").display().to_string(),
-            source,
-        })?
-    } else {
-        Vec::new()
+    // Collect and validate existing `conda-meta` records and build the transaction before any
+    // prefix mutation so corrupt metadata, path traversal, or missing Python fail cleanly.
+    let conda_meta_dir = target_prefix_path.join("conda-meta");
+    let installed = match fs::symlink_metadata(&conda_meta_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PkgError::Materialize(format!(
+                "refusing to read symlinked `conda-meta` directory `{}`",
+                conda_meta_dir.display()
+            )));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            let records =
+                PrefixRecord::collect_from_prefix(&target_prefix_path).map_err(|source| {
+                    PkgError::Io {
+                        path: conda_meta_dir.display().to_string(),
+                        source,
+                    }
+                })?;
+            validate_existing_prefix_records(&records, &target_prefix_path)?;
+            records
+        }
+        Ok(_) => Vec::new(),
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: conda_meta_dir.display().to_string(),
+                source,
+            });
+        }
     };
 
     let transaction = Transaction::from_current_and_desired(
@@ -153,6 +168,31 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
     })?
     .to_owned();
 
+    let python_info = transaction.python_info.clone();
+    let needs_python_info = !env_records.pypi.is_empty()
+        || !custom_wheels.is_empty()
+        || desired_conda
+            .iter()
+            .any(|record| record.package_record.noarch.is_python());
+    if needs_python_info {
+        if python_info.is_none() {
+            return Err(PkgError::Materialize(
+                "environment contains `noarch: python` or PyPI packages but no `python` conda package"
+                    .to_string(),
+            ));
+        }
+        validate_prefix_for_python_scripts(&target_prefix_path)?;
+    }
+
+    let resolved_wheels = resolve_pypi_wheels(
+        &env_records.pypi,
+        &request.pkg_cache_dir,
+        &custom_wheels,
+        target_platform,
+        python_info.as_ref(),
+        &env_records.virtual_packages,
+    )?;
+
     // Remove previously materialized `inflexa-pkg` wheels before running the conda transaction so
     // obsolete wheel files and console scripts do not linger across re-materializations.
     if target_prefix_path.is_dir() {
@@ -166,6 +206,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
 
     let driver = InstallDriver::builder()
         .execute_link_scripts(false)
+        .with_io_concurrency_limit(INSTALL_IO_CONCURRENCY_LIMIT)
         .with_prefix_records(
             transaction
                 .unchanged_packages()
@@ -187,7 +228,21 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         }
     }
 
+    driver
+        .remove_empty_directories(
+            &transaction.operations,
+            transaction.unchanged_packages(),
+            &prefix,
+        )
+        .map_err(|err| {
+            PkgError::Materialize(format!(
+                "failed to remove obsolete directories before linking: {}",
+                format_error_chain(&err)
+            ))
+        })?;
+
     let mut observed_strategy: Option<LinkStrategy> = None;
+    let mut did_unpack_custom = false;
     let mut remaining_sources = conda_sources;
 
     for operation in &transaction.operations {
@@ -213,16 +268,17 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
                 .await?;
                 observed_strategy = Some(strategy);
             }
-            CondaPackageSource::CustomArchive(archive_path) => {
+            CondaPackageSource::CustomArchive(custom) => {
                 unpack_and_link_custom_conda(
                     new_record,
-                    &archive_path,
+                    &custom,
                     &prefix,
                     &driver,
                     target_platform,
                     python_info.as_ref(),
                 )
                 .await?;
+                did_unpack_custom = true;
             }
         }
     }
@@ -244,11 +300,15 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         let layout = build_python_layout(prefix.path(), py_info)?;
         let install_state = InstallState::default();
         for wheel in &resolved_wheels {
-            if let Some(strategy) =
-                install_resolved_wheel(wheel, &layout, prefix.path(), &install_state)?
-                && observed_strategy.is_none()
-            {
-                observed_strategy = Some(strategy);
+            match install_resolved_wheel(wheel, &layout, prefix.path(), &install_state)? {
+                Some(strategy) => {
+                    if observed_strategy.is_none() {
+                        observed_strategy = Some(strategy);
+                    }
+                }
+                None => {
+                    did_unpack_custom = true;
+                }
             }
         }
     }
@@ -261,20 +321,88 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         custom_conda_packages: custom_conda_count,
         pypi_packages: resolved_wheels.len(),
         link_strategy: observed_strategy,
+        did_unpack_custom,
     })
 }
 
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !normalized.is_absolute() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
 fn resolve_target_prefix(environment: &str, explicit_prefix: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(prefix) = explicit_prefix {
-        return Ok(prefix);
+    let raw = match explicit_prefix {
+        Some(prefix) => {
+            if prefix.as_os_str().is_empty() {
+                return Err(PkgError::Usage("`--prefix` must not be empty".to_string()));
+            }
+            prefix
+        }
+        None => match environment {
+            "default" => PathBuf::from(DEFAULT_ENV_PREFIX),
+            "tools" => PathBuf::from(TOOLS_ENV_PREFIX),
+            other => {
+                return Err(PkgError::Usage(format!(
+                    "`--prefix` is required when materializing environment `{other}` (only `default` -> `{DEFAULT_ENV_PREFIX}` and `tools` -> `{TOOLS_ENV_PREFIX}` have default prefixes)"
+                )));
+            }
+        },
+    };
+
+    let raw_str = raw
+        .to_str()
+        .ok_or_else(|| PkgError::Usage("`--prefix` must be valid UTF-8".to_string()))?;
+    if raw_str.chars().any(char::is_control) {
+        return Err(PkgError::Usage(
+            "`--prefix` must not contain control characters".to_string(),
+        ));
     }
-    match environment {
-        "default" => Ok(PathBuf::from(DEFAULT_ENV_PREFIX)),
-        "tools" => Ok(PathBuf::from(TOOLS_ENV_PREFIX)),
-        other => Err(PkgError::Usage(format!(
-            "`--prefix` is required when materializing environment `{other}` (only `default` -> `{DEFAULT_ENV_PREFIX}` and `tools` -> `{TOOLS_ENV_PREFIX}` have default prefixes)"
-        ))),
+
+    let absolute = if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()
+            .map_err(|source| PkgError::Io {
+                path: ".".to_string(),
+                source,
+            })?
+            .join(raw)
+    };
+    let normalized = normalize_lexical_path(&absolute);
+    if normalized.as_os_str().is_empty() {
+        return Err(PkgError::Usage(
+            "`--prefix` resolved to an empty path".to_string(),
+        ));
     }
+    Ok(normalized)
+}
+
+fn validate_prefix_for_python_scripts(target_prefix: &Path) -> Result<()> {
+    let prefix_str = target_prefix
+        .to_str()
+        .ok_or_else(|| PkgError::Usage("`--prefix` must be valid UTF-8".to_string()))?;
+    if prefix_str
+        .chars()
+        .any(|ch| matches!(ch, '"' | '\'' | '$' | '`' | '\\'))
+    {
+        return Err(PkgError::Usage(
+            "`--prefix` must not contain shell quote metacharacters (`\"`, `'`, `$`, `` ` ``, `\\`) when materializing Python entry points".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_target_platform(requested: Option<Subdir>) -> Result<Subdir> {
@@ -335,6 +463,7 @@ async fn resolve_conda_packages(
     locked_conda: &[RepoDataRecord],
     pkg_cache_dir: &Path,
     custom_conda_map: &BTreeMap<String, (PathBuf, rattler_conda_types::package::IndexJson)>,
+    target_platform: Subdir,
 ) -> Result<(
     Vec<RepoDataRecord>,
     BTreeMap<String, CondaPackageSource>,
@@ -348,7 +477,15 @@ async fn resolve_conda_packages(
 
     for record in locked_conda {
         let key = cache_dir_name(&record.package_record)?;
-        locked_by_name.insert(record.package_record.name.clone(), key.clone());
+        if locked_by_name
+            .insert(record.package_record.name.clone(), key.clone())
+            .is_some()
+        {
+            return Err(PkgError::Lock(format!(
+                "duplicate conda package `{}` in lockfile",
+                record.package_record.name.as_normalized()
+            )));
+        }
 
         let cached_dir = pkg_cache_dir.join(&key);
         if cached_dir.is_dir() {
@@ -358,10 +495,22 @@ async fn resolve_conda_packages(
             continue;
         }
 
-        if let Some((archive_path, _)) = custom_conda_map.get(&key) {
+        if let Some((archive_path, index_json)) = custom_conda_map.get(&key) {
+            if !record.package_record.subdir.is_empty()
+                && index_json.subdir.as_deref() != Some(record.package_record.subdir.as_str())
+            {
+                return Err(PkgError::Materialize(format!(
+                    "custom conda package `{key}` (`{}`) subdir mismatch: expected `{}`, found `{}`",
+                    archive_path.display(),
+                    record.package_record.subdir,
+                    index_json.subdir.as_deref().unwrap_or("<missing>")
+                )));
+            }
+            let preflight =
+                preflight_custom_conda_archive(archive_path, &record.package_record, &key)?;
             used_custom_keys.insert(key.clone());
             custom_conda_count += 1;
-            sources.insert(key, CondaPackageSource::CustomArchive(archive_path.clone()));
+            sources.insert(key, CondaPackageSource::CustomArchive(preflight));
             desired.push(record.clone());
             continue;
         }
@@ -372,6 +521,7 @@ async fn resolve_conda_packages(
         )));
     }
 
+    let mut seen_unmatched_names: BTreeMap<PackageName, String> = BTreeMap::new();
     for (key, (archive_path, index_json)) in custom_conda_map {
         if used_custom_keys.contains(key) {
             continue;
@@ -385,6 +535,23 @@ async fn resolve_conda_packages(
             }
             continue;
         }
+        if let Some(prev_key) = seen_unmatched_names.insert(index_json.name.clone(), key.clone()) {
+            return Err(PkgError::Materialize(format!(
+                "duplicate custom conda package `{}`: `{prev_key}` and `{key}`",
+                index_json.name.as_normalized()
+            )));
+        }
+        let subdir_ok = matches!(
+            index_json.subdir.as_deref(),
+            Some(s) if s == target_platform.as_str() || s == "noarch"
+        );
+        if !subdir_ok {
+            return Err(PkgError::Materialize(format!(
+                "custom conda package `{key}` (`{}`) has incompatible subdir `{}` for target platform `{target_platform}`",
+                archive_path.display(),
+                index_json.subdir.as_deref().unwrap_or("<missing>")
+            )));
+        }
 
         let record =
             rattler_package_streaming::fs::repodata_record_from_package_archive(archive_path)
@@ -396,33 +563,11 @@ async fn resolve_conda_packages(
                         format_error_chain(&err)
                     ))
                 })?;
+        let preflight = preflight_custom_conda_archive(archive_path, &record.package_record, key)?;
         custom_conda_count += 1;
-        sources.insert(
-            key.clone(),
-            CondaPackageSource::CustomArchive(archive_path.clone()),
-        );
+        sources.insert(key.clone(), CondaPackageSource::CustomArchive(preflight));
         desired.push(record);
     }
 
     Ok((desired, sources, custom_conda_count))
-}
-
-fn compute_python_info(
-    records: &[RepoDataRecord],
-    target_platform: Subdir,
-) -> Result<Option<PythonInfo>> {
-    let Some(python_record) = records
-        .iter()
-        .find(|record| record.package_record.name.as_normalized() == "python")
-    else {
-        return Ok(None);
-    };
-    let info = PythonInfo::from_python_record(&python_record.package_record, target_platform)
-        .map_err(|err| {
-            PkgError::Materialize(format!(
-                "failed to derive Python layout from `{}`: {err}",
-                python_record.identifier
-            ))
-        })?;
-    Ok(Some(info))
 }
