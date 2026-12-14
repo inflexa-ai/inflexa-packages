@@ -17,7 +17,7 @@ use rattler_conda_types::package::{
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::prefix_record::{self, Link, LinkType};
 use rattler_conda_types::utils::ensure_safe_path_component;
-use rattler_conda_types::{PackageRecord, PrefixRecord, RepoDataRecord, Subdir};
+use rattler_conda_types::{PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir};
 use rattler_digest::{Md5, Md5Hash, Sha256, Sha256Hash, compute_bytes_digest, compute_file_digest};
 use rattler_package_streaming::ExtractError;
 use tempfile::{Builder, NamedTempFile};
@@ -138,6 +138,12 @@ pub(crate) fn preflight_custom_conda_archive(
         Ok(paths_json) => {
             for entry in &paths_json.paths {
                 validate_relative_package_path(&entry.relative_path, cache_key)?;
+                reject_reserved_bin_entry(
+                    &entry.relative_path,
+                    &expected.name,
+                    expected.noarch.is_python(),
+                    cache_key,
+                )?;
             }
         }
         Err(ExtractError::MissingComponent) => {
@@ -145,6 +151,12 @@ pub(crate) fn preflight_custom_conda_archive(
                 Ok(files) => {
                     for path in &files.files {
                         validate_relative_package_path(path, cache_key)?;
+                        reject_reserved_bin_entry(
+                            path,
+                            &expected.name,
+                            expected.noarch.is_python(),
+                            cache_key,
+                        )?;
                     }
                 }
                 Err(ExtractError::MissingComponent) => {
@@ -260,6 +272,12 @@ fn validate_conda_package_dir(
 
     for entry in &paths_json.paths {
         validate_relative_package_path(&entry.relative_path, cache_key)?;
+        reject_reserved_bin_entry(
+            &entry.relative_path,
+            &index_json.name,
+            index_json.noarch.is_python(),
+            cache_key,
+        )?;
         ensure_no_escaping_ancestors(&canonical_dir, &entry.relative_path, cache_key)?;
         let source_path = canonical_dir.join(&entry.relative_path);
         match entry.path_type {
@@ -886,6 +904,32 @@ pub(crate) fn reject_reserved_script(script_name: &str, context: &str) -> Result
         )));
     }
     Ok(())
+}
+
+/// A file that lands directly in `bin/` with a reserved Python script name replaces the
+/// interpreter. `noarch: python` entries below `python-scripts/` link into `bin/`.
+fn reject_reserved_bin_entry(
+    relative_path: &Path,
+    package_name: &PackageName,
+    is_noarch_python: bool,
+    context: &str,
+) -> Result<()> {
+    if package_name.as_normalized() == "python" {
+        return Ok(());
+    }
+    let target = if is_noarch_python && let Ok(rest) = relative_path.strip_prefix("python-scripts")
+    {
+        Path::new("bin").join(rest)
+    } else {
+        relative_path.to_path_buf()
+    };
+    let mut components = target.components();
+    match (components.next(), components.next(), components.next()) {
+        (Some(Component::Normal(dir)), Some(Component::Normal(script)), None) if dir == "bin" => {
+            reject_reserved_script(&script.to_string_lossy(), context)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_entry_point_command(entry_point: &EntryPoint, context: &str) -> Result<()> {

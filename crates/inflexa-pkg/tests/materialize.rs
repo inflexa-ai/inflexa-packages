@@ -2378,8 +2378,9 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
     assert!(!prefix_no_py.exists());
 
     // 6. Spec scenario "Lockfile python_site_packages_path away from the native directory fails
-    //    before the prefix exists" (F28): a lockfile `python` record that redirects the field
-    //    fails with EXIT_USAGE (2) and names the package and the expected path.
+    //    before the prefix exists": a redirected value, the free-threaded value, and a version
+    //    without numeric major.minor each fail with EXIT_USAGE (2), name the package, and leave
+    //    the prefix absent.
     let (py_arc, py_rec) = build_conda_archive(
         &archives_dir,
         &CondaFixtureSpec {
@@ -2398,40 +2399,78 @@ fn scenario_lockfile_validation_and_tools_isolation_errors() {
         },
     );
     cache_conda_archive(&py_arc, &pkg_cache, &py_rec);
-    let mut redirected_py_rec = py_rec.clone();
-    redirected_py_rec.package_record.python_site_packages_path = Some("conda-meta".to_string());
-    let lock_redirect = work.path().join("redirect-site.lock");
-    write_lockfile(
-        &lock_redirect,
-        subdir,
-        &[("default", vec![redirected_py_rec], Vec::new())],
+    let (odd_arc, odd_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "python".to_string(),
+            version: "3.13a".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.13".to_string(),
+                content: b"#!/bin/sh\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
     );
-    let prefix_redirect = work.path().join("prefix-redirect");
-    let out = run_materialize_offline(
-        &[
-            "--lock",
-            lock_redirect.to_str().expect("utf8"),
-            "--pkg-cache",
-            pkg_cache.to_str().expect("utf8"),
-            "--prefix",
-            prefix_redirect.to_str().expect("utf8"),
-        ],
-        work.path(),
-    );
-    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("conda package `python` sets `python_site_packages_path` to `conda-meta`"),
-        "got: {stderr}"
-    );
-    assert!(
-        stderr.contains("lib/python3.12/site-packages"),
-        "got: {stderr}"
-    );
-    assert!(!prefix_redirect.exists());
+    cache_conda_archive(&odd_arc, &pkg_cache, &odd_rec);
+    let cases: [(&str, RepoDataRecord, &str, &[&str]); 3] = [
+        (
+            "redirect",
+            py_rec.clone(),
+            "conda-meta",
+            &[
+                "conda package `python` sets `python_site_packages_path` to `conda-meta`",
+                "`lib/python3.12/site-packages`",
+            ],
+        ),
+        (
+            "free-threaded",
+            py_rec.clone(),
+            "lib/python3.12t/site-packages",
+            &[
+                "conda package `python` sets `python_site_packages_path` to `lib/python3.12t/site-packages`",
+                "`lib/python3.12/site-packages`",
+            ],
+        ),
+        (
+            "no-minor",
+            odd_rec.clone(),
+            "lib/python3.13/site-packages",
+            &["conda package `python` version `3.13a` has no numeric major.minor"],
+        ),
+    ];
+    for (label, base, field, expected_fragments) in cases {
+        let mut redirected = base;
+        redirected.package_record.python_site_packages_path = Some(field.to_string());
+        let lock = work.path().join(format!("{label}-site.lock"));
+        write_lockfile(&lock, subdir, &[("default", vec![redirected], Vec::new())]);
+        let prefix = work.path().join(format!("prefix-{label}"));
+        let out = run_materialize_offline(
+            &[
+                "--lock",
+                lock.to_str().expect("utf8"),
+                "--pkg-cache",
+                pkg_cache.to_str().expect("utf8"),
+                "--prefix",
+                prefix.to_str().expect("utf8"),
+            ],
+            work.path(),
+        );
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)), "{label}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for fragment in expected_fragments {
+            assert!(stderr.contains(fragment), "{label}: got: {stderr}");
+        }
+        assert!(!prefix.exists(), "{label}");
+    }
 
-    // 7. The conda-forge value equal to the native path is accepted, and `noarch: python`
-    //    files land in the native `site-packages` (KT6-1).
+    // 7. Spec scenario "Lockfile python_site_packages_path equal to the native directory installs
+    //    normally": the conda-forge value is accepted, and `noarch: python` files land in the
+    //    native `site-packages`.
     let mut native_py_rec = py_rec.clone();
     native_py_rec.package_record.python_site_packages_path =
         Some("lib/python3.12/site-packages".to_string());
@@ -4591,6 +4630,34 @@ fn scenario_security_path_traversal_external_symlinks_and_tampered_metadata() {
         !persisted_meta.contains("conda_secret_tok"),
         "conda-meta leaked URL credentials: {persisted_meta}"
     );
+
+    // 10. Spec scenario "Reused prefix with a non-directory conda-meta fails before mutation": a
+    //     prefix whose `conda-meta` is a regular file fails before any package links (F34).
+    let file_meta_prefix = work.path().join("file-meta-prefix");
+    fs::create_dir_all(&file_meta_prefix).expect("create prefix");
+    fs::write(file_meta_prefix.join("conda-meta"), b"not a directory")
+        .expect("write conda-meta file");
+    let out_file_meta = run_materialize_offline(
+        &[
+            "--lock",
+            base_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            file_meta_prefix.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_file_meta.status.code(), Some(i32::from(EXIT_ERROR)));
+    let file_meta_stderr = String::from_utf8_lossy(&out_file_meta.stderr);
+    assert!(
+        file_meta_stderr.contains("conda-meta") && file_meta_stderr.contains("non-directory"),
+        "got: {file_meta_stderr}"
+    );
+    assert!(
+        !file_meta_prefix.join("share/safe.txt").exists(),
+        "no package file may link into a prefix with a non-directory conda-meta"
+    );
 }
 
 #[test]
@@ -4970,6 +5037,99 @@ fn scenario_entry_point_reserves_python_and_preserves_pkg_cache_hardlinks() {
         "expected reserved entry point error, got: {bad_ep_stderr}"
     );
     assert!(!p_bad_ep.exists());
+
+    // 1b. Spec scenario "Package entry with a reserved Python script name fails before prefix
+    //     mutation": a cached `noarch: python` package with `python-scripts/python3.12` and a
+    //     custom archive with `bin/python3.13` fail in preflight (F33).
+    let (bin_script_arc, bin_script_rec) = build_conda_archive(
+        &archives_dir,
+        &CondaFixtureSpec {
+            name: "bin-script".to_string(),
+            version: "1.0.0".to_string(),
+            build: "pyh_0".to_string(),
+            subdir: "noarch".to_string(),
+            noarch: NoArchType::python(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "python-scripts/python3.12".to_string(),
+                content: b"#!/bin/sh\necho fake\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    cache_conda_archive(&bin_script_arc, &pkg_cache, &bin_script_rec);
+    let bin_script_lock = work.path().join("bin-script.lock");
+    write_lockfile(
+        &bin_script_lock,
+        subdir,
+        &[("default", vec![py_rec.clone(), bin_script_rec], Vec::new())],
+    );
+    let p_bin_script = work.path().join("p-bin-script");
+    let out_bin_script = run_materialize_offline(
+        &[
+            "--lock",
+            bin_script_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--prefix",
+            p_bin_script.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_bin_script.status.code(), Some(i32::from(EXIT_ERROR)));
+    let bin_script_stderr = String::from_utf8_lossy(&out_bin_script.stderr);
+    assert!(
+        bin_script_stderr.contains("reserved") && bin_script_stderr.contains("python3.12"),
+        "expected reserved package entry error, got: {bin_script_stderr}"
+    );
+    assert!(!p_bin_script.exists());
+
+    let custom_bin_dir = work.path().join("custom-bin-script");
+    let _ = build_conda_archive(
+        &custom_bin_dir,
+        &CondaFixtureSpec {
+            name: "custom-bin-script".to_string(),
+            version: "1.0.0".to_string(),
+            build: "0".to_string(),
+            subdir: subdir.as_str().to_string(),
+            noarch: NoArchType::none(),
+            files: vec![FixtureFileSpec::Regular {
+                rel_path: "bin/python3.13".to_string(),
+                content: b"#!/bin/sh\necho fake\n".to_vec(),
+                executable: true,
+                placeholder: None,
+            }],
+            entry_points: Vec::new(),
+        },
+    );
+    let py_only_lock = work.path().join("py-only.lock");
+    write_lockfile(
+        &py_only_lock,
+        subdir,
+        &[("default", vec![py_rec.clone()], Vec::new())],
+    );
+    let p_custom_bin = work.path().join("p-custom-bin");
+    let out_custom_bin = run_materialize_offline(
+        &[
+            "--lock",
+            py_only_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            pkg_cache.to_str().expect("utf8"),
+            "--custom-pkgs",
+            custom_bin_dir.to_str().expect("utf8"),
+            "--prefix",
+            p_custom_bin.to_str().expect("utf8"),
+        ],
+        work.path(),
+    );
+    assert_eq!(out_custom_bin.status.code(), Some(i32::from(EXIT_ERROR)));
+    let custom_bin_stderr = String::from_utf8_lossy(&out_custom_bin.stderr);
+    assert!(
+        custom_bin_stderr.contains("reserved") && custom_bin_stderr.contains("python3.13"),
+        "expected reserved custom package entry error, got: {custom_bin_stderr}"
+    );
+    assert!(!p_custom_bin.exists());
 
     // 2. Entry point replacing a hardlinked `bin/shared-cmd` file from `pkg-cache/` MUST replace
     //    atomically without mutating the cached `pkg-cache/` source inode (F17).

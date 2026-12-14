@@ -143,7 +143,12 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
             validate_existing_prefix_records(&records, &target_prefix_path)?;
             records
         }
-        Ok(_) => Vec::new(),
+        Ok(_) => {
+            return Err(PkgError::Materialize(format!(
+                "refusing non-directory `conda-meta` path `{}`",
+                conda_meta_dir.display()
+            )));
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
         Err(source) => {
             return Err(PkgError::Io {
@@ -582,9 +587,9 @@ async fn resolve_conda_packages(
         };
         let native =
             PythonInfo::from_version(&record.package_record.version, None, target_platform)
-                .map_err(|err| {
+                .map_err(|_| {
                     PkgError::Lock(format!(
-                        "conda package `python` has an unsupported version `{}`: {err}",
+                        "conda package `python` version `{}` has no numeric major.minor",
                         record.package_record.version
                     ))
                 })?

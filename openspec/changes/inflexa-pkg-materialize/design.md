@@ -34,6 +34,7 @@ Probing `rattler 0.55.13`, `rattler_package_streaming 0.29.2`, `uv-install-wheel
 - Executing package `post-link.sh` scripts during materialization (matches `rattler` default `execute_link_scripts(false)` and preserves zero runtime shell/interpreter dependency).
 - Implementing `load-check`, `elf-audit` (#14), `sbom`, release builds (#15), or SquashFS image creation (#9).
 - Building Python sdists during offline materialization (sdists must be pre-built into wheels or `.conda` archives before `materialize`).
+- Free-threaded `python` builds (`*_cp31Xt`, `python_site_packages_path = lib/python3.1Xt/site-packages`): `materialize` derives `cp31X` wheel tags, so it refuses a `python` record whose `python_site_packages_path` differs from the native `lib/python<major>.<minor>/site-packages` with exit code `2`.
 
 ## Decisions
 
