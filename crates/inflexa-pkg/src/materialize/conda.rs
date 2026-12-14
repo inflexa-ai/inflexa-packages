@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -47,6 +47,8 @@ pub(crate) struct PreflightCustomConda {
     pub(crate) archive_path: PathBuf,
     pub(crate) sha256: Sha256Hash,
     pub(crate) md5: Option<Md5Hash>,
+    pub(crate) entry_paths: Vec<PathBuf>,
+    pub(crate) is_noarch_python: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +137,7 @@ pub(crate) fn preflight_custom_conda_archive(
         None
     };
 
+    let mut entry_paths = Vec::new();
     match rattler_package_streaming::seek::read_package_file::<PathsJson>(archive_path) {
         Ok(paths_json) => {
             for entry in &paths_json.paths {
@@ -145,6 +148,7 @@ pub(crate) fn preflight_custom_conda_archive(
                     expected.noarch.is_python(),
                     cache_key,
                 )?;
+                entry_paths.push(entry.relative_path.clone());
             }
         }
         Err(ExtractError::MissingComponent) => {
@@ -158,6 +162,7 @@ pub(crate) fn preflight_custom_conda_archive(
                             expected.noarch.is_python(),
                             cache_key,
                         )?;
+                        entry_paths.push(PathBuf::from(path));
                     }
                 }
                 Err(ExtractError::MissingComponent) => {
@@ -208,7 +213,36 @@ pub(crate) fn preflight_custom_conda_archive(
         archive_path: archive_path.to_path_buf(),
         sha256: actual_sha256,
         md5: actual_md5,
+        entry_paths,
+        is_noarch_python: expected.noarch.is_python(),
     })
+}
+
+/// The `.dist-info` directory names that a conda package installs into `site-packages`. A
+/// `noarch: python` entry below `site-packages/` links below `site_packages_path`.
+pub(crate) fn conda_dist_info_dirs(
+    entry_paths: impl IntoIterator<Item = PathBuf>,
+    is_noarch_python: bool,
+    site_packages_path: &Path,
+) -> BTreeSet<String> {
+    let mut dist_info_dirs = BTreeSet::new();
+    for entry_path in entry_paths {
+        let entry_path = normalize_lexical_path(&entry_path);
+        let target = match (is_noarch_python, entry_path.strip_prefix("site-packages")) {
+            (true, Ok(rest)) => site_packages_path.join(rest),
+            _ => entry_path,
+        };
+        let Ok(rest) = target.strip_prefix(site_packages_path) else {
+            continue;
+        };
+        if let Some(first) = rest.components().next()
+            && let Some(dir) = first.as_os_str().to_str()
+            && dir.ends_with(".dist-info")
+        {
+            dist_info_dirs.insert(dir.to_string());
+        }
+    }
+    dist_info_dirs
 }
 
 fn validate_conda_package_dir(
@@ -928,7 +962,9 @@ fn reject_reserved_bin_entry(
     };
     let mut components = target.components();
     match (components.next(), components.next(), components.next()) {
-        (Some(Component::Normal(dir)), Some(Component::Normal(script)), None) if dir == "bin" => {
+        (Some(Component::Normal(dir)), Some(Component::Normal(script)), None)
+            if dir.eq_ignore_ascii_case("bin") =>
+        {
             reject_reserved_script(&script.to_string_lossy(), context)
         }
         _ => Ok(()),

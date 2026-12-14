@@ -15,13 +15,13 @@ use crate::config::{is_forbidden_tools_r_package, is_supported_platform};
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::lockfile::{normalize_lexical_path, read_lockfile, require_env_records};
 use crate::materialize::conda::{
-    CondaPackageSource, cache_dir_name, index_custom_conda_archives, link_cached_conda_package,
-    preflight_cached_conda, preflight_custom_conda_archive, unpack_and_link_custom_conda,
-    validate_existing_prefix_records,
+    CondaPackageSource, cache_dir_name, conda_dist_info_dirs, index_custom_conda_archives,
+    link_cached_conda_package, preflight_cached_conda, preflight_custom_conda_archive,
+    unpack_and_link_custom_conda, validate_existing_prefix_records,
 };
 use crate::materialize::pypi::{
-    build_python_layout, index_custom_wheels, install_resolved_wheel, resolve_pypi_wheels,
-    uninstall_managed_wheels,
+    ResolvedWheel, build_python_layout, index_custom_wheels, install_resolved_wheel,
+    resolve_pypi_wheels, uninstall_managed_wheels,
 };
 
 pub use crate::materialize::conda::LinkStrategy;
@@ -197,6 +197,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         python_info.as_ref(),
         &env_records.virtual_packages,
     )?;
+    refuse_wheel_dist_info_collisions(&resolved_wheels, &conda_sources, python_info.as_ref())?;
 
     // Remove previously materialized `inflexa-pkg` wheels before running the conda transaction so
     // obsolete wheel files and console scripts do not linger across re-materializations.
@@ -441,6 +442,56 @@ fn validate_tools_environment(
         if is_forbidden_tools_r_package(name) {
             return Err(PkgError::Lock(format!(
                 "custom package `{name}` is forbidden in `tools`; `tools` must contain zero R packages"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// A wheel and a conda package that install the same `.dist-info` directory cannot both own it,
+// and the wheel would replace the conda files. Refuse the pair before the prefix exists.
+fn refuse_wheel_dist_info_collisions(
+    wheels: &[ResolvedWheel],
+    conda_sources: &BTreeMap<String, CondaPackageSource>,
+    python_info: Option<&PythonInfo>,
+) -> Result<()> {
+    let Some(python_info) = python_info else {
+        return Ok(());
+    };
+    let site_packages_path = &python_info.site_packages_path;
+    let mut owners: BTreeMap<String, &str> = BTreeMap::new();
+    for (key, source) in conda_sources {
+        let (entry_paths, is_noarch_python) = match source {
+            CondaPackageSource::CachedDir(preflight) => (
+                preflight
+                    .paths_json
+                    .paths
+                    .iter()
+                    .map(|entry| entry.relative_path.clone())
+                    .collect::<Vec<_>>(),
+                preflight.index_json.noarch.is_python(),
+            ),
+            CondaPackageSource::CustomArchive(custom) => {
+                (custom.entry_paths.clone(), custom.is_noarch_python)
+            }
+        };
+        for dir in conda_dist_info_dirs(entry_paths, is_noarch_python, site_packages_path) {
+            owners.insert(dir, key);
+        }
+    }
+    if owners.is_empty() {
+        return Ok(());
+    }
+    for wheel in wheels {
+        let dist_info_dir = format!(
+            "{}-{}.dist-info",
+            wheel.filename.name.as_dist_info_name(),
+            wheel.filename.version
+        );
+        if let Some(key) = owners.get(&dist_info_dir) {
+            return Err(PkgError::Materialize(format!(
+                "PyPI wheel `{}` and conda package `{key}` both install `.dist-info` directory `{dist_info_dir}`",
+                wheel.filename
             )));
         }
     }

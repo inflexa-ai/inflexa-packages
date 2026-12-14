@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -1608,6 +1608,20 @@ pub(crate) fn uninstall_managed_wheels(
     py_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut pending_uninstalls: Vec<(PathBuf, String, Layout)> = Vec::new();
+    // Prefix-relative path of each conda-owned file: the owning record and whether the
+    // transaction removes that record.
+    let mut conda_owned: HashMap<PathBuf, (&PrefixRecord, bool)> = HashMap::new();
+    for record in conda_records {
+        let removed = removed_records
+            .iter()
+            .any(|removed| removed.repodata_record.identifier == record.repodata_record.identifier);
+        for path in &record.paths_data.paths {
+            conda_owned.insert(
+                normalize_lexical_path(&path.relative_path),
+                (record, removed),
+            );
+        }
+    }
     for (py_dir, major, minor) in py_dirs {
         let site_packages = py_dir.join("site-packages");
         let sp_meta = match fs::symlink_metadata(&site_packages) {
@@ -1717,17 +1731,11 @@ pub(crate) fn uninstall_managed_wheels(
                 ))
             })?;
             let dist_info_rel = normalize_lexical_path(dist_info_rel);
-            let owner = conda_records.iter().find(|record| {
-                record.paths_data.paths.iter().any(|path| {
-                    let path = normalize_lexical_path(&path.relative_path);
-                    path == dist_info_rel.join("INSTALLER") || path == dist_info_rel.join("RECORD")
-                })
-            });
-            if let Some(record) = owner {
-                let owner_removed = removed_records.iter().any(|removed| {
-                    removed.repodata_record.identifier == record.repodata_record.identifier
-                });
-                if owner_removed {
+            let owner = conda_owned
+                .get(&dist_info_rel.join("INSTALLER"))
+                .or_else(|| conda_owned.get(&dist_info_rel.join("RECORD")));
+            if let Some((record, owner_removed)) = owner {
+                if *owner_removed {
                     // The conda transaction unlinks the package and its `.dist-info` files.
                     continue;
                 }
@@ -1743,6 +1751,7 @@ pub(crate) fn uninstall_managed_wheels(
                 &site_packages,
                 prefix,
                 &canonical_prefix,
+                &conda_owned,
             )?;
 
             pending_uninstalls.push((dist_info, dist_label, layout.clone()));
@@ -1767,6 +1776,7 @@ fn validate_installed_wheel_record(
     site_packages: &Path,
     prefix: &Path,
     canonical_prefix: &Path,
+    conda_owned: &HashMap<PathBuf, (&PrefixRecord, bool)>,
 ) -> Result<()> {
     let record_path = dist_info.join("RECORD");
     let record_meta = fs::symlink_metadata(&record_path).map_err(|source| PkgError::Io {
@@ -1839,6 +1849,14 @@ fn validate_installed_wheel_record(
             ))
         })?;
         validate_relative_package_path(rel_to_prefix, dist_label)?;
+        // A wheel that installed over a file of a conda package that stays must not delete it on
+        // uninstall: the conda package is unchanged and is not linked again.
+        if let Some((record, false)) = conda_owned.get(rel_to_prefix) {
+            return Err(PkgError::Materialize(format!(
+                "refusing to uninstall `{dist_label}`: its `RECORD` entry `{}` belongs to conda package `{}`",
+                rec.path, record.repodata_record.identifier
+            )));
+        }
         // Reject entries resolving to `site-packages`, its ancestors, or top-level shared scheme
         // roots (`bin`, `lib`, `include`, `share`) so `uninstall_wheel`'s `remove_dir_all`
         // fallback cannot wipe shared prefix directories.
