@@ -4,14 +4,15 @@
       "accounts": [
         {
           "operations": [
-            {"sum": {"requests": 1000001}, "dimensions": {"actionType": "PutObject"}},
-            {"sum": {"requests": 12000000}, "dimensions": {"actionType": "GetObject"}},
-            {"sum": {"requests": 500000}, "dimensions": {"actionType": "HeadObject"}},
-            {"sum": {"requests": 42}, "dimensions": {"actionType": "DeleteObject"}}
+            {"sum": {"requests": 1000001, "responseBytes": 0, "responseObjectSize": 0}, "dimensions": {"storageClass": "Standard", "actionType": "PutObject"}},
+            {"sum": {"requests": 12000000, "responseBytes": 0, "responseObjectSize": 0}, "dimensions": {"storageClass": "Standard", "actionType": "GetObject"}},
+            {"sum": {"requests": 500000, "responseBytes": 0, "responseObjectSize": 0}, "dimensions": {"storageClass": "Standard", "actionType": "HeadObject"}},
+            {"sum": {"requests": 42, "responseBytes": 0, "responseObjectSize": 0}, "dimensions": {"storageClass": "Standard", "actionType": "DeleteObject"}}
           ],
           "storage": [
             {"max": {"payloadSize": 160000000000, "metadataSize": 1000000}, "dimensions": {"date": "2026-12-01", "storageClass": "Standard"}},
-            {"max": {"payloadSize": 176000000000, "metadataSize": 1000000}, "dimensions": {"date": "2026-12-02", "storageClass": "Standard"}}
+            {"max": {"payloadSize": 176000000000, "metadataSize": 1000000}, "dimensions": {"date": "2026-12-02", "storageClass": "Standard"}},
+            {"max": {"payloadSize": 0, "metadataSize": 0}, "dimensions": {"date": "2026-12-02", "storageClass": "InfrequentAccess"}}
           ]
         }
       ]

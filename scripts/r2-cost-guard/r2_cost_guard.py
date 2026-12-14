@@ -7,6 +7,7 @@ the account id.
 """
 
 import argparse
+import collections
 import datetime
 import decimal
 import http.client
@@ -57,15 +58,34 @@ CLASS_B = frozenset(
     }
 )
 FREE = frozenset({"DeleteObject", "DeleteBucket", "AbortMultipartUpload"})
+# A copy returns no object body, so only the object size measures the bytes it reads. The schema does not say if
+# the storage class of a copy row is the class of the source, so each copy is charged at the Infrequent Access
+# retrieval price, which is never lower than the retrieval price of the class of the row.
+COPIES = frozenset({"CopyObject", "UploadPartCopy"})
 
 D = decimal.Decimal
-CLASS_A_PRICE = D("4.50")
-CLASS_A_FREE = 1_000_000
-CLASS_B_PRICE = D("0.36")
-CLASS_B_FREE = 10_000_000
+Price = collections.namedtuple("Price", "class_a class_b storage retrieval free_a free_b free_storage")
+PRICES = {
+    "Standard": Price(
+        class_a=D("4.50"),
+        class_b=D("0.36"),
+        storage=D("0.0185"),
+        retrieval=D(0),
+        free_a=1_000_000,
+        free_b=10_000_000,
+        free_storage=D(10),
+    ),
+    "InfrequentAccess": Price(
+        class_a=D("9.00"),
+        class_b=D("0.90"),
+        storage=D("0.01"),
+        retrieval=D("0.01"),
+        free_a=0,
+        free_b=0,
+        free_storage=D(0),
+    ),
+}
 OPERATION_UNIT = 1_000_000
-STORAGE_PRICE = D("0.0185")
-STORAGE_FREE_GB_MONTHS = D(10)
 BYTES_PER_GB = 10**9
 DAYS_PER_BILLING_MONTH = 30
 
@@ -77,8 +97,8 @@ query R2MonthToDate($accountTag: string!, $bucket: string!, $start: Time!, $end:
         limit: %(limit)d
         filter: {bucketName: $bucket, datetime_geq: $start, datetime_lt: $end}
       ) {
-        sum { requests }
-        dimensions { actionType }
+        sum { requests responseBytes responseObjectSize }
+        dimensions { actionType storageClass }
       }
       storage: r2StorageAdaptiveGroups(
         limit: %(limit)d
@@ -194,7 +214,7 @@ def read_usage(request, account, bucket, now):
     nodes = accounts[0]
     if not isinstance(nodes, dict):
         raise GuardError("graphql: account is not an object")
-    return count_operations(rows(nodes, "operations")), storage_bytes(rows(nodes, "storage"))
+    return measure(rows(nodes, "operations"), rows(nodes, "storage"))
 
 
 def dig(value, *keys):
@@ -232,57 +252,82 @@ def error_code(error):
     return "no code" if code is None else shown_name(code, r"[A-Za-z_]{1,64}")
 
 
-def standard(row, node):
-    storage_class = dig(row, "dimensions", "storageClass")
-    if storage_class != "Standard":
-        raise GuardError(f"graphql: {node} holds storage class {shown_name(storage_class)}, only Standard has a price")
+def price_key(action):
+    if action in CLASS_A:
+        return "A"
+    if action in CLASS_B:
+        return "B"
+    if action in FREE:
+        return "free"
+    return None
 
 
-def count_operations(op_rows):
-    totals = {"A": 0, "B": 0, "free": 0}
-    unknown = set()
+def named(names, one, many, what):
+    shown = ", ".join(sorted(names))
+    return f"{one} {shown} has no {what}" if len(names) == 1 else f"{many} {shown} have no {what}"
+
+
+def measure(op_rows, storage_rows):
+    usage = {name: dict.fromkeys(("A", "B", "free", "bytes", "retrieved"), 0) for name in PRICES}
+    types, classes = set(), set()
+
+    def class_usage(row):
+        storage_class = dig(row, "dimensions", "storageClass")
+        if isinstance(storage_class, str) and storage_class in PRICES:
+            return usage[storage_class]
+        classes.add(shown_name(storage_class, r"[A-Za-z]{0,64}"))
+        return None
+
     for row in op_rows:
         action = dig(row, "dimensions", "actionType")
-        if not isinstance(action, str):
-            unknown.add(shown_name(action))
+        key = price_key(action) if isinstance(action, str) else None
+        if key is None:
+            types.add(shown_name(action))
+        used = class_usage(row)
+        if key is None or used is None:
             continue
-        if action in CLASS_A:
-            key = "A"
-        elif action in CLASS_B:
-            key = "B"
-        elif action in FREE:
-            key = "free"
-        else:
-            unknown.add(shown_name(action))
-            continue
-        totals[key] += count(row, "sum", "requests", "operations")
-    if unknown:
-        names = ", ".join(sorted(unknown))
-        if len(unknown) == 1:
-            raise GuardError(f"graphql: operation type {names} has no price class")
-        raise GuardError(f"graphql: operation types {names} have no price class")
-    return totals
-
-
-def storage_bytes(storage_rows):
-    total = 0
+        used[key] += count(row, "sum", "requests", "operations")
+        if action == "GetObject":
+            used["retrieved"] += count(row, "sum", "responseBytes", "operations")
+        elif action in COPIES:
+            usage["InfrequentAccess"]["retrieved"] += count(row, "sum", "responseObjectSize", "operations")
     for row in storage_rows:
-        standard(row, "storage")
-        total += count(row, "max", "payloadSize", "storage") + count(row, "max", "metadataSize", "storage")
-    return total
+        used = class_usage(row)
+        if used is not None:
+            used["bytes"] += count(row, "max", "payloadSize", "storage") + count(row, "max", "metadataSize", "storage")
+    unknown = []
+    if types:
+        unknown.append(named(types, "operation type", "operation types", "price class"))
+    if classes:
+        unknown.append(named(classes, "storage class", "storage classes", "price"))
+    if unknown:
+        raise GuardError("graphql: " + ", and ".join(unknown))
+    return usage
 
 
 def billed_units(excess, unit):
     return max(D(0), D(excess) / D(unit)).to_integral_value(rounding=decimal.ROUND_CEILING)
 
 
-def cost(operations, total_bytes):
-    gb_months = D(total_bytes) / BYTES_PER_GB / DAYS_PER_BILLING_MONTH
-    return (
-        billed_units(operations["A"] - CLASS_A_FREE, OPERATION_UNIT) * CLASS_A_PRICE
-        + billed_units(operations["B"] - CLASS_B_FREE, OPERATION_UNIT) * CLASS_B_PRICE
-        + billed_units(gb_months - STORAGE_FREE_GB_MONTHS, 1) * STORAGE_PRICE
-    ), gb_months
+def gigabytes(total_bytes):
+    return D(total_bytes) / BYTES_PER_GB
+
+
+def gb_months(total_bytes):
+    return gigabytes(total_bytes) / DAYS_PER_BILLING_MONTH
+
+
+def cost(usage):
+    total = D(0)
+    for name, price in PRICES.items():
+        used = usage[name]
+        total += (
+            billed_units(used["A"] - price.free_a, OPERATION_UNIT) * price.class_a
+            + billed_units(used["B"] - price.free_b, OPERATION_UNIT) * price.class_b
+            + billed_units(gb_months(used["bytes"]) - price.free_storage, 1) * price.storage
+            + billed_units(gigabytes(used["retrieved"]), 1) * price.retrieval
+        )
+    return total
 
 
 def access_enabled(answer, what):
@@ -334,8 +379,8 @@ def run(args, env, request, now, out):
         request = request or live_request(token)
     dry_run = args.dry_run or args.fixtures is not None
 
-    operations, total_bytes = read_usage(request, account, bucket, now)
-    total, gb_months = cost(operations, total_bytes)
+    usage = read_usage(request, account, bucket, now)
+    total = cost(usage)
     path = domain_path(account, bucket)
     enabled = access_enabled(request("GET", path), "GET custom domain")
     decision = decide(total, limit, enabled, dry_run)
@@ -343,10 +388,12 @@ def run(args, env, request, now, out):
 
     start, end = month_window(now)
     print(f"month to date (UTC): {iso(start)} to {iso(end)}", file=out)
-    print(f"class A requests: {operations['A']}", file=out)
-    print(f"class B requests: {operations['B']}", file=out)
-    print(f"free requests: {operations['free']}", file=out)
-    print(f"storage GB-month: {gb_months:.6f}", file=out)
+    for name, used in usage.items():
+        print(
+            f"{name}: class A requests {used['A']}, class B requests {used['B']}, free requests {used['free']}, "
+            f"storage GB-month {gb_months(used['bytes']):.6f}, retrieval GB {gigabytes(used['retrieved']):.6f}",
+            file=out,
+        )
     print(f"cost USD: {shown}", file=out)
     print(f"limit USD: {limit}", file=out)
     print(f"public access at {DOMAIN}: {'on' if enabled else 'off'}", file=out)

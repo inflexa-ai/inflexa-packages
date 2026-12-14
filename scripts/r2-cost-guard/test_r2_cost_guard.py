@@ -31,8 +31,11 @@ LIVE_ENV = {
 }
 
 
-def op(action, requests):
-    return {"sum": {"requests": requests}, "dimensions": {"actionType": action}}
+def op(action, requests, storage_class="Standard", *, response_bytes=0, object_size=0):
+    return {
+        "sum": {"requests": requests, "responseBytes": response_bytes, "responseObjectSize": object_size},
+        "dimensions": {"actionType": action, "storageClass": storage_class},
+    }
 
 
 def day(date, payload, metadata=0, storage_class="Standard"):
@@ -140,6 +143,81 @@ class CostTest(unittest.TestCase):
         self.assertEqual(self.cost_of([], [day("2026-12-01", 300 * gb)]), 0)
         self.assertEqual(self.cost_of([], [day("2026-12-01", 300 * gb, 1)]), decimal.Decimal("0.0185"))
 
+    def test_infrequent_access_is_priced_with_its_own_table_and_no_free_quota(self):
+        gb = guard.BYTES_PER_GB
+        total = self.cost_of(
+            [
+                op("PutObject", 900_000),
+                op("GetObject", 9_000_000),
+                op("PutObject", 1, "InfrequentAccess"),
+                op("GetObject", 1, "InfrequentAccess", response_bytes=15 * gb // 10),
+            ],
+            [
+                day("2026-12-01", 150 * gb),
+                day("2026-12-01", 30 * gb, 0, "InfrequentAccess"),
+                day("2026-12-02", 0, 0, "InfrequentAccess"),
+            ],
+        )
+        # $9.00 Class A + $0.90 Class B + 1 GB-month × $0.01 + 2 GB retrieval × $0.01
+        self.assertEqual(total, decimal.Decimal("9.93"))
+
+    def test_a_zero_byte_infrequent_access_row_costs_nothing(self):
+        self.assertEqual(self.cost_of([], [day("2026-12-01", 0, 0, "InfrequentAccess")]), 0)
+
+    def test_infrequent_access_has_no_free_storage(self):
+        self.assertEqual(self.cost_of([], [day("2026-12-01", 1, 0, "InfrequentAccess")]), decimal.Decimal("0.01"))
+
+    def test_infrequent_access_class_a_and_class_b_have_their_own_prices(self):
+        self.assertEqual(self.cost_of([op("PutObject", 1, "InfrequentAccess")]), decimal.Decimal("9.00"))
+        self.assertEqual(self.cost_of([op("GetObject", 1, "InfrequentAccess")]), decimal.Decimal("0.90"))
+
+    def test_retrieval_of_a_read_is_the_bytes_of_the_answer(self):
+        gb = guard.BYTES_PER_GB
+        cases = [
+            ([op("GetObject", 0, "InfrequentAccess", response_bytes=gb)], decimal.Decimal("0.01")),
+            ([op("GetObject", 0, "InfrequentAccess", response_bytes=gb + 1)], decimal.Decimal("0.02")),
+            ([op("GetObject", 0, "InfrequentAccess", response_bytes=1000, object_size=1000 * gb)], decimal.Decimal("0.01")),
+            ([op("HeadObject", 0, "InfrequentAccess", response_bytes=gb, object_size=gb)], 0),
+            ([op("GetObject", 0, "Standard", response_bytes=10**6 * gb, object_size=10**6 * gb)], 0),
+            (
+                [
+                    op("GetObject", 0, "InfrequentAccess", response_bytes=4 * gb // 10),
+                    op("GetObject", 0, "InfrequentAccess", response_bytes=4 * gb // 10),
+                ],
+                decimal.Decimal("0.01"),
+            ),
+        ]
+        for rows, expected in cases:
+            with self.subTest(rows=rows):
+                self.assertEqual(self.cost_of(rows), expected)
+
+    def test_a_copy_is_priced_as_an_infrequent_access_retrieval(self):
+        gb = guard.BYTES_PER_GB
+        cases = [
+            ([op("CopyObject", 0, "Standard", response_bytes=100, object_size=gb)], decimal.Decimal("0.01")),
+            ([op("UploadPartCopy", 0, "Standard", response_bytes=100, object_size=gb + 1)], decimal.Decimal("0.02")),
+            ([op("CopyObject", 0, "InfrequentAccess", response_bytes=100, object_size=gb + 1)], decimal.Decimal("0.02")),
+            (
+                [
+                    op("CopyObject", 0, "Standard", object_size=6 * gb // 10),
+                    op("UploadPartCopy", 0, "InfrequentAccess", object_size=6 * gb // 10),
+                ],
+                decimal.Decimal("0.02"),
+            ),
+        ]
+        for rows, expected in cases:
+            with self.subTest(rows=rows):
+                self.assertEqual(self.cost_of(rows), expected)
+        code, out, err, _ = run(["--dry-run"], request=FakeCloudflare(usage([op("CopyObject", 0, "Standard", object_size=gb)])))
+        self.assertEqual(code, 0, err)
+        self.assertIn("Standard: class A requests 0, class B requests 0, free requests 0, storage GB-month 0.000000, retrieval GB 0.000000\n", out)
+        self.assertIn("InfrequentAccess: class A requests 0, class B requests 0, free requests 0, storage GB-month 0.000000, retrieval GB 1.000000\n", out)
+
+    def test_the_query_groups_the_operations_by_storage_class_and_reads_the_retrieved_bytes_and_the_object_size(self):
+        operations = guard.QUERY.partition("operations:")[2].partition("storage:")[0]
+        self.assertRegex(operations, r"sum \{ requests responseBytes responseObjectSize \}")
+        self.assertRegex(operations, r"dimensions \{ actionType storageClass \}")
+
     def test_empty_nodes_are_zero_usage(self):
         self.assertEqual(self.cost_of([], []), 0)
 
@@ -229,6 +307,16 @@ class DryRunTest(unittest.TestCase):
         code, out, err, outputs = run(["--fixtures", FIXTURES], env={"R2_MONTHLY_LIMIT_USD": "15"})
         self.assertEqual(code, 0, err)
         self.assertIn("cost USD: 5.6170", out)
+        self.assertIn(
+            "Standard: class A requests 1000001, class B requests 12500000, free requests 42, "
+            "storage GB-month 11.200067, retrieval GB 0.000000\n",
+            out,
+        )
+        self.assertIn(
+            "InfrequentAccess: class A requests 0, class B requests 0, free requests 0, "
+            "storage GB-month 0.000000, retrieval GB 0.000000\n",
+            out,
+        )
         self.assertIn("dry run: yes", out)
         self.assertEqual(outputs["decision"], "keep")
 
@@ -292,10 +380,27 @@ class FailClosedTest(unittest.TestCase):
         for action in (f"Get{ACCOUNT}", "Get Object", "Get_Object", None, 7, "A" * 65, {}, []):
             with self.subTest(action=action):
                 self.assert_fails(usage([op(action, 1)]), "operation type (a malformed value) has no price class")
-        self.assert_fails(usage([], [day("2026-12-01", 1, 0, f"x{TOKEN}")]), "storage class (a malformed value)")
 
-    def test_a_storage_class_other_than_standard_fails_the_run(self):
-        self.assert_fails(usage([], [day("2026-12-01", 1, 0, "InfrequentAccess")]), "storage class 'InfrequentAccess'")
+    def test_a_malformed_storage_class_is_not_echoed(self):
+        for storage_class in (f"x{TOKEN}", "Infrequent Access", None, 7, {}, []):
+            with self.subTest(storage_class=storage_class):
+                self.assert_fails(usage([], [day("2026-12-01", 1, 0, storage_class)]), "storage class (a malformed value) has no price")
+                self.assert_fails(usage([op("GetObject", 1, storage_class)]), "storage class (a malformed value) has no price")
+
+    def test_an_unknown_storage_class_fails_the_run(self):
+        self.assert_fails(usage([], [day("2026-12-01", 1, 0, "Glacier")]), "graphql: storage class 'Glacier' has no price")
+        self.assert_fails(usage([op("GetObject", 1, "Glacier")]), "graphql: storage class 'Glacier' has no price")
+        self.assert_fails(usage([op("GetBucketSippyConfiguration", 1, "")]), "graphql: storage class '' has no price")
+
+    def test_one_error_names_all_unknown_storage_classes_and_operation_types(self):
+        answer = usage(
+            [op("RenameObject", 1, "Cold"), op("PutObject", 1, "InfrequentAccess")],
+            [day("2026-12-01", 1, 0, "Archive"), day("2026-12-01", 1, 0, ""), day("2026-12-02", 1, 0, "Archive")],
+        )
+        self.assert_fails(
+            answer,
+            "graphql: operation type 'RenameObject' has no price class, and storage classes '', 'Archive', 'Cold' have no price",
+        )
 
     def test_a_missing_account_or_node_fails_the_run(self):
         cases = [
@@ -318,16 +423,18 @@ class FailClosedTest(unittest.TestCase):
 
     def test_a_malformed_row_fails_the_run(self):
         cases = [
-            usage([{"sum": {}, "dimensions": {"actionType": "GetObject"}}]),
-            usage([op("GetObject", -1)]),
-            usage([op("GetObject", "12")]),
-            usage([op("GetObject", True)]),
-            usage([op("GetObject", 1.5)]),
-            usage([], [{"max": {"payloadSize": 1}, "dimensions": {"date": "2026-12-01", "storageClass": "Standard"}}]),
+            (usage([{"sum": {}, "dimensions": {"actionType": "GetObject", "storageClass": "Standard"}}]), "sum.requests"),
+            (usage([op("GetObject", 1, "Standard", response_bytes=-1)]), "sum.responseBytes"),
+            (usage([op("CopyObject", 1, "Standard", object_size=-1)]), "sum.responseObjectSize"),
+            (usage([op("GetObject", -1)]), "sum.requests"),
+            (usage([op("GetObject", "12")]), "sum.requests"),
+            (usage([op("GetObject", True)]), "sum.requests"),
+            (usage([op("GetObject", 1.5)]), "sum.requests"),
+            (usage([], [{"max": {"payloadSize": 1}, "dimensions": {"date": "2026-12-01", "storageClass": "Standard"}}]), "max.metadataSize"),
         ]
-        for answer in cases:
+        for answer, field in cases:
             with self.subTest(answer=answer):
-                self.assert_fails(answer, "has no valid")
+                self.assert_fails(answer, f"has no valid {field}")
 
     def test_a_malformed_domain_answer_fails_the_run(self):
         for answer in [{"success": False, "result": None}, {"success": True, "result": {"enabled": "true"}}, {"success": True}]:
