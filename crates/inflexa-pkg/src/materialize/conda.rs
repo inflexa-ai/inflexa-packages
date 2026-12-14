@@ -47,7 +47,7 @@ pub(crate) struct PreflightCustomConda {
     pub(crate) archive_path: PathBuf,
     pub(crate) sha256: Sha256Hash,
     pub(crate) md5: Option<Md5Hash>,
-    pub(crate) entry_paths: Vec<PathBuf>,
+    pub(crate) entries: Vec<(PathBuf, PathType)>,
     pub(crate) is_noarch_python: bool,
     pub(crate) entry_point_commands: Vec<String>,
 }
@@ -138,7 +138,7 @@ pub(crate) fn preflight_custom_conda_archive(
         None
     };
 
-    let mut entry_paths = Vec::new();
+    let mut entries = Vec::new();
     match rattler_package_streaming::seek::read_package_file::<PathsJson>(archive_path) {
         Ok(paths_json) => {
             for entry in &paths_json.paths {
@@ -149,7 +149,7 @@ pub(crate) fn preflight_custom_conda_archive(
                     expected.noarch.is_python(),
                     cache_key,
                 )?;
-                entry_paths.push(entry.relative_path.clone());
+                entries.push((entry.relative_path.clone(), entry.path_type));
             }
         }
         Err(ExtractError::MissingComponent) => {
@@ -163,7 +163,7 @@ pub(crate) fn preflight_custom_conda_archive(
                             expected.noarch.is_python(),
                             cache_key,
                         )?;
-                        entry_paths.push(PathBuf::from(path));
+                        entries.push((PathBuf::from(path), PathType::HardLink));
                     }
                 }
                 Err(ExtractError::MissingComponent) => {
@@ -214,56 +214,64 @@ pub(crate) fn preflight_custom_conda_archive(
         archive_path: archive_path.to_path_buf(),
         sha256: actual_sha256,
         md5: actual_md5,
-        entry_paths,
+        entries,
         is_noarch_python: expected.noarch.is_python(),
         entry_point_commands,
     })
 }
 
-/// The prefix-relative paths that a desired conda package writes: each entry through the
-/// `noarch: python` remap of `rattler`, and `bin/<command>` for each `noarch: python` entry
-/// point (`write_unix_python_entry_point`).
+/// The prefix-relative paths that a desired conda package writes, each with its path type: each
+/// entry through the `noarch: python` remap of `rattler`, and `bin/<command>` for each
+/// `noarch: python` entry point (`write_unix_python_entry_point`).
 pub(crate) fn conda_destinations(
     source: &CondaPackageSource,
     python_info: &PythonInfo,
-) -> Vec<PathBuf> {
-    let (paths, is_noarch_python, commands): (Vec<&Path>, bool, Vec<&str>) = match source {
-        CondaPackageSource::CachedDir(preflight) => (
-            preflight
-                .paths_json
-                .paths
-                .iter()
-                .map(|entry| entry.relative_path.as_path())
-                .collect(),
-            preflight.index_json.noarch.is_python(),
-            preflight
-                .link_json
-                .iter()
-                .flat_map(noarch_python_entry_points)
-                .map(|entry_point| entry_point.command.as_str())
-                .collect(),
-        ),
-        CondaPackageSource::CustomArchive(custom) => (
-            custom.entry_paths.iter().map(PathBuf::as_path).collect(),
-            custom.is_noarch_python,
-            custom
-                .entry_point_commands
-                .iter()
-                .map(String::as_str)
-                .collect(),
-        ),
-    };
+) -> Vec<(PathBuf, PathType)> {
+    let (paths, is_noarch_python, commands): (Vec<(&Path, PathType)>, bool, Vec<&str>) =
+        match source {
+            CondaPackageSource::CachedDir(preflight) => (
+                preflight
+                    .paths_json
+                    .paths
+                    .iter()
+                    .map(|entry| (entry.relative_path.as_path(), entry.path_type))
+                    .collect(),
+                preflight.index_json.noarch.is_python(),
+                preflight
+                    .link_json
+                    .iter()
+                    .flat_map(noarch_python_entry_points)
+                    .map(|entry_point| entry_point.command.as_str())
+                    .collect(),
+            ),
+            CondaPackageSource::CustomArchive(custom) => (
+                custom
+                    .entries
+                    .iter()
+                    .map(|(path, path_type)| (path.as_path(), *path_type))
+                    .collect(),
+                custom.is_noarch_python,
+                custom
+                    .entry_point_commands
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+            ),
+        };
     let mut destinations = Vec::with_capacity(paths.len() + commands.len());
-    for path in paths {
+    for (path, path_type) in paths {
         let target = if is_noarch_python {
             python_info.get_python_noarch_target_path(path)
         } else {
             std::borrow::Cow::Borrowed(path)
         };
-        destinations.push(normalize_lexical_path(&target));
+        destinations.push((normalize_lexical_path(&target), path_type));
     }
     for command in commands {
-        destinations.push(normalize_lexical_path(&python_info.bin_dir.join(command)));
+        destinations.push((
+            normalize_lexical_path(&python_info.bin_dir.join(command)),
+            PathType::HardLink,
+        ));
     }
     destinations
 }
@@ -1211,9 +1219,6 @@ fn collect_parent_dirs(path: &Path, out: &mut HashSet<PathBuf>) {
 }
 
 pub(crate) const INSTALLER_DIRS: [&str; 2] = ["conda-meta", "__clobbers__"];
-/// Prefix roots that more than one package shares. A wheel `RECORD` entry must not delete one.
-pub(crate) const SHARED_SCHEME_ROOTS: [&str; 6] =
-    ["bin", "lib", "include", "share", "Scripts", "Lib"];
 
 /// A reserved name matches in each ASCII case, because a case-insensitive filesystem (APFS on
 /// macOS) resolves `Conda-Meta/x` into `conda-meta/`. Package paths stay byte-exact.

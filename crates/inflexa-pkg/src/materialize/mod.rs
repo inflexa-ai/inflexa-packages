@@ -4,9 +4,11 @@ mod pypi;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use rattler::install::{InstallDriver, PythonInfo, Transaction, unlink_package};
+use rattler_conda_types::package::PathType;
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::{PackageName, PrefixRecord, RepoDataRecord, Subdir};
 use uv_install_wheel::InstallState;
@@ -20,8 +22,8 @@ use crate::materialize::conda::{
     unpack_and_link_custom_conda, validate_existing_prefix_records,
 };
 use crate::materialize::pypi::{
-    ResolvedWheel, build_python_layout, index_custom_wheels, install_resolved_wheel,
-    resolve_pypi_wheels, uninstall_managed_wheels,
+    ResolvedWheel, WheelDestinations, build_python_layout, index_custom_wheels,
+    install_resolved_wheel, resolve_pypi_wheels, uninstall_managed_wheels,
 };
 
 pub use crate::materialize::conda::LinkStrategy;
@@ -449,7 +451,7 @@ fn validate_tools_environment(
 }
 
 // `uv` replaces each file that it writes, so a path that a conda package also writes would
-// belong to two records. Refuse the shared path before the prefix exists.
+// belong to two records. Refuse each overlap before the prefix exists.
 fn refuse_shared_wheel_conda_paths(
     wheels: &[ResolvedWheel],
     conda_sources: &BTreeMap<String, CondaPackageSource>,
@@ -461,32 +463,76 @@ fn refuse_shared_wheel_conda_paths(
     if wheels.is_empty() {
         return Ok(());
     }
-    let mut owners: BTreeMap<PathBuf, &str> = BTreeMap::new();
+    let mut owners: BTreeMap<PathBuf, (&str, PathType)> = BTreeMap::new();
     for (key, source) in conda_sources {
-        for path in conda_destinations(source, python_info) {
-            owners.insert(path, key);
+        for (path, path_type) in conda_destinations(source, python_info) {
+            owners.insert(path, (key, path_type));
         }
     }
+    let site_packages = normalize_lexical_path(&python_info.site_packages_path);
     for wheel in wheels {
-        let dist_info_dir = &wheel.destinations.dist_info_dir;
-        // `Path` orders by component, so each path below `dist_info_dir` follows it at once.
-        let below_dist_info = owners
-            .range(dist_info_dir.clone()..)
-            .take_while(|(path, _)| path.starts_with(dist_info_dir));
-        let shared_file = wheel
-            .destinations
-            .files
-            .iter()
-            .filter_map(|path| owners.get_key_value(path));
-        if let Some((path, key)) = below_dist_info.chain(shared_file).next() {
+        if let Some((conda_path, key, wheel_path)) =
+            first_conda_overlap(&wheel.destinations, &owners, &site_packages)
+        {
             return Err(PkgError::Materialize(format!(
-                "PyPI wheel `{}` and conda package `{key}` both install `{}`",
+                "PyPI wheel `{}` and conda package `{key}` both install `{}` (wheel path `{}`)",
                 wheel.filename,
-                path.display()
+                conda_path.display(),
+                wheel_path.display()
             )));
         }
     }
     Ok(())
+}
+
+/// The first conda path that a wheel would replace, remove, or write through, with its package
+/// key and the wheel path:
+/// - a conda path at or below a directory that the wheel owns (`.dist-info`, `.data`), or at or
+///   below a wheel file
+/// - a conda file or softlink above a wheel file: the wheel writes through the softlink, or
+///   fails on the file after the prefix changed
+/// - a conda `__pycache__/` path in a directory above a wheel file below `site-packages`:
+///   `uninstall_wheel` removes `__pycache__` of each such directory on the next run
+fn first_conda_overlap<'a>(
+    wheel: &'a WheelDestinations,
+    owners: &'a BTreeMap<PathBuf, (&'a str, PathType)>,
+    site_packages: &Path,
+) -> Option<(&'a Path, &'a str, &'a Path)> {
+    // `Path` orders by component, so each path below `dir` follows `dir` at once.
+    let at_or_below = |dir: &Path| {
+        owners
+            .range::<Path, _>((Bound::Included(dir), Bound::Unbounded))
+            .take_while(move |(path, _)| path.starts_with(dir))
+            .map(|(path, (key, _))| (path.as_path(), *key))
+            .next()
+    };
+    for dir in [&wheel.dist_info_dir, &wheel.data_dir] {
+        if let Some((path, key)) = at_or_below(dir) {
+            return Some((path, key, dir));
+        }
+    }
+    for file in &wheel.files {
+        if let Some((path, key)) = at_or_below(file) {
+            return Some((path, key, file));
+        }
+        for ancestor in file.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if let Some((path, (key, path_type))) = owners.get_key_value(ancestor)
+                && *path_type != PathType::Directory
+            {
+                return Some((path, key, file));
+            }
+            if ancestor.starts_with(site_packages)
+                && ancestor != site_packages
+                && let Some((path, key)) = at_or_below(&ancestor.join("__pycache__"))
+            {
+                return Some((path, key, file));
+            }
+        }
+    }
+    None
 }
 
 async fn resolve_conda_packages(

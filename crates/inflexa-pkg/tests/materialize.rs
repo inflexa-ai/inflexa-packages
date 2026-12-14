@@ -6404,16 +6404,12 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
             "0",
             &host,
             NoArchType::none(),
-            vec![
-                regular_file(
-                    &format!("{site_packages}/Snap_Tool-1.0.0.dist-info/INSTALLER"),
-                    b"pip\n",
-                ),
-                regular_file(
-                    &format!("{site_packages}/Snap_Tool-1.0.0.dist-info/RECORD"),
-                    b"Snap_Tool/__init__.py,,\n",
-                ),
-            ],
+            // `install_wheel` writes `INSTALLER`, but the wheel archive does not hold it: only
+            // the ownership of the whole `.dist-info` directory sees this collision.
+            vec![regular_file(
+                &format!("{site_packages}/Snap_Tool-1.0.0.dist-info/INSTALLER"),
+                b"pip\n",
+            )],
             Vec::new(),
         ),
     );
@@ -6429,11 +6425,11 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
     );
 
     let shared_path = format!("{site_packages}/shared_mod/__init__.py");
-    let shared_mod_spec = || {
+    let shared_mod_spec = |build: &str| {
         conda_spec(
             "shared-mod",
             "1.0.0",
-            "pyh_0",
+            build,
             "noarch",
             NoArchType::python(),
             vec![regular_file(
@@ -6443,7 +6439,7 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
             Vec::new(),
         )
     };
-    let payload_rec = cached_conda_package(&archives_dir, &pkg_cache, &shared_mod_spec());
+    let payload_rec = cached_conda_package(&archives_dir, &pkg_cache, &shared_mod_spec("pyh_0"));
     let payload_whl = cached_wheel(
         &archives_dir,
         &pkg_cache,
@@ -6686,10 +6682,185 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
         }
     }
 
+    // Each case: a conda package, the wheel files, the wheel console scripts, and the conda path
+    // that the message names. The path is not always equal to a wheel path: a conda file or
+    // softlink above a wheel path, a conda path below a wheel file, the transient `.data` tree of
+    // the wheel, and a conda `__pycache__/` that `uninstall_wheel` removes all overlap.
+    let relation_cases = vec![
+        (
+            "data-platlib",
+            conda_spec(
+                "platlib-owner",
+                "1.0.0",
+                "0",
+                &host,
+                NoArchType::none(),
+                vec![regular_file(
+                    &format!("{site_packages}/qlib/core.so"),
+                    b"conda\n",
+                )],
+                Vec::new(),
+            ),
+            vec![("{data}/platlib/qlib/core.so", "wheel\n")],
+            Vec::new(),
+            format!("{site_packages}/qlib/core.so"),
+        ),
+        (
+            "pip-launcher",
+            conda_spec(
+                "launcher-owner",
+                "1.0.0",
+                "0",
+                &host,
+                NoArchType::none(),
+                vec![regular_file("bin/pip3.12", b"#!/bin/sh\n")],
+                Vec::new(),
+            ),
+            Vec::new(),
+            vec!["pip3"],
+            "bin/pip3.12".to_string(),
+        ),
+        (
+            "below-conda-softlink",
+            conda_spec(
+                "alias-owner",
+                "1.0.0",
+                "0",
+                &host,
+                NoArchType::none(),
+                vec![
+                    regular_file("share/terminfo/x/xterm", b"conda\n"),
+                    FixtureFileSpec::SoftLink {
+                        rel_path: "lib/terminfo".to_string(),
+                        target: "../share/terminfo".to_string(),
+                    },
+                ],
+                Vec::new(),
+            ),
+            vec![("{data}/data/lib/terminfo/x/xterm", "wheel\n")],
+            Vec::new(),
+            "lib/terminfo".to_string(),
+        ),
+        (
+            "below-conda-file",
+            conda_spec(
+                "file-owner",
+                "1.0.0",
+                "0",
+                &host,
+                NoArchType::none(),
+                vec![regular_file("share/snapdir", b"conda\n")],
+                Vec::new(),
+            ),
+            vec![("{data}/data/share/snapdir/x.json", "{}\n")],
+            Vec::new(),
+            "share/snapdir".to_string(),
+        ),
+        (
+            "conda-below-wheel-file",
+            conda_spec(
+                "below-owner",
+                "1.0.0",
+                "0",
+                &host,
+                NoArchType::none(),
+                vec![regular_file("share/snapfile/y", b"conda\n")],
+                Vec::new(),
+            ),
+            vec![("{data}/data/share/snapfile", "wheel\n")],
+            Vec::new(),
+            "share/snapfile/y".to_string(),
+        ),
+        (
+            "transient-data-dir",
+            conda_spec(
+                "data-dir-owner",
+                "1.0.0",
+                "0",
+                &host,
+                NoArchType::none(),
+                vec![regular_file(
+                    &format!("{site_packages}/{{data}}/x"),
+                    b"conda\n",
+                )],
+                Vec::new(),
+            ),
+            vec![("{data}/data/share/snap14.json", "{}\n")],
+            Vec::new(),
+            format!("{site_packages}/{{data}}/x"),
+        ),
+        (
+            "conda-pycache",
+            conda_spec(
+                "hostpkg",
+                "1.0.0",
+                "0",
+                &host,
+                NoArchType::none(),
+                vec![
+                    regular_file(&format!("{site_packages}/hostpkg/__init__.py"), b"\n"),
+                    regular_file(
+                        &format!("{site_packages}/hostpkg/__pycache__/__init__.cpython-312.pyc"),
+                        b"pyc\n",
+                    ),
+                ],
+                Vec::new(),
+            ),
+            vec![("hostpkg/plugin.py", "X = 15\n")],
+            Vec::new(),
+            format!("{site_packages}/hostpkg/__pycache__/__init__.cpython-312.pyc"),
+        ),
+    ];
+    for (index, (label, conda, files, scripts, path)) in relation_cases.into_iter().enumerate() {
+        let version = format!("{}.0.0", 20 + index);
+        let mut wheel_files_list = wheel_files(&[("Snap_Tool/__init__.py", b"X = 0\n")]);
+        let data = format!("Snap_Tool-{version}.data");
+        for (rel, content) in files {
+            wheel_files_list.push((rel.replace("{data}", &data), content.as_bytes().to_vec()));
+        }
+        let console_scripts = scripts
+            .into_iter()
+            .map(|name| (name.to_string(), "Snap_Tool.cli:main".to_string()))
+            .collect();
+        let mut conda = conda;
+        for file in &mut conda.files {
+            if let FixtureFileSpec::Regular { rel_path, .. } = file {
+                *rel_path = rel_path.replace("{data}", &data);
+            }
+        }
+        let conda_rec = cached_conda_package(&archives_dir, &pkg_cache, &conda);
+        let wheel_name = cached_wheel(
+            &archives_dir,
+            &pkg_cache,
+            &wheel_spec("Snap_Tool", &version, wheel_files_list, console_scripts),
+        );
+        let package_key = format!(
+            "{}-{}-{}",
+            conda_rec.package_record.name.as_normalized(),
+            conda_rec.package_record.version,
+            conda_rec.package_record.build
+        );
+        let path = path.replace("{data}", &data);
+        let lock = work.path().join(format!("{label}.lock"));
+        lock_with(
+            &lock,
+            subdir,
+            vec![py_rec.clone(), conda_rec],
+            vec![pypi_lock_entry("Snap_Tool", &version, &wheel_name)],
+        );
+        let prefix = work.path().join(format!("prefix-{label}"));
+        let out = run_materialize(&lock, &pkg_cache, None, &prefix, work.path());
+        if let Err(reason) = refusal_gap(&out, &wheel_name, &package_key, &path, &prefix) {
+            gaps.push(format!("{label}: {reason}"));
+        }
+    }
+
     // Each side also from `custom-pkgs/`: the conda package as a locked archive and as an
-    // unmatched archive, and the wheel as an archive.
+    // unmatched archive, and the wheel as an archive. `pkg-cache/` does not hold the build
+    // `pyh_1`, so the conda package can only come from the archive.
     let custom_conda_dir = work.path().join("custom-pkgs-conda");
-    let (_, shared_mod_custom_rec) = build_conda_archive(&custom_conda_dir, &shared_mod_spec());
+    let (_, shared_mod_custom_rec) =
+        build_conda_archive(&custom_conda_dir, &shared_mod_spec("pyh_1"));
     let custom_wheel_dir = work.path().join("custom-pkgs-wheel");
     let dist_info_custom_rec = cached_conda_package(
         &archives_dir,
@@ -6700,16 +6871,12 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
             "0",
             &host,
             NoArchType::none(),
-            vec![
-                regular_file(
-                    &format!("{site_packages}/Snap_Tool-1.1.0.dist-info/INSTALLER"),
-                    b"pip\n",
-                ),
-                regular_file(
-                    &format!("{site_packages}/Snap_Tool-1.1.0.dist-info/RECORD"),
-                    b"Snap_Tool/__init__.py,,\n",
-                ),
-            ],
+            // `install_wheel` writes `INSTALLER`, but the wheel archive does not hold it: only
+            // the ownership of the whole `.dist-info` directory sees this collision.
+            vec![regular_file(
+                &format!("{site_packages}/Snap_Tool-1.1.0.dist-info/INSTALLER"),
+                b"pip\n",
+            )],
             Vec::new(),
         ),
     );
@@ -6728,7 +6895,7 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
             vec![py_rec.clone(), shared_mod_custom_rec.clone()],
             "2.0.0",
             payload_whl.as_str(),
-            "shared-mod-1.0.0-pyh_0",
+            "shared-mod-1.0.0-pyh_1",
             shared_path.as_str(),
             Some(custom_conda_dir.as_path()),
         ),
@@ -6737,7 +6904,7 @@ fn scenario_wheel_and_conda_package_that_write_the_same_path_fail_before_prefix_
             vec![py_rec.clone()],
             "2.0.0",
             payload_whl.as_str(),
-            "shared-mod-1.0.0-pyh_0",
+            "shared-mod-1.0.0-pyh_1",
             shared_path.as_str(),
             Some(custom_conda_dir.as_path()),
         ),
@@ -6868,6 +7035,7 @@ fn scenario_wheel_data_categories_land_at_their_scheme_roots() {
                     "Snap_Tool-8.0.0.data/purelib/plib/__init__.py",
                     b"from wheel\n",
                 ),
+                ("Snap_Tool-8.0.0.data/platlib/qlib/core.so", b"wheel\n"),
             ]),
             vec![("snapcmd".to_string(), "Snap_Tool.cli:main".to_string())],
         ),
@@ -6893,6 +7061,7 @@ fn scenario_wheel_data_categories_land_at_their_scheme_roots() {
         "share/snap_tool/config.json",
         "include/python3.12/snap-tool/z.h",
         "lib/python3.12/site-packages/plib/__init__.py",
+        "lib/python3.12/site-packages/qlib/core.so",
         "lib/python3.12/site-packages/Snap_Tool/__init__.py",
         "lib/python3.12/site-packages/Snap_Tool-8.0.0.dist-info/INSTALLER",
     ] {
@@ -7010,6 +7179,32 @@ fn scenario_reserved_installer_directory_names_ignore_ascii_case() {
     {
         gaps.push(format!(
             "cached wheel RECORD entry: exit {:?}, prefix exists {}, stderr: {stderr}",
+            out.status.code(),
+            prefix.exists()
+        ));
+    }
+
+    // The same cached wheel with a `RECORD` that omits the file: only the directory walk of
+    // `.data/data/` sees it, and `install_data` would move it before it fails on `RECORD`.
+    let record_path = pkg_cache
+        .join(stem)
+        .join("Snap_Tool-1.0.0.dist-info/RECORD");
+    let record = fs::read_to_string(&record_path).expect("read cached RECORD");
+    let record: String = record
+        .lines()
+        .filter(|line| !line.contains("Conda-Meta"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&record_path, record).expect("write cached RECORD");
+    let prefix = work.path().join("prefix-wheel-data-dir");
+    let out = run_materialize(&lock, &pkg_cache, None, &prefix, work.path());
+    let stderr = stderr_of(&out);
+    if out.status.code() != Some(i32::from(EXIT_ERROR))
+        || !stderr.contains("forbidden `.data/data/Conda-Meta` directory")
+        || prefix.exists()
+    {
+        gaps.push(format!(
+            "cached wheel .data/data directory: exit {:?}, prefix exists {}, stderr: {stderr}",
             out.status.code(),
             prefix.exists()
         ));
