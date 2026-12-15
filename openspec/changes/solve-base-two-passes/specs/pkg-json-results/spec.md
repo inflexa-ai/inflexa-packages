@@ -1,0 +1,38 @@
+## MODIFIED Requirements
+
+### Requirement: `solve` result
+With the outcome `solved`, the `solve` result SHALL hold:
+- `lock`: the path of the written `project.lock`
+- `platforms`: the solved platforms
+- `envs`: an object from each Tier 3 environment name to the path of its written lock
+- `dropped`: one entry for each dropped catalog package (see the requirement of Tier 2 in `pkg-solve`), with the fields `name`, `version`, `ecosystem` (`conda` or `pypi`), `environment`, `platform`, `reason`, and `needed_by`, in the order of the solve
+- `moved`: one entry for each base package that changed its version (see the requirement of Tier 1 in `pkg-solve`), with the fields `name`, `from`, `to`, `ecosystem` (`conda` or `pypi`), `environment`, `platform`, `reason`, `needed_by`, `suggestion` (`pin-base` or null), and `pin` (a requirement, or null when `suggestion` is null), in the order of the solve
+
+With the outcome `conflict`, the result SHALL hold `conflict` and, when a file exists at the `--output` path, `stale_lock` with that path. `conflict` SHALL have the fields:
+- `root`: the `environment`, `platform`, and `ecosystem` of the solve that failed, and `requested`, the project requirements of that environment and ecosystem
+- `solver`: `resolvo` for the ecosystem `conda`, `pubgrub` for the ecosystem `pypi`
+- `chain`: a list of requirements (see the requirement of Tier 4 in `pkg-solve`)
+- `reason`: the derivation of the solver, as the solver gives it
+- `suggestion`: `relax-pin`, `replace-or-remove`, `named-environment`, or null
+
+A requirement SHALL have the fields `name`, `specifier`, and `source`. `specifier` SHALL be the requirement as the solver saw it without the name, or `*` when it has no constraint. `source` SHALL be `project` for a requirement of `project.toml` and `base.lock` for a catalog package of the base lockfile.
+
+`moved` is an additive field, and the `schema` number of the `solve` result SHALL not change for it.
+
+The text report of a solved result SHALL give one line for each move, with the ecosystem, the environment, the platform, the name, `from`, `to`, the requirements of `needed_by`, and `pin` when it is not null. The line SHALL say that `pin` keeps the moved package at its base version, not the whole base. When `needed_by` is empty, the line SHALL say that the base version does not solve alone.
+
+#### Scenario: Solved result names the written files
+- **WHEN** `solve --json` succeeds for a project with the Tier 3 environment `legacy`
+- **THEN** `outcome` is `solved`, `lock` is the path of `project.lock`, and `envs.legacy` is the path of `envs/legacy.lock`
+
+#### Scenario: Conflict result has no lock
+- **WHEN** `solve --json` fails with a Tier 4 conflict and no file exists at the `--output` path
+- **THEN** `outcome` is `conflict`, the result has no `lock`, `envs`, `dropped`, `moved`, or `stale_lock` field, and no lockfile is written
+
+#### Scenario: Conflict result names a stale lock
+- **WHEN** `solve --json` fails with a Tier 4 conflict and an older `project.lock` exists at the `--output` path
+- **THEN** the result holds `stale_lock` with that path, and the file does not change
+
+#### Scenario: Solved result gives each move
+- **WHEN** `solve --json` succeeds with a move of a base package
+- **THEN** `moved` holds the entry with each field, the document validates against the schema that `--json-schema` prints, and the text report on stderr gives one line for the move

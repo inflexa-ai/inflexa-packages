@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use rattler_conda_types::version_spec::{EqualityOperator, RangeOperator};
 use rattler_conda_types::{
-    Channel, GenericVirtualPackage, MatchSpec, PackageName, RepoDataRecord, Subdir,
+    Channel, GenericVirtualPackage, MatchSpec, PackageName, RepoDataRecord, Subdir, Version,
+    VersionSpec, VersionWithSource,
 };
 use rattler_networking::LazyClient;
 use rattler_repodata_gateway::{
@@ -14,8 +18,10 @@ use rattler_solve::resolvo::Solver;
 use rattler_solve::{ChannelPriority, RepoDataIter, SolveError, SolverImpl, SolverTask};
 
 use crate::error::{PkgError, Result, format_error_chain};
-use crate::solve::explain::{RootItem, explain, explain_conflict};
-use crate::solve::result::{ConflictRoot, Dropped, Ecosystem, Requirement};
+use crate::solve::explain::{
+    MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain, explain_conflict, settle,
+};
+use crate::solve::result::{ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Requirement};
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 const MAX_CONCURRENT_REQUESTS: usize = 16;
@@ -34,6 +40,7 @@ pub struct CondaSolveInput<'a> {
 pub struct CondaSolveOutput {
     pub records: Vec<RepoDataRecord>,
     pub dropped: Vec<Dropped>,
+    pub moved: Vec<Moved>,
     #[cfg_attr(
         not(test),
         expect(
@@ -42,6 +49,22 @@ pub struct CondaSolveOutput {
         )
     )]
     pub explain_solves: usize,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the test of the cost of the two passes reads the count of solves"
+        )
+    )]
+    pub pass_solves: usize,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the tests of the lazy relaxed query read the count of queries"
+        )
+    )]
+    pub relaxed_queries: usize,
 }
 
 type RootSpec = RootItem<PackageName>;
@@ -72,7 +95,10 @@ pub async fn solve_conda(
         return Ok(CondaSolveOutput {
             records: Vec::new(),
             dropped: Vec::new(),
+            moved: Vec::new(),
             explain_solves: 0,
+            pass_solves: 0,
+            relaxed_queries: 0,
         });
     }
 
@@ -80,7 +106,10 @@ pub async fn solve_conda(
         return Ok(CondaSolveOutput {
             records: input.base_records.to_vec(),
             dropped: Vec::new(),
+            moved: Vec::new(),
             explain_solves: 0,
+            pass_solves: 0,
+            relaxed_queries: 0,
         });
     }
 
@@ -93,46 +122,84 @@ pub async fn solve_conda(
         }
     }
 
-    let mut unused_versions = BTreeMap::new();
-    for record in input.base_records {
-        let name = &record.package_record.name;
-        if !requested_names.contains(name) {
-            unused_versions.insert(name.clone(), record.package_record.version.to_string());
-        }
-    }
-    let unused_sorted: Vec<PackageName> = unused_versions.keys().cloned().collect();
+    let base_versions: BTreeMap<PackageName, VersionWithSource> = input
+        .base_records
+        .iter()
+        .map(|record| {
+            (
+                record.package_record.name.clone(),
+                record.package_record.version.clone(),
+            )
+        })
+        .collect();
+    let base_sorted: Vec<PackageName> = base_versions.keys().cloned().collect();
+    let unused_sorted: Vec<PackageName> = base_sorted
+        .iter()
+        .filter(|name| !requested_names.contains(*name))
+        .cloned()
+        .collect();
 
-    let all_specs = build_specs(input.requested, &unused_sorted);
+    let subdirs = [input.subdir, Subdir::NoArch];
     let repodata = gateway
-        .query(sources, [input.subdir, Subdir::NoArch], all_specs.clone())
+        .query(
+            sources.clone(),
+            subdirs,
+            build_specs(input.requested, &unused_sorted),
+        )
         .channel_relations(ChannelRelationsMode::Disabled)
         .recursive(true)
         .await
-        .map_err(|err| map_gateway_error(err, input.environment))?;
-
-    let locked_refs: Vec<&RepoDataRecord> = input.base_records.iter().collect();
-    let solve = async |items: &[RootSpec]| -> Result<Option<String>> {
-        let specs = specs_of(items, input.requested);
-        match run_resolvo(&repodata, &locked_refs, input.virtual_packages, &specs) {
-            Ok(_) => Ok(None),
-            Err(SolveError::Unsolvable(reasons)) => Ok(Some(reasons.join("\n"))),
-            Err(err) => Err(PkgError::Solve(err.to_string())),
-        }
+        .map_err(|err| map_gateway_error(err, input.environment))?
+        .repodata;
+    let root = CondaRoot {
+        gateway,
+        sources: &sources,
+        input,
+        base_versions: &base_versions,
+        unused: &unused_sorted,
+        repodata,
+        relaxed_repodata: tokio::sync::OnceCell::new(),
+        relaxed_queries: AtomicUsize::new(0),
+        locked: input.base_records.iter().collect(),
     };
+    let solve = async |items: &[RootSpec]| root.fails(items).await;
     let project: Vec<RootSpec> = (0..input.requested.len()).map(RootSpec::Project).collect();
+    let with_unused = |names: &[PackageName]| -> Vec<RootSpec> {
+        project
+            .iter()
+            .cloned()
+            .chain(names.iter().cloned().map(RootSpec::Base))
+            .collect()
+    };
+    let settle_base = async |base: &[PackageName], unused: &[PackageName]| {
+        let (settled, solves) = settle(&root, input.requested.len(), base, unused).await?;
+        Ok::<_, PkgError>((
+            match settled {
+                Settled::Solved {
+                    output: mut records,
+                    moves,
+                } => {
+                    let moved = moved_entries(input, &base_versions, &records, moves);
+                    preserve_base_purls(&mut records, input.base_records);
+                    Some((records, moved))
+                }
+                Settled::NoSolution(_) => None,
+            },
+            solves,
+        ))
+    };
 
-    // Tier 1: soft-prefer `base.lock` versions while keeping all catalog packages.
-    match run_resolvo(&repodata, &locked_refs, input.virtual_packages, &all_specs) {
-        Ok(mut records) => {
-            preserve_base_purls(&mut records, input.base_records);
-            return Ok(CondaSolveOutput {
-                records,
-                dropped: Vec::new(),
-                explain_solves: 0,
-            });
-        }
-        Err(SolveError::Unsolvable(_)) => {}
-        Err(err) => return Err(PkgError::Solve(err.to_string())),
+    // Tier 1: pin each base version, else prefer the base versions and report each move.
+    let (tier1, mut pass_solves) = settle_base(&base_sorted, &unused_sorted).await?;
+    if let Some((records, moved)) = tier1 {
+        return Ok(CondaSolveOutput {
+            records,
+            dropped: Vec::new(),
+            moved,
+            explain_solves: 0,
+            pass_solves,
+            relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
+        });
     }
 
     // Check whether the requested specs alone are satisfiable. If not, report Tier 4 conflict.
@@ -142,7 +209,7 @@ pub async fn solve_conda(
             &[],
             &project,
             &solve,
-            |item| requirement(item, input.requested),
+            |item| requirement(item, input.requested, &base_versions),
         )
         .await);
     }
@@ -150,31 +217,21 @@ pub async fn solve_conda(
     // Tier 2: find a deterministic inclusion-minimal drop set over sorted unused catalog packages.
     let mut kept_unused = Vec::new();
     keep_maximal_unused(&mut kept_unused, &unused_sorted, &|trial| {
-        let specs = build_specs(input.requested, trial);
-        match run_resolvo(&repodata, &locked_refs, input.virtual_packages, &specs) {
-            Ok(_) => Ok(true),
-            Err(SolveError::Unsolvable(_)) => Ok(false),
-            Err(err) => Err(PkgError::Solve(err.to_string())),
-        }
+        Ok(root
+            .resolve(&root.repodata, &with_unused(trial), None)?
+            .is_ok())
     })?;
 
     let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
-    let root_specs: Vec<RootSpec> = project
-        .iter()
-        .cloned()
-        .chain(kept_unused.iter().cloned().map(RootSpec::Base))
-        .collect();
+    let root_specs = with_unused(&kept_unused);
     let mut dropped = Vec::new();
     let mut explain_solves = 0;
-    for (name, version) in unused_versions
-        .iter()
-        .filter(|(name, _)| !kept_set.contains(name))
-    {
+    for name in unused_sorted.iter().filter(|name| !kept_set.contains(name)) {
         let explanation = explain(&[RootSpec::Base(name.clone())], &root_specs, &solve).await?;
         explain_solves += explanation.solves;
         dropped.push(Dropped {
             name: name.as_normalized().to_string(),
-            version: version.clone(),
+            version: base_versions[name].to_string(),
             ecosystem: Ecosystem::Conda,
             environment: input.environment.to_string(),
             platform: input.subdir.to_string(),
@@ -182,43 +239,241 @@ pub async fn solve_conda(
             needed_by: explanation
                 .set
                 .iter()
-                .map(|item| requirement(item, input.requested))
+                .map(|item| requirement(item, input.requested, &base_versions))
                 .collect(),
         });
     }
 
-    let final_specs = build_specs(input.requested, &kept_unused);
-    let mut records = match run_resolvo(
-        &repodata,
-        &locked_refs,
-        input.virtual_packages,
-        &final_specs,
-    ) {
-        Ok(records) => records,
-        Err(SolveError::Unsolvable(_)) => {
-            return Err(explain_conflict(
-                conda_root(input.environment, input.subdir, input.requested),
-                &[],
-                &root_specs,
-                &solve,
-                |item| requirement(item, input.requested),
-            )
-            .await);
-        }
-        Err(
-            other @ (SolveError::UnsupportedOperations(_)
-            | SolveError::ParseMatchSpecError(_)
-            | SolveError::DuplicateRecords(_)
-            | SolveError::Cancelled),
-        ) => return Err(PkgError::Solve(other.to_string())),
+    let final_base: Vec<PackageName> = base_sorted
+        .iter()
+        .filter(|name| requested_names.contains(*name) || kept_set.contains(name))
+        .cloned()
+        .collect();
+    let (settled, solves) = settle_base(&final_base, &kept_unused).await?;
+    pass_solves += solves;
+    let Some((records, moved)) = settled else {
+        return Err(explain_conflict(
+            conda_root(input.environment, input.subdir, input.requested),
+            &[],
+            &root_specs,
+            &solve,
+            |item| requirement(item, input.requested, &base_versions),
+        )
+        .await);
     };
-    preserve_base_purls(&mut records, input.base_records);
 
     Ok(CondaSolveOutput {
         records,
         dropped,
+        moved,
         explain_solves,
+        pass_solves,
+        relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
     })
+}
+
+/// The conda solve of one environment and platform over root items.
+struct CondaRoot<'a> {
+    gateway: &'a Gateway,
+    sources: &'a [Source],
+    input: &'a CondaSolveInput<'a>,
+    base_versions: &'a BTreeMap<PackageName, VersionWithSource>,
+    unused: &'a [PackageName],
+    repodata: Vec<RepoData>,
+    /// The repodata with each version of each relaxable request, which the relaxed solve of
+    /// `pin-base` needs. Only a relaxed solve queries it.
+    relaxed_repodata: tokio::sync::OnceCell<Vec<RepoData>>,
+    relaxed_queries: AtomicUsize,
+    locked: Vec<&'a RepoDataRecord>,
+}
+
+impl CondaRoot<'_> {
+    fn resolve(
+        &self,
+        repodata: &[RepoData],
+        items: &[RootSpec],
+        relaxed: Option<&Relaxed>,
+    ) -> Result<std::result::Result<Vec<RepoDataRecord>, Vec<String>>> {
+        let specs: Vec<MatchSpec> = items
+            .iter()
+            .map(|item| match item {
+                RootSpec::Project(index) if relaxed.is_some_and(|r| r.index == *index) => {
+                    let mut spec = relaxed_spec(&self.input.requested[*index]);
+                    if let Some(newer_than) = relaxed.and_then(|r| r.newer_than.as_deref()) {
+                        spec.version = Some(VersionSpec::Range(
+                            RangeOperator::Greater,
+                            // `newer_than` is the version of a solved record, thus it parses.
+                            Version::from_str(newer_than).expect("a record version parses"),
+                        ));
+                    }
+                    spec
+                }
+                RootSpec::Project(index) => self.input.requested[*index].clone(),
+                RootSpec::Base(name) => MatchSpec::from(name.clone()),
+                RootSpec::Pinned(name) => {
+                    let mut spec = MatchSpec::from(name.clone());
+                    spec.version = Some(VersionSpec::Exact(
+                        EqualityOperator::Equals,
+                        self.base_versions[name].version().clone(),
+                    ));
+                    spec
+                }
+            })
+            .collect();
+        match run_resolvo(repodata, &self.locked, self.input.virtual_packages, &specs) {
+            Ok(records) => Ok(Ok(records)),
+            Err(SolveError::Unsolvable(reasons)) => Ok(Err(reasons)),
+            Err(
+                other @ (SolveError::UnsupportedOperations(_)
+                | SolveError::ParseMatchSpecError(_)
+                | SolveError::DuplicateRecords(_)
+                | SolveError::Cancelled),
+            ) => Err(PkgError::Solve(other.to_string())),
+        }
+    }
+}
+
+impl RootSolver<PackageName> for CondaRoot<'_> {
+    type Output = Vec<RepoDataRecord>;
+    type Failure = Vec<String>;
+
+    async fn solve(
+        &self,
+        items: &[RootSpec],
+        relaxed: Option<&Relaxed>,
+    ) -> Result<std::result::Result<Vec<RepoDataRecord>, Vec<String>>> {
+        let repodata = match relaxed {
+            None => &self.repodata,
+            Some(_) => {
+                self.relaxed_repodata
+                    .get_or_try_init(|| async {
+                        self.relaxed_queries.fetch_add(1, Ordering::Relaxed);
+                        let relaxed: Vec<MatchSpec> = self
+                            .input
+                            .requested
+                            .iter()
+                            .enumerate()
+                            .map(|(index, spec)| {
+                                if self.relaxable(index) {
+                                    relaxed_spec(spec)
+                                } else {
+                                    spec.clone()
+                                }
+                            })
+                            .collect();
+                        self.gateway
+                            .query(
+                                self.sources.to_vec(),
+                                [self.input.subdir, Subdir::NoArch],
+                                build_specs(&relaxed, self.unused),
+                            )
+                            .channel_relations(ChannelRelationsMode::Disabled)
+                            .recursive(true)
+                            .await
+                            .map(|output| output.repodata)
+                            .map_err(|err| map_gateway_error(err, self.input.environment))
+                    })
+                    .await?
+            }
+        };
+        self.resolve(repodata, items, relaxed)
+    }
+
+    fn derivation(failure: Vec<String>) -> String {
+        failure.join("\n")
+    }
+
+    fn name(name: &PackageName) -> String {
+        name.as_source().to_string()
+    }
+
+    fn moved_in(&self, records: &Vec<RepoDataRecord>) -> BTreeSet<PackageName> {
+        records
+            .iter()
+            .filter(|record| {
+                self.base_versions
+                    .get(&record.package_record.name)
+                    .is_some_and(|base| base.version() != record.package_record.version.version())
+            })
+            .map(|record| record.package_record.name.clone())
+            .collect()
+    }
+
+    fn relaxable(&self, index: usize) -> bool {
+        let spec = &self.input.requested[index];
+        spec.version.is_some()
+            && spec
+                .name
+                .as_exact()
+                .is_some_and(|name| !self.base_versions.contains_key(name))
+    }
+
+    fn excluding_request(&self, name: &PackageName) -> Option<usize> {
+        let base = self.base_versions.get(name)?;
+        self.input.requested.iter().position(|spec| {
+            spec.name.as_exact() == Some(name)
+                && spec
+                    .version
+                    .as_ref()
+                    .is_some_and(|version| !version.matches(base.version()))
+        })
+    }
+
+    fn version_in(&self, records: &Vec<RepoDataRecord>, index: usize) -> Option<String> {
+        let name = self.input.requested[index].name.as_exact()?;
+        records
+            .iter()
+            .find(|record| &record.package_record.name == name)
+            .map(|record| record.package_record.version.to_string())
+    }
+}
+
+fn moved_entries(
+    input: &CondaSolveInput<'_>,
+    base_versions: &BTreeMap<PackageName, VersionWithSource>,
+    records: &[RepoDataRecord],
+    moves: Vec<MoveExplanation<PackageName>>,
+) -> Vec<Moved> {
+    moves
+        .into_iter()
+        .map(|found| Moved {
+            name: found.moved.as_normalized().to_string(),
+            from: base_versions[&found.moved].to_string(),
+            to: records
+                .iter()
+                .find(|record| record.package_record.name == found.moved)
+                .map(|record| record.package_record.version.to_string())
+                // A moved package is a root requirement (by name or of the project), thus each
+                // solution holds it.
+                .expect("a moved package is in the solution"),
+            ecosystem: Ecosystem::Conda,
+            environment: input.environment.to_string(),
+            platform: input.subdir.to_string(),
+            reason: found.explanation.derivation,
+            needed_by: found
+                .explanation
+                .set
+                .iter()
+                .map(|item| requirement(item, input.requested, base_versions))
+                .collect(),
+            advice: MoveAdvice::new(found.pin.map(|(index, version)| {
+                let mut pin = input.requested[index].clone();
+                pin.version = Some(VersionSpec::Exact(
+                    EqualityOperator::Equals,
+                    // `version` is the version of a solved record, thus it parses.
+                    Version::from_str(&version).expect("a record version parses"),
+                ));
+                Requirement::conda(&pin)
+            })),
+        })
+        .collect()
+}
+
+/// A spec without its version. It keeps the other fields, its build included.
+fn relaxed_spec(spec: &MatchSpec) -> MatchSpec {
+    let mut relaxed = spec.clone();
+    relaxed.version = None;
+    relaxed
 }
 
 pub(crate) fn conda_root(
@@ -234,21 +489,18 @@ pub(crate) fn conda_root(
     }
 }
 
-fn requirement(item: &RootSpec, requested: &[MatchSpec]) -> Requirement {
+fn requirement(
+    item: &RootSpec,
+    requested: &[MatchSpec],
+    base_versions: &BTreeMap<PackageName, VersionWithSource>,
+) -> Requirement {
     match item {
         RootSpec::Project(index) => Requirement::conda(&requested[*index]),
         RootSpec::Base(name) => Requirement::base_lock(name.as_normalized()),
+        RootSpec::Pinned(name) => {
+            Requirement::base_pin(name.as_normalized(), &base_versions[name].to_string())
+        }
     }
-}
-
-fn specs_of(items: &[RootSpec], requested: &[MatchSpec]) -> Vec<MatchSpec> {
-    items
-        .iter()
-        .map(|item| match item {
-            RootSpec::Project(index) => requested[*index].clone(),
-            RootSpec::Base(name) => MatchSpec::from(name.clone()),
-        })
-        .collect()
 }
 
 fn preserve_base_purls(solved: &mut [RepoDataRecord], base_records: &[RepoDataRecord]) {
@@ -445,7 +697,7 @@ mod tests {
     ];
 
     fn write_channel(dir: &Path) -> Channel {
-        let packages: serde_json::Map<String, serde_json::Value> = [
+        let packages: Vec<(&str, &str, Vec<&str>)> = [
             ("core", "1.0.0", vec![]),
             ("core", "2.0.0", vec![]),
             ("slot", "1.0.0", vec![]),
@@ -460,24 +712,38 @@ mod tests {
             ("delta", "2.0.0", vec!["core >=2.0.0", "slot2 ==1.0.0"]),
             ("gamma", "1.0.0", vec!["core ==1.0.0"]),
             ("gamma", "2.0.0", vec!["core >=2.0.0", "slot2 ==2.0.0"]),
+            ("zeta", "1.01", vec![]),
+            ("zeta", "2.0", vec![]),
         ]
         .into_iter()
         .chain(INDEPENDENT.map(|name| (name, "1.0.0", vec![])))
-        .map(|(name, version, depends)| {
-            (
-                format!("{name}-{version}-h0_0.conda"),
-                json!({
-                    "name": name,
-                    "version": version,
-                    "build": "h0_0",
-                    "build_number": 0,
-                    "subdir": "linux-64",
-                    "depends": depends,
-                    "size": 1024,
-                }),
-            )
-        })
         .collect();
+        let packages: Vec<(&str, &str, &str, Vec<&str>)> = packages
+            .into_iter()
+            .map(|(name, version, depends)| (name, version, "h0_0", depends))
+            .collect();
+        write_repodata(dir, &packages)
+    }
+
+    /// A `file://` channel of `(name, version, build, depends)` records for `linux-64`.
+    fn write_repodata(dir: &Path, records: &[(&str, &str, &str, Vec<&str>)]) -> Channel {
+        let packages: serde_json::Map<String, serde_json::Value> = records
+            .iter()
+            .map(|(name, version, build, depends)| {
+                (
+                    format!("{name}-{version}-{build}.conda"),
+                    json!({
+                        "name": name,
+                        "version": version,
+                        "build": build,
+                        "build_number": 0,
+                        "subdir": "linux-64",
+                        "depends": depends,
+                        "size": 1024,
+                    }),
+                )
+            })
+            .collect();
         for (subdir, packages) in [("linux-64", packages), ("noarch", serde_json::Map::new())] {
             let sub_dir = dir.join(subdir);
             fs_err::create_dir_all(&sub_dir).expect("channel subdir");
@@ -491,6 +757,195 @@ mod tests {
         }
         let url = url::Url::from_directory_path(dir).expect("file URL");
         Channel::from_url(url)
+    }
+
+    fn base_records_at_one(channel: &Channel, dir: &Path, names: &[&str]) -> Vec<RepoDataRecord> {
+        rattler_conda_types::RepoData::from_path(dir.join("channel/linux-64/repodata.json"))
+            .expect("repodata")
+            .into_repo_data_records(channel)
+            .into_iter()
+            .filter(|record| record.package_record.version.to_string() == "1.0.0")
+            .filter(|record| names.contains(&record.package_record.name.as_normalized()))
+            .collect()
+    }
+
+    // `alpha >=2.0` needs `core >=2.0`, thus pass 1 has no solution and `core` moves. `slot` and
+    // the independent packages keep their base versions.
+    #[tokio::test]
+    async fn a_move_costs_a_known_count_of_solves() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let channel = write_channel(&tmp.path().join("channel"));
+        let mut names = vec!["core", "slot"];
+        names.extend(INDEPENDENT);
+        let base_records = base_records_at_one(&channel, tmp.path(), &names);
+        let out = run_conda(tmp.path(), channel, &base_records, &["alpha >=2.0"]).await;
+        assert!(out.dropped.is_empty());
+        let moved = serde_json::to_value(&out.moved).expect("moved");
+        assert_eq!(
+            moved,
+            json!([{
+                "name": "core",
+                "from": "1.0.0",
+                "to": "2.0.0",
+                "ecosystem": "conda",
+                "environment": "default",
+                "platform": "linux-64",
+                "reason": moved[0]["reason"],
+                "needed_by": [{ "name": "alpha", "specifier": ">=2.0", "source": "project" }],
+                "suggestion": "pin-base",
+                "pin": { "name": "alpha", "specifier": "==1.0.0", "source": "project" },
+            }])
+        );
+        assert!(
+            moved[0]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("core")),
+            "{moved}"
+        );
+        assert_eq!(out.explain_solves, 0);
+        // Pass 1, pass 2, 5 for `needed_by` over 8 candidates (the check of `fixed`, 3 halves,
+        // the derivation), and 2 relaxed solves of `alpha`: `1.0.0`, then no version newer than
+        // `1.0.0` keeps `core`. The trial of `core` alone has the items of pass 1, thus it does
+        // not run.
+        assert_eq!(out.pass_solves, 9);
+        assert_eq!(out.relaxed_queries, 1);
+    }
+
+    async fn run_conda(
+        dir: &Path,
+        channel: Channel,
+        base_records: &[RepoDataRecord],
+        requested: &[&str],
+    ) -> CondaSolveOutput {
+        let requested: Vec<MatchSpec> = requested
+            .iter()
+            .map(|spec| MatchSpec::from_str(spec, ParseStrictness::Lenient).expect("spec"))
+            .collect();
+        let gateway = build_gateway(&dir.join("cache")).expect("gateway");
+        solve_conda(
+            &gateway,
+            &CondaSolveInput {
+                environment: "default",
+                subdir: Subdir::Linux64,
+                channels: &[channel],
+                r2_channel: None,
+                virtual_packages: &[],
+                base_records,
+                requested: &requested,
+            },
+        )
+        .await
+        .expect("solve")
+    }
+
+    // `alpha` forces the move of `core`, and `gamma` the move of `slot2`. Each relaxed solve
+    // fails on the other request, and both use one relaxed query.
+    #[tokio::test]
+    async fn two_relaxed_solves_share_one_relaxed_query() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let channel = write_channel(&tmp.path().join("channel"));
+        let base_records = base_records_at_one(&channel, tmp.path(), &["core", "slot", "slot2"]);
+        let out = run_conda(
+            tmp.path(),
+            channel,
+            &base_records,
+            &["alpha >=2.0", "gamma >=2.0"],
+        )
+        .await;
+        let moved = serde_json::to_value(&out.moved).expect("moved");
+        let summary: Vec<_> = moved
+            .as_array()
+            .expect("moved")
+            .iter()
+            .map(|m| {
+                (
+                    m["name"].clone(),
+                    m["needed_by"][0]["name"].clone(),
+                    m["pin"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (json!("core"), json!("alpha"), json!(null)),
+                (json!("slot2"), json!("gamma"), json!(null)),
+            ],
+            "{moved}"
+        );
+        assert_eq!(out.relaxed_queries, 1);
+    }
+
+    // The relaxed solve keeps the build of the request, and the pin gives it.
+    #[tokio::test]
+    async fn a_conda_pin_keeps_the_build_of_the_request() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let channel = write_channel(&tmp.path().join("channel"));
+        let base_records = base_records_at_one(&channel, tmp.path(), &["core", "slot"]);
+        let out = run_conda(tmp.path(), channel, &base_records, &["alpha >=2.0 h0_0"]).await;
+        let moved = serde_json::to_value(&out.moved).expect("moved");
+        assert_eq!(
+            moved[0]["pin"],
+            json!({ "name": "alpha", "specifier": "==1.0.0 h0_0", "source": "project" }),
+            "{moved}"
+        );
+    }
+
+    // Pass 1 pins the version of `eta`, not its build. `omega` needs another build of the base
+    // version, which is not a move.
+    #[tokio::test]
+    async fn a_build_change_at_the_base_version_is_not_a_move() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("channel");
+        let channel = write_repodata(
+            &dir,
+            &[
+                ("eta", "1.0.0", "h0_0", vec![]),
+                ("eta", "1.0.0", "h1_0", vec![]),
+                ("omega", "1.0.0", "h0_0", vec!["eta 1.0.0 h1_0"]),
+            ],
+        );
+        let base_records: Vec<RepoDataRecord> =
+            rattler_conda_types::RepoData::from_path(dir.join("linux-64/repodata.json"))
+                .expect("repodata")
+                .into_repo_data_records(&channel)
+                .into_iter()
+                .filter(|record| record.package_record.build == "h0_0")
+                .filter(|record| record.package_record.name.as_normalized() == "eta")
+                .collect();
+        let out = run_conda(tmp.path(), channel, &base_records, &["omega"]).await;
+        assert!(out.moved.is_empty());
+        let eta: Vec<&str> = out
+            .records
+            .iter()
+            .filter(|record| record.package_record.name.as_normalized() == "eta")
+            .map(|record| record.package_record.build.as_str())
+            .collect();
+        assert_eq!(eta, ["h1_0"]);
+        assert_eq!(out.pass_solves, 1);
+        assert_eq!(out.relaxed_queries, 0);
+    }
+
+    // The canonical form of the version `1.01` is `1.1`. A move gives the text of the lockfile.
+    #[tokio::test]
+    async fn a_move_gives_the_version_text_of_the_lockfile() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let channel = write_channel(&tmp.path().join("channel"));
+        let base_records: Vec<RepoDataRecord> = rattler_conda_types::RepoData::from_path(
+            tmp.path().join("channel/linux-64/repodata.json"),
+        )
+        .expect("repodata")
+        .into_repo_data_records(&channel)
+        .into_iter()
+        .filter(|record| record.package_record.version.as_str() == "1.01")
+        .collect();
+        let out = run_conda(tmp.path(), channel, &base_records, &["zeta >=2"]).await;
+        let moved: Vec<(&str, &str, &str)> = out
+            .moved
+            .iter()
+            .map(|m| (m.name.as_str(), m.from.as_str(), m.to.as_str()))
+            .collect();
+        assert_eq!(moved, [("zeta", "1.01", "2.0")]);
     }
 
     // `core >=2.0` drops `beta` (against the kept `alpha`) and `gamma` (against the kept `delta`).
@@ -515,25 +970,11 @@ mod tests {
                 .starts_with("slot")
         })
         .collect();
-        let requested =
-            [MatchSpec::from_str("core >=2.0", ParseStrictness::Lenient).expect("spec")];
-        let gateway = build_gateway(&tmp.path().join("cache")).expect("gateway");
-        let out = solve_conda(
-            &gateway,
-            &CondaSolveInput {
-                environment: "default",
-                subdir: Subdir::Linux64,
-                channels: &[channel],
-                r2_channel: None,
-                virtual_packages: &[],
-                base_records: &base_records,
-                requested: &requested,
-            },
-        )
-        .await
-        .expect("solve");
+        let out = run_conda(tmp.path(), channel, &base_records, &["core >=2.0"]).await;
         let dropped: Vec<&str> = out.dropped.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(dropped, ["beta", "gamma"]);
         assert_eq!(out.explain_solves, 13);
+        // `core >=2.0` names a base package, thus no relaxed solve and no relaxed query.
+        assert_eq!(out.relaxed_queries, 0);
     }
 }
