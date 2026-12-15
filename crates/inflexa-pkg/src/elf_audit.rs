@@ -49,16 +49,20 @@ pub const GLIBC_FLOOR_SONAMES: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct ElfAuditRequest {
     pub prefixes: Vec<PathBuf>,
+    pub pkg_cache: Option<PathBuf>,
 }
 
 impl ElfAuditRequest {
-    pub fn new(prefixes: Vec<PathBuf>) -> Result<Self> {
+    pub fn new(prefixes: Vec<PathBuf>, pkg_cache: Option<PathBuf>) -> Result<Self> {
         if prefixes.is_empty() {
             return Err(PkgError::Usage(
                 "at least one `--prefix` path is required".to_string(),
             ));
         }
-        Ok(Self { prefixes })
+        Ok(Self {
+            prefixes,
+            pkg_cache,
+        })
     }
 }
 
@@ -143,6 +147,7 @@ struct ElfAbi {
 
 #[derive(Debug, Clone)]
 struct ParsedElf {
+    real_path: PathBuf,
     abi: ElfAbi,
     is_executable: bool,
     needed: Vec<String>,
@@ -162,17 +167,61 @@ pub struct AuditFailure {
     pub detail: String,
 }
 
+// The paths that a prefix may resolve into: the prefix, and the read-only package cache that
+// `materialize` links the prefix to in symlink mode.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Roots<'a> {
+    pub(crate) prefix: &'a Path,
+    pub(crate) pkg_cache: Option<&'a Path>,
+}
+
+impl<'a> Roots<'a> {
+    pub(crate) fn contains(self, canonical: &Path) -> bool {
+        self.holding(canonical).is_some()
+    }
+
+    // A path of the prefix, as opposed to a path of the cache. Only prefix paths are roots of the
+    // graph audit and count in the summary.
+    fn in_prefix(self, path: &Path) -> bool {
+        path.starts_with(self.prefix)
+    }
+
+    // The root that holds the path, and the path relative to that root.
+    pub(crate) fn holding<'p>(self, path: &'p Path) -> Option<(&'a Path, &'p Path)> {
+        std::iter::once(self.prefix)
+            .chain(self.pkg_cache)
+            .find_map(|root| Some((root, path.strip_prefix(root).ok()?)))
+    }
+}
+
 struct PrefixAuditor<'a> {
-    canonical_prefix: &'a Path,
+    roots: Roots<'a>,
     parsed_elfs: BTreeMap<PathBuf, ParsedElf>,
     dir_entries: HashMap<PathBuf, PathBuf>,
     escaping_entries: HashMap<PathBuf, PathBuf>,
+    probed_cache_paths: HashSet<PathBuf>,
     failures: BTreeSet<AuditFailure>,
-    visited_any: HashSet<PathBuf>,
+    visited_any: HashSet<LoadIdentity>,
+}
+
+// What decides the result of a visit, apart from the inherited `DT_RPATH`: the file, and its own
+// search directories after the expansion of `$ORIGIN`. Two load paths of one file in one directory
+// are one visit. In two directories with an `$ORIGIN` search path, they are two visits, as `ld.so`
+// gives them two `$ORIGIN` values.
+type LoadIdentity = (PathBuf, Vec<PathBuf>, Vec<PathBuf>);
+
+impl ParsedElf {
+    fn load_identity(&self) -> LoadIdentity {
+        (
+            self.real_path.clone(),
+            self.own_rpaths.clone(),
+            self.own_runpaths.clone(),
+        )
+    }
 }
 
 enum ResolveOutcome {
-    InPrefix(PathBuf),
+    Resolved(PathBuf),
     EscapingSymlink(PathBuf),
     InvalidElf(PathBuf),
     AbiMismatch(PathBuf),
@@ -188,11 +237,15 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
     }
 
     let canonical_prefixes = resolve_prefix_dirs(&request.prefixes)?;
+    let pkg_cache = resolve_pkg_cache(request.pkg_cache.as_deref(), &canonical_prefixes)?;
     let mut reports = Vec::with_capacity(canonical_prefixes.len());
     let mut all_failures = BTreeSet::new();
 
     for prefix in &canonical_prefixes {
-        let (audited, failures) = audit_single_prefix(prefix)?;
+        let (audited, failures) = audit_single_prefix(Roots {
+            prefix,
+            pkg_cache: pkg_cache.as_deref(),
+        })?;
         reports.push(PrefixAuditReport {
             prefix: prefix.clone(),
             elf_files_audited: audited,
@@ -213,25 +266,52 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
 pub(crate) fn resolve_prefix_dirs(prefixes: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut resolved = Vec::with_capacity(prefixes.len());
     for raw in prefixes {
-        let meta = fs::metadata(raw).map_err(|source| PkgError::Io {
-            path: raw.display().to_string(),
-            source,
-        })?;
-        if !meta.is_dir() {
-            return Err(PkgError::Usage(format!(
-                "--prefix `{}` is not a directory",
-                raw.display()
-            )));
-        }
-        let canonical = fs::canonicalize(raw).map_err(|source| PkgError::Io {
-            path: raw.display().to_string(),
-            source,
-        })?;
+        let canonical = canonical_dir(raw, "--prefix")?;
         if !resolved.contains(&canonical) {
             resolved.push(canonical);
         }
     }
     Ok(resolved)
+}
+
+// A cache root that holds a prefix permits each path below it, the host included. A cache root
+// inside a prefix lets another prefix of the run resolve into that prefix.
+pub(crate) fn resolve_pkg_cache(
+    raw: Option<&Path>,
+    canonical_prefixes: &[PathBuf],
+) -> Result<Option<PathBuf>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let cache = canonical_dir(raw, "--pkg-cache")?;
+    if let Some(prefix) = canonical_prefixes
+        .iter()
+        .find(|p| p.starts_with(&cache) || cache.starts_with(p))
+    {
+        return Err(PkgError::Usage(format!(
+            "--pkg-cache `{}` overlaps --prefix `{}`",
+            raw.display(),
+            prefix.display()
+        )));
+    }
+    Ok(Some(cache))
+}
+
+fn canonical_dir(raw: &Path, flag: &str) -> Result<PathBuf> {
+    let meta = fs::metadata(raw).map_err(|source| PkgError::Io {
+        path: raw.display().to_string(),
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(PkgError::Usage(format!(
+            "{flag} `{}` is not a directory",
+            raw.display()
+        )));
+    }
+    fs::canonicalize(raw).map_err(|source| PkgError::Io {
+        path: raw.display().to_string(),
+        source,
+    })
 }
 
 pub(crate) fn display_rel(path: &Path, prefix: &Path) -> String {
@@ -243,17 +323,18 @@ pub(crate) fn display_rel(path: &Path, prefix: &Path) -> String {
     }
 }
 
-fn audit_single_prefix(canonical_prefix: &Path) -> Result<(usize, BTreeSet<AuditFailure>)> {
+fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure>)> {
     let mut auditor = PrefixAuditor {
-        canonical_prefix,
+        roots,
         parsed_elfs: BTreeMap::new(),
         dir_entries: HashMap::new(),
         escaping_entries: HashMap::new(),
+        probed_cache_paths: HashSet::new(),
         failures: BTreeSet::new(),
         visited_any: HashSet::new(),
     };
 
-    for entry in WalkDir::new(canonical_prefix)
+    for entry in WalkDir::new(roots.prefix)
         .follow_links(false)
         .sort_by_file_name()
     {
@@ -263,43 +344,77 @@ fn audit_single_prefix(canonical_prefix: &Path) -> Result<(usize, BTreeSet<Audit
                 let err_path = err
                     .path()
                     .map(Path::to_path_buf)
-                    .unwrap_or_else(|| canonical_prefix.to_path_buf());
+                    .unwrap_or_else(|| roots.prefix.to_path_buf());
                 auditor.record_failure(&err_path, format!("directory walk failed: {err}"));
                 continue;
             }
         };
-
-        let path = entry.path();
-        let file_type = entry.file_type();
-        if file_type.is_dir() {
-            continue;
+        if !entry.file_type().is_dir() {
+            auditor.index_entry(entry.path(), entry.file_type());
         }
+    }
 
+    auditor.run_graph_audit();
+
+    let audited = auditor
+        .parsed_elfs
+        .keys()
+        .filter(|path| roots.in_prefix(path))
+        .count();
+    Ok((audited, auditor.failures))
+}
+
+impl PrefixAuditor<'_> {
+    fn record_failure(&mut self, file: &Path, detail: String) {
+        self.failures.insert(AuditFailure {
+            prefix: self.roots.prefix.to_path_buf(),
+            file: display_rel(file, self.roots.prefix),
+            detail,
+        });
+    }
+
+    // A symlink in the prefix and its target in a cache search directory can name one file. A visit
+    // through one of them is a visit of the other when the two have one `LoadIdentity`.
+    fn is_visited(&self, path: &Path) -> bool {
+        self.parsed_elfs
+            .get(path)
+            .is_some_and(|elf| self.visited_any.contains(&elf.load_identity()))
+    }
+
+    // The one index of a path that is not a directory: each entry of the walk, and each cache path
+    // that a lookup names.
+    fn index_entry(&mut self, path: &Path, file_type: fs::FileType) {
         if file_type.is_symlink() {
             let meta = match fs::metadata(path) {
                 Ok(m) => m,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == ErrorKind::NotFound => return,
                 Err(err) => {
-                    auditor.record_failure(path, format!("unreadable symlink: {err}"));
-                    continue;
+                    self.record_failure(path, format!("unreadable symlink: {err}"));
+                    return;
                 }
             };
             let canonical_target = match fs::canonicalize(path) {
                 Ok(t) => t,
                 Err(err) => {
-                    auditor
-                        .record_failure(path, format!("failed to resolve symlink target: {err}"));
-                    continue;
+                    self.record_failure(path, format!("failed to resolve symlink target: {err}"));
+                    return;
                 }
             };
-            if !canonical_target.starts_with(canonical_prefix) {
-                auditor
-                    .escaping_entries
+            if self.roots.in_prefix(&canonical_target) {
+                // The walk indexes the target itself.
+                if meta.is_file() {
+                    self.dir_entries
+                        .insert(path.to_path_buf(), canonical_target);
+                }
+                return;
+            }
+            if !self.roots.contains(&canonical_target) {
+                self.escaping_entries
                     .insert(path.to_path_buf(), canonical_target.clone());
                 if meta.is_file() {
-                    match parse_elf_dynamic_info(path, canonical_prefix) {
+                    match parse_elf_dynamic_info(path, &canonical_target, self.roots) {
                         Ok((Some(_), _)) => {
-                            auditor.record_failure(
+                            self.record_failure(
                                 path,
                                 format!(
                                     "ELF file symlink escapes prefix to `{}`",
@@ -308,50 +423,51 @@ fn audit_single_prefix(canonical_prefix: &Path) -> Result<(usize, BTreeSet<Audit
                             );
                         }
                         Ok((None, _)) => {}
-                        Err(msg) => auditor.record_failure(path, msg),
+                        Err(msg) => self.record_failure(path, msg),
                     }
                 }
-                continue;
+                return;
             }
             if meta.is_file() {
-                auditor
-                    .dir_entries
-                    .insert(path.to_path_buf(), canonical_target);
+                self.index_file(path, &canonical_target);
             }
-            continue;
+            return;
         }
-
-        if !file_type.is_file() {
-            continue;
-        }
-
-        auditor
-            .dir_entries
-            .insert(path.to_path_buf(), path.to_path_buf());
-        match parse_elf_dynamic_info(path, canonical_prefix) {
-            Ok((Some(elf), rpath_warnings)) => {
-                for warning in rpath_warnings {
-                    auditor.record_failure(path, warning);
-                }
-                auditor.parsed_elfs.insert(path.to_path_buf(), elf);
-            }
-            Ok((None, _)) => {}
-            Err(msg) => auditor.record_failure(path, msg),
+        if file_type.is_file() {
+            self.index_file(path, path);
         }
     }
 
-    auditor.run_graph_audit();
+    // `path` is the path that `ld.so` opens, and `real_path` its canonical form.
+    fn index_file(&mut self, path: &Path, real_path: &Path) {
+        self.dir_entries
+            .insert(path.to_path_buf(), path.to_path_buf());
+        match parse_elf_dynamic_info(path, real_path, self.roots) {
+            Ok((Some(elf), rpath_warnings)) => {
+                for warning in rpath_warnings {
+                    self.record_failure(path, warning);
+                }
+                self.parsed_elfs.insert(path.to_path_buf(), elf);
+            }
+            Ok((None, _)) => {}
+            Err(msg) => self.record_failure(path, msg),
+        }
+    }
 
-    Ok((auditor.parsed_elfs.len(), auditor.failures))
-}
-
-impl PrefixAuditor<'_> {
-    fn record_failure(&mut self, file: &Path, detail: String) {
-        self.failures.insert(AuditFailure {
-            prefix: self.canonical_prefix.to_path_buf(),
-            file: display_rel(file, self.canonical_prefix),
-            detail,
-        });
+    // The walk does not read the cache. A search directory in the cache is read one path at a time,
+    // when a lookup names the path, and each path at most one time.
+    fn index_cache_candidate(&mut self, candidate: &Path) {
+        if self.roots.in_prefix(candidate)
+            || !self.probed_cache_paths.insert(candidate.to_path_buf())
+        {
+            return;
+        }
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) if !meta.is_dir() => self.index_entry(candidate, meta.file_type()),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => self.record_failure(candidate, format!("failed to read metadata: {err}")),
+        }
     }
 
     fn run_graph_audit(&mut self) {
@@ -359,7 +475,7 @@ impl PrefixAuditor<'_> {
         let executables: Vec<PathBuf> = self
             .parsed_elfs
             .iter()
-            .filter(|(_, elf)| elf.is_executable)
+            .filter(|(path, elf)| elf.is_executable && self.roots.in_prefix(path))
             .map(|(path, _)| path.clone())
             .collect();
         for exe in &executables {
@@ -372,30 +488,37 @@ impl PrefixAuditor<'_> {
             .parsed_elfs
             .iter()
             .filter(|(path, elf)| {
-                !self.visited_any.contains(*path) && !elf.has_runpath && !elf.own_rpaths.is_empty()
+                self.roots.in_prefix(path)
+                    && !self.is_visited(path)
+                    && !elf.has_runpath
+                    && !elf.own_rpaths.is_empty()
             })
             .map(|(path, _)| path.clone())
             .collect();
 
-        let mut reachable_from_other: HashSet<PathBuf> = HashSet::new();
+        let mut reachable_from_other: HashSet<LoadIdentity> = HashSet::new();
         for provider in &unvisited_providers {
             for reached in self.collect_transitive_reachable(provider) {
-                if reached != *provider {
-                    reachable_from_other.insert(reached);
+                if reached != *provider
+                    && let Some(elf) = self.parsed_elfs.get(&reached)
+                {
+                    reachable_from_other.insert(elf.load_identity());
                 }
             }
         }
 
         let standalone_roots: Vec<PathBuf> = self
             .parsed_elfs
-            .keys()
-            .filter(|path| {
-                !self.visited_any.contains(*path) && !reachable_from_other.contains(*path)
+            .iter()
+            .filter(|(path, elf)| {
+                self.roots.in_prefix(path)
+                    && !self.is_visited(path)
+                    && !reachable_from_other.contains(&elf.load_identity())
             })
-            .cloned()
+            .map(|(path, _)| path.clone())
             .collect();
         for root in &standalone_roots {
-            if !self.visited_any.contains(root) {
+            if !self.is_visited(root) {
                 self.audit_from_root(root);
             }
         }
@@ -404,7 +527,7 @@ impl PrefixAuditor<'_> {
         let mut remaining: Vec<PathBuf> = self
             .parsed_elfs
             .keys()
-            .filter(|path| !self.visited_any.contains(*path))
+            .filter(|path| self.roots.in_prefix(path) && !self.is_visited(path))
             .cloned()
             .collect();
         remaining.sort_by_key(|path| {
@@ -415,13 +538,13 @@ impl PrefixAuditor<'_> {
             (!is_rpath_provider, path.clone())
         });
         for node in &remaining {
-            if !self.visited_any.contains(node) {
+            if !self.is_visited(node) {
                 self.audit_from_root(node);
             }
         }
     }
 
-    fn collect_transitive_reachable(&self, root: &Path) -> HashSet<PathBuf> {
+    fn collect_transitive_reachable(&mut self, root: &Path) -> HashSet<PathBuf> {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
         queue.push_back((root.to_path_buf(), Vec::new()));
@@ -430,14 +553,14 @@ impl PrefixAuditor<'_> {
             if !seen.insert(elf_path.clone()) {
                 continue;
             }
-            let Some(elf) = self.parsed_elfs.get(&elf_path) else {
+            let Some(elf) = self.parsed_elfs.get(&elf_path).cloned() else {
                 continue;
             };
             let (search_dirs, child_inherited, _exceeded) =
-                effective_search_dirs(elf, &inherited_rpaths);
+                effective_search_dirs(&elf, &inherited_rpaths);
             for needed in &elf.needed {
-                if let ResolveOutcome::InPrefix(dep_key) =
-                    self.resolve_needed_in_prefix(needed, elf.abi, &search_dirs)
+                if let ResolveOutcome::Resolved(dep_key) =
+                    self.resolve_needed(needed, elf.abi, &search_dirs)
                     && self.parsed_elfs.contains_key(&dep_key)
                     && !seen.contains(&dep_key)
                 {
@@ -460,11 +583,10 @@ impl PrefixAuditor<'_> {
             if !visited_in_root.insert(elf_path.clone()) {
                 continue;
             }
-            self.visited_any.insert(elf_path.clone());
-
             let Some(elf) = self.parsed_elfs.get(&elf_path).cloned() else {
                 continue;
             };
+            self.visited_any.insert(elf.load_identity());
 
             let (search_dirs, child_inherited, rpath_cap_exceeded) =
                 effective_search_dirs(&elf, &inherited_rpaths);
@@ -478,8 +600,8 @@ impl PrefixAuditor<'_> {
             }
 
             for needed in &elf.needed {
-                match self.resolve_needed_in_prefix(needed, elf.abi, &search_dirs) {
-                    ResolveOutcome::InPrefix(dep_key) => {
+                match self.resolve_needed(needed, elf.abi, &search_dirs) {
+                    ResolveOutcome::Resolved(dep_key) => {
                         if self.parsed_elfs.contains_key(&dep_key)
                             && !visited_in_root.contains(&dep_key)
                         {
@@ -500,7 +622,7 @@ impl PrefixAuditor<'_> {
                             &elf_path,
                             format!(
                                 "DT_NEEDED `{needed}` matched non-ELF or corrupt file `{}` (ld.so stops with invalid ELF header)",
-                                display_rel(&target, self.canonical_prefix)
+                                display_rel(&target, self.roots.prefix)
                             ),
                         );
                     }
@@ -512,7 +634,7 @@ impl PrefixAuditor<'_> {
                             &elf_path,
                             format!(
                                 "DT_NEEDED `{needed}` matched incompatible ELF ABI `{}` and no compatible library was found",
-                                display_rel(&target, self.canonical_prefix)
+                                display_rel(&target, self.roots.prefix)
                             ),
                         );
                     }
@@ -540,8 +662,8 @@ impl PrefixAuditor<'_> {
         }
     }
 
-    fn resolve_needed_in_prefix(
-        &self,
+    fn resolve_needed(
+        &mut self,
         needed: &str,
         expected_abi: ElfAbi,
         search_dirs: &[PathBuf],
@@ -563,7 +685,7 @@ impl PrefixAuditor<'_> {
             let Ok(canon_parent) = fs::canonicalize(parent) else {
                 return ResolveOutcome::NotFound;
             };
-            if !canon_parent.starts_with(self.canonical_prefix) {
+            if !self.roots.contains(&canon_parent) {
                 return ResolveOutcome::NotFound;
             }
             let candidate = canon_parent.join(file_name);
@@ -591,7 +713,7 @@ impl PrefixAuditor<'_> {
                         first_abi_mismatch = Some(target);
                     }
                 }
-                outcome @ (ResolveOutcome::InPrefix(_)
+                outcome @ (ResolveOutcome::Resolved(_)
                 | ResolveOutcome::EscapingSymlink(_)
                 | ResolveOutcome::InvalidElf(_)
                 | ResolveOutcome::InvalidNeeded) => {
@@ -606,10 +728,11 @@ impl PrefixAuditor<'_> {
         }
     }
 
-    fn lookup_candidate(&self, candidate: &Path, expected_abi: ElfAbi) -> ResolveOutcome {
+    fn lookup_candidate(&mut self, candidate: &Path, expected_abi: ElfAbi) -> ResolveOutcome {
+        self.index_cache_candidate(candidate);
         if let Some(target) = self.dir_entries.get(candidate) {
             return match self.parsed_elfs.get(target) {
-                Some(elf) if elf.abi == expected_abi => ResolveOutcome::InPrefix(target.clone()),
+                Some(elf) if elf.abi == expected_abi => ResolveOutcome::Resolved(target.clone()),
                 Some(_) => ResolveOutcome::AbiMismatch(target.clone()),
                 None => ResolveOutcome::InvalidElf(target.clone()),
             };
@@ -635,11 +758,16 @@ fn effective_search_dirs(
     }
 }
 
+// `$ORIGIN` obeys `ld.so`: a program gets the directory of its canonical path (`/proc/self/exe`),
+// and a library the directory of the path that loads it, with no symlink resolved. The open reads
+// `real_path`, the canonical path, and resolves no symlink of the prefix again.
 fn parse_elf_dynamic_info(
     path: &Path,
-    canonical_prefix: &Path,
+    real_path: &Path,
+    roots: Roots<'_>,
 ) -> std::result::Result<(Option<ParsedElf>, Vec<String>), String> {
-    let mut file = File::open(path).map_err(|err| format!("failed to open ELF file: {err}"))?;
+    let mut file =
+        File::open(real_path).map_err(|err| format!("failed to open ELF file: {err}"))?;
     let file_meta = file
         .metadata()
         .map_err(|err| format!("failed to stat ELF file: {err}"))?;
@@ -693,6 +821,7 @@ fn parse_elf_dynamic_info(
     if hdr.e_phnum == 0 {
         return Ok((
             Some(ParsedElf {
+                real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC,
                 needed: Vec::new(),
@@ -738,6 +867,7 @@ fn parse_elf_dynamic_info(
     else {
         return Ok((
             Some(ParsedElf {
+                real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC || has_interp,
                 needed: Vec::new(),
@@ -752,6 +882,7 @@ fn parse_elf_dynamic_info(
     if dyn_phdr.p_filesz == 0 {
         return Ok((
             Some(ParsedElf {
+                real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC || has_interp,
                 needed: Vec::new(),
@@ -782,6 +913,7 @@ fn parse_elf_dynamic_info(
     else {
         return Ok((
             Some(ParsedElf {
+                real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC || has_interp,
                 needed: Vec::new(),
@@ -804,6 +936,7 @@ fn parse_elf_dynamic_info(
     let mut seen_runpath_offsets = HashSet::new();
     let mut strtab_vaddr: Option<u64> = None;
     let mut strtab_size: Option<u64> = None;
+    let mut has_soname = false;
 
     for entry in &dyn_section.dyns {
         match entry.d_tag {
@@ -839,6 +972,7 @@ fn parse_elf_dynamic_info(
             }
             dynamic::DT_STRTAB => strtab_vaddr = Some(entry.d_val),
             dynamic::DT_STRSZ => strtab_size = Some(entry.d_val),
+            dynamic::DT_SONAME => has_soname = true,
             _ => {}
         }
     }
@@ -846,6 +980,7 @@ fn parse_elf_dynamic_info(
     if needed_offsets.is_empty() && rpath_offsets.is_empty() && runpath_offsets.is_empty() {
         return Ok((
             Some(ParsedElf {
+                real_path: real_path.to_path_buf(),
                 abi,
                 is_executable,
                 needed: Vec::new(),
@@ -884,7 +1019,10 @@ fn parse_elf_dynamic_info(
         }
     }
 
-    let origin_dir = path
+    // An older linker writes no `DF_1_PIE`, thus `PT_INTERP` without `DT_SONAME` also marks a
+    // program. A shared library with `PT_INTERP` (such as `libc.so.6`) has a `DT_SONAME`.
+    let is_program = hdr.e_type == header::ET_EXEC || is_pie || (has_interp && !has_soname);
+    let origin_dir = if is_program { real_path } else { path }
         .parent()
         .ok_or_else(|| "ELF path has no parent directory".to_string())?;
 
@@ -901,7 +1039,7 @@ fn parse_elf_dynamic_info(
                 raw,
                 "DT_RUNPATH",
                 origin_dir,
-                canonical_prefix,
+                roots,
                 &mut total_segments,
                 &mut own_runpaths,
                 &mut rpath_errors,
@@ -915,7 +1053,7 @@ fn parse_elf_dynamic_info(
                 raw,
                 "DT_RPATH",
                 origin_dir,
-                canonical_prefix,
+                roots,
                 &mut total_segments,
                 &mut own_rpaths,
                 &mut rpath_errors,
@@ -925,6 +1063,7 @@ fn parse_elf_dynamic_info(
 
     Ok((
         Some(ParsedElf {
+            real_path: real_path.to_path_buf(),
             abi,
             is_executable,
             needed,
@@ -977,7 +1116,7 @@ fn collect_search_dirs(
     raw_list: &str,
     tag_name: &str,
     origin_dir: &Path,
-    canonical_prefix: &Path,
+    roots: Roots<'_>,
     total_segments: &mut usize,
     out: &mut Vec<PathBuf>,
     errors: &mut Vec<String>,
@@ -1006,7 +1145,7 @@ fn collect_search_dirs(
         }
         match fs::canonicalize(&expanded) {
             Ok(canonical) => {
-                if !canonical.starts_with(canonical_prefix) {
+                if !roots.contains(&canonical) {
                     errors.push(format!(
                         "unsafe {tag_name} entry `{segment}` resolves outside prefix to `{}`",
                         canonical.display()
@@ -1018,7 +1157,7 @@ fn collect_search_dirs(
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                if !nearest_existing_ancestor_in_prefix(&expanded, canonical_prefix) {
+                if !nearest_existing_ancestor_in_roots(&expanded, roots) {
                     errors.push(format!(
                         "unsafe {tag_name} entry `{segment}` points outside prefix"
                     ));
@@ -1033,7 +1172,7 @@ fn collect_search_dirs(
     }
 }
 
-fn nearest_existing_ancestor_in_prefix(path: &Path, canonical_prefix: &Path) -> bool {
+fn nearest_existing_ancestor_in_roots(path: &Path, roots: Roots<'_>) -> bool {
     let mut cur = path;
     while let Some(last) = cur.components().next_back() {
         if matches!(last, Component::ParentDir) {
@@ -1043,7 +1182,7 @@ fn nearest_existing_ancestor_in_prefix(path: &Path, canonical_prefix: &Path) -> 
             return false;
         };
         match fs::canonicalize(ancestor) {
-            Ok(canon) => return canon.starts_with(canonical_prefix),
+            Ok(canon) => return roots.contains(&canon),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 cur = ancestor;
             }

@@ -1,3 +1,4 @@
+mod elf_fixture;
 mod json;
 
 use std::fs;
@@ -7,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 
+use elf_fixture::x86_64_elf;
+use goblin::elf::header;
 use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
 use rattler_conda_types::compression_level::CompressionLevel;
 use rattler_conda_types::package::{
@@ -6169,4 +6172,201 @@ fn scenario_reserved_installer_directory_names_ignore_ascii_case() {
     }
 
     assert!(gaps.is_empty(), "{}", gaps.join("\n"));
+}
+
+fn run_check(command: &str, prefix: &Path, pkg_cache: Option<&Path>) -> std::process::Output {
+    let mut cmd = Command::new(bin());
+    cmd.arg(command).arg("--prefix").arg(prefix);
+    if let Some(cache) = pkg_cache {
+        cmd.arg("--pkg-cache").arg(cache);
+    }
+    cmd.output().expect("run inflexa-pkg check")
+}
+
+// The done condition of #30. No executable has an `$ORIGIN` dependency on another package: in
+// symlink mode an executable searches its own cache package (#33). A library searches the
+// directory of its symlink, thus `libtooluser.so.1` finds `libfoo.so.1` of another package.
+#[test]
+fn scenario_symlink_mode_prefix_passes_elf_audit_and_load_check_with_the_cache_root() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let source_cache = work.path().join("source-cache");
+    let prefix = work.path().join("prefix");
+    let lock_path = work.path().join("project.lock");
+
+    let libpkg = cached_conda_package(
+        &archives_dir,
+        &source_cache,
+        &conda_spec(
+            "libpkg",
+            "1.0",
+            "0",
+            subdir.as_str(),
+            NoArchType::none(),
+            vec![
+                regular_file(
+                    "lib/libfoo.so.1.0",
+                    &x86_64_elf(header::ET_DYN, &["libc.so.6"], &["$ORIGIN"]),
+                ),
+                FixtureFileSpec::SoftLink {
+                    rel_path: "lib/libfoo.so.1".to_string(),
+                    target: "libfoo.so.1.0".to_string(),
+                },
+            ],
+            Vec::new(),
+        ),
+    );
+    let toolpkg = cached_conda_package(
+        &archives_dir,
+        &source_cache,
+        &conda_spec(
+            "toolpkg",
+            "1.0",
+            "0",
+            subdir.as_str(),
+            NoArchType::none(),
+            vec![
+                FixtureFileSpec::Regular {
+                    rel_path: "bin/tool".to_string(),
+                    content: b"#!/bin/sh\nexit 0\n".to_vec(),
+                    executable: true,
+                    placeholder: None,
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "libexec/elftool".to_string(),
+                    content: x86_64_elf(
+                        header::ET_EXEC,
+                        &["libtoolown.so.1", "libc.so.6"],
+                        &["$ORIGIN/../lib"],
+                    ),
+                    executable: true,
+                    placeholder: None,
+                },
+                regular_file(
+                    "lib/libtoolown.so.1",
+                    &x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+                ),
+                regular_file(
+                    "lib/libtooluser.so.1",
+                    &x86_64_elf(header::ET_DYN, &["libfoo.so.1"], &["$ORIGIN"]),
+                ),
+            ],
+            Vec::new(),
+        ),
+    );
+    lock_with(&lock_path, subdir, vec![libpkg, toolpkg], Vec::new());
+
+    let xfs_cache = CrossFsReadOnlyCache::from_populated_dir(&source_cache, work.path());
+    let out = run_materialize(&lock_path, xfs_cache.path(), None, &prefix, work.path());
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        stderr_of(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("mode: symlink"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let canonical_cache = fs::canonicalize(xfs_cache.path()).expect("canonical cache");
+    for rel in ["bin/tool", "libexec/elftool", "lib/libfoo.so.1.0"] {
+        let target = fs::read_link(prefix.join(rel)).expect("symlink mode entry");
+        assert!(
+            target.starts_with(&canonical_cache),
+            "`{rel}` must link into the cache, got `{}`",
+            target.display()
+        );
+    }
+
+    for command in ["elf-audit", "load-check"] {
+        let out = run_check(command, &prefix, Some(xfs_cache.path()));
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_OK)),
+            "{command} with the cache root: stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr_of(&out)
+        );
+    }
+    let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
+    let tool_in_cache = canonical_cache.join("toolpkg-1.0-0/bin/tool");
+    for (command, expected) in [
+        (
+            "elf-audit",
+            format!(
+                "  libexec/elftool [{}]: ELF file symlink escapes prefix to `{}`",
+                canonical_prefix.display(),
+                canonical_cache
+                    .join("toolpkg-1.0-0/libexec/elftool")
+                    .display()
+            ),
+        ),
+        (
+            "load-check",
+            format!(
+                "  [cli] bin/tool (package `toolpkg`) ({}): resolve path: symlink escapes prefix to `{}`",
+                canonical_prefix.display(),
+                tool_in_cache.display()
+            ),
+        ),
+    ] {
+        let out = run_check(command, &prefix, None);
+        let stderr = stderr_of(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_ERROR)),
+            "{command}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&expected),
+            "{command} without the cache root keeps the rule of main, missing `{expected}` in: {stderr}"
+        );
+    }
+
+    let outside = work.path().join("host");
+    let outside_lib = outside.join("libfoo.so.1.0");
+    let outside_tool = outside.join("tool");
+    fs::create_dir_all(&outside).expect("create outside dir");
+    fs::copy(prefix.join("lib/libfoo.so.1.0"), &outside_lib).expect("copy library outside");
+    fs::copy(prefix.join("bin/tool"), &outside_tool).expect("copy tool outside");
+    for (rel, target) in [
+        ("lib/libfoo.so.1.0", &outside_lib),
+        ("bin/tool", &outside_tool),
+    ] {
+        fs::remove_file(prefix.join(rel)).expect("remove cache link");
+        symlink(target, prefix.join(rel)).expect("link outside both roots");
+    }
+    let canonical_outside = fs::canonicalize(&outside).expect("canonical outside");
+    for (command, expected) in [
+        (
+            "elf-audit",
+            format!(
+                "  lib/libfoo.so.1.0 [{}]: ELF file symlink escapes prefix to `{}`",
+                canonical_prefix.display(),
+                canonical_outside.join("libfoo.so.1.0").display()
+            ),
+        ),
+        (
+            "load-check",
+            format!(
+                "  [cli] bin/tool (package `toolpkg`) ({}): resolve path: symlink escapes prefix to `{}`",
+                canonical_prefix.display(),
+                canonical_outside.join("tool").display()
+            ),
+        ),
+    ] {
+        let out = run_check(command, &prefix, Some(xfs_cache.path()));
+        let stderr = stderr_of(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_ERROR)),
+            "{command}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&expected),
+            "{command}: missing `{expected}` in: {stderr}"
+        );
+    }
 }

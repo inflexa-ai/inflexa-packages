@@ -137,6 +137,10 @@ pub struct LoadCheckArgs {
     #[arg(long = "prefix", required_unless_present = "json_schema")]
     pub prefixes: Vec<PathBuf>,
 
+    /// Read-only `pkg-cache/` that `materialize` linked the prefix to in symlink mode; symlinks into it are permitted
+    #[arg(long)]
+    pub pkg_cache: Option<PathBuf>,
+
     /// R namespaces loaded per `Rscript` process; one process for all hits the DLL cap of R
     #[arg(long, default_value_t = DEFAULT_R_BATCH_SIZE)]
     pub r_batch_size: usize,
@@ -154,4 +158,8 @@ pub struct ElfAuditArgs {
     /// Materialized prefix to audit, such as `/opt/env` or `/opt/tools` (repeatable)
     #[arg(long = "prefix", required_unless_present = "json_schema")]
     pub prefixes: Vec<PathBuf>,
+
+    /// Read-only `pkg-cache/` that `materialize` linked the prefix to in symlink mode; symlinks into it are permitted
+    #[arg(long)]
+    pub pkg_cache: Option<PathBuf>,
 }

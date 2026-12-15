@@ -1012,7 +1012,8 @@ async fn scenario_cli_timeout_and_missing_interpreters_fail_with_clear_diagnosti
     let root = fs::canonicalize(&prefix).expect("canonical prefix");
     let odd_root = fs::canonicalize(&odd).expect("canonical odd prefix");
 
-    let mut req = LoadCheckRequest::new(vec![prefix, odd], 48, Some(2)).expect("valid request");
+    let mut req =
+        LoadCheckRequest::new(vec![prefix, odd], None, 48, Some(2)).expect("valid request");
     req.cli_timeout = Duration::from_millis(200);
 
     let err = run_load_check(req)
@@ -1060,8 +1061,8 @@ async fn scenario_cli_timeout_and_missing_interpreters_fail_with_clear_diagnosti
         &r_timeout_prefix.join("bin/Rscript"),
         "#!/bin/sh\nexec sleep 10\n",
     );
-    let mut r_req =
-        LoadCheckRequest::new(vec![r_timeout_prefix], 48, Some(1)).expect("valid r timeout req");
+    let mut r_req = LoadCheckRequest::new(vec![r_timeout_prefix], None, 48, Some(1))
+        .expect("valid r timeout req");
     r_req.r_batch_timeout = Duration::from_millis(200);
     let r_err = run_load_check(r_req)
         .await
@@ -1415,5 +1416,203 @@ fn scenario_dangling_symlinks_are_findings_and_not_silent_skips() {
     assert!(
         python3_ran.exists(),
         "`bin/python3` must run after the dangling `bin/python`"
+    );
+}
+
+#[cfg(unix)]
+fn run_load_check_cli(prefixes: &[&Path], pkg_cache: Option<&Path>) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"));
+    cmd.arg("load-check");
+    for prefix in prefixes {
+        cmd.arg("--prefix").arg(prefix);
+    }
+    if let Some(cache) = pkg_cache {
+        cmd.arg("--pkg-cache").arg(cache);
+    }
+    cmd.output().expect("run load-check")
+}
+
+// A prefix whose interpreter, module, and `bin/*` entry are symlinks into a separate package
+// cache, and whose `conda-meta` record is a regular file, as `materialize` makes them in symlink
+// mode.
+#[cfg(unix)]
+fn prefix_linked_into_cache(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let prefix = root.join("env");
+    let cache = root.join("pkg-cache");
+    write_prefix_record(&prefix, "toolpkg", "1.0", "0", &["bin/tool"]);
+    let entries = [
+        ("bin/python", "python-3.12-0/bin/python"),
+        (
+            "lib/python3.12/site-packages/alpha.py",
+            "alpha-1.0-0/lib/python3.12/site-packages/alpha.py",
+        ),
+        ("bin/tool", "toolpkg-1.0-0/bin/tool"),
+    ];
+    for (rel, cached) in entries {
+        let target = cache.join(cached);
+        match rel {
+            "bin/python" | "bin/tool" => write_executable(&target, "#!/bin/sh\nexit 0\n"),
+            _ => write_file(&target, "X = 1\n"),
+        }
+        let link = prefix.join(rel);
+        fs::create_dir_all(link.parent().expect("parent")).expect("create parent");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink into cache");
+    }
+    (prefix, cache)
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_load_check_passes_with_the_cache_root_and_fails_without_it() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (prefix, cache) = prefix_linked_into_cache(tmp.path());
+
+    let out = run_load_check_cli(&[&prefix], Some(&cache));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("(python: 1, r: 0 in 0 batches, cli: 1)"),
+        "stdout: {stdout}"
+    );
+
+    let out = run_load_check_cli(&[&prefix], None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let canonical_cache = fs::canonicalize(&cache).expect("canonical cache");
+    for (category, target, cached) in [
+        (
+            "python",
+            "lib/python3.12/site-packages/alpha.py",
+            "alpha-1.0-0/lib/python3.12/site-packages/alpha.py",
+        ),
+        (
+            "cli",
+            "bin/tool (package `toolpkg`)",
+            "toolpkg-1.0-0/bin/tool",
+        ),
+    ] {
+        let expected = format!(
+            "  [{category}] {target} ({}): resolve path: symlink escapes prefix to `{}`",
+            fs::canonicalize(&prefix)
+                .expect("canonical prefix")
+                .display(),
+            canonical_cache.join(cached).display()
+        );
+        assert!(
+            stderr.contains(&expected),
+            "missing `{expected}` in: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_load_check_symlink_that_escapes_the_prefix_and_the_cache_root_fails() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (prefix, cache) = prefix_linked_into_cache(tmp.path());
+    let outside = tmp.path().join("host-bin/tool");
+    write_executable(&outside, "#!/bin/sh\nexit 0\n");
+    fs::remove_file(prefix.join("bin/tool")).expect("remove cache link");
+    std::os::unix::fs::symlink(&outside, prefix.join("bin/tool")).expect("escaping symlink");
+
+    let out = run_load_check_cli(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let expected = format!(
+        "  [cli] bin/tool (package `toolpkg`) ({}): resolve path: symlink escapes prefix to `{}`",
+        fs::canonicalize(&prefix)
+            .expect("canonical prefix")
+            .display(),
+        fs::canonicalize(&outside)
+            .expect("canonical outside")
+            .display()
+    );
+    assert!(
+        stderr.contains(&expected),
+        "missing `{expected}` in: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_load_check_invalid_or_overlapping_cache_root_is_an_error_before_the_checks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (prefix, _cache) = prefix_linked_into_cache(tmp.path());
+    let other = tmp.path().join("tools");
+    fs::create_dir_all(&other).expect("create other prefix");
+    let file = tmp.path().join("cache-file");
+    write_file(&file, "not a directory");
+    let missing = tmp.path().join("no-such-cache");
+
+    let out = run_load_check_cli(&[&prefix], Some(&missing));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    assert!(
+        stderr.contains(&format!("failed to access `{}`", missing.display())),
+        "{stderr}"
+    );
+
+    let out = run_load_check_cli(&[&prefix], Some(&file));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "--pkg-cache `{}` is not a directory",
+            file.display()
+        )),
+        "{stderr}"
+    );
+
+    // Without the overlap check, `tmp` as the cache root permits each symlink and the run passes.
+    let out = run_load_check_cli(&[&other, &prefix], Some(tmp.path()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "--pkg-cache `{}` overlaps --prefix `{}`",
+            tmp.path().display(),
+            fs::canonicalize(&other).expect("canonical other").display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_load_check_dangling_symlink_in_a_cache_directory_is_a_finding() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (prefix, cache) = prefix_linked_into_cache(tmp.path());
+    let cached_lib = cache.join("py313-1.0-0/lib/python3.13");
+    fs::create_dir_all(cached_lib.join("site-packages")).expect("create cache site-packages");
+    std::os::unix::fs::symlink(
+        tmp.path().join("absent"),
+        cached_lib.join("site-packages/ghost.py"),
+    )
+    .expect("create dangling symlink");
+    std::os::unix::fs::symlink(&cached_lib, prefix.join("lib/python3.13"))
+        .expect("symlink a directory into the cache");
+
+    let out = run_load_check_cli(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let findings: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        findings,
+        [format!(
+            "  [python] {} ({}): read metadata: dangling symlink on the path",
+            fs::canonicalize(&cached_lib)
+                .expect("canonical cache dir")
+                .join("site-packages/ghost.py")
+                .display(),
+            fs::canonicalize(&prefix)
+                .expect("canonical prefix")
+                .display()
+        )],
+        "{stderr}"
     );
 }

@@ -66,6 +66,13 @@ cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --prefix /opt/t
 cargo run --locked -p inflexa-pkg -- load-check --prefix /opt/env --prefix /opt/tools
 ```
 
+A prefix that `materialize` makes in symlink mode links its files into the read-only `pkg-cache/`. Give that cache with `--pkg-cache` to both commands. The value must be the cache that `materialize` used, because each path below it is permitted. A path that resolves outside the prefix and the cache fails: an ELF file symlink and a search directory in `elf-audit`, and each path that `load-check` reads or runs. A `--pkg-cache` that overlaps a prefix is a usage error:
+
+```bash
+cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --pkg-cache /pkg-cache
+cargo run --locked -p inflexa-pkg -- load-check --prefix /opt/env --pkg-cache /pkg-cache
+```
+
 ## Read the result as JSON
 
 Each `inflexa-pkg` subcommand accepts `--json`. With `--json`, stdout holds one JSON document and one newline, and the human text goes to stderr. `--help` and `--version` still print text. The exit code does not change. Each document has `"schema": 1` and an `outcome`. A failure that the tool can explain is a result:
