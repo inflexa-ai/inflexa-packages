@@ -190,6 +190,9 @@ jobs:
           KEY: ${{ matrix.image }}_${{ matrix.arch }}
         run: echo "digest=$(jq -r --arg k "${KEY}" '.[$k]' <<<"${DIGESTS}")" >> "${GITHUB_OUTPUT}"
 
+      - name: Make the SBOM directory
+        run: mkdir "${RUNNER_TEMP}/sbom"
+
       - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/inflexa-ai/${{ matrix.image }}@${{ steps.digest.outputs.digest }}
