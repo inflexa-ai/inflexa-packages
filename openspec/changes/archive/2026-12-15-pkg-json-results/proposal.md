@@ -12,7 +12,7 @@ An agent drives `inflexa-pkg` (#35). Today each subcommand gives only text, and 
   - Each result has `"schema": 1` and an `outcome`. Each error, also a usage error, is a result with the outcome `error` and the class `usage`, `io`, or `network`.
 - `solve --json` gives the outcome `solved` (the lock, the platforms, the named environment locks, the dropped packages) or `conflict` (the root of the failed solve, the solver, the chain, the solver derivation, a suggestion, and an older lock at `--output` as `stale_lock`).
 - Each Tier 2 drop gives its base version, the solver derivation that proves the drop (`reason`), and the minimal set of direct requirements (from the project or from the base lockfile) that force it (`needed_by`).
-- A Tier 4 conflict gives the minimal set of project requirements that cannot solve together, as data (`chain`), the solver derivation, and a suggestion (`relax-pin`, `named-environment`, or null).
+- A Tier 4 conflict gives the minimal set of project requirements that cannot solve together, as data (`chain`), the solver derivation, and a suggestion (`relax-pin`, `replace-or-remove`, `named-environment`, or null).
 - `load-check --json` and `elf-audit --json` give each failure as data, also when the check fails (exit `1`).
 - The exit codes do not change. Without `--json`, stdout does not change. The error text on stderr changes only as follows:
   - A Tier 4 conflict prints the derivation of the minimal conflict set, not of the full request.

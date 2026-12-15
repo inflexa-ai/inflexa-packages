@@ -1202,6 +1202,32 @@ stable = "*"
         "{conflict}"
     );
 
+    // A single project requirement suggests replace-or-remove.
+    let project_t4_single = tmp.path().join("project-t4-single.toml");
+    fs::write(
+        &project_t4_single,
+        r#"
+[dependencies]
+core = ">=99"
+stable = "*"
+"#,
+    )
+    .expect("write project-t4-single.toml");
+    let run = solve_json(
+        &base_lock,
+        &project_t4_single,
+        &config,
+        &t4_json_lock,
+        &cache_dir,
+    );
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "stderr: {}", run.stderr);
+    let conflict = &run.doc["conflict"];
+    assert_eq!(
+        conflict["chain"],
+        serde_json::json!([requirement("core", ">=99", "project")])
+    );
+    assert_eq!(conflict["suggestion"], "replace-or-remove");
+
     // Cross-env atomicity: `default` succeeds, Tier 3 `[envs.broken]` fails ->
     // NEITHER `project.lock` NOR `envs/broken.lock` is written.
     let project_broken_named = tmp.path().join("project-broken-named.toml");

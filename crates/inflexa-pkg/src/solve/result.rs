@@ -26,6 +26,7 @@ pub enum Solver {
 #[serde(rename_all = "kebab-case")]
 pub enum Suggestion {
     RelaxPin,
+    ReplaceOrRemove,
     NamedEnvironment,
 }
 
@@ -147,8 +148,14 @@ impl SolveConflict {
             Ecosystem::Conda => Solver::Resolvo,
             Ecosystem::Pypi => Solver::Pubgrub,
         };
+        let project = chain
+            .iter()
+            .filter(|req| req.source == RequirementSource::Project)
+            .count();
         let suggestion = if chain.iter().any(|req| req.exact_pin) {
             Some(Suggestion::RelaxPin)
+        } else if project == 1 {
+            Some(Suggestion::ReplaceOrRemove)
         } else if chain.len() >= 2 {
             Some(Suggestion::NamedEnvironment)
         } else {
@@ -315,8 +322,20 @@ mod tests {
             String::new(),
         );
         assert_eq!(ranges.suggestion, Some(Suggestion::NamedEnvironment));
+        let against_base = SolveConflict::new(
+            root(),
+            vec![pypi("numpy>=2.3"), Requirement::base_lock("legacy-pkg")],
+            String::new(),
+        );
+        assert_eq!(against_base.suggestion, Some(Suggestion::ReplaceOrRemove));
+        let pinned_against_base = SolveConflict::new(
+            root(),
+            vec![pypi("numpy==2.3.0"), Requirement::base_lock("legacy-pkg")],
+            String::new(),
+        );
+        assert_eq!(pinned_against_base.suggestion, Some(Suggestion::RelaxPin));
         let single = SolveConflict::new(root(), vec![pypi("numpy>=99")], String::new());
-        assert_eq!(single.suggestion, None);
+        assert_eq!(single.suggestion, Some(Suggestion::ReplaceOrRemove));
         let empty = SolveConflict::new(root(), Vec::new(), String::new());
         assert_eq!(empty.suggestion, None);
         assert_eq!(empty.solver, Solver::Pubgrub);

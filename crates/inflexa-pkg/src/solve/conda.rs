@@ -34,6 +34,14 @@ pub struct CondaSolveInput<'a> {
 pub struct CondaSolveOutput {
     pub records: Vec<RepoDataRecord>,
     pub dropped: Vec<Dropped>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the test of the Tier 2 explanation cost reads the count of solves"
+        )
+    )]
+    pub explain_solves: usize,
 }
 
 type RootSpec = RootItem<PackageName>;
@@ -64,6 +72,7 @@ pub async fn solve_conda(
         return Ok(CondaSolveOutput {
             records: Vec::new(),
             dropped: Vec::new(),
+            explain_solves: 0,
         });
     }
 
@@ -71,6 +80,7 @@ pub async fn solve_conda(
         return Ok(CondaSolveOutput {
             records: input.base_records.to_vec(),
             dropped: Vec::new(),
+            explain_solves: 0,
         });
     }
 
@@ -118,6 +128,7 @@ pub async fn solve_conda(
             return Ok(CondaSolveOutput {
                 records,
                 dropped: Vec::new(),
+                explain_solves: 0,
             });
         }
         Err(SolveError::Unsolvable(_)) => {}
@@ -154,11 +165,13 @@ pub async fn solve_conda(
         .chain(kept_unused.iter().cloned().map(RootSpec::Base))
         .collect();
     let mut dropped = Vec::new();
+    let mut explain_solves = 0;
     for (name, version) in unused_versions
         .iter()
         .filter(|(name, _)| !kept_set.contains(name))
     {
         let explanation = explain(&[RootSpec::Base(name.clone())], &root_specs, &solve).await?;
+        explain_solves += explanation.solves;
         dropped.push(Dropped {
             name: name.as_normalized().to_string(),
             version: version.clone(),
@@ -201,7 +214,11 @@ pub async fn solve_conda(
     };
     preserve_base_purls(&mut records, input.base_records);
 
-    Ok(CondaSolveOutput { records, dropped })
+    Ok(CondaSolveOutput {
+        records,
+        dropped,
+        explain_solves,
+    })
 }
 
 pub(crate) fn conda_root(
@@ -413,5 +430,110 @@ fn map_gateway_error(err: GatewayError, target: &str) -> PkgError {
     PkgError::Network {
         target: target.to_string(),
         detail: format_error_chain(&err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rattler_conda_types::ParseStrictness;
+    use serde_json::json;
+
+    use super::*;
+
+    const INDEPENDENT: [&str; 6] = [
+        "indep-1", "indep-2", "indep-3", "indep-4", "indep-5", "indep-6",
+    ];
+
+    fn write_channel(dir: &Path) -> Channel {
+        let packages: serde_json::Map<String, serde_json::Value> = [
+            ("core", "1.0.0", vec![]),
+            ("core", "2.0.0", vec![]),
+            ("slot", "1.0.0", vec![]),
+            ("slot", "2.0.0", vec![]),
+            ("alpha", "1.0.0", vec!["core ==1.0.0"]),
+            ("alpha", "2.0.0", vec!["core >=2.0.0", "slot ==1.0.0"]),
+            ("beta", "1.0.0", vec!["core ==1.0.0"]),
+            ("beta", "2.0.0", vec!["core >=2.0.0", "slot ==2.0.0"]),
+            ("slot2", "1.0.0", vec![]),
+            ("slot2", "2.0.0", vec![]),
+            ("delta", "1.0.0", vec!["core ==1.0.0"]),
+            ("delta", "2.0.0", vec!["core >=2.0.0", "slot2 ==1.0.0"]),
+            ("gamma", "1.0.0", vec!["core ==1.0.0"]),
+            ("gamma", "2.0.0", vec!["core >=2.0.0", "slot2 ==2.0.0"]),
+        ]
+        .into_iter()
+        .chain(INDEPENDENT.map(|name| (name, "1.0.0", vec![])))
+        .map(|(name, version, depends)| {
+            (
+                format!("{name}-{version}-h0_0.conda"),
+                json!({
+                    "name": name,
+                    "version": version,
+                    "build": "h0_0",
+                    "build_number": 0,
+                    "subdir": "linux-64",
+                    "depends": depends,
+                    "size": 1024,
+                }),
+            )
+        })
+        .collect();
+        for (subdir, packages) in [("linux-64", packages), ("noarch", serde_json::Map::new())] {
+            let sub_dir = dir.join(subdir);
+            fs_err::create_dir_all(&sub_dir).expect("channel subdir");
+            let repodata = json!({
+                "info": { "subdir": subdir },
+                "packages": {},
+                "packages.conda": packages,
+            });
+            fs_err::write(sub_dir.join("repodata.json"), repodata.to_string())
+                .expect("repodata.json");
+        }
+        let url = url::Url::from_directory_path(dir).expect("file URL");
+        Channel::from_url(url)
+    }
+
+    // `core >=2.0` drops `beta` (against the kept `alpha`) and `gamma` (against the kept `delta`).
+    // Each explanation searches 9 candidates: QuickXplain uses 6 and 7 solves, where a linear
+    // filter uses 11 each.
+    #[tokio::test]
+    async fn tier2_drop_explanation_costs_a_known_count_of_solves() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let channel = write_channel(&tmp.path().join("channel"));
+        let base_records: Vec<RepoDataRecord> = rattler_conda_types::RepoData::from_path(
+            tmp.path().join("channel/linux-64/repodata.json"),
+        )
+        .expect("repodata")
+        .into_repo_data_records(&channel)
+        .into_iter()
+        .filter(|record| record.package_record.version.to_string() == "1.0.0")
+        .filter(|record| {
+            !record
+                .package_record
+                .name
+                .as_normalized()
+                .starts_with("slot")
+        })
+        .collect();
+        let requested =
+            [MatchSpec::from_str("core >=2.0", ParseStrictness::Lenient).expect("spec")];
+        let gateway = build_gateway(&tmp.path().join("cache")).expect("gateway");
+        let out = solve_conda(
+            &gateway,
+            &CondaSolveInput {
+                environment: "default",
+                subdir: Subdir::Linux64,
+                channels: &[channel],
+                r2_channel: None,
+                virtual_packages: &[],
+                base_records: &base_records,
+                requested: &requested,
+            },
+        )
+        .await
+        .expect("solve");
+        let dropped: Vec<&str> = out.dropped.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(dropped, ["beta", "gamma"]);
+        assert_eq!(out.explain_solves, 13);
     }
 }

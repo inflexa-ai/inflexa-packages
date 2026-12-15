@@ -64,7 +64,7 @@ With the outcome `conflict`, the result SHALL hold `conflict` and, when a file e
 - `solver`: `resolvo` for the ecosystem `conda`, `pubgrub` for the ecosystem `pypi`
 - `chain`: a list of requirements (see the requirement of Tier 4 in `pkg-solve`)
 - `reason`: the derivation of the solver, as the solver gives it
-- `suggestion`: `relax-pin`, `named-environment`, or null
+- `suggestion`: `relax-pin`, `replace-or-remove`, `named-environment`, or null
 
 A requirement SHALL have the fields `name`, `specifier`, and `source`. `specifier` SHALL be the requirement as the solver saw it without the name, or `*` when it has no constraint. `source` SHALL be `project` for a requirement of `project.toml` and `base.lock` for a catalog package of the base lockfile.
 
