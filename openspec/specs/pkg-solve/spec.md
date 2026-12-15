@@ -65,9 +65,9 @@ For each dropped package, the report SHALL give its version in the base lockfile
 When a single-process request in `project.toml` is unsatisfiable even after dropping all unused catalog packages, `inflexa-pkg solve` SHALL fail with exit code `3` and print the PubGrub or Resolvo conflict chain to stderr before downloading or compiling any package archive.
 
 The conflict SHALL give:
-- `chain`: a minimal set of the project requirements of the failed environment and ecosystem that cannot solve together, sorted by name, each with the source `project`. Minimal means that each proper subset solves.
+- `chain`: a minimal set of the project requirements of the failed environment and ecosystem that cannot solve together, sorted by name, each with the source `project`. When the final solve after Tier 2 fails, the chain can also hold kept catalog packages with the source `base.lock`. Minimal means that each proper subset solves.
 - `reason`: the derivation that the solver gives for that minimal set, as it gives it.
-- `suggestion`: `relax-pin` when a requirement of the chain pins one exact version, else `named-environment` when the chain holds two or more requirements, else null.
+- `suggestion`: `relax-pin` when a requirement of the chain pins one exact version, else `replace-or-remove` when exactly one requirement of the chain has the source `project`, alone or with `base.lock` requirements, else `named-environment` when the chain holds two or more requirements, else null.
 
 When the `tools` environment resolves an R package, the conflict SHALL name the R package and its version in `reason`, give an empty `chain`, and give the suggestion null.
 
@@ -82,6 +82,10 @@ When the `tools` environment resolves an R package, the conflict SHALL name the 
 #### Scenario: A conflicting exact pin suggests relaxing the pin
 - **WHEN** `[pypi-dependencies]` pins `legacy-pkg ==1.0.0` (which needs `numpy <2.2`) and requests `numpy >=2.3`
 - **THEN** `solve --json` exits `3`, `chain` holds both requirements, and `suggestion` is `relax-pin`
+
+#### Scenario: A single project requirement suggests replace-or-remove
+- **WHEN** `[dependencies]` requests `core >=99`, which no package version gives, and an unrelated `stable`
+- **THEN** `solve --json` exits `3`, `chain` holds exactly `core` (`>=99`) with the source `project`, and `suggestion` is `replace-or-remove`
 
 #### Scenario: A conda conflict gives the chain as data
 - **WHEN** `[dependencies]` requests `old-only >=1.0` (which needs `core <2.0`) and `core >=2.0`
