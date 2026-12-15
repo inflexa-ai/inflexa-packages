@@ -120,6 +120,10 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 - **WHEN** `<prefix>/bin/tool` is a symlink to a cache executable with `DT_RPATH` `$ORIGIN/../lib`, and `libmid.so.1` without `RPATH` finds `libleaf.so.1` only through that inherited `DT_RPATH`, and each library also has a symlink in `<prefix>/lib`
 - **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` audits `libmid.so.1` one time with the inherited `DT_RPATH` and exits with code `0`
 
+#### Scenario: A false finding of a cache library names issue 33
+- **WHEN** a cache executable with `DT_RPATH` `$ORIGIN/../lib:$ORIGIN/../lib2` reaches the cache library `libmid.so.1` with `DT_RPATH` `$ORIGIN`, `libmid.so.1` finds `libleaf.so.1` only in `lib2` through the inherited `DT_RPATH`, and `<prefix>/lib/libmid.so.1` is a symlink to it
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libleaf.so.1` as unresolved for `lib/libmid.so.1`, and the detail ends with `known until #33: executable in cache; materialize copies executables`
+
 #### Scenario: Cache library symlinks in two directories each expand their own `$ORIGIN`
 - **WHEN** `<prefix>/lib/liba.so.1` and `<prefix>/lib/other/liba.so` are symlinks to one cache library with `DT_RPATH` `$ORIGIN`, and its `DT_NEEDED` `libdep.so.1` is only in `<prefix>/lib`
 - **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libdep.so.1` as unresolved for `lib/other/liba.so` only and exits with code `1`

@@ -202,7 +202,11 @@ struct PrefixAuditor<'a> {
     probed_cache_paths: HashSet<PathBuf>,
     failures: BTreeSet<AuditFailure>,
     visited_any: HashSet<LoadIdentity>,
+    resolved_under_cache_program: HashSet<(PathBuf, String)>,
+    unresolved: Vec<(PathBuf, PathBuf, String)>,
 }
+
+const KNOWN_UNTIL_33: &str = "known until #33: executable in cache; materialize copies executables";
 
 // What decides the result of a visit, apart from the inherited `DT_RPATH`: the file, and its own
 // search directories after the expansion of `$ORIGIN`. Two load paths of one file in one directory
@@ -332,6 +336,8 @@ fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure
         probed_cache_paths: HashSet::new(),
         failures: BTreeSet::new(),
         visited_any: HashSet::new(),
+        resolved_under_cache_program: HashSet::new(),
+        unresolved: Vec::new(),
     };
 
     for entry in WalkDir::new(roots.prefix)
@@ -355,6 +361,7 @@ fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure
     }
 
     auditor.run_graph_audit();
+    auditor.record_unresolved();
 
     let audited = auditor
         .parsed_elfs
@@ -571,6 +578,25 @@ impl PrefixAuditor<'_> {
         seen
     }
 
+    // A cache library has one identity per load path (M8). Its prefix symlink is a standalone root
+    // without the inherited `DT_RPATH` of a cache executable, thus a dependency that only that
+    // `DT_RPATH` finds is a false finding. The detail names the issue that removes the case.
+    fn record_unresolved(&mut self) {
+        for (elf_path, real_path, needed) in std::mem::take(&mut self.unresolved) {
+            let mut detail = format!(
+                "unresolved DT_NEEDED `{needed}` (not found in prefix RPATH/RUNPATH or glibc floor)"
+            );
+            if self
+                .resolved_under_cache_program
+                .contains(&(real_path, needed))
+            {
+                detail.push_str("; ");
+                detail.push_str(KNOWN_UNTIL_33);
+            }
+            self.record_failure(&elf_path, detail);
+        }
+    }
+
     fn audit_from_root(&mut self, root: &Path) {
         // Iterative BFS matching glibc ld.so load-once-per-process semantics: each ELF is visited
         // at most once per root, preventing stack overflow and exponential state blowup on DAGs/cycles.
@@ -578,6 +604,10 @@ impl PrefixAuditor<'_> {
         let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
 
         queue.push_back((root.to_path_buf(), Vec::new()));
+        let root_is_cache_program = self
+            .parsed_elfs
+            .get(root)
+            .is_some_and(|elf| elf.is_executable && !self.roots.in_prefix(&elf.real_path));
 
         while let Some((elf_path, inherited_rpaths)) = queue.pop_front() {
             if !visited_in_root.insert(elf_path.clone()) {
@@ -602,6 +632,10 @@ impl PrefixAuditor<'_> {
             for needed in &elf.needed {
                 match self.resolve_needed(needed, elf.abi, &search_dirs) {
                     ResolveOutcome::Resolved(dep_key) => {
+                        if root_is_cache_program {
+                            self.resolved_under_cache_program
+                                .insert((elf.real_path.clone(), needed.clone()));
+                        }
                         if self.parsed_elfs.contains_key(&dep_key)
                             && !visited_in_root.contains(&dep_key)
                         {
@@ -650,12 +684,11 @@ impl PrefixAuditor<'_> {
                         if !needed.contains('/') && is_in_glibc_floor(needed, elf.abi) {
                             continue;
                         }
-                        self.record_failure(
-                            &elf_path,
-                            format!(
-                                "unresolved DT_NEEDED `{needed}` (not found in prefix RPATH/RUNPATH or glibc floor)"
-                            ),
-                        );
+                        self.unresolved.push((
+                            elf_path.clone(),
+                            elf.real_path.clone(),
+                            needed.clone(),
+                        ));
                     }
                 }
             }
@@ -1297,8 +1330,17 @@ fn read_exact_at(
 }
 
 #[cfg(test)]
+#[path = "../tests/elf_fixture/mod.rs"]
+#[allow(
+    dead_code,
+    reason = "the unit tests use one builder of the fixture that the integration tests share"
+)]
+mod elf_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elf_audit::elf_fixture::{Elf64Spec, build_elf64_le_dyn};
 
     #[test]
     fn glibc_floor_list_is_sorted_and_enforces_abi_and_exclusions() {
@@ -1393,5 +1435,63 @@ mod tests {
             expand_origin("$ORIGIN_EXTRA/lib", origin),
             PathBuf::from("$ORIGIN_EXTRA/lib")
         );
+    }
+
+    // `$ORIGIN` of a file that a cache symlink reaches shows the role that the audit gives it: the
+    // canonical directory for a program, the directory of the symlink for a library (M6). Returns
+    // the search directories, the directory of the symlink, and the canonical directory.
+    #[cfg(unix)]
+    fn origin_through_a_cache_symlink(soname: Option<&str>) -> (Vec<PathBuf>, PathBuf, PathBuf) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let real = tmp.path().join("pkg-cache/a-1.0-0/bin/file");
+        let link = tmp.path().join("env/bin/file");
+        fs::create_dir_all(real.parent().expect("parent")).expect("create cache dir");
+        fs::create_dir_all(link.parent().expect("parent")).expect("create prefix dir");
+        let elf = build_elf64_le_dyn(
+            &Elf64Spec {
+                e_type: header::ET_DYN,
+                e_machine: header::EM_X86_64,
+                needed: &["libc.so.6"],
+                rpaths: &["$ORIGIN"],
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            },
+            soname,
+            0,
+        );
+        fs::write(&real, elf).expect("write ELF");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink into the cache");
+
+        let prefix = fs::canonicalize(tmp.path().join("env")).expect("canonical prefix");
+        let cache = fs::canonicalize(tmp.path().join("pkg-cache")).expect("canonical cache");
+        let link = prefix.join("bin/file");
+        let real = cache.join("a-1.0-0/bin/file");
+        let roots = Roots {
+            prefix: &prefix,
+            pkg_cache: Some(&cache),
+        };
+        let parse = || {
+            let (elf, warnings) =
+                parse_elf_dynamic_info(&link, &real, roots).expect("parse the fixture ELF");
+            assert!(warnings.is_empty(), "{warnings:?}");
+            elf.expect("an ELF file").own_rpaths
+        };
+        let first = parse();
+        assert_eq!(first, parse(), "the role must be deterministic");
+        (first, prefix.join("bin"), cache.join("a-1.0-0/bin"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_linker_pie_with_a_soname_is_audited_as_a_library() {
+        let (own_rpaths, symlink_dir, _) = origin_through_a_cache_symlink(Some("libpie.so.1"));
+        assert_eq!(own_rpaths, [symlink_dir]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_with_pt_interp_and_no_soname_is_audited_as_a_program() {
+        let (own_rpaths, _, canonical_dir) = origin_through_a_cache_symlink(None);
+        assert_eq!(own_rpaths, [canonical_dir]);
     }
 }
