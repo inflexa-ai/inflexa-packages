@@ -6,7 +6,7 @@ The old package store refused a real plan: an analysis had `pandas 2.3.3` with `
 
 ## What Changes
 
-- A static PyPI fixture tree, `crates/inflexa-pkg/tests/fixtures/pypi-scanpy-numpy/`: PEP 691 Simple API pages and PEP 658 wheel metadata of the real names, versions, file names, and file hashes. Any static HTTP server can serve it, thus #10 can use it.
+- A static PyPI fixture tree, `crates/inflexa-pkg/tests/fixtures/pypi-scanpy-numpy/`: PEP 691 Simple API pages and PEP 658 wheel metadata of the real names, versions, file names, and file hashes. A server of the tree must serve `simple/<name>/index.json` at `/simple/<name>/` with the PEP 691 media type, and `files/<file>` at `/files/<file>`. Thus #10 can use it.
 - Three integration tests in `crates/inflexa-pkg/tests/solve_local.rs`, served through the local HTTP server of #12:
   - Case A (Tier 1): the plan solves onto one `numpy` and one `matplotlib`. The lock has one owner of `f2py`.
   - Case B (Tier 4): `project.toml` pins `numpy ==2.5.5`. `solve` exits `3`, writes no file, downloads no archive, and `conflict.chain` names the chain.
