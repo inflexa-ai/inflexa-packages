@@ -1,4 +1,5 @@
 mod common;
+mod elf_fixture;
 mod json;
 
 use std::fs;
@@ -6,157 +7,14 @@ use std::path::Path;
 use std::process::Command;
 
 use common::write_file;
-use goblin::elf::{Elf, dynamic, header, program_header};
+use elf_fixture::{Elf64Spec, build_elf64_le, build_elf64_le_dyn, x86_64_elf};
+use goblin::elf::dynamic;
+use goblin::elf::header;
 use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
 use tempfile::TempDir;
 
 #[cfg(unix)]
 use common::{RestoreMode, running_as_root};
-
-struct Elf64Spec<'a> {
-    e_type: u16,
-    e_machine: u16,
-    needed: &'a [&'a str],
-    rpaths: &'a [&'a str],
-    runpaths: &'a [&'a str],
-    interp: Option<&'a str>,
-}
-
-fn build_elf64_le(spec: &Elf64Spec<'_>) -> Vec<u8> {
-    if spec.e_type == header::ET_REL {
-        let mut buf = vec![0u8; 64];
-        buf[0..4].copy_from_slice(header::ELFMAG);
-        buf[header::EI_CLASS] = header::ELFCLASS64;
-        buf[header::EI_DATA] = header::ELFDATA2LSB;
-        buf[header::EI_VERSION] = header::EV_CURRENT;
-        buf[16..18].copy_from_slice(&header::ET_REL.to_le_bytes());
-        buf[18..20].copy_from_slice(&spec.e_machine.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
-        return buf;
-    }
-
-    let mut dynstr = vec![0u8];
-    let mut add_str = |s: &str| -> u64 {
-        let off = u64::try_from(dynstr.len()).expect("dynstr fits u64");
-        dynstr.extend_from_slice(s.as_bytes());
-        dynstr.push(0);
-        off
-    };
-
-    let mut dyn_entries: Vec<(u64, u64)> = Vec::new();
-    for lib in spec.needed {
-        dyn_entries.push((dynamic::DT_NEEDED, add_str(lib)));
-    }
-    for rpath in spec.rpaths {
-        dyn_entries.push((dynamic::DT_RPATH, add_str(rpath)));
-    }
-    for runpath in spec.runpaths {
-        dyn_entries.push((dynamic::DT_RUNPATH, add_str(runpath)));
-    }
-
-    let has_interp = spec.interp.is_some();
-    let phnum: u16 = if has_interp { 3 } else { 2 };
-    let ehdr_size = 64usize;
-    let phdr_size = 56usize;
-    let phdr_end = ehdr_size + usize::from(phnum) * phdr_size;
-
-    let dyn_off = (phdr_end + 7) & !7;
-    let dyn_count = dyn_entries.len() + 3;
-    let dyn_size = dyn_count * 16;
-    let strtab_off = dyn_off + dyn_size;
-    let strtab_size = dynstr.len();
-
-    let interp_bytes: Vec<u8> = spec
-        .interp
-        .map(|s| {
-            let mut v = s.as_bytes().to_vec();
-            v.push(0);
-            v
-        })
-        .unwrap_or_default();
-    let interp_off = strtab_off + strtab_size;
-    let total_size = interp_off + interp_bytes.len();
-
-    dyn_entries.push((
-        dynamic::DT_STRTAB,
-        u64::try_from(strtab_off).expect("strtab_off fits u64"),
-    ));
-    dyn_entries.push((
-        dynamic::DT_STRSZ,
-        u64::try_from(strtab_size).expect("strtab_size fits u64"),
-    ));
-    dyn_entries.push((dynamic::DT_NULL, 0));
-
-    let mut buf = vec![0u8; total_size];
-
-    buf[0..4].copy_from_slice(header::ELFMAG);
-    buf[header::EI_CLASS] = header::ELFCLASS64;
-    buf[header::EI_DATA] = header::ELFDATA2LSB;
-    buf[header::EI_VERSION] = header::EV_CURRENT;
-    buf[16..18].copy_from_slice(&spec.e_type.to_le_bytes());
-    buf[18..20].copy_from_slice(&spec.e_machine.to_le_bytes());
-    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
-    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
-    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    buf[56..58].copy_from_slice(&phnum.to_le_bytes());
-
-    let write_phdr = |buf: &mut [u8], idx: usize, p_type: u32, p_flags: u32, off: u64, sz: u64| {
-        let base = ehdr_size + idx * phdr_size;
-        buf[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
-        buf[base + 4..base + 8].copy_from_slice(&p_flags.to_le_bytes());
-        buf[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
-        buf[base + 16..base + 24].copy_from_slice(&off.to_le_bytes());
-        buf[base + 24..base + 32].copy_from_slice(&off.to_le_bytes());
-        buf[base + 32..base + 40].copy_from_slice(&sz.to_le_bytes());
-        buf[base + 40..base + 48].copy_from_slice(&sz.to_le_bytes());
-        buf[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes());
-    };
-
-    write_phdr(
-        &mut buf,
-        0,
-        program_header::PT_LOAD,
-        program_header::PF_R | program_header::PF_X,
-        0,
-        u64::try_from(total_size).expect("total_size fits u64"),
-    );
-    write_phdr(
-        &mut buf,
-        1,
-        program_header::PT_DYNAMIC,
-        program_header::PF_R | program_header::PF_W,
-        u64::try_from(dyn_off).expect("dyn_off fits u64"),
-        u64::try_from(dyn_size).expect("dyn_size fits u64"),
-    );
-    if has_interp {
-        write_phdr(
-            &mut buf,
-            2,
-            program_header::PT_INTERP,
-            program_header::PF_R,
-            u64::try_from(interp_off).expect("interp_off fits u64"),
-            u64::try_from(interp_bytes.len()).expect("interp_len fits u64"),
-        );
-    }
-
-    for (i, (tag, val)) in dyn_entries.iter().enumerate() {
-        let pos = dyn_off + i * 16;
-        buf[pos..pos + 8].copy_from_slice(&tag.to_le_bytes());
-        buf[pos + 8..pos + 16].copy_from_slice(&val.to_le_bytes());
-    }
-    buf[strtab_off..strtab_off + strtab_size].copy_from_slice(&dynstr);
-    if has_interp {
-        buf[interp_off..interp_off + interp_bytes.len()].copy_from_slice(&interp_bytes);
-    }
-
-    let parsed = Elf::parse(&buf).expect("fixture ELF64 must be valid for goblin::elf::Elf");
-    assert_eq!(parsed.libraries, spec.needed);
-    assert_eq!(parsed.rpaths, spec.rpaths);
-    assert_eq!(parsed.runpaths, spec.runpaths);
-    buf
-}
 
 #[cfg(unix)]
 fn symlink_path(target: &Path, link: &Path) {
@@ -1994,5 +1852,453 @@ fn scenario_walk_error_collects_failure_and_completes_graph_audit() {
     assert!(
         root_stderr.contains("  . [") && root_stderr.contains("directory walk failed"),
         "prefix root walk error must render `.` as file field: {root_stderr}"
+    );
+}
+
+fn run_elf_audit(prefixes: &[&Path], pkg_cache: Option<&Path>) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"));
+    cmd.arg("elf-audit");
+    for prefix in prefixes {
+        cmd.arg("--prefix").arg(prefix);
+    }
+    if let Some(cache) = pkg_cache {
+        cmd.arg("--pkg-cache").arg(cache);
+    }
+    cmd.output().expect("run elf-audit")
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_library_in_the_cache_searches_the_directory_of_its_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    let top = cache.join("b-1.0-0/lib/libtop.so.1");
+    write_file(
+        &top,
+        x86_64_elf(header::ET_DYN, &["libdep.so.1"], &["$ORIGIN"]),
+    );
+    symlink_path(&top, &prefix.join("lib/libtop.so.1"));
+    write_file(
+        &prefix.join("lib/libdep.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stdout={stdout}, stderr={stderr}"
+    );
+    assert!(stdout.contains("2 ELF files audited"), "stdout: {stdout}");
+
+    let out = run_elf_audit(&[&prefix], None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let canonical_top = fs::canonicalize(&top).expect("canonical top");
+    assert!(
+        stderr.contains(&format!(
+            "  lib/libtop.so.1 [{}]: ELF file symlink escapes prefix to `{}`",
+            fs::canonicalize(&prefix)
+                .expect("canonical prefix")
+                .display(),
+            canonical_top.display()
+        )),
+        "without the cache root the symlink must fail as on main: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_an_executable_in_the_cache_searches_its_own_cache_directory() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    let tool = cache.join("a-1.0-0/bin/tool");
+    write_file(
+        &tool,
+        x86_64_elf(
+            header::ET_EXEC,
+            &["libown.so.1", "libother.so.1"],
+            &["$ORIGIN/../lib"],
+        ),
+    );
+    symlink_path(&tool, &prefix.join("bin/tool"));
+    let own = cache.join("a-1.0-0/lib/libown.so.1");
+    write_file(
+        &own,
+        x86_64_elf(header::ET_DYN, &["libc.so.6", "libgone.so.1"], &["$ORIGIN"]),
+    );
+    symlink_path(&own, &prefix.join("lib/libown.so.1"));
+    write_file(
+        &prefix.join("lib/libother.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
+    let canonical_own = fs::canonicalize(&own).expect("canonical own");
+    let findings: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        findings,
+        [
+            format!(
+                "  {} [{}]: unresolved DT_NEEDED `libgone.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
+                canonical_own.display(),
+                canonical_prefix.display()
+            ),
+            format!(
+                "  bin/tool [{}]: unresolved DT_NEEDED `libother.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
+                canonical_prefix.display()
+            ),
+            format!(
+                "  lib/libown.so.1 [{}]: unresolved DT_NEEDED `libgone.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
+                canonical_prefix.display()
+            ),
+        ],
+        "the executable resolves `libown.so.1` in its cache directory, audits it there, and \
+         misses `libother.so.1` of the prefix. The prefix symlink of `libown.so.1` expands its \
+         `$ORIGIN` to `lib`, thus it is a second visit: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_library_that_a_root_reaches_in_the_cache_is_not_a_root_again_through_its_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    let tool = cache.join("a-1.0-0/bin/tool");
+    write_file(
+        &tool,
+        x86_64_elf(header::ET_EXEC, &["libmid.so.1"], &["$ORIGIN/../lib"]),
+    );
+    symlink_path(&tool, &prefix.join("bin/tool"));
+    // `libmid.so.1` has no `RPATH`: it finds `libleaf.so.1` only through the `DT_RPATH` that it
+    // inherits from `bin/tool`.
+    for (name, needed) in [
+        ("libmid.so.1", "libleaf.so.1"),
+        ("libleaf.so.1", "libc.so.6"),
+    ] {
+        let lib = cache.join("a-1.0-0/lib").join(name);
+        write_file(&lib, x86_64_elf(header::ET_DYN, &[needed], &[]));
+        symlink_path(&lib, &prefix.join("lib").join(name));
+    }
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stdout={stdout}, stderr={stderr}"
+    );
+    assert!(stdout.contains("3 ELF files audited"), "stdout: {stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_symlink_that_escapes_the_prefix_and_the_cache_root_fails() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+    let outside = tmp.path().join("host-lib");
+
+    let escaped = outside.join("libesc.so.1");
+    write_file(&escaped, x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]));
+    symlink_path(&escaped, &prefix.join("lib/libesc.so.1"));
+    let outside_rpath = outside.to_str().expect("utf8 path").to_string();
+    write_file(
+        &prefix.join("bin/tool"),
+        x86_64_elf(header::ET_EXEC, &["libc.so.6"], &[&outside_rpath]),
+    );
+    fs::create_dir_all(&cache).expect("create cache");
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
+    let canonical_outside = fs::canonicalize(&outside).expect("canonical outside");
+    for expected in [
+        format!(
+            "  lib/libesc.so.1 [{}]: ELF file symlink escapes prefix to `{}`",
+            canonical_prefix.display(),
+            canonical_outside.join("libesc.so.1").display()
+        ),
+        format!(
+            "  bin/tool [{}]: unsafe DT_RPATH entry `{outside_rpath}` resolves outside prefix to `{}`",
+            canonical_prefix.display(),
+            canonical_outside.display()
+        ),
+    ] {
+        assert!(
+            stderr.contains(&expected),
+            "missing `{expected}` in: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn scenario_an_invalid_cache_root_is_an_error_before_the_audit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    fs::create_dir_all(&prefix).expect("create prefix");
+    let missing = tmp.path().join("no-such-cache");
+    let file = tmp.path().join("cache-file");
+    write_file(&file, b"not a directory");
+
+    let out = run_elf_audit(&[&prefix], Some(&missing));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    assert!(
+        stderr.contains(&format!("failed to access `{}`", missing.display())),
+        "{stderr}"
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&file));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "--pkg-cache `{}` is not a directory",
+            file.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_cache_root_that_overlaps_a_prefix_is_a_usage_error() {
+    let tmp = TempDir::new().expect("tempdir");
+    let first = tmp.path().join("cache/env");
+    let other = tmp.path().join("tools");
+    // A prefix that the audit would fail proves that the refusal comes before any read of it.
+    symlink_path(
+        &tmp.path().join("missing"),
+        &first.join("lib/libdangling.so.1"),
+    );
+    write_file(
+        &first.join("lib/libbroken.so.1"),
+        x86_64_elf(header::ET_DYN, &["libmissing.so.9"], &[]),
+    );
+    fs::create_dir_all(&other).expect("create other prefix");
+
+    for (prefixes, cache, named_prefix) in [
+        (vec![&first], &first, &first),
+        (vec![&other, &first], &tmp.path().join("cache"), &first),
+        // A cache root inside `first` would let `other` resolve into `first`.
+        (vec![&other, &first], &first.join("lib"), &first),
+    ] {
+        let prefix_refs: Vec<&Path> = prefixes.iter().map(|p| p.as_path()).collect();
+        let out = run_elf_audit(&prefix_refs, Some(cache));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "--pkg-cache `{}` overlaps --prefix `{}`",
+                cache.display(),
+                fs::canonicalize(named_prefix).expect("canonical").display()
+            )),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("libmissing.so.9"), "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_cache_library_symlinks_in_two_directories_each_expand_their_own_origin() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    let liba = cache.join("a-1.0-0/lib/liba.so.1");
+    write_file(
+        &liba,
+        x86_64_elf(header::ET_DYN, &["libdep.so.1"], &["$ORIGIN"]),
+    );
+    symlink_path(&liba, &prefix.join("lib/liba.so.1"));
+    symlink_path(&liba, &prefix.join("lib/other/liba.so"));
+    write_file(
+        &prefix.join("lib/libdep.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let findings: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        findings,
+        [format!(
+            "  lib/other/liba.so [{}]: unresolved DT_NEEDED `libdep.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
+            fs::canonicalize(&prefix)
+                .expect("canonical prefix")
+                .display()
+        )],
+        "a `dlopen` of `lib/other/liba.so` searches `lib/other`: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_cache_lookup_that_escapes_both_roots_fails_and_a_slash_dt_needed_into_the_cache_passes()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+    let outside = tmp.path().join("host-lib");
+
+    let tool = cache.join("a-1.0-0/bin/tool");
+    write_file(
+        &tool,
+        x86_64_elf(header::ET_EXEC, &["libesc.so.1"], &["$ORIGIN/../lib"]),
+    );
+    symlink_path(&tool, &prefix.join("bin/tool"));
+    let escaped = outside.join("libesc.so.1");
+    write_file(&escaped, x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]));
+    symlink_path(&escaped, &cache.join("a-1.0-0/lib/libesc.so.1"));
+
+    let slash_target = cache.join("b-1.0-0/lib/libslash.so.1");
+    write_file(
+        &slash_target,
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+    let slash_needed = fs::canonicalize(&slash_target)
+        .expect("canonical slash target")
+        .to_str()
+        .expect("utf8 path")
+        .to_string();
+    write_file(
+        &prefix.join("lib/libuser.so.1"),
+        x86_64_elf(header::ET_DYN, &[&slash_needed], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
+    let canonical_escaped = fs::canonicalize(&escaped).expect("canonical escaped");
+    let cache_link = fs::canonicalize(&cache)
+        .expect("canonical cache")
+        .join("a-1.0-0/lib/libesc.so.1");
+    let findings: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        findings,
+        [
+            format!(
+                "  {} [{}]: ELF file symlink escapes prefix to `{}`",
+                cache_link.display(),
+                canonical_prefix.display(),
+                canonical_escaped.display()
+            ),
+            format!(
+                "  bin/tool [{}]: DT_NEEDED `libesc.so.1` resolves to symlink escaping prefix (`{}`)",
+                canonical_prefix.display(),
+                canonical_escaped.display()
+            ),
+        ],
+        "the cache lookup fails closed, and `lib/libuser.so.1` resolves its slash DT_NEEDED in the \
+         cache: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_shared_library_with_pt_interp_in_the_cache_searches_the_directory_of_its_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    // Such as `libc.so.6` or `libQt5Core.so.5`: `ET_DYN` with `PT_INTERP`, `DT_SONAME`, and no
+    // `DF_1_PIE`.
+    let lib = cache.join("q-1.0-0/lib/libq.so.5");
+    write_file(
+        &lib,
+        build_elf64_le_dyn(
+            &Elf64Spec {
+                e_type: header::ET_DYN,
+                e_machine: header::EM_X86_64,
+                needed: &["libdep.so.1"],
+                rpaths: &["$ORIGIN"],
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            },
+            Some("libq.so.5"),
+            0,
+        ),
+    );
+    symlink_path(&lib, &prefix.join("lib/libq.so.5"));
+    write_file(
+        &prefix.join("lib/libdep.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stdout={stdout}, stderr={stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_position_independent_executable_in_the_cache_searches_its_own_cache_directory() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    // `DF_1_PIE` marks a program also with a `DT_SONAME`. Without `DF_1_PIE`, as an older linker
+    // writes it, `PT_INTERP` without `DT_SONAME` marks a program.
+    for (name, soname, flags_1) in [
+        ("pie-flag", Some("libpie.so.1"), dynamic::DF_1_PIE),
+        ("pie-old", None, 0),
+    ] {
+        let tool = cache.join("a-1.0-0/bin").join(name);
+        write_file(
+            &tool,
+            build_elf64_le_dyn(
+                &Elf64Spec {
+                    e_type: header::ET_DYN,
+                    e_machine: header::EM_X86_64,
+                    needed: &["libother.so.1"],
+                    rpaths: &["$ORIGIN/../lib"],
+                    runpaths: &[],
+                    interp: Some("/lib64/ld-linux-x86-64.so.2"),
+                },
+                soname,
+                flags_1,
+            ),
+        );
+        symlink_path(&tool, &prefix.join("bin").join(name));
+    }
+    write_file(
+        &prefix.join("lib/libother.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
+    let findings: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        findings,
+        ["pie-flag", "pie-old"].map(|name| format!(
+            "  bin/{name} [{}]: unresolved DT_NEEDED `libother.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
+            canonical_prefix.display()
+        )),
+        "a program in the cache searches `a-1.0-0/lib`, not `lib` of the prefix: {stderr}"
     );
 }

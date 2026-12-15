@@ -148,12 +148,13 @@ fn parse_cli_platforms(
 }
 
 async fn execute_load_check(args: LoadCheckArgs) -> Result<load_check::LoadCheckSummary> {
-    let request = LoadCheckRequest::new(args.prefixes, args.r_batch_size, args.jobs)?;
+    let request =
+        LoadCheckRequest::new(args.prefixes, args.pkg_cache, args.r_batch_size, args.jobs)?;
     load_check::run_load_check(request).await
 }
 
 fn execute_elf_audit(args: ElfAuditArgs) -> Result<elf_audit::ElfAuditSummary> {
-    let request = ElfAuditRequest::new(args.prefixes)?;
+    let request = ElfAuditRequest::new(args.prefixes, args.pkg_cache)?;
     elf_audit::audit_prefixes(&request)
 }
 

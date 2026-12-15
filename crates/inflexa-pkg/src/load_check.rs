@@ -18,7 +18,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::elf_audit::{display_rel, resolve_prefix_dirs};
+use crate::elf_audit::{Roots, display_rel, resolve_pkg_cache, resolve_prefix_dirs};
 use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
 use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted, variant_name};
 
@@ -85,6 +85,7 @@ const LOADER_ERROR_PATTERNS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct LoadCheckRequest {
     pub prefixes: Vec<PathBuf>,
+    pub pkg_cache: Option<PathBuf>,
     pub r_batch_size: usize,
     pub jobs: usize,
     pub module_timeout: Duration,
@@ -93,7 +94,12 @@ pub struct LoadCheckRequest {
 }
 
 impl LoadCheckRequest {
-    pub fn new(prefixes: Vec<PathBuf>, r_batch_size: usize, jobs: Option<usize>) -> Result<Self> {
+    pub fn new(
+        prefixes: Vec<PathBuf>,
+        pkg_cache: Option<PathBuf>,
+        r_batch_size: usize,
+        jobs: Option<usize>,
+    ) -> Result<Self> {
         if prefixes.is_empty() {
             return Err(PkgError::Usage(
                 "at least one `--prefix` path is required".to_string(),
@@ -121,6 +127,7 @@ impl LoadCheckRequest {
         };
         Ok(Self {
             prefixes,
+            pkg_cache,
             r_batch_size,
             jobs: resolved_jobs,
             module_timeout: DEFAULT_MODULE_TIMEOUT,
@@ -322,6 +329,7 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
     }
 
     let canonical_prefixes = resolve_prefix_dirs(&request.prefixes)?;
+    let pkg_cache = resolve_pkg_cache(request.pkg_cache.as_deref(), &canonical_prefixes)?;
     let path_env = production_path(&canonical_prefixes)?;
     let cwd_dir = TempDir::new().map_err(|source| PkgError::Io {
         path: "<load-check-cwd>".to_string(),
@@ -345,7 +353,10 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
 
     for prefix in &canonical_prefixes {
         let (report, failures) = check_single_prefix(
-            prefix,
+            Roots {
+                prefix,
+                pkg_cache: pkg_cache.as_deref(),
+            },
             &request,
             cwd_dir.path(),
             &path_env,
@@ -374,19 +385,20 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
 }
 
 async fn check_single_prefix(
-    prefix: &Path,
+    roots: Roots<'_>,
     request: &LoadCheckRequest,
     isolated_cwd: &Path,
     path_env: &OsStr,
     semaphore: Arc<Semaphore>,
 ) -> Result<(PrefixLoadReport, BTreeSet<CheckFailure>)> {
+    let prefix = roots.prefix;
     let mut failures = BTreeSet::new();
 
-    let (python_modules, py_disc_failures) = discover_python_modules(prefix);
+    let (python_modules, py_disc_failures) = discover_python_modules(roots);
     failures.extend(py_disc_failures);
     let python_checked = python_modules.len();
     check_python_modules(
-        prefix,
+        roots,
         &python_modules,
         isolated_cwd,
         path_env,
@@ -396,11 +408,11 @@ async fn check_single_prefix(
     )
     .await;
 
-    let (r_namespaces, r_disc_failures) = discover_r_namespaces(prefix);
+    let (r_namespaces, r_disc_failures) = discover_r_namespaces(roots);
     failures.extend(r_disc_failures);
     let r_checked = r_namespaces.len();
     let r_batches_run = check_r_namespaces(
-        prefix,
+        roots,
         &r_namespaces,
         request,
         isolated_cwd,
@@ -410,11 +422,11 @@ async fn check_single_prefix(
     )
     .await?;
 
-    let (cli_binaries, meta_failures) = discover_cli_binaries(prefix);
+    let (cli_binaries, meta_failures) = discover_cli_binaries(roots);
     failures.extend(meta_failures);
     let cli_checked = cli_binaries.len();
     check_cli_binaries(
-        prefix,
+        roots,
         &cli_binaries,
         isolated_cwd,
         path_env,
@@ -438,21 +450,22 @@ async fn check_single_prefix(
 
 type PrefixRead<T> = std::result::Result<T, CheckFailure>;
 
-// The one reader of the paths of a prefix for one category. A failed read is one finding: the
-// target holds the path that the category reads, also when the defect is on a parent directory,
-// and the detail holds the action and the error. A failed listing gives no entries. An absent path
-// with no dangling symlink on it is not a failure, and the caller decides what the absence means.
+// The one reader of the paths of a prefix for one category. A path can resolve into the prefix or
+// into the package cache root. A failed read is one finding: the target holds the path that the
+// category reads, also when the defect is on a parent directory, and the detail holds the action
+// and the error. A failed listing gives no entries. An absent path with no dangling symlink on it
+// is not a failure, and the caller decides what the absence means.
 struct PrefixReader<'a> {
-    prefix: &'a Path,
+    roots: Roots<'a>,
     category: CheckCategory,
 }
 
 impl PrefixReader<'_> {
     fn finding(&self, path: &Path, detail: impl Into<String>) -> CheckFailure {
         CheckFailure {
-            prefix: self.prefix.to_path_buf(),
+            prefix: self.roots.prefix.to_path_buf(),
             category: self.category,
-            target: display_rel(path, self.prefix),
+            target: display_rel(path, self.roots.prefix),
             detail: detail.into(),
         }
     }
@@ -478,10 +491,10 @@ impl PrefixReader<'_> {
     }
 
     fn has_dangling_symlink(&self, path: &Path) -> bool {
-        let Ok(rel) = path.strip_prefix(self.prefix) else {
+        let Some((root, rel)) = self.roots.holding(path) else {
             return false;
         };
-        let mut current = self.prefix.to_path_buf();
+        let mut current = root.to_path_buf();
         rel.components().any(|component| {
             current.push(component);
             fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink())
@@ -512,7 +525,7 @@ impl PrefixReader<'_> {
     fn resolve(&self, path: &Path) -> PrefixRead<PathBuf> {
         let canonical =
             fs::canonicalize(path).map_err(|err| self.failure(path, "resolve path", err))?;
-        if !canonical.starts_with(self.prefix) {
+        if !self.roots.contains(&canonical) {
             return Err(self.failure(
                 path,
                 "resolve path",
@@ -556,9 +569,10 @@ fn is_importable_name(name: &str) -> bool {
     is_valid_python_ident(name) && !is_skipped_python_module(name)
 }
 
-fn discover_python_modules(prefix: &Path) -> (Vec<String>, Vec<CheckFailure>) {
+fn discover_python_modules(roots: Roots<'_>) -> (Vec<String>, Vec<CheckFailure>) {
+    let prefix = roots.prefix;
     let reader = PrefixReader {
-        prefix,
+        roots,
         category: CheckCategory::Python,
     };
     let mut failures = Vec::new();
@@ -755,12 +769,13 @@ fn is_valid_r_package_name(name: &str) -> bool {
     first.is_ascii_alphabetic() && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
 }
 
-// The first of `bin/python` and `bin/python3` that is a regular file inside the prefix. A failed
-// read of a name is a finding, and the search continues with the next name.
+// The first of `bin/python` and `bin/python3` that is a regular file inside the prefix or the
+// package cache root. A failed read of a name is a finding, and the search continues with the next
+// name.
 fn find_python_interpreter(reader: &PrefixReader<'_>) -> (Option<PathBuf>, Vec<CheckFailure>) {
     let mut failures = Vec::new();
     for candidate in ["bin/python", "bin/python3"] {
-        let path = reader.prefix.join(candidate);
+        let path = reader.roots.prefix.join(candidate);
         let found = match reader.metadata(&path) {
             Ok(Some(meta)) if meta.is_file() => reader.resolve(&path).map(|_| true),
             Ok(_) => Ok(false),
@@ -776,7 +791,7 @@ fn find_python_interpreter(reader: &PrefixReader<'_>) -> (Option<PathBuf>, Vec<C
 }
 
 async fn check_python_modules(
-    prefix: &Path,
+    roots: Roots<'_>,
     modules: &[String],
     isolated_cwd: &Path,
     path_env: &OsStr,
@@ -788,8 +803,9 @@ async fn check_python_modules(
         return;
     }
 
+    let prefix = roots.prefix;
     let reader = PrefixReader {
-        prefix,
+        roots,
         category: CheckCategory::Python,
     };
     let (python_bin, read_failures) = find_python_interpreter(&reader);
@@ -899,9 +915,10 @@ async fn check_python_modules(
     }
 }
 
-fn discover_r_namespaces(prefix: &Path) -> (Vec<String>, Vec<CheckFailure>) {
+fn discover_r_namespaces(roots: Roots<'_>) -> (Vec<String>, Vec<CheckFailure>) {
+    let prefix = roots.prefix;
     let reader = PrefixReader {
-        prefix,
+        roots,
         category: CheckCategory::R,
     };
     let mut failures = Vec::new();
@@ -959,7 +976,7 @@ fn discover_r_namespaces(prefix: &Path) -> (Vec<String>, Vec<CheckFailure>) {
 }
 
 async fn check_r_namespaces(
-    prefix: &Path,
+    roots: Roots<'_>,
     namespaces: &[String],
     request: &LoadCheckRequest,
     isolated_cwd: &Path,
@@ -973,8 +990,9 @@ async fn check_r_namespaces(
         return Ok(0);
     }
 
+    let prefix = roots.prefix;
     let reader = PrefixReader {
-        prefix,
+        roots,
         category: CheckCategory::R,
     };
     let rscript_bin = prefix.join("bin/Rscript");
@@ -1191,9 +1209,10 @@ fn parse_r_fail_line(line: &str) -> Option<(String, String)> {
     Some((pkg.to_string(), msg.trim().to_string()))
 }
 
-fn discover_cli_binaries(prefix: &Path) -> (BTreeMap<PathBuf, String>, Vec<CheckFailure>) {
+fn discover_cli_binaries(roots: Roots<'_>) -> (BTreeMap<PathBuf, String>, Vec<CheckFailure>) {
+    let prefix = roots.prefix;
     let reader = PrefixReader {
-        prefix,
+        roots,
         category: CheckCategory::Cli,
     };
     let mut failures = Vec::new();
@@ -1288,7 +1307,7 @@ fn is_conda_lifecycle_hook(name: &str) -> bool {
 }
 
 async fn check_cli_binaries(
-    prefix: &Path,
+    roots: Roots<'_>,
     binaries: &BTreeMap<PathBuf, String>,
     isolated_cwd: &Path,
     path_env: &OsStr,
@@ -1304,7 +1323,8 @@ async fn check_cli_binaries(
 
     for (rel_path, pkg_name) in binaries {
         let permit = Arc::clone(&semaphore);
-        let prefix_owned = prefix.to_path_buf();
+        let prefix_owned = roots.prefix.to_path_buf();
+        let cache_owned = roots.pkg_cache.map(Path::to_path_buf);
         let rel_owned = rel_path.clone();
         let pkg_owned = pkg_name.clone();
         let path_env = path_env.to_os_string();
@@ -1323,7 +1343,10 @@ async fn check_cli_binaries(
 
             let full_path = prefix_owned.join(&rel_owned);
             let reader = PrefixReader {
-                prefix: &prefix_owned,
+                roots: Roots {
+                    prefix: &prefix_owned,
+                    pkg_cache: cache_owned.as_deref(),
+                },
                 category: CheckCategory::Cli,
             };
             let installed = match reader.metadata(&full_path) {
@@ -1406,7 +1429,7 @@ async fn check_cli_binaries(
             Ok(None) => {}
             Err(err) => {
                 failures.insert(CheckFailure {
-                    prefix: prefix.to_path_buf(),
+                    prefix: roots.prefix.to_path_buf(),
                     category: CheckCategory::Cli,
                     target: "<worker>".to_string(),
                     detail: format!("CLI load-check task panicked or cancelled: {err}"),
