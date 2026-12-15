@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -23,6 +23,7 @@ use rattler_package_streaming::ExtractError;
 use tempfile::{Builder, NamedTempFile};
 use uv_install_wheel::reserved_script_name;
 
+use crate::elf_audit::{ElfHeadError, read_at_most, read_elf_head};
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::lockfile::normalize_lexical_path;
 
@@ -803,7 +804,7 @@ fn link_conda_cross_fs(
             PathType::HardLink => {
                 let source_path = package_dir.join(&entry.relative_path);
                 let dest_path = target_prefix.path().join(&dest_rel);
-                create_symlink_replacing_existing(&source_path, &dest_path)?;
+                let path_type = place_cache_file(&source_path, &dest_path)?;
                 installed_paths.push(prefix_record::PathsEntry {
                     relative_path: dest_rel,
                     original_path: if is_clobber {
@@ -811,7 +812,7 @@ fn link_conda_cross_fs(
                     } else {
                         None
                     },
-                    path_type: prefix_record::PathType::SoftLink,
+                    path_type,
                     no_link: entry.no_link,
                     sha256: entry.sha256,
                     sha256_in_prefix: None,
@@ -1132,6 +1133,71 @@ pub(crate) fn create_symlink_replacing_existing(source: &Path, destination: &Pat
     }
 }
 
+// Symlink mode places a cache file as a copy when it executes, else as a symlink. `ld.so` takes
+// `$ORIGIN` of a program from its canonical path, thus a symlinked program searches its cache
+// package, not the flat prefix (#33). Gives the conda path type of the result.
+pub(crate) fn place_cache_file(
+    source: &Path,
+    destination: &Path,
+) -> Result<prefix_record::PathType> {
+    let source_err = |err| PkgError::Io {
+        path: source.display().to_string(),
+        source: err,
+    };
+    let mut file = fs::File::open(source).map_err(source_err)?;
+    let meta = file.metadata().map_err(source_err)?;
+    if !executes(&mut file, &meta).map_err(source_err)? {
+        create_symlink_replacing_existing(source, destination)?;
+        return Ok(prefix_record::PathType::SoftLink);
+    }
+    atomic_replace_path(destination, |dst| {
+        copy_to_new_file(&file, meta.permissions(), dst)
+    })
+    .map_err(|err| {
+        PkgError::Materialize(format!(
+            "failed to copy `{}` to `{}`: {err}",
+            source.display(),
+            destination.display()
+        ))
+    })?;
+    Ok(prefix_record::PathType::HardLink)
+}
+
+// A new file, never a write through an existing path: an existing destination is
+// `AlreadyExists`, and `atomic_replace_path` then copies to a new temporary path.
+fn copy_to_new_file(
+    mut from: &fs::File,
+    permissions: fs::Permissions,
+    destination: &Path,
+) -> std::io::Result<()> {
+    from.seek(SeekFrom::Start(0))?;
+    let mut to = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    std::io::copy(&mut from, &mut to)?;
+    to.set_permissions(permissions)
+}
+
+#[cfg(unix)]
+fn executes(file: &mut fs::File, meta: &fs::Metadata) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if read_at_most(file, 2)? == b"#!" {
+        return Ok(meta.permissions().mode() & 0o111 != 0);
+    }
+    match read_elf_head(file, meta.len()) {
+        Ok(head) => Ok(head.is_some_and(|head| head.can_be_proc_self_exe())),
+        Err(ElfHeadError::Malformed(_)) => Ok(false),
+        Err(ElfHeadError::Io(_, err)) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn executes(_file: &mut fs::File, _meta: &fs::Metadata) -> std::io::Result<bool> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 fn write_prefix_record(
     target_prefix: &Prefix,
     record: &RepoDataRecord,
@@ -1366,4 +1432,35 @@ pub(crate) fn index_custom_conda_archives(
         }
     }
     Ok(by_key)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn an_unreadable_cache_file_fails_the_placement_and_names_the_cache_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("cache-tool");
+        let destination = dir.path().join("prefix-tool");
+        fs::write(&source, b"#!/bin/sh\n").expect("write cache file");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if fs::File::open(&source).is_ok() {
+            eprintln!("skip: the process reads a file with mode 000 (root)");
+            return;
+        }
+
+        let err = place_cache_file(&source, &destination).expect_err("unreadable cache file");
+        let PkgError::Io { path, source: io } = &err else {
+            panic!("expected an I/O error that names the cache file, got {err:?}");
+        };
+        assert_eq!(path, &source.display().to_string());
+        assert_eq!(io.kind(), ErrorKind::PermissionDenied);
+        assert!(
+            fs::symlink_metadata(&destination).is_err(),
+            "nothing is placed"
+        );
+    }
 }

@@ -43,7 +43,7 @@ cargo run --locked -p inflexa-pkg -- materialize \
   --prefix /opt/env
 ```
 
-Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package. `materialize` only makes a new prefix. If `--prefix` exists and is not an empty directory, `materialize` exits with code `2` and writes nothing.
+Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. In this symlink mode, `materialize` copies each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path. A program is an ELF file with `PT_INTERP` or of the type `ET_EXEC`. A script starts with `#!` and has an execute bit. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package. `materialize` only makes a new prefix. If `--prefix` exists and is not an empty directory, `materialize` exits with code `2` and writes nothing.
 
 ## Run `inflexa-pkg sbom`
 

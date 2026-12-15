@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 
-use elf_fixture::x86_64_elf;
+use elf_fixture::{x86_64_elf, x86_64_elf_with_interp};
 use goblin::elf::header;
 use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
 use rattler_conda_types::compression_level::CompressionLevel;
@@ -351,10 +351,14 @@ fn cache_wheel_archive(wheel_path: &Path, cache_dir: &Path) {
 }
 
 fn regular_file(rel_path: &str, content: &[u8]) -> FixtureFileSpec {
+    fixture_file(rel_path, content, false)
+}
+
+fn fixture_file(rel_path: &str, content: &[u8], executable: bool) -> FixtureFileSpec {
     FixtureFileSpec::Regular {
         rel_path: rel_path.to_string(),
         content: content.to_vec(),
-        executable: false,
+        executable,
         placeholder: None,
     }
 }
@@ -6183,11 +6187,326 @@ fn run_check(command: &str, prefix: &Path, pkg_cache: Option<&Path>) -> std::pro
     cmd.output().expect("run inflexa-pkg check")
 }
 
-// The done condition of #30. No executable has an `$ORIGIN` dependency on another package: in
-// symlink mode an executable searches its own cache package (#33). A library searches the
-// directory of its symlink, thus `libtooluser.so.1` finds `libfoo.so.1` of another package.
+// The copy rule of #33 in symlink mode: an ELF file that can be `/proc/self/exe` (`PT_INTERP` or
+// `ET_EXEC`) and a script with `#!` and an execute bit are copies. Each other file is a symlink,
+// also a shared library with an execute bit. `mixwheel` keeps its write bits, thus `uv` installs
+// it with `LinkMode::Symlink`. `rowheel` has a read-only `RECORD`, thus the staged-metadata path
+// installs it.
 #[test]
-fn scenario_symlink_mode_prefix_passes_elf_audit_and_load_check_with_the_cache_root() {
+fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_file() {
+    const INTERP: Option<&str> = Some("/lib64/ld-linux-x86-64.so.2");
+    let elf = |e_type, interp| x86_64_elf_with_interp(e_type, &["libc.so.6"], &[], interp);
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let source_cache = work.path().join("source-cache");
+    let prefix = work.path().join("prefix");
+    let lock_path = work.path().join("project.lock");
+
+    let mut big_library = elf(header::ET_DYN, None);
+    big_library.resize(256 * 1024, 0);
+    let mut header_only_program = elf(header::ET_EXEC, INTERP);
+    header_only_program.truncate(64);
+    let python = cached_conda_package(&archives_dir, &source_cache, &python_spec(subdir));
+    let mixpkg = cached_conda_package(
+        &archives_dir,
+        &source_cache,
+        &conda_spec(
+            "mixpkg",
+            "1.0",
+            "0",
+            subdir.as_str(),
+            NoArchType::none(),
+            vec![
+                fixture_file("bin/exec-no-interp", &elf(header::ET_EXEC, None), false),
+                fixture_file("bin/pie", &elf(header::ET_DYN, INTERP), false),
+                fixture_file("bin/script", b"#!/bin/sh\nexit 0\n", true),
+                fixture_file("lib/libbig.so.1", &big_library, true),
+                fixture_file("lib/libplain.so.1", &elf(header::ET_DYN, None), false),
+                fixture_file("lib/obj.o", &elf(header::ET_REL, None), true),
+                fixture_file("lib/bad.so", b"\x7fELF\x02\x01", true),
+                fixture_file("lib/bad-phdr", &header_only_program, true),
+                fixture_file("share/notes.sh", b"#!/bin/sh\n", false),
+                fixture_file("share/data.txt", b"data\n", true),
+            ],
+            Vec::new(),
+        ),
+    );
+    let mixwheel = cached_wheel(
+        &archives_dir,
+        &source_cache,
+        &wheel_spec(
+            "mixwheel",
+            "1.0",
+            vec![
+                ("mixwheel/__init__.py".to_string(), b"X = 1\n".to_vec()),
+                ("mixwheel/tool".to_string(), elf(header::ET_EXEC, INTERP)),
+                ("mixwheel/_ext.so".to_string(), elf(header::ET_DYN, None)),
+                (
+                    "mixwheel-1.0.data/scripts/mixtool".to_string(),
+                    elf(header::ET_EXEC, INTERP),
+                ),
+                (
+                    "mixwheel-1.0.data/data/share/mixwheel/big.txt".to_string(),
+                    vec![b'x'; 64 * 1024],
+                ),
+            ],
+            Vec::new(),
+        ),
+    );
+    let rowheel = cached_wheel(
+        &archives_dir,
+        &source_cache,
+        &wheel_spec(
+            "rowheel",
+            "1.0",
+            vec![
+                ("rowheel/__init__.py".to_string(), b"Y = 1\n".to_vec()),
+                ("rowheel/tool".to_string(), elf(header::ET_EXEC, INTERP)),
+                ("rowheel/_ext.so".to_string(), elf(header::ET_DYN, None)),
+            ],
+            Vec::new(),
+        ),
+    );
+    let mixwheel_stem = mixwheel.strip_suffix(".whl").expect(".whl");
+    let rowheel_stem = rowheel.strip_suffix(".whl").expect(".whl");
+    for (rel, mode) in [
+        (format!("{mixwheel_stem}/mixwheel/_ext.so"), 0o755),
+        (
+            format!("{mixwheel_stem}/mixwheel-1.0.data/scripts/mixtool"),
+            0o755,
+        ),
+        (format!("{rowheel_stem}/rowheel/_ext.so"), 0o755),
+        (
+            format!("{rowheel_stem}/rowheel-1.0.dist-info/RECORD"),
+            0o444,
+        ),
+    ] {
+        fs::set_permissions(source_cache.join(rel), fs::Permissions::from_mode(mode))
+            .expect("chmod wheel file");
+    }
+    lock_with(
+        &lock_path,
+        subdir,
+        vec![python, mixpkg],
+        vec![
+            pypi_lock_entry("mixwheel", "1.0", &mixwheel),
+            pypi_lock_entry("rowheel", "1.0", &rowheel),
+        ],
+    );
+
+    let xfs_cache = CrossFsReadOnlyCache::from_populated_dir_excluding(
+        &source_cache,
+        work.path(),
+        &[mixwheel_stem],
+    );
+    let out = run_materialize(&lock_path, xfs_cache.path(), None, &prefix, work.path());
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        stderr_of(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("mode: symlink"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let cache = fs::canonicalize(xfs_cache.path()).expect("canonical cache");
+    let mixpkg_dir = cache.join("mixpkg-1.0-0");
+    let mixwheel_dir = cache.join(mixwheel_stem);
+    let rowheel_dir = cache.join(rowheel_stem);
+    let site = "lib/python3.12/site-packages";
+    let in_dir = |dir: &Path, rels: &[&str]| -> Vec<(String, PathBuf)> {
+        rels.iter()
+            .map(|rel| (rel.to_string(), dir.join(rel)))
+            .collect()
+    };
+
+    let mixpkg_copies = in_dir(
+        &mixpkg_dir,
+        &["bin/exec-no-interp", "bin/pie", "bin/script"],
+    );
+    let mixpkg_links = in_dir(
+        &mixpkg_dir,
+        &[
+            "lib/libbig.so.1",
+            "lib/libplain.so.1",
+            "lib/obj.o",
+            "lib/bad.so",
+            "lib/bad-phdr",
+            "share/notes.sh",
+            "share/data.txt",
+        ],
+    );
+    let mut copies = mixpkg_copies.clone();
+    copies.extend([
+        (
+            "bin/python3.12".to_string(),
+            cache.join("python-3.12.16-0/bin/python3.12"),
+        ),
+        (
+            format!("{site}/mixwheel/tool"),
+            mixwheel_dir.join("mixwheel/tool"),
+        ),
+        (
+            "bin/mixtool".to_string(),
+            mixwheel_dir.join("mixwheel-1.0.data/scripts/mixtool"),
+        ),
+        (
+            format!("{site}/rowheel/tool"),
+            rowheel_dir.join("rowheel/tool"),
+        ),
+    ]);
+    let mut links = mixpkg_links.clone();
+    links.extend([
+        (
+            format!("{site}/mixwheel/__init__.py"),
+            mixwheel_dir.join("mixwheel/__init__.py"),
+        ),
+        (
+            format!("{site}/mixwheel/_ext.so"),
+            mixwheel_dir.join("mixwheel/_ext.so"),
+        ),
+        (
+            "share/mixwheel/big.txt".to_string(),
+            mixwheel_dir.join("mixwheel-1.0.data/data/share/mixwheel/big.txt"),
+        ),
+        (
+            format!("{site}/rowheel/__init__.py"),
+            rowheel_dir.join("rowheel/__init__.py"),
+        ),
+        (
+            format!("{site}/rowheel/_ext.so"),
+            rowheel_dir.join("rowheel/_ext.so"),
+        ),
+    ]);
+
+    for (rel, cache_file) in &copies {
+        let meta = fs::symlink_metadata(prefix.join(rel)).expect("lstat copy");
+        let cache_meta = fs::metadata(cache_file).expect("stat cache file");
+        assert!(meta.file_type().is_file(), "`{rel}` executes: a copy");
+        assert_eq!(meta.nlink(), 1, "`{rel}` is not a hardlink");
+        assert_ne!(
+            (meta.dev(), meta.ino()),
+            (cache_meta.dev(), cache_meta.ino()),
+            "`{rel}` is a new file"
+        );
+        assert_eq!(
+            fs::read(prefix.join(rel)).expect("read copy"),
+            fs::read(cache_file).expect("read cache file"),
+            "`{rel}` has the content of its cache file"
+        );
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            cache_meta.permissions().mode() & 0o7777,
+            "`{rel}` keeps the mode bits of its cache file"
+        );
+    }
+    for (rel, cache_file) in &links {
+        assert_eq!(
+            fs::read_link(prefix.join(rel)).ok().as_ref(),
+            Some(cache_file),
+            "`{rel}` does not execute: a symlink to its cache file"
+        );
+    }
+
+    let record = PrefixRecord::from_path(prefix.join("conda-meta/mixpkg-1.0-0.json"))
+        .expect("read the prefix record");
+    let path_type = |rel: &str| {
+        record
+            .paths_data
+            .paths
+            .iter()
+            .find(|entry| entry.relative_path == Path::new(rel))
+            .map(|entry| entry.path_type)
+    };
+    for (rels, expected) in [
+        (
+            &mixpkg_copies,
+            rattler_conda_types::prefix_record::PathType::HardLink,
+        ),
+        (
+            &mixpkg_links,
+            rattler_conda_types::prefix_record::PathType::SoftLink,
+        ),
+    ] {
+        for (rel, _) in rels {
+            assert_eq!(path_type(rel), Some(expected), "path type of `{rel}`");
+        }
+    }
+
+    let mut regular_files: Vec<(String, u64)> = walkdir::WalkDir::new(&prefix)
+        .into_iter()
+        .map(|entry| entry.expect("walk prefix"))
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            let rel = entry
+                .path()
+                .strip_prefix(&prefix)
+                .expect("in prefix")
+                .display()
+                .to_string();
+            (rel, entry.metadata().expect("stat prefix file").len())
+        })
+        .filter(|(rel, _)| {
+            rel != "CACHEDIR.TAG" && !rel.starts_with("conda-meta/") && !rel.contains(".dist-info/")
+        })
+        .collect();
+    regular_files.sort();
+    let mut expected: Vec<&str> = copies.iter().map(|(rel, _)| rel.as_str()).collect();
+    expected.sort_unstable();
+    assert_eq!(
+        regular_files
+            .iter()
+            .map(|(rel, _)| rel.as_str())
+            .collect::<Vec<_>>(),
+        expected,
+        "the copies are the only payload files of the prefix"
+    );
+
+    // The library with an execute bit (256 KiB) and the `.data` file (64 KiB) are symlinks, thus
+    // the bytes of the prefix files are a small share of the payload.
+    let payload: u64 = copies
+        .iter()
+        .chain(links.iter())
+        .map(|(_, cache_file)| fs::metadata(cache_file).expect("stat cache file").len())
+        .sum();
+    let copied: u64 = regular_files.iter().map(|(_, len)| len).sum();
+    assert!(
+        copied * 10 < payload,
+        "the prefix copies {copied} of {payload} payload bytes"
+    );
+}
+
+// Each symlink of the prefix whose canonical target is outside the prefix and outside the cache.
+fn symlinks_outside(prefix: &Path, pkg_cache: &Path) -> Vec<String> {
+    let roots = [
+        fs::canonicalize(prefix).expect("canonical prefix"),
+        fs::canonicalize(pkg_cache).expect("canonical cache"),
+    ];
+    walkdir::WalkDir::new(prefix)
+        .into_iter()
+        .map(|entry| entry.expect("walk prefix"))
+        .filter(|entry| entry.path_is_symlink())
+        .filter_map(|entry| {
+            let target = fs::canonicalize(entry.path()).ok();
+            match target {
+                Some(t) if roots.iter().any(|root| t.starts_with(root)) => None,
+                _ => Some(format!("{} -> {target:?}", entry.path().display())),
+            }
+        })
+        .collect()
+}
+
+// The scenarios "An executable with a cross-package `$ORIGIN` dependency passes the audits"
+// (#33) and "A prefix that materialize links into a read-only cache passes with the cache root"
+// (#30). `libexec/elftool` needs `libfoo.so.1` of another package
+// through `$ORIGIN/../lib`. It is a copy in the prefix, thus `ld.so` searches `lib/` of the
+// prefix. A library searches the directory of its symlink, thus `libtooluser.so.1` finds
+// `libfoo.so.1` of another package.
+#[test]
+fn scenario_an_executable_with_a_cross_package_origin_dependency_passes_the_audits() {
     let subdir = host_subdir();
     let work = TempDir::new().expect("work tempdir");
     let archives_dir = work.path().join("archives");
@@ -6237,7 +6556,7 @@ fn scenario_symlink_mode_prefix_passes_elf_audit_and_load_check_with_the_cache_r
                     rel_path: "libexec/elftool".to_string(),
                     content: x86_64_elf(
                         header::ET_EXEC,
-                        &["libtoolown.so.1", "libc.so.6"],
+                        &["libtoolown.so.1", "libfoo.so.1", "libc.so.6"],
                         &["$ORIGIN/../lib"],
                     ),
                     executable: true,
@@ -6271,7 +6590,20 @@ fn scenario_symlink_mode_prefix_passes_elf_audit_and_load_check_with_the_cache_r
         String::from_utf8_lossy(&out.stdout)
     );
     let canonical_cache = fs::canonicalize(xfs_cache.path()).expect("canonical cache");
-    for rel in ["bin/tool", "libexec/elftool", "lib/libfoo.so.1.0"] {
+    for rel in ["bin/tool", "libexec/elftool"] {
+        assert!(
+            fs::symlink_metadata(prefix.join(rel))
+                .expect("lstat executable")
+                .file_type()
+                .is_file(),
+            "`{rel}` executes, thus it must be a copy"
+        );
+    }
+    for rel in [
+        "lib/libfoo.so.1.0",
+        "lib/libtoolown.so.1",
+        "lib/libtooluser.so.1",
+    ] {
         let target = fs::read_link(prefix.join(rel)).expect("symlink mode entry");
         assert!(
             target.starts_with(&canonical_cache),
@@ -6279,51 +6611,36 @@ fn scenario_symlink_mode_prefix_passes_elf_audit_and_load_check_with_the_cache_r
             target.display()
         );
     }
+    assert_eq!(
+        symlinks_outside(&prefix, xfs_cache.path()),
+        Vec::<String>::new(),
+        "each symlink of the prefix resolves inside the prefix or the cache root"
+    );
 
     for command in ["elf-audit", "load-check"] {
         let out = run_check(command, &prefix, Some(xfs_cache.path()));
         assert_eq!(
-            out.status.code(),
-            Some(i32::from(EXIT_OK)),
-            "{command} with the cache root: stdout={}, stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            stderr_of(&out)
+            (out.status.code(), stderr_of(&out)),
+            (Some(i32::from(EXIT_OK)), String::new()),
+            "{command} with the cache root passes with no finding and no note: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
     let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
-    let tool_in_cache = canonical_cache.join("toolpkg-1.0-0/bin/tool");
-    for (command, expected) in [
-        (
-            "elf-audit",
-            format!(
-                "  libexec/elftool [{}]: ELF file symlink escapes prefix to `{}`",
-                canonical_prefix.display(),
-                canonical_cache
-                    .join("toolpkg-1.0-0/libexec/elftool")
-                    .display()
-            ),
-        ),
-        (
-            "load-check",
-            format!(
-                "  [cli] bin/tool (package `toolpkg`) ({}): resolve path: symlink escapes prefix to `{}`",
-                canonical_prefix.display(),
-                tool_in_cache.display()
-            ),
-        ),
-    ] {
-        let out = run_check(command, &prefix, None);
-        let stderr = stderr_of(&out);
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(EXIT_ERROR)),
-            "{command}: {stderr}"
-        );
-        assert!(
-            stderr.contains(&expected),
-            "{command} without the cache root keeps the rule of main, missing `{expected}` in: {stderr}"
-        );
-    }
+    let out = run_check("elf-audit", &prefix, None);
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let expected = format!(
+        "  lib/libfoo.so.1.0 [{}]: ELF file symlink escapes prefix to `{}`",
+        canonical_prefix.display(),
+        canonical_cache
+            .join("libpkg-1.0-0/lib/libfoo.so.1.0")
+            .display()
+    );
+    assert!(
+        stderr.contains(&expected),
+        "elf-audit without the cache root keeps the rule of main, missing `{expected}` in: {stderr}"
+    );
 
     let outside = work.path().join("host");
     let outside_lib = outside.join("libfoo.so.1.0");
