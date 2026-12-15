@@ -5,6 +5,15 @@
   "name": "scanpy",
   "files": [
     {
+      "filename": "scanpy-1.11.4-py3-none-any.whl",
+      "url": "../../files/scanpy-1.11.4-py3-none-any.whl",
+      "hashes": {
+        "sha256": "f4ab68ab89e97e88a4faed07b1bc51533fb2e67f797a65a4683591910abfab95"
+      },
+      "requires-python": ">=3.10",
+      "core-metadata": true
+    },
+    {
       "filename": "scanpy-1.12.6-py3-none-any.whl",
       "url": "../../files/scanpy-1.12.6-py3-none-any.whl",
       "hashes": {
