@@ -1,0 +1,324 @@
+use std::collections::BTreeMap;
+
+use rattler_conda_types::version_spec::{EqualityOperator, LogicalOperator};
+use rattler_conda_types::{MatchSpec, VersionSpec};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::Serialize;
+
+use crate::error::PkgError;
+use crate::output::{ErrorReport, Report, serialize_redacted, variant_name};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ecosystem {
+    Conda,
+    Pypi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Solver {
+    Resolvo,
+    Pubgrub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Suggestion {
+    RelaxPin,
+    NamedEnvironment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+pub enum RequirementSource {
+    #[serde(rename = "project")]
+    Project,
+    #[serde(rename = "base.lock")]
+    BaseLock,
+}
+
+/// A direct requirement of the root of a solve, as the solver saw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Requirement {
+    pub name: String,
+    pub specifier: String,
+    pub source: RequirementSource,
+    #[serde(skip)]
+    exact_pin: bool,
+}
+
+impl Requirement {
+    pub(crate) fn conda(spec: &MatchSpec) -> Self {
+        let name = spec.name.to_string();
+        let exact_pin = spec.version.as_ref().is_some_and(pins_exact_version);
+        Self {
+            specifier: specifier_after_name(&spec.to_string(), &name),
+            name,
+            source: RequirementSource::Project,
+            exact_pin,
+        }
+    }
+
+    pub(crate) fn pypi(req: &pep508_rs::Requirement) -> Self {
+        let name = req.name.to_string();
+        let exact_pin = match &req.version_or_url {
+            Some(pep508_rs::VersionOrUrl::VersionSpecifier(specifiers)) => {
+                specifiers.iter().any(|specifier| {
+                    matches!(
+                        specifier.operator(),
+                        pep440_rs::Operator::Equal | pep440_rs::Operator::ExactEqual
+                    )
+                })
+            }
+            Some(pep508_rs::VersionOrUrl::Url(_)) | None => false,
+        };
+        Self {
+            specifier: specifier_after_name(&req.to_string(), &name),
+            name,
+            source: RequirementSource::Project,
+            exact_pin,
+        }
+    }
+
+    /// An unused catalog package, which the solve requires by name only.
+    pub(crate) fn base_lock(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            specifier: "*".to_string(),
+            source: RequirementSource::BaseLock,
+            exact_pin: false,
+        }
+    }
+}
+
+/// A conda pin is one clause `==<version>` of an AND group, or an OR group whose branches each
+/// pin, as a PEP 440 pin is one clause `==` or `===` (decision 4).
+fn pins_exact_version(spec: &VersionSpec) -> bool {
+    match spec {
+        VersionSpec::Exact(EqualityOperator::Equals, _) => true,
+        VersionSpec::Group(LogicalOperator::And, specs) => specs.iter().any(pins_exact_version),
+        VersionSpec::Group(LogicalOperator::Or, specs) => specs.iter().all(pins_exact_version),
+        VersionSpec::None
+        | VersionSpec::Any
+        | VersionSpec::Range(..)
+        | VersionSpec::StrictRange(..)
+        | VersionSpec::Exact(..) => false,
+    }
+}
+
+fn specifier_after_name(display: &str, name: &str) -> String {
+    let rest = display.strip_prefix(name).unwrap_or(display).trim();
+    if rest.is_empty() {
+        "*".to_string()
+    } else {
+        rest.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ConflictRoot {
+    pub environment: String,
+    pub platform: String,
+    pub ecosystem: Ecosystem,
+    pub requested: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SolveConflict {
+    pub root: ConflictRoot,
+    solver: Solver,
+    pub chain: Vec<Requirement>,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub reason: String,
+    #[schemars(required, schema_with = "nullable_suggestion")]
+    suggestion: Option<Suggestion>,
+}
+
+// `schemars` drops `null` from a required `Option`, but `suggestion` is always present and can be
+// null.
+fn nullable_suggestion(generator: &mut SchemaGenerator) -> Schema {
+    let suggestion = generator.subschema_for::<Suggestion>();
+    json_schema!({ "anyOf": [suggestion, { "type": "null" }] })
+}
+
+impl SolveConflict {
+    pub fn new(root: ConflictRoot, chain: Vec<Requirement>, reason: String) -> Self {
+        let solver = match root.ecosystem {
+            Ecosystem::Conda => Solver::Resolvo,
+            Ecosystem::Pypi => Solver::Pubgrub,
+        };
+        let suggestion = if chain.iter().any(|req| req.exact_pin) {
+            Some(Suggestion::RelaxPin)
+        } else if chain.len() >= 2 {
+            Some(Suggestion::NamedEnvironment)
+        } else {
+            None
+        };
+        Self {
+            root,
+            solver,
+            chain,
+            reason,
+            suggestion,
+        }
+    }
+}
+
+/// One unused catalog package that Tier 2 dropped from the root of a solve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Dropped {
+    pub name: String,
+    pub version: String,
+    pub ecosystem: Ecosystem,
+    pub environment: String,
+    pub platform: String,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub reason: String,
+    pub needed_by: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct SolveSummary {
+    pub lock: String,
+    pub platforms: Vec<String>,
+    pub envs: BTreeMap<String, String>,
+    pub dropped: Vec<Dropped>,
+}
+
+impl Report for SolveSummary {
+    fn format_report(&self) -> String {
+        let mut out = String::new();
+        for group in self.dropped.chunk_by(|a, b| {
+            a.environment == b.environment && a.platform == b.platform && a.ecosystem == b.ecosystem
+        }) {
+            let first = &group[0];
+            let names: Vec<&str> = group.iter().map(|dropped| dropped.name.as_str()).collect();
+            out.push_str(&format!(
+                "tier 2: dropped unused {} catalog package(s) from `{}` ({}): {}\n",
+                variant_name(&first.ecosystem),
+                first.environment,
+                first.platform,
+                names.join(", ")
+            ));
+        }
+        out.push_str(&format!("solved lockfile: {}\n", self.lock));
+        for (name, path) in &self.envs {
+            out.push_str(&format!("solved named env `{name}`: {path}\n"));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum SolveResult {
+    Solved(SolveSummary),
+    Conflict {
+        conflict: SolveConflict,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stale_lock: Option<String>,
+    },
+    Error {
+        error: ErrorReport,
+    },
+}
+
+impl SolveResult {
+    /// `stale_lock` is the `--output` path when a file exists there: a conflict writes nothing.
+    pub fn from_run(run: Result<SolveSummary, PkgError>, stale_lock: Option<String>) -> Self {
+        match run {
+            Ok(summary) => Self::Solved(summary),
+            Err(PkgError::Conflict(conflict)) => Self::Conflict {
+                conflict: *conflict,
+                stale_lock,
+            },
+            Err(err) => Self::Error {
+                error: ErrorReport::from(&err),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use rattler_conda_types::{MatchSpec, ParseStrictness};
+
+    use super::*;
+
+    fn conda(raw: &str) -> Requirement {
+        Requirement::conda(&MatchSpec::from_str(raw, ParseStrictness::Lenient).expect("spec"))
+    }
+
+    fn pypi(raw: &str) -> Requirement {
+        Requirement::pypi(&pep508_rs::Requirement::from_str(raw).expect("requirement"))
+    }
+
+    fn root() -> ConflictRoot {
+        ConflictRoot {
+            environment: "default".to_string(),
+            platform: "linux-64".to_string(),
+            ecosystem: Ecosystem::Pypi,
+            requested: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn requirement_splits_name_and_specifier() {
+        let numpy = pypi("numpy>=2.3");
+        assert_eq!(
+            (numpy.name.as_str(), numpy.specifier.as_str()),
+            ("numpy", ">=2.3")
+        );
+        let any = pypi("polars");
+        assert_eq!(any.specifier, "*");
+        let core = conda("core >=2.0");
+        assert_eq!(
+            (core.name.as_str(), core.specifier.as_str()),
+            ("core", ">=2.0")
+        );
+        assert_eq!(conda("core").specifier, "*");
+        let base = Requirement::base_lock("legacy-pkg");
+        assert_eq!(
+            (base.specifier.as_str(), base.source),
+            ("*", RequirementSource::BaseLock)
+        );
+    }
+
+    #[test]
+    fn exact_pins_are_detected() {
+        assert!(pypi("numpy==2.1.0").exact_pin);
+        assert!(pypi("numpy===2.1.0").exact_pin);
+        assert!(!pypi("numpy==2.1.*").exact_pin);
+        assert!(!pypi("numpy>=2.1,<3").exact_pin);
+        assert!(conda("numpy ==2.1.0").exact_pin);
+        assert!(conda("numpy >=2.0,==2.1.0").exact_pin);
+        assert!(!conda("numpy ==2.1.0|>=3").exact_pin);
+        assert!(conda("numpy ==2.1.0|==2.2.0").exact_pin);
+        assert!(!conda("numpy 2.1.*").exact_pin);
+        assert!(!conda("numpy >=2.1").exact_pin);
+        assert!(!Requirement::base_lock("numpy").exact_pin);
+    }
+
+    #[test]
+    fn suggestion_follows_the_chain() {
+        let pin = SolveConflict::new(
+            root(),
+            vec![pypi("numpy==2.1.0"), pypi("polars")],
+            String::new(),
+        );
+        assert_eq!(pin.suggestion, Some(Suggestion::RelaxPin));
+        let ranges = SolveConflict::new(
+            root(),
+            vec![pypi("legacy-pkg>=1"), pypi("numpy>=2.3")],
+            String::new(),
+        );
+        assert_eq!(ranges.suggestion, Some(Suggestion::NamedEnvironment));
+        let single = SolveConflict::new(root(), vec![pypi("numpy>=99")], String::new());
+        assert_eq!(single.suggestion, None);
+        let empty = SolveConflict::new(root(), Vec::new(), String::new());
+        assert_eq!(empty.suggestion, None);
+        assert_eq!(empty.solver, Solver::Pubgrub);
+    }
+}

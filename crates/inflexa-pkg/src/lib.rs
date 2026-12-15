@@ -5,6 +5,7 @@ pub mod error;
 pub mod load_check;
 mod lockfile;
 pub mod materialize;
+pub mod output;
 pub mod project;
 pub mod sbom;
 pub mod solve;
@@ -19,53 +20,113 @@ use crate::cli::{
     Cli, Commands, ElfAuditArgs, LoadCheckArgs, MaterializeArgs, SbomArgs, SolveArgs,
 };
 use crate::config::{ChannelConfig, parse_supported_platform};
-use crate::elf_audit::ElfAuditRequest;
-use crate::error::{PkgError, Result};
-use crate::load_check::LoadCheckRequest;
-use crate::materialize::{MaterializeRequest, MaterializeSummary};
+use crate::elf_audit::{ElfAuditRequest, ElfAuditResult};
+use crate::error::{EXIT_OK, PkgError, Result};
+use crate::load_check::{LoadCheckRequest, LoadCheckResult};
+use crate::materialize::{MaterializeRequest, MaterializeResult, MaterializeSummary};
+use crate::output::{CliOutput, emit, error_json, render_schema};
 use crate::project::ProjectManifest;
-use crate::sbom::{SbomRequest, SbomSummary};
-use crate::solve::{SolveRequest, SolveSummary};
+use crate::sbom::{SbomRequest, SbomResult, SbomSummary};
+use crate::solve::{SolveRequest, SolveResult, SolveSummary};
 
-pub async fn run_args<I, T>(args: I) -> Result<Option<String>>
+pub async fn run_args<I, T>(args: I) -> CliOutput
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(err) => {
             if matches!(
                 err.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
-                return Ok(Some(err.to_string()));
+                return CliOutput {
+                    stdout: err.to_string(),
+                    stderr: String::new(),
+                    code: EXIT_OK,
+                };
             }
-            return Err(PkgError::Usage(err.to_string()));
+            let err = PkgError::Usage(err.to_string());
+            // `clap` refused the arguments, thus no parsed `--json` flag exists. A usage error
+            // is still a result for a caller that asked for JSON.
+            let json = args.iter().skip(1).any(|arg| arg == "--json");
+            return CliOutput {
+                stdout: if json {
+                    error_json(&err)
+                } else {
+                    String::new()
+                },
+                stderr: format!("{err}\n"),
+                code: err.code(),
+            };
         }
     };
 
     match cli.command {
-        Commands::Solve(solve_args) => {
-            let summary = execute_solve(solve_args).await?;
-            Ok(Some(summary.format_report()))
+        Commands::Solve(args) => {
+            let output = args.output_args;
+            if output.json_schema {
+                return schema_output::<SolveResult>();
+            }
+            let output_path = args.output.clone();
+            let run = execute_solve(args).await;
+            emit(output.json, run, |run| {
+                let stale_lock = output_path
+                    .is_file()
+                    .then(|| output_path.display().to_string());
+                SolveResult::from_run(run, stale_lock)
+            })
         }
-        Commands::Materialize(materialize_args) => {
-            let summary = execute_materialize(materialize_args).await?;
-            Ok(Some(summary.format_report()))
+        Commands::Materialize(args) => {
+            let output = args.output_args;
+            if output.json_schema {
+                return schema_output::<MaterializeResult>();
+            }
+            emit(
+                output.json,
+                execute_materialize(args).await,
+                MaterializeResult::from_run,
+            )
         }
         Commands::LoadCheck(args) => {
-            let summary = execute_load_check(args).await?;
-            Ok(Some(summary.format_report()))
+            let output = args.output_args;
+            if output.json_schema {
+                return schema_output::<LoadCheckResult>();
+            }
+            emit(
+                output.json,
+                execute_load_check(args).await,
+                LoadCheckResult::from_run,
+            )
         }
         Commands::ElfAudit(args) => {
-            let summary = execute_elf_audit(args)?;
-            Ok(Some(summary.format_report()))
+            let output = args.output_args;
+            if output.json_schema {
+                return schema_output::<ElfAuditResult>();
+            }
+            emit(
+                output.json,
+                execute_elf_audit(args),
+                ElfAuditResult::from_run,
+            )
         }
-        Commands::Sbom(sbom_args) => {
-            let summary = execute_sbom(sbom_args).await?;
-            Ok(Some(summary.format_report()))
+        Commands::Sbom(args) => {
+            let output = args.output_args;
+            if output.json_schema {
+                return schema_output::<SbomResult>();
+            }
+            emit(output.json, execute_sbom(args).await, SbomResult::from_run)
         }
+    }
+}
+
+fn schema_output<T: schemars::JsonSchema>() -> CliOutput {
+    CliOutput {
+        stdout: render_schema::<T>(),
+        stderr: String::new(),
+        code: EXIT_OK,
     }
 }
 
@@ -160,9 +221,12 @@ async fn execute_materialize(args: MaterializeArgs) -> Result<MaterializeSummary
         None => None,
     };
 
+    let pkg_cache_dir = args
+        .pkg_cache
+        .ok_or_else(|| PkgError::Usage("`--pkg-cache` is required".to_string()))?;
     let request = MaterializeRequest {
         lock_path: args.lock,
-        pkg_cache_dir: args.pkg_cache,
+        pkg_cache_dir,
         custom_pkgs_dir: args.custom_pkgs,
         environment: args.env,
         prefix: args.prefix,

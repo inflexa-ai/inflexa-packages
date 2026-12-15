@@ -66,6 +66,20 @@ cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --prefix /opt/t
 cargo run --locked -p inflexa-pkg -- load-check --prefix /opt/env --prefix /opt/tools
 ```
 
+## Read the result as JSON
+
+Each `inflexa-pkg` subcommand accepts `--json`. With `--json`, stdout holds one JSON document and one newline, and the human text goes to stderr. `--help` and `--version` still print text. The exit code does not change. Each document has `"schema": 1` and an `outcome`. A failure that the tool can explain is a result:
+
+- `solve` gives `conflict` with exit code `3`. The `conflict` object names the requirements of the conflict (`chain`), the derivation of the solver (`reason`), and a `suggestion`.
+- `load-check` and `elf-audit` give `failed` with exit code `1` and a list of `failures`.
+- Each other failure gives `error` with a `class` (`usage`, `io`, or `network`), the `message` of stderr, and an optional `target`.
+
+A `solve` result also lists each unused catalog package that Tier 2 dropped, with the requirements that forced the drop (`needed_by`). To get the JSON Schema of the result of a subcommand, run the subcommand with `--json-schema` and no other argument:
+
+```bash
+cargo run --locked -p inflexa-pkg -- solve --json-schema
+```
+
 ## Run `inflexa-r-recipes generate`
 
 `inflexa-r-recipes generate` reads the upstream metadata of R packages and writes a `recipe.yaml` for each package of the dependency closure. Each recipe builds with `rattler-build` against `conda-forge` `r-base 4.6.2`:

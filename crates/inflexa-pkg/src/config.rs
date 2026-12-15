@@ -47,7 +47,7 @@ impl ChannelConfig {
 
     pub fn from_toml_str(content: &str) -> Result<Self> {
         let raw: RawChannelConfig =
-            toml::from_str(content).map_err(|err| PkgError::Config(err.to_string()))?;
+            toml::from_str(content).map_err(|err| toml_error(content, &err))?;
         Self::from_raw(raw)
     }
 
@@ -63,11 +63,12 @@ impl ChannelConfig {
         }
 
         let mut default_conda = Vec::with_capacity(raw.default.conda_channels.len());
-        for entry in &raw.default.conda_channels {
-            let channel = parse_conda_channel(entry, &rattler_cfg, "default.conda_channels")?;
+        for (index, entry) in raw.default.conda_channels.iter().enumerate() {
+            let field = format!("default.conda_channels[{index}]");
+            let channel = parse_conda_channel(entry, &rattler_cfg, &field)?;
             if is_bioconda_channel(&channel, entry) {
                 return Err(PkgError::Config(format!(
-                    "`bioconda` channel {entry:?} is forbidden in `[default]`; attach `bioconda` only to `[tools]`"
+                    "the `bioconda` channel at `{field}` is forbidden in `[default]`; attach `bioconda` only to `[tools]`"
                 )));
             }
             default_conda.push(channel);
@@ -78,9 +79,9 @@ impl ChannelConfig {
             Some(entry) => {
                 let channel = parse_conda_channel(entry, &rattler_cfg, "default.r2_channel")?;
                 if is_bioconda_channel(&channel, entry) {
-                    return Err(PkgError::Config(format!(
-                        "`bioconda` channel {entry:?} is forbidden in `[default].r2_channel`"
-                    )));
+                    return Err(PkgError::Config(
+                        "the `bioconda` channel is forbidden in `[default].r2_channel`".to_string(),
+                    ));
                 }
                 Some(channel)
             }
@@ -93,8 +94,8 @@ impl ChannelConfig {
         }
 
         let mut pypi_indexes = Vec::with_capacity(raw.default.pypi_indexes.len());
-        for entry in &raw.default.pypi_indexes {
-            let url = parse_pypi_index_url(entry, "default.pypi_indexes")?;
+        for (index, entry) in raw.default.pypi_indexes.iter().enumerate() {
+            let url = parse_pypi_index_url(entry, &format!("default.pypi_indexes[{index}]"))?;
             pypi_indexes.push(url);
         }
 
@@ -105,8 +106,9 @@ impl ChannelConfig {
         }
 
         let mut tools_conda = Vec::with_capacity(raw.tools.conda_channels.len());
-        for entry in &raw.tools.conda_channels {
-            let channel = parse_conda_channel(entry, &rattler_cfg, "tools.conda_channels")?;
+        for (index, entry) in raw.tools.conda_channels.iter().enumerate() {
+            let field = format!("tools.conda_channels[{index}]");
+            let channel = parse_conda_channel(entry, &rattler_cfg, &field)?;
             tools_conda.push(channel);
         }
 
@@ -159,13 +161,15 @@ fn parse_conda_channel(
             "`{field}` contains an empty channel entry"
         )));
     }
-    let channel = Channel::from_str(trimmed, rattler_cfg).map_err(|err| {
-        PkgError::Config(format!("invalid channel {trimmed:?} in `{field}`: {err}"))
+    // The text of `ParseChannelError` quotes the entry, which can hold credentials.
+    let channel = Channel::from_str(trimmed, rattler_cfg).map_err(|_| {
+        PkgError::Config(format!(
+            "invalid channel at `{field}`: not a channel name, a path, or a URL"
+        ))
     })?;
-    let scheme = channel.base_url.url().scheme();
-    if !matches!(scheme, "https" | "http" | "file") {
+    if !matches!(channel.base_url.url().scheme(), "https" | "http" | "file") {
         return Err(PkgError::Config(format!(
-            "unsupported channel URL scheme {scheme:?} for {trimmed:?} in `{field}`"
+            "unsupported channel URL scheme at `{field}`: use https, http, or file"
         )));
     }
     Ok(channel)
@@ -174,14 +178,30 @@ fn parse_conda_channel(
 fn parse_pypi_index_url(raw: &str, field: &str) -> Result<Url> {
     let trimmed = raw.trim();
     let url = Url::parse(trimmed)
-        .map_err(|err| PkgError::Config(format!("invalid URL {trimmed:?} in `{field}`: {err}")))?;
+        .map_err(|err| PkgError::Config(format!("invalid URL at `{field}`: {err}")))?;
+    // The scheme of an entry without `://` (`user:password@host`) is the user name.
     if !matches!(url.scheme(), "https" | "http" | "file") {
         return Err(PkgError::Config(format!(
-            "unsupported URL scheme {:?} for {trimmed:?} in `{field}`",
-            url.scheme()
+            "unsupported URL scheme at `{field}`: use https, http, or file"
         )));
     }
     Ok(url)
+}
+
+/// The position of a TOML error. The message of the parser can quote a value of the file, and
+/// a value can hold credentials.
+fn toml_error(content: &str, err: &toml::de::Error) -> PkgError {
+    let Some(span) = err.span() else {
+        return PkgError::Config("invalid TOML".to_string());
+    };
+    let before = &content[..content.floor_char_boundary(span.start)];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |text| text.chars().count())
+        + 1;
+    PkgError::Config(format!("invalid TOML at line {line}, column {column}"))
 }
 
 fn is_bioconda_channel(channel: &Channel, raw: &str) -> bool {

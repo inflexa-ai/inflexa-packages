@@ -11,6 +11,8 @@ use rattler::install::{InstallDriver, PythonInfo, Transaction};
 use rattler_conda_types::package::PathType;
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::{PackageName, PrefixRecord, RepoDataRecord, Subdir};
+use schemars::JsonSchema;
+use serde::Serialize;
 use uv_install_wheel::InstallState;
 
 use crate::config::{is_forbidden_tools_r_package, is_supported_platform};
@@ -25,6 +27,7 @@ use crate::materialize::pypi::{
     ResolvedWheel, WheelDestinations, build_python_layout, index_custom_wheels,
     install_resolved_wheel, resolve_pypi_wheels,
 };
+use crate::output::{ErrorReport, Report, serialize_path, variant_name};
 
 pub use crate::materialize::conda::LinkStrategy;
 
@@ -42,31 +45,71 @@ pub struct MaterializeRequest {
     pub platform: Option<Subdir>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+pub enum LinkMode {
+    #[serde(rename = "reflink/hardlink")]
+    ReflinkHardlink,
+    #[serde(rename = "hardlink")]
+    Hardlink,
+    #[serde(rename = "symlink")]
+    Symlink,
+    #[serde(rename = "unpack")]
+    Unpack,
+    #[serde(rename = "none")]
+    None,
+}
+
+impl LinkMode {
+    fn new(strategy: Option<LinkStrategy>, did_unpack_custom: bool) -> Self {
+        match strategy {
+            Some(LinkStrategy::SameFilesystem {
+                prefer_reflink: true,
+            }) => Self::ReflinkHardlink,
+            Some(LinkStrategy::SameFilesystem {
+                prefer_reflink: false,
+            }) => Self::Hardlink,
+            Some(LinkStrategy::Symlink) => Self::Symlink,
+            None if did_unpack_custom => Self::Unpack,
+            None => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct MaterializeSummary {
     pub environment: String,
+    #[schemars(with = "String")]
     pub platform: Subdir,
+    #[serde(serialize_with = "serialize_path")]
+    #[schemars(with = "String")]
     pub prefix: PathBuf,
     pub conda_packages: usize,
     pub custom_conda_packages: usize,
     pub pypi_packages: usize,
-    pub link_strategy: Option<LinkStrategy>,
-    pub did_unpack_custom: bool,
+    pub mode: LinkMode,
 }
 
-impl MaterializeSummary {
-    pub fn format_report(&self) -> String {
-        let mode = match self.link_strategy {
-            Some(LinkStrategy::SameFilesystem {
-                prefer_reflink: true,
-            }) => "reflink/hardlink",
-            Some(LinkStrategy::SameFilesystem {
-                prefer_reflink: false,
-            }) => "hardlink",
-            Some(LinkStrategy::Symlink) => "symlink",
-            None if self.did_unpack_custom => "unpack",
-            None => "none",
-        };
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum MaterializeResult {
+    Materialized(MaterializeSummary),
+    Error { error: ErrorReport },
+}
+
+impl MaterializeResult {
+    pub fn from_run(run: Result<MaterializeSummary>) -> Self {
+        match run {
+            Ok(summary) => Self::Materialized(summary),
+            Err(err) => Self::Error {
+                error: ErrorReport::from(&err),
+            },
+        }
+    }
+}
+
+impl Report for MaterializeSummary {
+    fn format_report(&self) -> String {
+        let mode = variant_name(&self.mode);
         format!(
             "materialized `{}` ({}) -> {} ({} conda, {} custom conda, {} pypi, mode: {mode})\n",
             self.environment,
@@ -255,8 +298,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         conda_packages: desired_conda.len().saturating_sub(custom_conda_count),
         custom_conda_packages: custom_conda_count,
         pypi_packages: resolved_wheels.len(),
-        link_strategy: observed_strategy,
-        did_unpack_custom,
+        mode: LinkMode::new(observed_strategy, did_unpack_custom),
     })
 }
 

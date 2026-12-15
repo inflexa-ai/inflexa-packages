@@ -1,5 +1,7 @@
 mod conda;
+mod explain;
 mod pypi;
+mod result;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,8 +23,12 @@ pub(crate) use crate::lockfile::strip_url_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
-use crate::solve::conda::{CondaSolveInput, build_gateway, solve_conda};
+use crate::solve::conda::{CondaSolveInput, build_gateway, conda_root, solve_conda};
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
+pub use crate::solve::result::{
+    ConflictRoot, Dropped, Ecosystem, Requirement, RequirementSource, SolveConflict, SolveResult,
+    SolveSummary, Solver, Suggestion,
+};
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -35,55 +41,6 @@ pub struct SolveRequest {
     pub manifest: ProjectManifest,
     pub platforms: Option<Vec<Subdir>>,
     pub cache_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SolveSummary {
-    pub output_lock: PathBuf,
-    pub named_locks: BTreeMap<String, PathBuf>,
-    pub dropped_packages: Vec<DroppedReport>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DroppedReport {
-    pub environment: String,
-    pub platform: Subdir,
-    pub ecosystem: Ecosystem,
-    pub packages: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ecosystem {
-    Conda,
-    Pypi,
-}
-
-impl SolveSummary {
-    pub fn format_report(&self) -> String {
-        let mut out = String::new();
-        for dropped in &self.dropped_packages {
-            if !dropped.packages.is_empty() {
-                let kind = match dropped.ecosystem {
-                    Ecosystem::Conda => "conda",
-                    Ecosystem::Pypi => "pypi",
-                };
-                out.push_str(&format!(
-                    "tier 2: dropped unused {kind} catalog package(s) from `{}` ({}): {}\n",
-                    dropped.environment,
-                    dropped.platform,
-                    dropped.packages.join(", ")
-                ));
-            }
-        }
-        out.push_str(&format!(
-            "solved lockfile: {}\n",
-            self.output_lock.display()
-        ));
-        for (name, path) in &self.named_locks {
-            out.push_str(&format!("solved named env `{name}`: {}\n", path.display()));
-        }
-        out
-    }
 }
 
 struct TargetPlatform {
@@ -121,7 +78,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
 
     let gateway = build_gateway(cache_dir)?;
 
-    let mut dropped_packages = Vec::new();
+    let mut dropped = Vec::new();
 
     let default_solved = solve_default_like_env(
         &gateway,
@@ -132,7 +89,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         &request.manifest.default_conda,
         &request.manifest.default_pypi,
         cache_dir,
-        &mut dropped_packages,
+        &mut dropped,
     )
     .await?;
 
@@ -165,16 +122,12 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
             )
             .await?;
 
-            validate_tools_records(&conda_out.records, target.data.subdir)?;
-
-            if !conda_out.dropped_unused.is_empty() {
-                dropped_packages.push(DroppedReport {
-                    environment: "tools".to_string(),
-                    platform: target.data.subdir,
-                    ecosystem: Ecosystem::Conda,
-                    packages: conda_out.dropped_unused,
-                });
-            }
+            validate_tools_records(
+                &conda_out.records,
+                target.data.subdir,
+                &request.manifest.tools_conda,
+            )?;
+            dropped.extend(conda_out.dropped);
 
             tools_solved.insert(
                 target.data.name.as_str().to_string(),
@@ -198,7 +151,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
             &env_manifest.conda,
             &env_manifest.pypi,
             cache_dir,
-            &mut dropped_packages,
+            &mut dropped,
         )
         .await?;
 
@@ -219,16 +172,20 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
     let primary_rendered = render_lockfile(&target_platforms, &primary_envs, &request.config)?;
 
     write_atomic(&request.output_lock_path, &primary_rendered)?;
-    let mut named_locks = BTreeMap::new();
+    let mut envs = BTreeMap::new();
     for (env_name, (path, content)) in rendered_named_locks {
         write_atomic(&path, &content)?;
-        named_locks.insert(env_name, path);
+        envs.insert(env_name, path.display().to_string());
     }
 
     Ok(SolveSummary {
-        output_lock: request.output_lock_path,
-        named_locks,
-        dropped_packages,
+        lock: request.output_lock_path.display().to_string(),
+        platforms: target_platforms
+            .iter()
+            .map(|target| target.data.subdir.to_string())
+            .collect(),
+        envs,
+        dropped,
     })
 }
 
@@ -245,7 +202,7 @@ async fn solve_default_like_env(
     requested_conda: &[rattler_conda_types::MatchSpec],
     requested_pypi: &[pep508_rs::Requirement],
     cache_dir: &Path,
-    dropped_packages: &mut Vec<DroppedReport>,
+    dropped: &mut Vec<Dropped>,
 ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
     let mut solved = BTreeMap::new();
     for target in target_platforms {
@@ -265,14 +222,7 @@ async fn solve_default_like_env(
         )
         .await?;
 
-        if !conda_out.dropped_unused.is_empty() {
-            dropped_packages.push(DroppedReport {
-                environment: env_name.to_string(),
-                platform: target.data.subdir,
-                ecosystem: Ecosystem::Conda,
-                packages: conda_out.dropped_unused,
-            });
-        }
+        dropped.extend(conda_out.dropped);
 
         let base_python = find_python_version(&base_conda);
         let solved_python = find_python_version(&conda_out.records);
@@ -297,14 +247,7 @@ async fn solve_default_like_env(
                 cache_dir,
             })
             .await?;
-            if !pypi_out.dropped_unused.is_empty() {
-                dropped_packages.push(DroppedReport {
-                    environment: env_name.to_string(),
-                    platform: target.data.subdir,
-                    ecosystem: Ecosystem::Pypi,
-                    packages: pypi_out.dropped_unused,
-                });
-            }
+            dropped.extend(pypi_out.dropped);
             pypi_out.packages
         };
 
@@ -319,17 +262,22 @@ async fn solve_default_like_env(
     Ok(solved)
 }
 
-fn validate_tools_records(records: &[RepoDataRecord], subdir: Subdir) -> Result<()> {
+fn validate_tools_records(
+    records: &[RepoDataRecord],
+    subdir: Subdir,
+    requested: &[rattler_conda_types::MatchSpec],
+) -> Result<()> {
     for record in records {
         let name = record.package_record.name.as_normalized();
         if is_forbidden_tools_r_package(name) {
-            return Err(PkgError::Conflict {
-                environment: "tools".to_string(),
-                platform: subdir.to_string(),
-                detail: format!(
-                    "resolved `tools` environment contains forbidden R package {name:?}; `tools` must contain zero R packages"
+            let version = &record.package_record.version;
+            return Err(PkgError::Conflict(Box::new(SolveConflict::new(
+                conda_root("tools", subdir, requested),
+                Vec::new(),
+                format!(
+                    "resolved `tools` environment contains forbidden R package {name:?} {version}; `tools` must contain zero R packages"
                 ),
-            });
+            ))));
         }
     }
     Ok(())

@@ -26,7 +26,11 @@ use rattler_lock::{
 };
 use url::Url;
 
+use schemars::JsonSchema;
+use serde::Serialize;
+
 use crate::error::{PkgError, Result, write_atomic};
+use crate::output::{ErrorReport, Report, serialize_path};
 use crate::sbom::license::{resolve_conda_license, resolve_pypi_license};
 use crate::sbom::pypi::{
     DEFAULT_PYPI_ORIGIN, PypiArtifactQuery, fetch_pypi_licenses, index_origin_from_url,
@@ -42,16 +46,39 @@ pub struct SbomRequest {
     pub environments: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SbomSummary {
+    #[serde(rename = "output", serialize_with = "serialize_path")]
+    #[schemars(with = "String")]
     pub output_path: PathBuf,
+    #[serde(rename = "components")]
     pub component_count: usize,
+    #[serde(rename = "conda")]
     pub conda_count: usize,
+    #[serde(rename = "pypi")]
     pub pypi_count: usize,
 }
 
-impl SbomSummary {
-    pub fn format_report(&self) -> String {
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum SbomResult {
+    Written(SbomSummary),
+    Error { error: ErrorReport },
+}
+
+impl SbomResult {
+    pub fn from_run(run: Result<SbomSummary>) -> Self {
+        match run {
+            Ok(summary) => Self::Written(summary),
+            Err(err) => Self::Error {
+                error: ErrorReport::from(&err),
+            },
+        }
+    }
+}
+
+impl Report for SbomSummary {
+    fn format_report(&self) -> String {
         format!(
             "wrote CycloneDX 1.6 SBOM ({} components: {} conda, {} pypi): {}\n",
             self.component_count,

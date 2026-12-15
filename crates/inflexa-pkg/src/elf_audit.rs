@@ -8,7 +8,11 @@ use goblin::container::{Container, Ctx, Endian};
 use goblin::elf::{Dynamic, Elf, ProgramHeader, dynamic, header, program_header};
 use walkdir::WalkDir;
 
+use schemars::JsonSchema;
+use serde::Serialize;
+
 use crate::error::{PkgError, Result, sanitize_single_line};
+use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted};
 
 const MAX_PHDRS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DYNAMIC_BYTES: usize = 16 * 1024 * 1024;
@@ -58,19 +62,66 @@ impl ElfAuditRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ElfAuditSummary {
     pub prefixes: Vec<PrefixAuditReport>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PrefixAuditReport {
+    #[serde(serialize_with = "serialize_path")]
+    #[schemars(with = "String")]
     pub prefix: PathBuf,
     pub elf_files_audited: usize,
 }
 
-impl ElfAuditSummary {
-    pub fn format_report(&self) -> String {
+/// The failures of an `elf-audit` run, with the counts of each prefix.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ElfAuditFailure {
+    pub prefixes: Vec<PrefixAuditReport>,
+    pub failures: Vec<AuditFailure>,
+}
+
+impl std::fmt::Display for ElfAuditFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lines: Vec<String> = self
+            .failures
+            .iter()
+            .map(|failure| {
+                format!(
+                    "  {} [{}]: {}",
+                    sanitize_single_line(&failure.file),
+                    sanitize_single_line(&failure.prefix.display().to_string()),
+                    sanitize_single_line(&failure.detail)
+                )
+            })
+            .collect();
+        f.write_str(&lines.join("\n"))
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum ElfAuditResult {
+    Passed(ElfAuditSummary),
+    Failed(ElfAuditFailure),
+    Error { error: ErrorReport },
+}
+
+impl ElfAuditResult {
+    pub fn from_run(run: Result<ElfAuditSummary>) -> Self {
+        match run {
+            Ok(summary) => Self::Passed(summary),
+            Err(PkgError::ElfAudit(failure)) => Self::Failed(failure),
+            Err(err) => Self::Error {
+                error: ErrorReport::from(&err),
+            },
+        }
+    }
+}
+
+impl Report for ElfAuditSummary {
+    fn format_report(&self) -> String {
         let mut out = String::new();
         for report in &self.prefixes {
             out.push_str(&format!(
@@ -100,11 +151,15 @@ struct ParsedElf {
     own_runpaths: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct AuditFailure {
-    prefix: PathBuf,
-    file: String,
-    detail: String,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+pub struct AuditFailure {
+    #[serde(serialize_with = "serialize_path")]
+    #[schemars(with = "String")]
+    pub prefix: PathBuf,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub file: String,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub detail: String,
 }
 
 struct PrefixAuditor<'a> {
@@ -146,18 +201,10 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
     }
 
     if !all_failures.is_empty() {
-        let lines: Vec<String> = all_failures
-            .into_iter()
-            .map(|f| {
-                format!(
-                    "  {} [{}]: {}",
-                    sanitize_single_line(&f.file),
-                    sanitize_single_line(&f.prefix.display().to_string()),
-                    sanitize_single_line(&f.detail)
-                )
-            })
-            .collect();
-        return Err(PkgError::ElfAudit(lines.join("\n")));
+        return Err(PkgError::ElfAudit(ElfAuditFailure {
+            prefixes: reports,
+            failures: all_failures.into_iter().collect(),
+        }));
     }
 
     Ok(ElfAuditSummary { prefixes: reports })

@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use rattler_conda_types::PrefixRecord;
 use rattler_conda_types::prefix_record::PathType;
+use schemars::JsonSchema;
+use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -18,6 +20,7 @@ use tokio::task::JoinSet;
 
 use crate::elf_audit::{display_rel, resolve_prefix_dirs};
 use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
+use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted, variant_name};
 
 pub const DEFAULT_R_BATCH_SIZE: usize = 48;
 const MAX_JOBS: usize = 1024;
@@ -127,13 +130,15 @@ impl LoadCheckRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LoadCheckSummary {
     pub prefixes: Vec<PrefixLoadReport>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PrefixLoadReport {
+    #[serde(serialize_with = "serialize_path")]
+    #[schemars(with = "String")]
     pub prefix: PathBuf,
     pub python_modules_checked: usize,
     pub r_namespaces_checked: usize,
@@ -141,8 +146,8 @@ pub struct PrefixLoadReport {
     pub cli_binaries_checked: usize,
 }
 
-impl LoadCheckSummary {
-    pub fn format_report(&self) -> String {
+impl Report for LoadCheckSummary {
+    fn format_report(&self) -> String {
         let mut out = String::new();
         for report in &self.prefixes {
             out.push_str(&format!(
@@ -158,12 +163,76 @@ impl LoadCheckSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct CheckFailure {
-    prefix: PathBuf,
-    category: &'static str,
-    target: String,
-    detail: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckCategory {
+    Cli,
+    Python,
+    R,
+}
+
+impl std::fmt::Display for CheckCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&variant_name(self))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+pub struct CheckFailure {
+    #[serde(serialize_with = "serialize_path")]
+    #[schemars(with = "String")]
+    pub prefix: PathBuf,
+    pub category: CheckCategory,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub target: String,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub detail: String,
+}
+
+/// The failures of a `load-check` run, with the counts of each prefix.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct LoadCheckFailure {
+    pub prefixes: Vec<PrefixLoadReport>,
+    pub failures: Vec<CheckFailure>,
+}
+
+impl std::fmt::Display for LoadCheckFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lines: Vec<String> = self
+            .failures
+            .iter()
+            .map(|failure| {
+                format!(
+                    "  [{}] {} ({}): {}",
+                    failure.category,
+                    sanitize_single_line(&failure.target),
+                    sanitize_single_line(&failure.prefix.display().to_string()),
+                    render_detail(&failure.detail)
+                )
+            })
+            .collect();
+        f.write_str(&lines.join("\n"))
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum LoadCheckResult {
+    Passed(LoadCheckSummary),
+    Failed(LoadCheckFailure),
+    Error { error: ErrorReport },
+}
+
+impl LoadCheckResult {
+    pub fn from_run(run: Result<LoadCheckSummary>) -> Self {
+        match run {
+            Ok(summary) => Self::Passed(summary),
+            Err(PkgError::LoadCheck(failure)) => Self::Failed(failure),
+            Err(err) => Self::Error {
+                error: ErrorReport::from(&err),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -295,19 +364,10 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
     }
 
     if !all_failures.is_empty() {
-        let lines: Vec<String> = all_failures
-            .into_iter()
-            .map(|f| {
-                format!(
-                    "  [{}] {} ({}): {}",
-                    f.category,
-                    sanitize_single_line(&f.target),
-                    sanitize_single_line(&f.prefix.display().to_string()),
-                    render_detail(&f.detail)
-                )
-            })
-            .collect();
-        return Err(PkgError::LoadCheck(lines.join("\n")));
+        return Err(PkgError::LoadCheck(LoadCheckFailure {
+            prefixes: reports,
+            failures: all_failures.into_iter().collect(),
+        }));
     }
 
     Ok(LoadCheckSummary { prefixes: reports })
@@ -384,7 +444,7 @@ type PrefixRead<T> = std::result::Result<T, CheckFailure>;
 // with no dangling symlink on it is not a failure, and the caller decides what the absence means.
 struct PrefixReader<'a> {
     prefix: &'a Path,
-    category: &'static str,
+    category: CheckCategory,
 }
 
 impl PrefixReader<'_> {
@@ -499,7 +559,7 @@ fn is_importable_name(name: &str) -> bool {
 fn discover_python_modules(prefix: &Path) -> (Vec<String>, Vec<CheckFailure>) {
     let reader = PrefixReader {
         prefix,
-        category: "python",
+        category: CheckCategory::Python,
     };
     let mut failures = Vec::new();
     let Ok(Some(lib_dir)) = reader
@@ -730,14 +790,14 @@ async fn check_python_modules(
 
     let reader = PrefixReader {
         prefix,
-        category: "python",
+        category: CheckCategory::Python,
     };
     let (python_bin, read_failures) = find_python_interpreter(&reader);
     let Some(python_bin) = python_bin else {
         if read_failures.is_empty() {
             failures.insert(CheckFailure {
                 prefix: prefix.to_path_buf(),
-                category: "python",
+                category: CheckCategory::Python,
                 target: "<interpreter>".to_string(),
                 detail: format!(
                     "discovered {} Python module(s) in site-packages, but no `bin/python` or `bin/python3` is a regular file inside the prefix",
@@ -764,7 +824,7 @@ async fn check_python_modules(
             let Ok(_guard) = permit.acquire_owned().await else {
                 return Some(CheckFailure {
                     prefix: prefix_owned,
-                    category: "python",
+                    category: CheckCategory::Python,
                     target: module_owned,
                     detail: "worker semaphore closed unexpectedly".to_string(),
                 });
@@ -775,7 +835,7 @@ async fn check_python_modules(
                 Err(detail) => {
                     return Some(CheckFailure {
                         prefix: prefix_owned,
-                        category: "python",
+                        category: CheckCategory::Python,
                         target: module_owned,
                         detail,
                     });
@@ -807,13 +867,13 @@ async fn check_python_modules(
                 Ok(res) if res.status.success() => None,
                 Ok(res) => Some(CheckFailure {
                     prefix: prefix_owned,
-                    category: "python",
+                    category: CheckCategory::Python,
                     target: module_owned,
                     detail: format_process_failure(&res),
                 }),
                 Err(msg) => Some(CheckFailure {
                     prefix: prefix_owned,
-                    category: "python",
+                    category: CheckCategory::Python,
                     target: module_owned,
                     detail: msg,
                 }),
@@ -830,7 +890,7 @@ async fn check_python_modules(
             Err(err) => {
                 failures.insert(CheckFailure {
                     prefix: prefix.to_path_buf(),
-                    category: "python",
+                    category: CheckCategory::Python,
                     target: "<worker>".to_string(),
                     detail: format!("Python load-check task panicked or cancelled: {err}"),
                 });
@@ -842,7 +902,7 @@ async fn check_python_modules(
 fn discover_r_namespaces(prefix: &Path) -> (Vec<String>, Vec<CheckFailure>) {
     let reader = PrefixReader {
         prefix,
-        category: "r",
+        category: CheckCategory::R,
     };
     let mut failures = Vec::new();
     let Ok(Some(r_lib_dir)) = reader
@@ -915,7 +975,7 @@ async fn check_r_namespaces(
 
     let reader = PrefixReader {
         prefix,
-        category: "r",
+        category: CheckCategory::R,
     };
     let rscript_bin = prefix.join("bin/Rscript");
     let interpreter = match reader.metadata(&rscript_bin) {
@@ -989,7 +1049,7 @@ async fn check_r_namespaces(
             let Ok(_guard) = permit.acquire_owned().await else {
                 batch_failures.push(CheckFailure {
                     prefix: prefix_owned,
-                    category: "r",
+                    category: CheckCategory::R,
                     target: batch_label,
                     detail: "worker semaphore closed unexpectedly".to_string(),
                 });
@@ -1001,7 +1061,7 @@ async fn check_r_namespaces(
                 Err(detail) => {
                     batch_failures.push(CheckFailure {
                         prefix: prefix_owned,
-                        category: "r",
+                        category: CheckCategory::R,
                         target: batch_label,
                         detail,
                     });
@@ -1043,7 +1103,7 @@ async fn check_r_namespaces(
                             parsed_any = true;
                             batch_failures.push(CheckFailure {
                                 prefix: prefix_owned.clone(),
-                                category: "r",
+                                category: CheckCategory::R,
                                 target: pkg,
                                 detail: msg,
                             });
@@ -1052,7 +1112,7 @@ async fn check_r_namespaces(
                     if res.stderr.r_fail_lines_overflowed {
                         batch_failures.push(CheckFailure {
                             prefix: prefix_owned.clone(),
-                            category: "r",
+                            category: CheckCategory::R,
                             target: batch_label.clone(),
                             detail: "R batch emitted more failure lines than the capture cap"
                                 .to_string(),
@@ -1065,7 +1125,7 @@ async fn check_r_namespaces(
                     if !completed_all {
                         batch_failures.push(CheckFailure {
                             prefix: prefix_owned,
-                            category: "r",
+                            category: CheckCategory::R,
                             target: batch_label,
                             detail: format!(
                                 "R batch did not finish all {expected_count} namespaces (completed: {:?}): {}",
@@ -1076,7 +1136,7 @@ async fn check_r_namespaces(
                     } else if !res.status.success() && (!parsed_any || abnormal_exit) {
                         batch_failures.push(CheckFailure {
                             prefix: prefix_owned,
-                            category: "r",
+                            category: CheckCategory::R,
                             target: batch_label,
                             detail: format_process_failure(&res),
                         });
@@ -1085,7 +1145,7 @@ async fn check_r_namespaces(
                 Err(msg) => {
                     batch_failures.push(CheckFailure {
                         prefix: prefix_owned,
-                        category: "r",
+                        category: CheckCategory::R,
                         target: batch_label,
                         detail: msg,
                     });
@@ -1103,7 +1163,7 @@ async fn check_r_namespaces(
             Err(err) => {
                 failures.insert(CheckFailure {
                     prefix: prefix.to_path_buf(),
-                    category: "r",
+                    category: CheckCategory::R,
                     target: "<worker>".to_string(),
                     detail: format!("R batch load-check task panicked or cancelled: {err}"),
                 });
@@ -1134,7 +1194,7 @@ fn parse_r_fail_line(line: &str) -> Option<(String, String)> {
 fn discover_cli_binaries(prefix: &Path) -> (BTreeMap<PathBuf, String>, Vec<CheckFailure>) {
     let reader = PrefixReader {
         prefix,
-        category: "cli",
+        category: CheckCategory::Cli,
     };
     let mut failures = Vec::new();
     let Ok(Some(conda_meta)) = reader
@@ -1255,7 +1315,7 @@ async fn check_cli_binaries(
             let Ok(_guard) = permit.acquire_owned().await else {
                 return Some(CheckFailure {
                     prefix: prefix_owned,
-                    category: "cli",
+                    category: CheckCategory::Cli,
                     target,
                     detail: "worker semaphore closed unexpectedly".to_string(),
                 });
@@ -1264,7 +1324,7 @@ async fn check_cli_binaries(
             let full_path = prefix_owned.join(&rel_owned);
             let reader = PrefixReader {
                 prefix: &prefix_owned,
-                category: "cli",
+                category: CheckCategory::Cli,
             };
             let installed = match reader.metadata(&full_path) {
                 Ok(Some(meta)) if !meta.is_file() => {
@@ -1285,7 +1345,7 @@ async fn check_cli_binaries(
                 if (meta.permissions().mode() & 0o111) == 0 {
                     return Some(CheckFailure {
                         prefix: prefix_owned,
-                        category: "cli",
+                        category: CheckCategory::Cli,
                         target,
                         detail: "installed `bin/*` entry does not have execute permissions"
                             .to_string(),
@@ -1298,7 +1358,7 @@ async fn check_cli_binaries(
                 Err(detail) => {
                     return Some(CheckFailure {
                         prefix: prefix_owned,
-                        category: "cli",
+                        category: CheckCategory::Cli,
                         target,
                         detail,
                     });
@@ -1324,13 +1384,13 @@ async fn check_cli_binaries(
             match run_command_bounded(cmd, None, timeout, false).await {
                 Ok(res) => evaluate_cli_result(&res).err().map(|detail| CheckFailure {
                     prefix: prefix_owned,
-                    category: "cli",
+                    category: CheckCategory::Cli,
                     target,
                     detail,
                 }),
                 Err(detail) => Some(CheckFailure {
                     prefix: prefix_owned,
-                    category: "cli",
+                    category: CheckCategory::Cli,
                     target,
                     detail,
                 }),
@@ -1347,7 +1407,7 @@ async fn check_cli_binaries(
             Err(err) => {
                 failures.insert(CheckFailure {
                     prefix: prefix.to_path_buf(),
-                    category: "cli",
+                    category: CheckCategory::Cli,
                     target: "<worker>".to_string(),
                     detail: format!("CLI load-check task panicked or cancelled: {err}"),
                 });

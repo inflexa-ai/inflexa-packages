@@ -1,3 +1,5 @@
+mod json;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -1137,6 +1139,36 @@ fn scenario_separate_default_and_tools_prefixes_offline() {
         "stderr: {}",
         String::from_utf8_lossy(&out_tools.stderr)
     );
+
+    let json_prefix = work.path().join("opt-tools-json");
+    let run = json::run_json(
+        "materialize",
+        [
+            "--lock".as_ref(),
+            lock_path.as_os_str(),
+            "--pkg-cache".as_ref(),
+            pkg_cache.as_os_str(),
+            "--env".as_ref(),
+            "tools".as_ref(),
+            "--prefix".as_ref(),
+            json_prefix.as_os_str(),
+        ],
+    );
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "materialized", "{}", run.doc);
+    assert_eq!(run.doc["environment"], "tools");
+    assert_eq!(run.doc["prefix"], json_prefix.display().to_string());
+    assert_eq!(run.doc["conda_packages"], 1, "{}", run.doc);
+    let mode = run.doc["mode"].as_str().expect("mode");
+    assert!(
+        run.stderr.starts_with("materialized `tools`")
+            && run
+                .stderr
+                .contains(&format!("(1 conda, 0 custom conda, 0 pypi, mode: {mode})")),
+        "the report on stderr must match the result: {}",
+        run.stderr
+    );
+    assert!(json_prefix.join("bin/samtools").is_file());
 
     assert!(env_prefix.join("lib/libfoo.txt").is_file());
     assert!(!env_prefix.join("bin/samtools").exists());

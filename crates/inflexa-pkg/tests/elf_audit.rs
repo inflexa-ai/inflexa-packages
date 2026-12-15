@@ -1,4 +1,5 @@
 mod common;
+mod json;
 
 use std::fs;
 use std::path::Path;
@@ -249,6 +250,13 @@ fn scenario_valid_prefix_with_origin_rpath_and_non_elf_files_passes() {
         stdout.contains("4 ELF files audited"),
         "unexpected audit count: {stdout}"
     );
+
+    let run = json::run_json("elf-audit", ["--prefix".as_ref(), prefix.as_os_str()]);
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "passed", "{}", run.doc);
+    assert_eq!(run.doc["prefixes"][0]["elf_files_audited"], 4);
+    assert!(run.doc.get("failures").is_none(), "{}", run.doc);
+    assert_eq!(run.stderr, stdout, "--json moves the report to stderr");
 }
 
 #[cfg(unix)]
@@ -336,6 +344,22 @@ fn scenario_shared_library_linking_absent_soname_rejected_with_file_and_soname()
         stderr.contains("libmissing.so.9"),
         "stderr missing absent SONAME: {stderr}"
     );
+
+    let run = json::run_json("elf-audit", ["--prefix".as_ref(), prefix.as_os_str()]);
+    assert_eq!(run.code, i32::from(EXIT_ERROR));
+    assert_eq!(run.doc["outcome"], "failed", "{}", run.doc);
+    assert_eq!(run.doc["prefixes"][0]["elf_files_audited"], 1);
+    let failures = run.doc["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 1, "{}", run.doc);
+    assert_eq!(failures[0]["file"], "lib/libbroken.so");
+    assert!(
+        failures[0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("libmissing.so.9")),
+        "{}",
+        run.doc
+    );
+    assert_eq!(run.stderr, stderr, "--json keeps the error text on stderr");
 }
 
 #[test]

@@ -1,10 +1,14 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::ExitCode;
 
 use tempfile::NamedTempFile;
+
+use crate::elf_audit::ElfAuditFailure;
+use crate::load_check::LoadCheckFailure;
+use crate::solve::SolveConflict;
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -45,15 +49,11 @@ pub enum PkgError {
 
     #[error(
         "unsatisfiable dependencies in `{}` ({}):\n{}",
-        Sanitized(.environment),
-        Sanitized(.platform),
-        Sanitized(.detail)
+        Sanitized(&.0.root.environment),
+        Sanitized(&.0.root.platform),
+        Sanitized(&.0.reason)
     )]
-    Conflict {
-        environment: String,
-        platform: String,
-        detail: String,
-    },
+    Conflict(Box<SolveConflict>),
 
     #[error("network error for {}: {}", Sanitized(.target), Sanitized(.detail))]
     Network { target: String, detail: String },
@@ -70,11 +70,11 @@ pub enum PkgError {
     #[error("sbom error: {}", Sanitized(.0))]
     Sbom(String),
 
-    #[error("elf-audit failed:\n{}", Sanitized(.0))]
-    ElfAudit(String),
+    #[error("elf-audit failed:\n{0}")]
+    ElfAudit(ElfAuditFailure),
 
-    #[error("load-check failed:\n{}", Sanitized(.0))]
-    LoadCheck(String),
+    #[error("load-check failed:\n{0}")]
+    LoadCheck(LoadCheckFailure),
 
     #[error(
         "`inflexa-pkg {command}` is not implemented yet (tracked in inflexa-ai/inflexa-packages#{issue})"
@@ -83,8 +83,8 @@ pub enum PkgError {
 }
 
 impl PkgError {
-    pub fn exit_code(&self) -> ExitCode {
-        let code = match self {
+    pub fn code(&self) -> u8 {
+        match self {
             Self::Usage(_)
             | Self::Config(_)
             | Self::Project(_)
@@ -99,8 +99,27 @@ impl PkgError {
             | Self::Sbom(_)
             | Self::ElfAudit(_)
             | Self::LoadCheck(_) => EXIT_ERROR,
-        };
-        ExitCode::from(code)
+        }
+    }
+
+    /// The path or the network target that the error names, redacted as its text.
+    pub fn target(&self) -> Option<String> {
+        match self {
+            Self::Io { path, .. } => Some(Sanitized(path).to_string()),
+            Self::Network { target, .. } => Some(Sanitized(target).to_string()),
+            Self::Usage(_)
+            | Self::Config(_)
+            | Self::Project(_)
+            | Self::Lock(_)
+            | Self::Conflict(_)
+            | Self::Solve(_)
+            | Self::Materialize(_)
+            | Self::MissingLicense(_)
+            | Self::Sbom(_)
+            | Self::ElfAudit(_)
+            | Self::LoadCheck(_)
+            | Self::NotImplemented { .. } => None,
+        }
     }
 }
 
@@ -110,7 +129,7 @@ struct Sanitized<'a>(&'a str);
 
 impl fmt::Display for Sanitized<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for ch in self.0.chars() {
+        for ch in redact_url_userinfo(self.0).chars() {
             if ch.is_control() && !matches!(ch, '\n' | '\t') {
                 write!(f, "{}", ch.escape_debug())?;
             } else {
@@ -121,9 +140,42 @@ impl fmt::Display for Sanitized<'_> {
     }
 }
 
+/// Replaces the user information (`user:password@`) of each URL in `input` with `********@`.
+///
+/// This is a best effort for the text of a third party (an HTTP client, a child process, a
+/// solver), which can quote a URL in any form. A password that is not percent-encoded can hold
+/// `/`, `#`, `://`, a quote, or a parenthesis, thus a URL ends only at whitespace or a control
+/// character, and the text before its last `@` is redacted. An `@` in a path redacts more than
+/// necessary, which is safe. Text without `://` and a credential in a query stay as they are.
+pub(crate) fn redact_url_userinfo(input: &str) -> Cow<'_, str> {
+    if !input.contains("://") {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let (head, tail) = rest.split_at(pos + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|ch: char| ch.is_whitespace() || ch.is_control())
+            .unwrap_or(tail.len());
+        let token = &tail[..end];
+        match token.rfind('@') {
+            Some(at) => {
+                out.push_str("********");
+                out.push_str(&token[at..]);
+            }
+            None => out.push_str(token),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 pub(crate) fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+    for ch in redact_url_userinfo(input).chars() {
         if ch.is_control() {
             out.push_str(&ch.escape_debug().to_string());
         } else {
@@ -209,4 +261,43 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
     }
     tmp.persist(path).map_err(|err| io_err(err.error))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_url_userinfo;
+
+    #[test]
+    fn redact_url_userinfo_replaces_credentials_only() {
+        let cases = [
+            ("no url here", "no url here"),
+            ("https://host/simple", "https://host/simple"),
+            (
+                "invalid URL \"https://user:secret@host/x\" in `idx`",
+                "invalid URL \"https://********@host/x\" in `idx`",
+            ),
+            ("http://token@h:8080", "http://********@h:8080"),
+            (
+                "a https://u:p@one/ b s3://k@two?q c",
+                "a https://********@one/ b s3://********@two?q c",
+            ),
+            ("https://host/path@in-path", "https://********@in-path"),
+            ("https://u:p@a@b/", "https://********@b/"),
+            ("https://u:a/b#c@h/x y", "https://********@h/x y"),
+            (
+                "invalid URL \"https://u:p\\\"q(r'@h/x\" in `idx`",
+                "invalid URL \"https://********@h/x\" in `idx`",
+            ),
+            ("(https://u:p@h/x)", "(https://********@h/x)"),
+            (
+                "https://u:p@h/x?r=https://o/y",
+                "https://********@h/x?r=https://o/y",
+            ),
+            ("https://u:p@a/x,https://v:q@b/y", "https://********@b/y"),
+            ("https://u:p://x@h/", "https://********@h/"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_url_userinfo(input), expected, "input: {input}");
+        }
+    }
 }
