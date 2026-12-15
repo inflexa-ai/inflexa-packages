@@ -203,10 +203,18 @@ struct PrefixAuditor<'a> {
     failures: BTreeSet<AuditFailure>,
     visited_any: HashSet<LoadIdentity>,
     resolved_under_cache_program: HashSet<(PathBuf, String)>,
-    unresolved: Vec<(PathBuf, PathBuf, String)>,
+    unresolved: Vec<Unresolved>,
 }
 
-const KNOWN_UNTIL_33: &str = "known until #33: executable in cache; materialize copies executables";
+struct Unresolved {
+    elf_path: PathBuf,
+    real_path: PathBuf,
+    needed: String,
+    root_is_program: bool,
+}
+
+const MAYBE_ISSUE_33: &str =
+    "may be the known #33 case (executable in cache; materialize copies executables after #33)";
 
 // What decides the result of a visit, apart from the inherited `DT_RPATH`: the file, and its own
 // search directories after the expansion of `$ORIGIN`. Two load paths of one file in one directory
@@ -580,21 +588,39 @@ impl PrefixAuditor<'_> {
 
     // A cache library has one identity per load path (M8). Its prefix symlink is a standalone root
     // without the inherited `DT_RPATH` of a cache executable, thus a dependency that only that
-    // `DT_RPATH` finds is a false finding. The detail names the issue that removes the case.
+    // `DT_RPATH` finds is a false finding. The note marks a finding that can be this case: a root
+    // that is not a program, a load path that `materialize` made for the file, and a cache
+    // program that resolves the same `DT_NEEDED` of the file. The finding can still be real.
     fn record_unresolved(&mut self) {
-        for (elf_path, real_path, needed) in std::mem::take(&mut self.unresolved) {
+        for entry in std::mem::take(&mut self.unresolved) {
             let mut detail = format!(
-                "unresolved DT_NEEDED `{needed}` (not found in prefix RPATH/RUNPATH or glibc floor)"
+                "unresolved DT_NEEDED `{}` (not found in prefix RPATH/RUNPATH or glibc floor)",
+                entry.needed
             );
-            if self
-                .resolved_under_cache_program
-                .contains(&(real_path, needed))
+            if !entry.root_is_program
+                && self.is_materialized_link(&entry.elf_path, &entry.real_path)
+                && self
+                    .resolved_under_cache_program
+                    .contains(&(entry.real_path, entry.needed))
             {
                 detail.push_str("; ");
-                detail.push_str(KNOWN_UNTIL_33);
+                detail.push_str(MAYBE_ISSUE_33);
             }
-            self.record_failure(&elf_path, detail);
+            self.record_failure(&entry.elf_path, detail);
         }
+    }
+
+    // `materialize` links `<prefix>/<path>` to `<pkg-cache>/<package>/<path>`.
+    fn is_materialized_link(&self, path: &Path, real_path: &Path) -> bool {
+        let (Some(rel), Some(cache)) = (
+            path.strip_prefix(self.roots.prefix).ok(),
+            self.roots.pkg_cache,
+        ) else {
+            return false;
+        };
+        real_path
+            .strip_prefix(cache)
+            .is_ok_and(|cached| cached.components().skip(1).eq(rel.components()))
     }
 
     fn audit_from_root(&mut self, root: &Path) {
@@ -604,10 +630,13 @@ impl PrefixAuditor<'_> {
         let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
 
         queue.push_back((root.to_path_buf(), Vec::new()));
-        let root_is_cache_program = self
-            .parsed_elfs
-            .get(root)
-            .is_some_and(|elf| elf.is_executable && !self.roots.in_prefix(&elf.real_path));
+        let (root_is_program, root_is_cache_program) =
+            self.parsed_elfs.get(root).map_or((false, false), |elf| {
+                (
+                    elf.is_executable,
+                    elf.is_executable && !self.roots.in_prefix(&elf.real_path),
+                )
+            });
 
         while let Some((elf_path, inherited_rpaths)) = queue.pop_front() {
             if !visited_in_root.insert(elf_path.clone()) {
@@ -684,11 +713,12 @@ impl PrefixAuditor<'_> {
                         if !needed.contains('/') && is_in_glibc_floor(needed, elf.abi) {
                             continue;
                         }
-                        self.unresolved.push((
-                            elf_path.clone(),
-                            elf.real_path.clone(),
-                            needed.clone(),
-                        ));
+                        self.unresolved.push(Unresolved {
+                            elf_path: elf_path.clone(),
+                            real_path: elf.real_path.clone(),
+                            needed: needed.clone(),
+                            root_is_program,
+                        });
                     }
                 }
             }
