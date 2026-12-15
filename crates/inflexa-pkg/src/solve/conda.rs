@@ -14,6 +14,8 @@ use rattler_solve::resolvo::Solver;
 use rattler_solve::{ChannelPriority, RepoDataIter, SolveError, SolverImpl, SolverTask};
 
 use crate::error::{PkgError, Result, format_error_chain};
+use crate::solve::explain::{RootItem, explain, explain_conflict};
+use crate::solve::result::{ConflictRoot, Dropped, Ecosystem, Requirement};
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 const MAX_CONCURRENT_REQUESTS: usize = 16;
@@ -31,8 +33,10 @@ pub struct CondaSolveInput<'a> {
 
 pub struct CondaSolveOutput {
     pub records: Vec<RepoDataRecord>,
-    pub dropped_unused: Vec<String>,
+    pub dropped: Vec<Dropped>,
 }
+
+type RootSpec = RootItem<PackageName>;
 
 pub fn build_gateway(cache_dir: &Path) -> Result<Gateway> {
     let http_client = reqwest::Client::builder()
@@ -59,14 +63,14 @@ pub async fn solve_conda(
     if input.base_records.is_empty() && input.requested.is_empty() {
         return Ok(CondaSolveOutput {
             records: Vec::new(),
-            dropped_unused: Vec::new(),
+            dropped: Vec::new(),
         });
     }
 
     if input.requested.is_empty() && input.r2_channel.is_none() {
         return Ok(CondaSolveOutput {
             records: input.base_records.to_vec(),
-            dropped_unused: Vec::new(),
+            dropped: Vec::new(),
         });
     }
 
@@ -79,14 +83,14 @@ pub async fn solve_conda(
         }
     }
 
-    let mut unused_names = BTreeSet::new();
+    let mut unused_versions = BTreeMap::new();
     for record in input.base_records {
         let name = &record.package_record.name;
         if !requested_names.contains(name) {
-            unused_names.insert(name.clone());
+            unused_versions.insert(name.clone(), record.package_record.version.to_string());
         }
     }
-    let unused_sorted: Vec<PackageName> = unused_names.into_iter().collect();
+    let unused_sorted: Vec<PackageName> = unused_versions.keys().cloned().collect();
 
     let all_specs = build_specs(input.requested, &unused_sorted);
     let repodata = gateway
@@ -97,6 +101,15 @@ pub async fn solve_conda(
         .map_err(|err| map_gateway_error(err, input.environment))?;
 
     let locked_refs: Vec<&RepoDataRecord> = input.base_records.iter().collect();
+    let solve = async |items: &[RootSpec]| -> Result<Option<String>> {
+        let specs = specs_of(items, input.requested);
+        match run_resolvo(&repodata, &locked_refs, input.virtual_packages, &specs) {
+            Ok(_) => Ok(None),
+            Err(SolveError::Unsolvable(reasons)) => Ok(Some(reasons.join("\n"))),
+            Err(err) => Err(PkgError::Solve(err.to_string())),
+        }
+    };
+    let project: Vec<RootSpec> = (0..input.requested.len()).map(RootSpec::Project).collect();
 
     // Tier 1: soft-prefer `base.lock` versions while keeping all catalog packages.
     match run_resolvo(&repodata, &locked_refs, input.virtual_packages, &all_specs) {
@@ -104,7 +117,7 @@ pub async fn solve_conda(
             preserve_base_purls(&mut records, input.base_records);
             return Ok(CondaSolveOutput {
                 records,
-                dropped_unused: Vec::new(),
+                dropped: Vec::new(),
             });
         }
         Err(SolveError::Unsolvable(_)) => {}
@@ -112,21 +125,15 @@ pub async fn solve_conda(
     }
 
     // Check whether the requested specs alone are satisfiable. If not, report Tier 4 conflict.
-    match run_resolvo(
-        &repodata,
-        &locked_refs,
-        input.virtual_packages,
-        input.requested,
-    ) {
-        Ok(_) => {}
-        Err(SolveError::Unsolvable(reasons)) => {
-            return Err(PkgError::Conflict {
-                environment: input.environment.to_string(),
-                platform: input.subdir.to_string(),
-                detail: reasons.join("\n"),
-            });
-        }
-        Err(err) => return Err(PkgError::Solve(err.to_string())),
+    if solve(&project).await?.is_some() {
+        return Err(explain_conflict(
+            conda_root(input.environment, input.subdir, input.requested),
+            &[],
+            &project,
+            &solve,
+            |item| requirement(item, input.requested),
+        )
+        .await);
     }
 
     // Tier 2: find a deterministic inclusion-minimal drop set over sorted unused catalog packages.
@@ -141,36 +148,90 @@ pub async fn solve_conda(
     })?;
 
     let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
-    let dropped_unused: Vec<String> = unused_sorted
+    let root_specs: Vec<RootSpec> = project
         .iter()
-        .filter(|name| !kept_set.contains(name))
-        .map(|name| name.as_normalized().to_string())
+        .cloned()
+        .chain(kept_unused.iter().cloned().map(RootSpec::Base))
         .collect();
+    let mut dropped = Vec::new();
+    for (name, version) in unused_versions
+        .iter()
+        .filter(|(name, _)| !kept_set.contains(name))
+    {
+        let explanation = explain(&[RootSpec::Base(name.clone())], &root_specs, &solve).await?;
+        dropped.push(Dropped {
+            name: name.as_normalized().to_string(),
+            version: version.clone(),
+            ecosystem: Ecosystem::Conda,
+            environment: input.environment.to_string(),
+            platform: input.subdir.to_string(),
+            reason: explanation.derivation,
+            needed_by: explanation
+                .set
+                .iter()
+                .map(|item| requirement(item, input.requested))
+                .collect(),
+        });
+    }
 
     let final_specs = build_specs(input.requested, &kept_unused);
-    let mut records = run_resolvo(
+    let mut records = match run_resolvo(
         &repodata,
         &locked_refs,
         input.virtual_packages,
         &final_specs,
-    )
-    .map_err(|err| match err {
-        SolveError::Unsolvable(reasons) => PkgError::Conflict {
-            environment: input.environment.to_string(),
-            platform: input.subdir.to_string(),
-            detail: reasons.join("\n"),
-        },
-        other @ (SolveError::UnsupportedOperations(_)
-        | SolveError::ParseMatchSpecError(_)
-        | SolveError::DuplicateRecords(_)
-        | SolveError::Cancelled) => PkgError::Solve(other.to_string()),
-    })?;
+    ) {
+        Ok(records) => records,
+        Err(SolveError::Unsolvable(_)) => {
+            return Err(explain_conflict(
+                conda_root(input.environment, input.subdir, input.requested),
+                &[],
+                &root_specs,
+                &solve,
+                |item| requirement(item, input.requested),
+            )
+            .await);
+        }
+        Err(
+            other @ (SolveError::UnsupportedOperations(_)
+            | SolveError::ParseMatchSpecError(_)
+            | SolveError::DuplicateRecords(_)
+            | SolveError::Cancelled),
+        ) => return Err(PkgError::Solve(other.to_string())),
+    };
     preserve_base_purls(&mut records, input.base_records);
 
-    Ok(CondaSolveOutput {
-        records,
-        dropped_unused,
-    })
+    Ok(CondaSolveOutput { records, dropped })
+}
+
+pub(crate) fn conda_root(
+    environment: &str,
+    subdir: Subdir,
+    requested: &[MatchSpec],
+) -> ConflictRoot {
+    ConflictRoot {
+        environment: environment.to_string(),
+        platform: subdir.to_string(),
+        ecosystem: Ecosystem::Conda,
+        requested: requested.iter().map(Requirement::conda).collect(),
+    }
+}
+
+fn requirement(item: &RootSpec, requested: &[MatchSpec]) -> Requirement {
+    match item {
+        RootSpec::Project(index) => Requirement::conda(&requested[*index]),
+        RootSpec::Base(name) => Requirement::base_lock(name.as_normalized()),
+    }
+}
+
+fn specs_of(items: &[RootSpec], requested: &[MatchSpec]) -> Vec<MatchSpec> {
+    items
+        .iter()
+        .map(|item| match item {
+            RootSpec::Project(index) => requested[*index].clone(),
+            RootSpec::Base(name) => MatchSpec::from(name.clone()),
+        })
+        .collect()
 }
 
 fn preserve_base_purls(solved: &mut [RepoDataRecord], base_records: &[RepoDataRecord]) {
@@ -198,7 +259,8 @@ async fn build_sources(
     let mut sources = Vec::with_capacity(channels.len() + usize::from(r2_channel.is_some()));
 
     if let Some(r2) = r2_channel {
-        let r2_label = r2.base_url.as_str();
+        let r2_label = r2.canonical_name();
+        let r2_label = r2_label.as_str();
         // `rattler_repodata_gateway` treats 404 as an empty subdir only when `platform != NoArch`.
         // Probe `noarch` first so an empty R2 channel returns empty subdirs instead of failing.
         match gateway

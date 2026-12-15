@@ -1,3 +1,5 @@
+mod json;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
@@ -1413,6 +1415,36 @@ fn scenario_real_pixi_lock_tools_environment_emits_valid_deterministic_sbom() {
         comps.iter().any(|c| c["name"] == "samtools"),
         "expected samtools in tools SBOM"
     );
+
+    let out_c = tmp.path().join("tools-c.cdx.json");
+    let run = json::run_json(
+        "sbom",
+        [
+            "--lockfile".as_ref(),
+            pixi_lock.as_os_str(),
+            "--environment".as_ref(),
+            "tools".as_ref(),
+            "--output".as_ref(),
+            out_c.as_os_str(),
+        ],
+    );
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "written", "{}", run.doc);
+    assert_eq!(run.doc["output"], out_c.display().to_string());
+    assert_eq!(run.doc["components"], comps.len(), "{}", run.doc);
+    assert_eq!(
+        run.doc["conda"].as_u64().unwrap_or_default()
+            + run.doc["pypi"].as_u64().unwrap_or_default(),
+        comps.len() as u64,
+        "{}",
+        run.doc
+    );
+    assert!(
+        run.stderr.starts_with("wrote CycloneDX 1.6 SBOM"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(fs::read(&out_c).expect("read tools C"), bytes_a);
 }
 
 #[test]

@@ -1,3 +1,5 @@
+mod json;
+
 use std::fs;
 use std::process::Command;
 
@@ -193,7 +195,10 @@ fn scenario_invalid_cli_usage_and_escaped_diagnostics() {
     assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains('\x1b'), "raw ESC leaked: {stderr:?}");
-    assert!(stderr.contains("\\u{1b}"), "escaped ESC missing: {stderr}");
+    assert!(
+        stderr.contains("invalid TOML at line 1, column 1"),
+        "a TOML error gives its position only: {stderr}"
+    );
 
     // ANSI escape bytes in malformed project TOML must be escaped in stderr.
     let bad_proj = tmp.path().join("bad-project.toml");
@@ -283,7 +288,10 @@ fn scenario_channel_config_isolation_and_optional_r2() {
     // Unknown fields in config are rejected.
     let err = ChannelConfig::from_toml_str("extra = 1\n").expect_err("unknown field must fail");
     assert!(matches!(err, PkgError::Config(_)), "got: {err}");
-    assert!(err.to_string().contains("unknown field"), "got: {err}");
+    assert!(
+        err.to_string().contains("invalid TOML at line 1, column 1"),
+        "got: {err}"
+    );
 }
 
 #[test]
@@ -318,7 +326,7 @@ numpy = "<2.2"
         let err = ProjectManifest::from_toml_str(&format!("platforms = [\"{bad_plat}\"]\n"))
             .expect_err(&format!("platform {bad_plat} must fail"));
         assert!(matches!(err, PkgError::Project(_)), "got: {err}");
-        assert_eq!(err.exit_code(), std::process::ExitCode::from(EXIT_USAGE));
+        assert_eq!(err.code(), EXIT_USAGE);
     }
 
     // Unsafe, reserved (case-insensitive), or case-colliding named environment names fail with exit code 2.
@@ -336,7 +344,7 @@ numpy = "<2.2"
         let err = ProjectManifest::from_toml_str(&content)
             .expect_err(&format!("env name {bad_name:?} must fail"));
         assert!(matches!(err, PkgError::Project(_)), "got: {err}");
-        assert_eq!(err.exit_code(), std::process::ExitCode::from(EXIT_USAGE));
+        assert_eq!(err.code(), EXIT_USAGE);
     }
     let colliding = "[envs.legacy]\n[envs.Legacy]\n";
     let err = ProjectManifest::from_toml_str(colliding).expect_err("case collision must fail");
@@ -370,29 +378,274 @@ numpy = "<2.2"
         let err = ProjectManifest::from_toml_str(bad_manifest)
             .expect_err(&format!("injection/bypass must fail: {bad_manifest}"));
         assert!(matches!(err, PkgError::Project(_)), "got: {err}");
-        assert_eq!(err.exit_code(), std::process::ExitCode::from(EXIT_USAGE));
+        assert_eq!(err.code(), EXIT_USAGE);
     }
 
     // Documented exit code constants stay stable across PkgError variants.
     assert_eq!(
-        PkgError::Conflict {
-            environment: "default".to_string(),
-            platform: "linux-64".to_string(),
-            detail: "x".to_string(),
-        }
-        .exit_code(),
-        std::process::ExitCode::from(EXIT_CONFLICT)
+        PkgError::Conflict(Box::new(inflexa_pkg::solve::SolveConflict::new(
+            inflexa_pkg::solve::ConflictRoot {
+                environment: "default".to_string(),
+                platform: "linux-64".to_string(),
+                ecosystem: inflexa_pkg::solve::Ecosystem::Conda,
+                requested: Vec::new(),
+            },
+            Vec::new(),
+            "x".to_string(),
+        )))
+        .code(),
+        EXIT_CONFLICT
     );
     assert_eq!(
         PkgError::Network {
             target: "r2".to_string(),
             detail: "500".to_string(),
         }
-        .exit_code(),
-        std::process::ExitCode::from(EXIT_NETWORK)
+        .code(),
+        EXIT_NETWORK
     );
+    assert_eq!(PkgError::Solve("boom".to_string()).code(), EXIT_ERROR);
+}
+
+const SUBCOMMANDS: [&str; 5] = ["solve", "materialize", "load-check", "elf-audit", "sbom"];
+
+#[test]
+fn scenario_schema_without_the_required_arguments() {
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    for subcommand in SUBCOMMANDS {
+        // No required argument and no input file: `--project` names a path that does not exist.
+        let mut cmd = Command::new(bin);
+        cmd.args([subcommand, "--json-schema"]);
+        if subcommand == "solve" {
+            cmd.args(["--project", "/nonexistent/project.toml"]);
+        }
+        let out = cmd.output().expect("run --json-schema");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_OK)),
+            "{subcommand} --json-schema stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let schema: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("schema parses as JSON");
+        assert_eq!(
+            schema["$schema"], "https://json-schema.org/draft/2020-12/schema",
+            "{subcommand}: {schema}"
+        );
+        jsonschema::validator_for(&schema).expect("schema compiles");
+        assert_eq!(
+            schema["title"].as_str().map(str::to_lowercase),
+            Some(subcommand.replace('-', "") + "result"),
+            "{subcommand}: the schema title names the result type"
+        );
+        let outcomes: Vec<&str> = schema["oneOf"]
+            .as_array()
+            .expect("oneOf")
+            .iter()
+            .filter_map(|branch| branch["properties"]["outcome"]["const"].as_str())
+            .collect();
+        assert!(
+            outcomes.contains(&"error"),
+            "{subcommand} schema lacks the error outcome: {outcomes:?}"
+        );
+    }
+
+    // The schema of `solve` is closed, and a conflict always holds `suggestion`.
+    let out = Command::new(bin)
+        .args(["solve", "--json-schema"])
+        .output()
+        .expect("run solve --json-schema");
+    let schema: serde_json::Value = serde_json::from_slice(&out.stdout).expect("schema");
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let conflict = serde_json::json!({
+        "schema": 1,
+        "outcome": "conflict",
+        "conflict": {
+            "root": { "environment": "default", "platform": "linux-64", "ecosystem": "pypi", "requested": [] },
+            "solver": "pubgrub",
+            "chain": [],
+            "reason": "r",
+            "suggestion": null,
+        },
+    });
+    json::assert_valid("solve", &conflict);
+    let mut extra = conflict.clone();
+    extra["lock"] = "project.lock".into();
+    assert!(
+        !validator.is_valid(&extra),
+        "a conflict with `lock` must not validate"
+    );
+    let mut missing = conflict.clone();
+    missing["conflict"]
+        .as_object_mut()
+        .expect("conflict object")
+        .remove("suggestion");
+    assert!(
+        !validator.is_valid(&missing),
+        "a conflict without `suggestion` must not validate"
+    );
+}
+
+#[test]
+fn scenario_usage_error_as_a_result() {
+    for (args, fragment) in [
+        (vec!["solve", "--json", "--no-such-flag"], "--no-such-flag"),
+        (vec!["load-check", "--json"], "--prefix"),
+        (vec!["materialize", "--json"], "--pkg-cache"),
+        (vec!["solve", "--json", "--json-schema"], "--json-schema"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+            .args(&args)
+            .output()
+            .expect("run usage error");
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(fragment), "{args:?} stderr: {stderr}");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("stdout parses as JSON");
+        assert_eq!(doc["schema"], 1);
+        assert_eq!(doc["outcome"], "error", "{doc}");
+        assert_eq!(doc["error"]["class"], "usage", "{doc}");
+        assert_eq!(
+            doc["error"]["message"].as_str().map(|m| format!("{m}\n")),
+            Some(stderr.to_string()),
+            "message must equal the stderr text"
+        );
+        for subcommand in SUBCOMMANDS {
+            json::assert_valid(subcommand, &doc);
+        }
+    }
+
+    // Without `--json`, a usage error keeps an empty stdout.
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--no-such-flag"])
+        .output()
+        .expect("run usage error");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn scenario_io_error_as_a_result() {
+    let tmp = TempDir::new().expect("tempdir");
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "").expect("write project.toml");
+    let missing = tmp.path().join("missing.lock");
+    let run = json::run_json(
+        "solve",
+        [
+            "--project".as_ref(),
+            project.as_os_str(),
+            "--base-lock".as_ref(),
+            missing.as_os_str(),
+            "--output".as_ref(),
+            tmp.path().join("project.lock").as_os_str(),
+        ],
+    );
+    assert_eq!(run.code, i32::from(EXIT_ERROR), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "error");
+    assert_eq!(run.doc["error"]["class"], "io");
+    assert_eq!(run.doc["error"]["target"], missing.display().to_string());
     assert_eq!(
-        PkgError::Solve("boom".to_string()).exit_code(),
-        std::process::ExitCode::from(EXIT_ERROR)
+        run.doc["error"]["message"]
+            .as_str()
+            .map(|m| format!("{m}\n")),
+        Some(run.stderr.clone())
     );
+}
+
+#[test]
+fn scenario_credentials_stay_out_of_an_error_result() {
+    // A configuration error names the position of an entry, never its text: a password can
+    // hold each character, and an entry without `://` has no URL form to redact.
+    let pypi = |entry: &str| format!("[default]\npypi_indexes = [\"{entry}\"]\n");
+    for (config_text, position) in [
+        (
+            pypi("ftp://alice:s3cret@index.example/simple"),
+            "`default.pypi_indexes[0]`",
+        ),
+        (
+            pypi("https://alice:s3c/ret@index.example/simple"),
+            "`default.pypi_indexes[0]`",
+        ),
+        (
+            pypi("https://alice:s3c#ret@index.example/simple"),
+            "`default.pypi_indexes[0]`",
+        ),
+        (
+            pypi("ftp://alice:s3c(ret@index.example/simple"),
+            "`default.pypi_indexes[0]`",
+        ),
+        (
+            pypi("ftp://alice:s3c\\\"ret@index.example/simple"),
+            "`default.pypi_indexes[0]`",
+        ),
+        (
+            pypi("alice:s3cret@index.example/simple"),
+            "`default.pypi_indexes[0]`",
+        ),
+        (
+            "[default]\nconda_channels = [\"alice:s3cret@host/ch\"]\n".to_string(),
+            "`default.conda_channels[0]`",
+        ),
+        (
+            "[default]\nconda_channels = [\"alices3cret@host/bioconda\"]\n".to_string(),
+            "`default.conda_channels[0]`",
+        ),
+        (
+            "[default]\nr2_channel = \"alice:s3cret@r2.example/ch\"\n".to_string(),
+            "`default.r2_channel`",
+        ),
+        (
+            "[tools]\nconda_channels = [\"alice:s3cret@host/bioconda\"]\n".to_string(),
+            "`tools.conda_channels[0]`",
+        ),
+        // The parser quotes a value of a wrong type, and a source line of a syntax error.
+        (
+            "[default]\npypi_indexes = \"alice:s3cret@index.example/simple\"\n".to_string(),
+            "line 2, column 16",
+        ),
+        (
+            "[default]\npypi_indexes = [\"https://alice:s3cret@a.example/simple\",\n".to_string(),
+            "line 2, column 57",
+        ),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let project = tmp.path().join("project.toml");
+        fs::write(&project, "").expect("write project.toml");
+        let config = tmp.path().join("channels.toml");
+        fs::write(&config, &config_text).expect("write channels.toml");
+        let args = [
+            "--project".as_ref(),
+            project.as_os_str(),
+            "--config".as_ref(),
+            config.as_os_str(),
+        ];
+
+        let text = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+            .arg("solve")
+            .args(args)
+            .output()
+            .expect("run solve");
+        let stderr = String::from_utf8_lossy(&text.stderr);
+        assert_eq!(
+            text.status.code(),
+            Some(i32::from(EXIT_USAGE)),
+            "{config_text}: {stderr}"
+        );
+        assert!(stderr.contains(position), "{config_text}: {stderr}");
+        assert!(
+            !stderr.contains("s3c") && !stderr.contains("alice"),
+            "{config_text}: stderr leaks the credentials: {stderr}"
+        );
+
+        let run = json::run_json("solve", args);
+        assert_eq!(run.code, i32::from(EXIT_USAGE));
+        assert_eq!(run.doc["error"]["class"], "usage");
+        let doc = run.doc.to_string();
+        assert!(
+            !doc.contains("s3c") && !doc.contains("alice"),
+            "{config_text}: the result leaks the credentials: {doc}"
+        );
+    }
 }

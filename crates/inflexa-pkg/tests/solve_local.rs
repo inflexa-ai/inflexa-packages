@@ -1,3 +1,5 @@
+mod json;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
@@ -552,6 +554,34 @@ fn setup_local_conda_channels(root: &Path) -> (String, String) {
     (file_channel_url(&cf_dir), file_channel_url(&bio_dir))
 }
 
+fn solve_json(
+    base_lock: &Path,
+    project: &Path,
+    config: &Path,
+    output: &Path,
+    cache_dir: &Path,
+) -> json::JsonRun {
+    json::run_json(
+        "solve",
+        [
+            "--base-lock".as_ref(),
+            base_lock.as_os_str(),
+            "--project".as_ref(),
+            project.as_os_str(),
+            "--config".as_ref(),
+            config.as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--cache-dir".as_ref(),
+            cache_dir.as_os_str(),
+        ],
+    )
+}
+
+fn requirement(name: &str, specifier: &str, source: &str) -> serde_json::Value {
+    serde_json::json!({ "name": name, "specifier": specifier, "source": source })
+}
+
 fn conda_versions_in_lock(lock_path: &Path, env_name: &str) -> BTreeMap<String, String> {
     let raw = fs::read_to_string(lock_path).expect("read lockfile");
     let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse lockfile");
@@ -761,7 +791,68 @@ numpy = ">=2.3"
         .output()
         .expect("run inflexa-pkg solve");
 
+    // The same request with `--json`, twice: the result is deterministic.
+    let run = solve_json(&base_lock, &project, &config, &out_lock, &cache_dir);
+    let again = solve_json(&base_lock, &project, &config, &out_lock, &cache_dir);
     server.abort();
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(
+        run.doc, again.doc,
+        "the same inputs must give the same result"
+    );
+    assert_eq!(
+        run.stderr,
+        String::from_utf8_lossy(&out.stdout),
+        "--json moves the report to stderr"
+    );
+    assert_eq!(run.doc["outcome"], "solved");
+    assert_eq!(run.doc["lock"], out_lock.display().to_string());
+    assert_eq!(run.doc["platforms"], serde_json::json!(["linux-64"]));
+    assert_eq!(run.doc["envs"], serde_json::json!({}));
+    let dropped = run.doc["dropped"].as_array().expect("dropped");
+    assert_eq!(dropped.len(), 2, "{}", run.doc);
+    let beta = &dropped[0];
+    assert_eq!(
+        (&beta["name"], &beta["version"], &beta["ecosystem"]),
+        (&"beta".into(), &"1.0.0".into(), &"conda".into()),
+        "{beta}"
+    );
+    assert_eq!(
+        (&beta["environment"], &beta["platform"]),
+        (&"default".into(), &"linux-64".into())
+    );
+    // `beta` conflicts only with the request `core >=2.0` and the kept catalog package `alpha`.
+    assert_eq!(
+        beta["needed_by"],
+        serde_json::json!([
+            requirement("core", ">=2.0", "project"),
+            requirement("alpha", "*", "base.lock"),
+        ]),
+        "{beta}"
+    );
+    assert!(
+        beta["reason"].as_str().is_some_and(|r| r.contains("slot")),
+        "{beta}"
+    );
+    let legacy = &dropped[1];
+    assert_eq!(
+        (&legacy["name"], &legacy["version"], &legacy["ecosystem"]),
+        (&"legacy-pkg".into(), &"1.0.0".into(), &"pypi".into()),
+        "{legacy}"
+    );
+    // `polars >=1.0` solves with `legacy-pkg`, thus only `numpy >=2.3` forces the drop.
+    assert_eq!(
+        legacy["needed_by"],
+        serde_json::json!([requirement("numpy", ">=2.3", "project")]),
+        "{legacy}"
+    );
+    assert!(
+        legacy["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("numpy")),
+        "{legacy}"
+    );
+
     assert_eq!(
         out.status.code(),
         Some(i32::from(EXIT_OK)),
@@ -887,6 +978,23 @@ numpy = "<2.2"
         Some("1.0.0")
     );
 
+    // With `--json`, the solved result names each written lock.
+    let json_lock = tmp.path().join("gen1-json").join("project.lock");
+    let run = solve_json(&base_lock, &project_t3, &config, &json_lock, &cache_dir);
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "solved");
+    assert_eq!(run.doc["lock"], json_lock.display().to_string());
+    let json_legacy_lock = tmp
+        .path()
+        .join("gen1-json")
+        .join("envs")
+        .join("legacy.lock");
+    assert_eq!(
+        run.doc["envs"],
+        serde_json::json!({ "legacy": json_legacy_lock.display().to_string() })
+    );
+    assert!(json_legacy_lock.is_file());
+
     // Tier 4 (PyPI): impossible single-process request (`legacy-pkg` + `numpy >=2.3`).
     let project_t4_pypi = tmp.path().join("project-t4-pypi.toml");
     fs::write(
@@ -969,6 +1077,131 @@ core = ">=2.0"
         "failed Tier 4 solve must not write project.lock"
     );
 
+    // Tier 4 with `--json`: the chain is the minimal set, without the unrelated `good-pkg`.
+    let project_t4_json = tmp.path().join("project-t4-json.toml");
+    fs::write(
+        &project_t4_json,
+        r#"
+[pypi-dependencies]
+good-pkg = ">=1.0"
+legacy-pkg = ">=1.0"
+numpy = ">=2.3"
+"#,
+    )
+    .expect("write project-t4-json.toml");
+    let t4_json_lock = tmp.path().join("t4-json").join("project.lock");
+    let run = solve_json(
+        &base_lock,
+        &project_t4_json,
+        &config,
+        &t4_json_lock,
+        &cache_dir,
+    );
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "conflict");
+    for absent in ["lock", "envs", "dropped", "stale_lock"] {
+        assert!(run.doc.get(absent).is_none(), "{absent} in {}", run.doc);
+    }
+    let conflict = &run.doc["conflict"];
+    assert_eq!(
+        conflict["root"],
+        serde_json::json!({
+            "environment": "default",
+            "platform": "linux-64",
+            "ecosystem": "pypi",
+            "requested": [
+                requirement("good-pkg", ">=1.0", "project"),
+                requirement("legacy-pkg", ">=1.0", "project"),
+                requirement("numpy", ">=2.3", "project"),
+            ],
+        })
+    );
+    assert_eq!(conflict["solver"], "pubgrub");
+    assert_eq!(
+        conflict["chain"],
+        serde_json::json!([
+            requirement("legacy-pkg", ">=1.0", "project"),
+            requirement("numpy", ">=2.3", "project"),
+        ])
+    );
+    assert_eq!(conflict["suggestion"], "named-environment");
+    let reason = conflict["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains("legacy-pkg") && reason.contains("numpy"),
+        "{reason}"
+    );
+    assert!(run.stderr.contains(reason), "stderr: {}", run.stderr);
+    assert!(
+        !t4_json_lock.exists(),
+        "a conflict must not write project.lock"
+    );
+
+    // An exact pin in the chain suggests relaxing the pin.
+    let project_t4_pin = tmp.path().join("project-t4-pin.toml");
+    fs::write(
+        &project_t4_pin,
+        r#"
+[pypi-dependencies]
+legacy-pkg = "==1.0.0"
+numpy = ">=2.3"
+"#,
+    )
+    .expect("write project-t4-pin.toml");
+    let run = solve_json(
+        &base_lock,
+        &project_t4_pin,
+        &config,
+        &t4_json_lock,
+        &cache_dir,
+    );
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "stderr: {}", run.stderr);
+    assert_eq!(
+        run.doc["conflict"]["chain"],
+        serde_json::json!([
+            requirement("legacy-pkg", "==1.0.0", "project"),
+            requirement("numpy", ">=2.3", "project"),
+        ])
+    );
+    assert_eq!(run.doc["conflict"]["suggestion"], "relax-pin");
+
+    // A conda conflict gives the chain as data, without the unrelated `stable`.
+    let project_t4_conda_json = tmp.path().join("project-t4-conda-json.toml");
+    fs::write(
+        &project_t4_conda_json,
+        r#"
+[dependencies]
+core = ">=2.0"
+old-only = ">=1.0"
+stable = "*"
+"#,
+    )
+    .expect("write project-t4-conda-json.toml");
+    let run = solve_json(
+        &base_lock,
+        &project_t4_conda_json,
+        &config,
+        &t4_json_lock,
+        &cache_dir,
+    );
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "stderr: {}", run.stderr);
+    let conflict = &run.doc["conflict"];
+    assert_eq!(conflict["root"]["ecosystem"], "conda");
+    assert_eq!(conflict["solver"], "resolvo");
+    assert_eq!(
+        conflict["chain"],
+        serde_json::json!([
+            requirement("core", ">=2.0", "project"),
+            requirement("old-only", ">=1.0", "project"),
+        ])
+    );
+    assert_eq!(conflict["suggestion"], "named-environment");
+    assert!(
+        conflict["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("core")),
+        "{conflict}"
+    );
+
     // Cross-env atomicity: `default` succeeds, Tier 3 `[envs.broken]` fails ->
     // NEITHER `project.lock` NOR `envs/broken.lock` is written.
     let project_broken_named = tmp.path().join("project-broken-named.toml");
@@ -1039,6 +1272,30 @@ numpy = ">=2.3"
         fs::read_to_string(&existing_lock).expect("read preexisting lock"),
         sentinel,
         "pre-existing project.lock must stay intact on failure"
+    );
+
+    // With `--json`, the conflict of a Tier 3 environment names that environment, and the
+    // result names the older lock at `--output` as `stale_lock`.
+    let run = solve_json(
+        &base_lock,
+        &project_broken_named,
+        &config,
+        &existing_lock,
+        &cache_dir,
+    );
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["conflict"]["root"]["environment"], "broken");
+    assert_eq!(
+        run.doc["conflict"]["chain"],
+        serde_json::json!([
+            requirement("legacy-pkg", ">=1.0", "project"),
+            requirement("numpy", ">=2.3", "project"),
+        ])
+    );
+    assert_eq!(run.doc["stale_lock"], existing_lock.display().to_string());
+    assert_eq!(
+        fs::read_to_string(&existing_lock).expect("read preexisting lock"),
+        sentinel
     );
 
     // Zero wheel downloads across all Tier 3 and Tier 4 runs.
@@ -1312,7 +1569,52 @@ conda_channels = ["{cf_url}", "{bio_url}"]
         .arg(tmp.path().join("cache-err"))
         .output()
         .expect("run solve with 500 R2 channel");
+
+    // With `--json` and credentials in the R2 URL, the error result names the channel by its
+    // redacted URL, and neither stream holds the credentials.
+    let secret_cfg = tmp.path().join("cfg-err-r2-secret.toml");
+    fs::write(
+        &secret_cfg,
+        format!(
+            r#"
+[default]
+conda_channels = ["{cf_url}"]
+r2_channel = "http://alice:s3cret@{err_r2_addr}"
+
+[tools]
+conda_channels = ["{cf_url}", "{bio_url}"]
+"#
+        ),
+    )
+    .expect("write R2 config with credentials");
+    let run = solve_json(
+        &base_lock,
+        &project,
+        &secret_cfg,
+        &out_err,
+        &tmp.path().join("cache-err-secret"),
+    );
     err_server.abort();
+    assert_eq!(run.code, i32::from(EXIT_NETWORK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "error");
+    assert_eq!(run.doc["error"]["class"], "network");
+    let target = run.doc["error"]["target"].as_str().expect("target");
+    assert!(
+        target.contains(&err_r2_addr.to_string()),
+        "target: {target}"
+    );
+    assert_eq!(
+        run.doc["error"]["message"]
+            .as_str()
+            .map(|m| format!("{m}\n")),
+        Some(run.stderr.clone())
+    );
+    let doc = run.doc.to_string();
+    assert!(
+        !doc.contains("s3cret") && !doc.contains("alice") && !run.stderr.contains("s3cret"),
+        "credentials leak: {doc}\nstderr: {}",
+        run.stderr
+    );
     let err_r2_stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
@@ -2508,6 +2810,30 @@ packages:
     );
     assert!(!out_tools_r.exists());
 
+    let run = solve_json(
+        &base_lock,
+        &proj_tools_r,
+        &cfg,
+        &out_tools_r,
+        &tmp.path().join("cache-tools-r"),
+    );
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "stderr: {}", run.stderr);
+    let conflict = &run.doc["conflict"];
+    assert_eq!(conflict["root"]["environment"], "tools");
+    assert_eq!(
+        conflict["root"]["requested"],
+        serde_json::json!([requirement("bio-pulls-r", ">=1.0", "project")])
+    );
+    assert_eq!(conflict["chain"], serde_json::json!([]));
+    assert_eq!(conflict["suggestion"], serde_json::Value::Null);
+    assert!(
+        conflict["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("\"r-base\" 4.")),
+        "the reason must name the R package and its version: {conflict}"
+    );
+    assert!(!out_tools_r.exists());
+
     let proj_empty = tmp.path().join("proj-empty.toml");
     fs::write(&proj_empty, "").expect("write empty proj");
 
@@ -2962,7 +3288,31 @@ packages:
         .arg(tmp.path().join("cache"))
         .output()
         .expect("run conda packaging upgrade solve");
+    // The conda layer is not a requirement of the PyPI root: the drop names no requirement, and
+    // its reason names the conda package.
+    let run = solve_json(
+        &base_lock,
+        &project,
+        &config,
+        &tmp.path().join("json").join("project.lock"),
+        &tmp.path().join("cache"),
+    );
     server.abort();
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    let dropped = &run.doc["dropped"];
+    assert_eq!(dropped.as_array().map(Vec::len), Some(1), "{dropped}");
+    assert_eq!(
+        (&dropped[0]["name"], &dropped[0]["ecosystem"]),
+        (&"old-consumer".into(), &"pypi".into()),
+        "{dropped}"
+    );
+    assert_eq!(dropped[0]["needed_by"], serde_json::json!([]), "{dropped}");
+    assert!(
+        dropped[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("packaging")),
+        "{dropped}"
+    );
     assert_eq!(
         out.status.code(),
         Some(i32::from(EXIT_OK)),

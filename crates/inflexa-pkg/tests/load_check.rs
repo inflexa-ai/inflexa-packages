@@ -1,4 +1,5 @@
 mod common;
+mod json;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -587,6 +588,12 @@ exit 0
         "conda lifecycle hook scripts under bin/.* must never be executed"
     );
 
+    let run = json::run_json("load-check", ["--prefix".as_ref(), prefix.as_os_str()]);
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "passed", "{}", run.doc);
+    assert_eq!(run.doc["prefixes"][0]["cli_binaries_checked"], 5);
+    assert_eq!(run.stderr, stdout, "--json moves the report to stderr");
+
     // Removing `bin/eagle` (even with decoy `bin/eagle2`) fails naming `eagle2` and `bin/eagle`.
     fs::remove_file(prefix.join("bin/eagle")).expect("remove bin/eagle");
     write_executable(&prefix.join("bin/eagle2"), "#!/bin/sh\nexit 0\n");
@@ -668,7 +675,7 @@ exit 1
     write_executable(&prefix.join("bin/signal_crash"), "#!/bin/sh\nkill -9 $$\n");
     write_executable(
         &prefix.join("bin/exit3_fail"),
-        "#!/bin/sh\necho 'unexpected error' >&2\nexit 3\n",
+        "#!/bin/sh\necho 'unexpected error from https://alice:s3cret@index.example/simple' >&2\nexit 3\n",
     );
     write_file(&prefix.join("bin/nonexec"), "#!/bin/sh\nexit 0\n");
     std::os::unix::fs::symlink(Path::new("/bin/sh"), prefix.join("bin/escape_link"))
@@ -681,6 +688,32 @@ exit 1
         .expect("run load-check on broken CLI tools");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
+
+    let run = json::run_json("load-check", ["--prefix".as_ref(), prefix.as_os_str()]);
+    assert_eq!(run.code, i32::from(EXIT_ERROR));
+    assert_eq!(run.doc["outcome"], "failed", "{}", run.doc);
+    assert_eq!(run.stderr, stderr, "--json keeps the error text on stderr");
+    let doc = run.doc.to_string();
+    assert!(
+        doc.contains("index.example") && !doc.contains("s3cret") && !stderr.contains("s3cret"),
+        "the URL credentials of a child process leak: {doc}\nstderr: {stderr}"
+    );
+    let failures = run.doc["failures"].as_array().expect("failures");
+    let broken = failures
+        .iter()
+        .find(|failure| {
+            failure["target"]
+                .as_str()
+                .is_some_and(|target| target.starts_with("bin/broken_elf"))
+        })
+        .unwrap_or_else(|| panic!("no failure for bin/broken_elf: {}", run.doc));
+    assert_eq!(broken["category"], "cli");
+    assert!(
+        broken["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("libmissing_cli.so.3")),
+        "{broken}"
+    );
     for expected in [
         "brokenpkg",
         "bin/broken_elf",
@@ -919,6 +952,29 @@ fn scenario_symlink_loop_in_prefix_directory_is_a_finding_per_category() {
             "no finding with `read metadata` for {expected:?}: {stderr}"
         );
     }
+
+    // Within one prefix, the findings keep the order of the text report: cli, python, r.
+    let loop_both = tmp.path().join("loop_both");
+    fs::create_dir_all(&loop_both).expect("create loop_both");
+    std::os::unix::fs::symlink("lib", loop_both.join("lib")).expect("create lib loop");
+    std::os::unix::fs::symlink("conda-meta", loop_both.join("conda-meta"))
+        .expect("create conda-meta loop");
+    let out = Command::new(bin)
+        .args(["load-check", "--prefix"])
+        .arg(&loop_both)
+        .output()
+        .expect("run load-check with both loops");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let categories: Vec<&str> = stderr
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.trim_start().split(']').next())
+        .collect();
+    assert_eq!(
+        categories,
+        ["[cli", "[python", "[r"],
+        "the findings of one prefix are in the order cli, python, r: {stderr}"
+    );
 }
 
 #[cfg(unix)]

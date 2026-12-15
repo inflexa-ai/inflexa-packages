@@ -31,8 +31,22 @@ pub enum Commands {
     Sbom(SbomArgs),
 }
 
+#[derive(Debug, Clone, Copy, Args)]
+pub struct OutputArgs {
+    /// Print the result as one JSON document on stdout, and the human text on stderr
+    #[arg(long, conflicts_with = "json_schema")]
+    pub json: bool,
+
+    /// Print the JSON Schema of the `--json` result and exit
+    #[arg(long)]
+    pub json_schema: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct SbomArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
     /// Path to the solved lockfile in `pixi.lock` format
     #[arg(long, default_value = "pixi.lock")]
     pub lockfile: PathBuf,
@@ -52,6 +66,9 @@ pub struct SbomArgs {
 
 #[derive(Debug, Args)]
 pub struct SolveArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
     /// Path to the base lockfile in `pixi.lock` format
     #[arg(long, default_value = "pixi.lock")]
     pub base_lock: PathBuf,
@@ -83,13 +100,16 @@ pub struct SolveArgs {
 
 #[derive(Debug, Args)]
 pub struct MaterializeArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
     /// Path to the solved lockfile in `pixi.lock` format (`project.lock`, `base.lock`, or `envs/<name>.lock`)
     #[arg(long, default_value = "project.lock")]
     pub lock: PathBuf,
 
     /// Path to the unpacked immutable `pkg-cache/` directory
-    #[arg(long)]
-    pub pkg_cache: PathBuf,
+    #[arg(long, required_unless_present = "json_schema")]
+    pub pkg_cache: Option<PathBuf>,
 
     /// Optional path to the per-project `custom-pkgs/` directory containing `.conda` or `.whl` archives
     #[arg(long)]
@@ -110,8 +130,11 @@ pub struct MaterializeArgs {
 
 #[derive(Debug, Args)]
 pub struct LoadCheckArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
     /// Materialized prefix to check, such as `/opt/env` or `/opt/tools` (repeatable)
-    #[arg(long = "prefix", required = true)]
+    #[arg(long = "prefix", required_unless_present = "json_schema")]
     pub prefixes: Vec<PathBuf>,
 
     /// R namespaces loaded per `Rscript` process; one process for all hits the DLL cap of R
@@ -125,7 +148,10 @@ pub struct LoadCheckArgs {
 
 #[derive(Debug, Args)]
 pub struct ElfAuditArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
     /// Materialized prefix to audit, such as `/opt/env` or `/opt/tools` (repeatable)
-    #[arg(long = "prefix", required = true)]
+    #[arg(long = "prefix", required_unless_present = "json_schema")]
     pub prefixes: Vec<PathBuf>,
 }

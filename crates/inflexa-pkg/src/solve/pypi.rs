@@ -51,6 +51,8 @@ use crate::error::{PkgError, Result, format_error_chain};
 use crate::lockfile::{
     DEFAULT_GLIBC_VERSION, DEFAULT_OSX_VERSION, build_uv_platform_tags, parse_major_minor_version,
 };
+use crate::solve::explain::{RootItem, explain, explain_conflict};
+use crate::solve::result::{ConflictRoot, Dropped, Ecosystem, Requirement as SolveRequirement};
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 static INIT_UV_PREVIEW: Once = Once::new();
@@ -69,8 +71,10 @@ pub struct PypiSolveInput<'a> {
 
 pub struct PypiSolveOutput {
     pub packages: Vec<PypiPackageData>,
-    pub dropped_unused: Vec<String>,
+    pub dropped: Vec<Dropped>,
 }
+
+type RootReq = RootItem<PackageName>;
 
 pub(crate) fn conda_changes_require_pypi_resolve(
     base_conda: &[RepoDataRecord],
@@ -95,7 +99,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     if input.base_packages.is_empty() && input.requested.is_empty() {
         return Ok(PypiSolveOutput {
             packages: Vec::new(),
-            dropped_unused: Vec::new(),
+            dropped: Vec::new(),
         });
     }
 
@@ -126,8 +130,9 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
 
     let conda_installed = CondaInstalledPackages::from_conda_records(input.conda_records);
     let conda_constraints = conda_installed.as_constraints();
-    let (preferences, dependency_metadata, locked_sdists, unused_sorted) =
+    let (preferences, dependency_metadata, locked_sdists, unused_versions) =
         extract_base_state(input.base_packages, &requested_uv, &conda_installed, &env)?;
+    let unused_sorted: Vec<PackageName> = unused_versions.keys().cloned().collect();
 
     let locked_sdist_names: HashSet<PackageName> =
         locked_sdists.iter().map(|(name, _)| name.clone()).collect();
@@ -171,6 +176,15 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         downloads_semaphore: Arc::new(Semaphore::new(16)),
     };
 
+    let solve = async |items: &[RootReq]| -> Result<Option<String>> {
+        match runner.resolve(&requirements_of(items, &requested_uv)).await {
+            Ok(_) => Ok(None),
+            Err(ResolveError::NoSolution(err)) => Ok(Some(err.to_string())),
+            Err(err) => Err(map_resolve_error(err, input.environment, input.subdir)),
+        }
+    };
+    let project: Vec<RootReq> = (0..requested_uv.len()).map(RootReq::Project).collect();
+
     // Tier 1: soft-prefer `base.lock` versions while keeping all catalog packages.
     let all_reqs = build_requirements(&requested_uv, &unused_sorted);
     let tier1_conflict = match runner.resolve(&all_reqs).await {
@@ -178,7 +192,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
             let packages = convert_resolution(output, input.base_packages)?;
             return Ok(PypiSolveOutput {
                 packages,
-                dropped_unused: Vec::new(),
+                dropped: Vec::new(),
             });
         }
         Err(ResolveError::NoSolution(err)) => err,
@@ -186,17 +200,13 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     };
 
     // Check whether the requested packages alone are satisfiable. If not, report Tier 4 conflict.
-    let req_only = build_requirements(&requested_uv, &[]);
-    match runner.resolve(&req_only).await {
-        Ok(_) => {}
-        Err(ResolveError::NoSolution(err)) => {
-            return Err(PkgError::Conflict {
-                environment: input.environment.to_string(),
-                platform: input.subdir.to_string(),
-                detail: err.to_string(),
-            });
-        }
-        Err(err) => return Err(map_resolve_error(err, input.environment, input.subdir)),
+    if solve(&project).await?.is_some() {
+        return Err(
+            explain_conflict(pypi_root(input), &[], &project, &solve, |item| {
+                requirement(item, input.requested)
+            })
+            .await,
+        );
     }
 
     // Tier 2 fast path: try dropping unused packages named in PubGrub's conflict derivation tree,
@@ -266,23 +276,79 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
 
     kept_unused.sort();
     let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
-    let dropped_unused: Vec<String> = unused_sorted
+    let root_reqs: Vec<RootReq> = project
         .iter()
-        .filter(|name| !kept_set.contains(name))
-        .map(ToString::to_string)
+        .cloned()
+        .chain(kept_unused.iter().cloned().map(RootReq::Base))
         .collect();
+    let mut dropped = Vec::new();
+    for (name, version) in unused_versions
+        .iter()
+        .filter(|(name, _)| !kept_set.contains(name))
+    {
+        let explanation = explain(&[RootReq::Base(name.clone())], &root_reqs, &solve).await?;
+        dropped.push(Dropped {
+            name: name.to_string(),
+            version: version.clone(),
+            ecosystem: Ecosystem::Pypi,
+            environment: input.environment.to_string(),
+            platform: input.subdir.to_string(),
+            reason: explanation.derivation,
+            needed_by: explanation
+                .set
+                .iter()
+                .map(|item| requirement(item, input.requested))
+                .collect(),
+        });
+    }
 
     let final_reqs = build_requirements(&requested_uv, &kept_unused);
-    let final_output = runner
-        .resolve(&final_reqs)
-        .await
-        .map_err(|err| map_resolve_error(err, input.environment, input.subdir))?;
+    let final_output = match runner.resolve(&final_reqs).await {
+        Ok(output) => output,
+        Err(ResolveError::NoSolution(_)) => {
+            return Err(
+                explain_conflict(pypi_root(input), &[], &root_reqs, &solve, |item| {
+                    requirement(item, input.requested)
+                })
+                .await,
+            );
+        }
+        Err(err) => return Err(map_resolve_error(err, input.environment, input.subdir)),
+    };
     let packages = convert_resolution(final_output, input.base_packages)?;
 
-    Ok(PypiSolveOutput {
-        packages,
-        dropped_unused,
-    })
+    Ok(PypiSolveOutput { packages, dropped })
+}
+
+fn pypi_root(input: &PypiSolveInput<'_>) -> ConflictRoot {
+    ConflictRoot {
+        environment: input.environment.to_string(),
+        platform: input.subdir.to_string(),
+        ecosystem: Ecosystem::Pypi,
+        requested: input.requested.iter().map(SolveRequirement::pypi).collect(),
+    }
+}
+
+fn requirement(item: &RootReq, requested: &[pep508_rs::Requirement]) -> SolveRequirement {
+    match item {
+        RootReq::Project(index) => SolveRequirement::pypi(&requested[*index]),
+        RootReq::Base(name) => SolveRequirement::base_lock(name.as_ref()),
+    }
+}
+
+fn requirements_of(
+    items: &[RootReq],
+    requested: &[uv_pep508::Requirement<VerbatimParsedUrl>],
+) -> Vec<Requirement> {
+    let mut project = Vec::new();
+    let mut base = Vec::new();
+    for item in items {
+        match item {
+            RootReq::Project(index) => project.push(requested[*index].clone()),
+            RootReq::Base(name) => base.push(name.clone()),
+        }
+    }
+    build_requirements(&project, &base)
 }
 
 async fn keep_maximal_unused_pypi<'a>(
@@ -753,7 +819,7 @@ type BasePypiState = (
     Preferences,
     DependencyMetadata,
     HashSet<(PackageName, Version)>,
-    Vec<PackageName>,
+    BTreeMap<PackageName, String>,
 );
 
 fn extract_base_state(
@@ -770,7 +836,7 @@ fn extract_base_state(
     let mut pref_list = Vec::new();
     let mut static_entries = Vec::new();
     let mut locked_sdists = HashSet::new();
-    let mut unused_names = BTreeSet::new();
+    let mut unused_versions = BTreeMap::new();
 
     for pkg in base_packages {
         let Some(dist) = pkg.as_wheel() else {
@@ -804,7 +870,7 @@ fn extract_base_state(
         ));
 
         if !requested_names.contains(&name) {
-            unused_names.insert(name.clone());
+            unused_versions.insert(name.clone(), dist.version.to_string());
         }
 
         let filename: Cow<'_, str> = match dist.location.inner() {
@@ -881,12 +947,11 @@ fn extract_base_state(
 
     let preferences = Preferences::from_iter(pref_list, env);
     let dependency_metadata = DependencyMetadata::from_entries(static_entries);
-    let unused_sorted: Vec<PackageName> = unused_names.into_iter().collect();
     Ok((
         preferences,
         dependency_metadata,
         locked_sdists,
-        unused_sorted,
+        unused_versions,
     ))
 }
 
@@ -1084,11 +1149,11 @@ fn extract_hashes(digests: &[HashDigest], url: &Url) -> Result<Option<PackageHas
 fn map_resolve_error(err: ResolveError, environment: &str, subdir: Subdir) -> PkgError {
     match err {
         ResolveError::Dependencies(inner, ..) => map_resolve_error(*inner, environment, subdir),
-        ResolveError::NoSolution(no_sol) => PkgError::Conflict {
-            environment: environment.to_string(),
-            platform: subdir.to_string(),
-            detail: no_sol.to_string(),
-        },
+        // uv wraps only metadata errors in `Dependencies`, thus a `NoSolution` reaches this
+        // function only through a caller that did not explain it with its requirement set.
+        ResolveError::NoSolution(no_sol) => PkgError::Solve(format!(
+            "unexplained resolution failure in `{environment}` ({subdir}): {no_sol}"
+        )),
         ResolveError::Client(client_err) => PkgError::Network {
             target: "pypi".to_string(),
             detail: format_error_chain(&client_err),
