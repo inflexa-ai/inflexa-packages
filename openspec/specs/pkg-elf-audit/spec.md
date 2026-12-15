@@ -85,7 +85,7 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 - **WHEN** `inflexa-pkg elf-audit --prefix <tools_prefix>` runs (alone or alongside `<env_prefix>`) and `<tools_prefix>/lib/libshared.so.1` is a symlink whose canonical target lies outside `<tools_prefix>` and outside the `--pkg-cache` root when one is given (such as `<env_prefix>/lib/libshared.so.1` or a host library directory)
 - **THEN** `inflexa-pkg elf-audit` rejects the escaping symlink and exits with code `1`
 
-### Requirement: Read-only package cache root
+### Requirement: Package cache root of a symlink-mode prefix
 `inflexa-pkg elf-audit` SHALL take one optional `--pkg-cache <path>`, the read-only package cache that `inflexa-pkg materialize --pkg-cache` linked the prefix to in symlink mode, make it canonical one time before the audit, and exit with an error before the audit when the path is missing or is not a directory, and SHALL exit with code `2` before it reads a prefix when the cache root is a prefix, holds a prefix, or is inside a prefix. A path whose canonical form is inside the prefix or inside the cache root SHALL be permitted. An ELF file that a symlink of the prefix reaches in the cache root SHALL be audited at its path in the prefix, and a library in an `RPATH`/`RUNPATH` directory of the cache root SHALL be read when a lookup first names it and audited as a dependency. Without `--pkg-cache`, the audit and its messages SHALL not change.
 
 #### Scenario: A prefix that materialize links into a read-only cache passes with the cache root
@@ -119,14 +119,6 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 #### Scenario: A library that a root reaches in the cache is not a root again through its symlink
 - **WHEN** `<prefix>/bin/tool` is a symlink to a cache executable with `DT_RPATH` `$ORIGIN/../lib`, and `libmid.so.1` without `RPATH` finds `libleaf.so.1` only through that inherited `DT_RPATH`, and each library also has a symlink in `<prefix>/lib`
 - **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` audits `libmid.so.1` one time with the inherited `DT_RPATH` and exits with code `0`
-
-#### Scenario: A failed run that met a program in the cache prints the issue 33 note once
-- **WHEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` fails, and the audit met a program (`ET_EXEC`, `DF_1_PIE`, or `PT_INTERP` without `DT_SONAME`) whose canonical path is in the cache root
-- **THEN** the findings keep their detail, the last line of stderr is `note: this prefix has executables in the package cache (symlink mode); unresolved DT_NEEDED findings on cache files may be the known #33 case`, and the JSON result holds `notes` with one entry, `id` `#33` and this `text`
-
-#### Scenario: A run without a program in the cache or without findings has no note
-- **WHEN** `inflexa-pkg elf-audit` fails and met no program in the cache root (also without `--pkg-cache`), or passes
-- **THEN** stderr holds no note line, and the JSON result has no `notes`
 
 #### Scenario: Cache library symlinks in two directories each expand their own `$ORIGIN`
 - **WHEN** `<prefix>/lib/liba.so.1` and `<prefix>/lib/other/liba.so` are symlinks to one cache library with `DT_RPATH` `$ORIGIN`, and its `DT_NEEDED` `libdep.so.1` is only in `<prefix>/lib`
