@@ -2302,3 +2302,50 @@ fn scenario_a_position_independent_executable_in_the_cache_searches_its_own_cach
         "a program in the cache searches `a-1.0-0/lib`, not `lib` of the prefix: {stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_cache_library_that_finds_a_dependency_only_through_the_rpath_of_a_cache_executable_names_issue_33()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    let tool = cache.join("a-1.0-0/bin/tool");
+    write_file(
+        &tool,
+        x86_64_elf(
+            header::ET_EXEC,
+            &["libmid.so.1"],
+            &["$ORIGIN/../lib:$ORIGIN/../lib2"],
+        ),
+    );
+    symlink_path(&tool, &prefix.join("bin/tool"));
+    // `libmid.so.1` finds `libleaf.so.1` only through the inherited `DT_RPATH` of `bin/tool`. Its
+    // own `$ORIGIN` gives its prefix symlink a second identity.
+    let mid = cache.join("a-1.0-0/lib/libmid.so.1");
+    write_file(
+        &mid,
+        x86_64_elf(header::ET_DYN, &["libleaf.so.1"], &["$ORIGIN"]),
+    );
+    symlink_path(&mid, &prefix.join("lib/libmid.so.1"));
+    write_file(
+        &cache.join("a-1.0-0/lib2/libleaf.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let findings: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        findings,
+        [format!(
+            "  lib/libmid.so.1 [{}]: unresolved DT_NEEDED `libleaf.so.1` (not found in prefix RPATH/RUNPATH or glibc floor); known until #33: executable in cache; materialize copies executables",
+            fs::canonicalize(&prefix)
+                .expect("canonical prefix")
+                .display()
+        )],
+        "{stderr}"
+    );
+}
