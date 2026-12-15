@@ -1,0 +1,9 @@
+Metadata-Version: 2.1
+Name: mdvtools
+Version: 1.2.4
+Requires-Python: >=3.11
+Requires-Dist: anndata>=0.12.0
+Requires-Dist: h5py>=3.5.0
+Requires-Dist: numpy>=1.22
+Requires-Dist: pandas<3.0
+Requires-Dist: scanpy>=1.7.2

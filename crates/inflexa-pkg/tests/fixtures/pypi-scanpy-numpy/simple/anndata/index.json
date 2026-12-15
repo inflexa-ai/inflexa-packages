@@ -5,6 +5,15 @@
   "name": "anndata",
   "files": [
     {
+      "filename": "anndata-0.12.2-py3-none-any.whl",
+      "url": "../../files/anndata-0.12.2-py3-none-any.whl",
+      "hashes": {
+        "sha256": "aa3c28b77e53a004b584780ca76652aa51694ca2ad32d27ce22e07227254a62a"
+      },
+      "requires-python": ">=3.11",
+      "core-metadata": true
+    },
+    {
       "filename": "anndata-0.13.1-py3-none-any.whl",
       "url": "../../files/anndata-0.13.1-py3-none-any.whl",
       "hashes": {
@@ -18,6 +27,15 @@
       "url": "../../files/anndata-0.13.2-py3-none-any.whl",
       "hashes": {
         "sha256": "1930305dc3a32ab5433dee2bc441cd264f9eeed22cc5a224b9f9d69e74d4fdf0"
+      },
+      "requires-python": ">=3.12",
+      "core-metadata": true
+    },
+    {
+      "filename": "anndata-0.13.5-py3-none-any.whl",
+      "url": "../../files/anndata-0.13.5-py3-none-any.whl",
+      "hashes": {
+        "sha256": "80836e9a0e056079e824723d01ad2360e6fc21b01e052b433ee6ee5490d12049"
       },
       "requires-python": ">=3.12",
       "core-metadata": true

@@ -3842,6 +3842,13 @@ matplotlib = "*"
 scanpy = "*"
 "#;
 
+const SCANPY_BASE: &[(&str, &str)] = &[
+    ("numpy", "2.5.5"),
+    ("pandas", "2.3.3"),
+    ("contourpy", "1.4.0"),
+    ("matplotlib", "3.11.1"),
+];
+
 fn fixture_routes() -> RouteMap {
     let root = Path::new(SCANPY_NUMPY_FIXTURE);
     let mut routes = RouteMap::new();
@@ -3892,7 +3899,7 @@ fn fixture_wheel(name: &str, version: &str) -> (String, String) {
             .expect("read index.json"),
     )
     .expect("parse index.json");
-    let prefix = format!("{name}-{version}-");
+    let prefix = format!("{}-{version}-", name.replace('-', "_"));
     let file = index["files"]
         .as_array()
         .expect("files")
@@ -3912,7 +3919,7 @@ fn fixture_wheel(name: &str, version: &str) -> (String, String) {
     )
 }
 
-struct ScanpyNumpy {
+struct PypiFixture {
     tmp: TempDir,
     base_lock: std::path::PathBuf,
     config: std::path::PathBuf,
@@ -3920,8 +3927,8 @@ struct ScanpyNumpy {
     downloads: Arc<AtomicUsize>,
 }
 
-impl ScanpyNumpy {
-    async fn start() -> Self {
+impl PypiFixture {
+    async fn start(catalog: &[(&str, &str)]) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
         let (addr, downloads, _server) = start_mock_http_server(fixture_routes()).await;
@@ -3930,15 +3937,9 @@ impl ScanpyNumpy {
         let cf = cf_url.trim_end_matches('/');
         let bio = bio_url.trim_end_matches('/');
 
-        let catalog = [
-            ("numpy", "2.5.5"),
-            ("pandas", "2.3.3"),
-            ("contourpy", "1.4.0"),
-            ("matplotlib", "3.11.1"),
-        ];
         let mut env_lines = String::new();
         let mut pkg_blocks = String::new();
-        for (name, version) in catalog {
+        for &(name, version) in catalog {
             let (filename, sha256) = fixture_wheel(name, version);
             env_lines.push_str(&format!("        - pypi: {files}/{filename}\n"));
             pkg_blocks.push_str(&format!(
@@ -4035,7 +4036,7 @@ fn pypi_copies(lock_path: &Path, name: &str) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn regression_scanpy_numpy_plan_solves_onto_one_numpy() {
-    let fx = ScanpyNumpy::start().await;
+    let fx = PypiFixture::start(SCANPY_BASE).await;
     let out_lock = fx.tmp.path().join("project.lock");
     let run = fx.solve(SCANPY_PLAN, &out_lock);
 
@@ -4060,7 +4061,7 @@ async fn regression_scanpy_numpy_plan_solves_onto_one_numpy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn regression_scanpy_numpy_pinned_numpy_gives_the_chain() {
-    let fx = ScanpyNumpy::start().await;
+    let fx = PypiFixture::start(SCANPY_BASE).await;
     let out_lock = fx.tmp.path().join("project.lock");
     let run = fx.solve(&format!("{SCANPY_PLAN}numpy = \"==2.5.5\"\n"), &out_lock);
 
@@ -4085,7 +4086,7 @@ async fn regression_scanpy_numpy_pinned_numpy_gives_the_chain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn regression_scanpy_numpy_resolve_keeps_no_state_from_the_earlier_lock() {
-    let fx = ScanpyNumpy::start().await;
+    let fx = PypiFixture::start(SCANPY_BASE).await;
     let out_lock = fx.tmp.path().join("project.lock");
 
     // The earlier lock differs from the base catalog where the plan leaves a choice.
@@ -4116,5 +4117,38 @@ async fn regression_scanpy_numpy_resolve_keeps_no_state_from_the_earlier_lock() 
         fs::read_to_string(&fresh_lock).expect("read fresh lock"),
         "the re-solve must equal a solve with no earlier lock"
     );
+    assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}
+
+const INFLEXA_MDVTOOLS_BASE: &[(&str, &str)] = &[
+    ("anndata", "0.13.2"),
+    ("contourpy", "1.4.0"),
+    ("h5py", "3.16.0"),
+    ("matplotlib", "3.11.1"),
+    ("numpy", "2.5.2"),
+    ("pandas", "2.3.3"),
+    ("scanpy", "1.12.6"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_inflexa_mdvtools_keeps_the_base_anndata() {
+    // The second copy of the incident is in the index.
+    fixture_wheel("anndata", "0.13.5");
+    let fx = PypiFixture::start(INFLEXA_MDVTOOLS_BASE).await;
+    let out_lock = fx.tmp.path().join("project.lock");
+    let run = fx.solve("[pypi-dependencies]\ninflexa-mdvtools = \"*\"\n", &out_lock);
+
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "solved", "{}", run.doc);
+    assert_eq!(run.doc["dropped"], json!([]), "{}", run.doc);
+
+    for &(name, version) in INFLEXA_MDVTOOLS_BASE {
+        assert_eq!(pypi_copies(&out_lock, name), [version], "{name}");
+    }
+    assert_eq!(pypi_copies(&out_lock, "inflexa-mdvtools"), ["1.3.0.post1"]);
+    let (wheel, sha256) = fixture_wheel("inflexa-mdvtools", "1.3.0.post1");
+    let lock = fs::read_to_string(&out_lock).expect("read lockfile");
+    assert!(lock.contains(&wheel), "{lock}");
+    assert!(lock.contains(&sha256), "{lock}");
     assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
 }

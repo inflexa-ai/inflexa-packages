@@ -1,0 +1,9 @@
+Metadata-Version: 2.1
+Name: scanpy
+Version: 1.11.4
+Requires-Python: >=3.10
+Requires-Dist: anndata>=0.8
+Requires-Dist: h5py>=3.7.0
+Requires-Dist: matplotlib>=3.7.5
+Requires-Dist: numpy>=1.24.1
+Requires-Dist: pandas>=1.5.3
