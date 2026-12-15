@@ -105,3 +105,10 @@ When the `tools` environment resolves an R package, the conflict SHALL name the 
 #### Scenario: A re-solve keeps no state from the earlier lock
 - **WHEN** a `project.lock` from a solve of `pandas ==2.3.3` and `matplotlib ==3.11.2`, with `numpy 2.5.5`, exists at the `--output` path, and `project.toml` then requests the plan and `pandas ==2.3.3`
 - **THEN** `solve --json` exits `0`, the new `project.lock` holds `numpy 2.5.2` and `matplotlib 3.11.1`, and it is equal to the lock that the same request writes where no earlier lock exists
+
+### Requirement: Regression of the inflexa-mdvtools and anndata conflict
+`inflexa-pkg solve` SHALL keep one `anndata` for the request that the old package store refused: a base catalog with `scanpy 1.12.6` and `anndata 0.13.2`, and a plan that adds `inflexa-mdvtools`, which needs `anndata >=0.12.2,<0.14`, where `anndata 0.13.5` is in the index. The tests SHALL use an offline PyPI fixture with the real versions, and SHALL assert on the `--json` result.
+
+#### Scenario: inflexa-mdvtools keeps the base anndata
+- **WHEN** `project.toml` requests `inflexa-mdvtools` with no pin
+- **THEN** `solve --json` exits `0` with the outcome `solved` and an empty `dropped`, the `default` environment holds exactly one `anndata` (`0.13.2`) and `inflexa-mdvtools 1.3.0.post1`, each base package keeps its base version, and no archive is downloaded
