@@ -79,6 +79,7 @@ Each `inflexa-pkg` subcommand accepts `--json`. With `--json`, stdout holds one 
 
 - `solve` gives `conflict` with exit code `3`. The `conflict` object names the requirements of the conflict (`chain`), the derivation of the solver (`reason`), and a `suggestion`.
 - `load-check` and `elf-audit` give `failed` with exit code `1` and a list of `failures`.
+- A failed `elf-audit` result can also hold `notes`, the facts of the run that can explain some failures. Each note has an `id` and a `text`, and stderr shows its `text` on a `note:` line.
 - Each other failure gives `error` with a `class` (`usage`, `io`, or `network`), the `message` of stderr, and an optional `target`.
 
 A `solve` result also lists each unused catalog package that Tier 2 dropped, with the requirements that forced the drop (`needed_by`). To get the JSON Schema of the result of a subcommand, run the subcommand with `--json-schema` and no other argument:
