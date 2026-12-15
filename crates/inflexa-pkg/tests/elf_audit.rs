@@ -2341,11 +2341,71 @@ fn scenario_a_cache_library_that_finds_a_dependency_only_through_the_rpath_of_a_
     assert_eq!(
         findings,
         [format!(
-            "  lib/libmid.so.1 [{}]: unresolved DT_NEEDED `libleaf.so.1` (not found in prefix RPATH/RUNPATH or glibc floor); known until #33: executable in cache; materialize copies executables",
+            "  lib/libmid.so.1 [{}]: unresolved DT_NEEDED `libleaf.so.1` (not found in prefix RPATH/RUNPATH or glibc floor); may be the known #33 case (executable in cache; materialize copies executables after #33)",
             fs::canonicalize(&prefix)
                 .expect("canonical prefix")
                 .display()
         )],
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_the_issue_33_note_is_absent_on_a_true_finding_and_in_the_two_directory_case() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let cache = tmp.path().join("pkg-cache");
+
+    // `bin/tool` in the cache resolves `libleaf.so.1` for `libmid.so.1` through its `lib2`.
+    let cache_tool = |name: &str, rpath: &str| {
+        let tool = cache.join("a-1.0-0/bin").join(name);
+        write_file(
+            &tool,
+            x86_64_elf(header::ET_EXEC, &["libmid.so.1"], &[rpath]),
+        );
+        symlink_path(&tool, &prefix.join("bin").join(name));
+    };
+    cache_tool("tool", "$ORIGIN/../lib:$ORIGIN/../lib2");
+    // A second cache program without `lib2` really fails: a true finding on the cache path.
+    cache_tool("tool2", "$ORIGIN/../lib");
+    // A program of the prefix really fails through `lib/libmid.so.1`: a true finding.
+    write_file(
+        &prefix.join("bin/other"),
+        x86_64_elf(header::ET_EXEC, &["libmid.so.1"], &["$ORIGIN/../lib"]),
+    );
+    let mid = cache.join("a-1.0-0/lib/libmid.so.1");
+    write_file(
+        &mid,
+        x86_64_elf(header::ET_DYN, &["libleaf.so.1"], &["$ORIGIN"]),
+    );
+    symlink_path(&mid, &prefix.join("lib/libmid.so.1"));
+    // A second load path in another directory is not the mirror of the cache path.
+    symlink_path(&mid, &prefix.join("lib/other/libmid.so"));
+    write_file(
+        &cache.join("a-1.0-0/lib2/libleaf.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+
+    let out = run_elf_audit(&[&prefix], Some(&cache));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
+    let canonical_mid = fs::canonicalize(&mid).expect("canonical mid");
+    let finding = |file: String| {
+        format!(
+            "  {file} [{}]: unresolved DT_NEEDED `libleaf.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
+            canonical_prefix.display()
+        )
+    };
+    let findings: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        findings,
+        [
+            finding(canonical_mid.display().to_string()),
+            finding("lib/libmid.so.1".to_string()),
+            finding("lib/other/libmid.so".to_string()),
+        ],
         "{stderr}"
     );
 }

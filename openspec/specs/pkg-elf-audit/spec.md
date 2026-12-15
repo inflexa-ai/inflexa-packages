@@ -120,9 +120,13 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 - **WHEN** `<prefix>/bin/tool` is a symlink to a cache executable with `DT_RPATH` `$ORIGIN/../lib`, and `libmid.so.1` without `RPATH` finds `libleaf.so.1` only through that inherited `DT_RPATH`, and each library also has a symlink in `<prefix>/lib`
 - **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` audits `libmid.so.1` one time with the inherited `DT_RPATH` and exits with code `0`
 
-#### Scenario: A false finding of a cache library names issue 33
+#### Scenario: A possible false finding of a cache library names issue 33
 - **WHEN** a cache executable with `DT_RPATH` `$ORIGIN/../lib:$ORIGIN/../lib2` reaches the cache library `libmid.so.1` with `DT_RPATH` `$ORIGIN`, `libmid.so.1` finds `libleaf.so.1` only in `lib2` through the inherited `DT_RPATH`, and `<prefix>/lib/libmid.so.1` is a symlink to it
-- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libleaf.so.1` as unresolved for `lib/libmid.so.1`, and the detail ends with `known until #33: executable in cache; materialize copies executables`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libleaf.so.1` as unresolved for `lib/libmid.so.1`, and the detail ends with `may be the known #33 case (executable in cache; materialize copies executables after #33)`
+
+#### Scenario: The issue 33 note is absent on a true finding and in the two-directory case
+- **WHEN** the same cache library is also reached by a cache program without `lib2`, by a program of the prefix through `lib/libmid.so.1`, and by `dlopen` of a second symlink `lib/other/libmid.so`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libleaf.so.1` as unresolved for the cache path of `libmid.so.1`, for `lib/libmid.so.1`, and for `lib/other/libmid.so`, each without the note, and exits with code `1`
 
 #### Scenario: Cache library symlinks in two directories each expand their own `$ORIGIN`
 - **WHEN** `<prefix>/lib/liba.so.1` and `<prefix>/lib/other/liba.so` are symlinks to one cache library with `DT_RPATH` `$ORIGIN`, and its `DT_NEEDED` `libdep.so.1` is only in `<prefix>/lib`
