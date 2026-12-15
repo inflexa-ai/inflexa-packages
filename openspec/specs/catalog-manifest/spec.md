@@ -30,3 +30,10 @@ Defines the direct `pixi.toml` package manifest and the `r-sources.toml` upstrea
 #### Scenario: Malformed `[[git]]` entry or duplicate R package is rejected
 - **WHEN** a `[[git]]` entry uses a short/uppercase SHA, a non-HTTPS, unallowlisted host (including cluster DNS, IP, wildcard-IP, or arbitrary third-party host), port, host-only, query/fragment, or metacharacter URL, or invalid `subdir`, or when an R package name repeats across `cran`, `bioc`, and `git` (case-insensitively) or a `(repo, subdir)` repeats in `github`
 - **THEN** `check-r-sources` fails with a non-zero exit code naming the invalid entry or duplicate
+
+### Requirement: `build` environment pins the provisioner toolchain to `default`
+`pixi.toml` SHALL define the `build` environment from `[feature.build]` only (`no-default-feature = true`), with `gcc`, `gxx`, `gfortran`, `cmake`, `make`, `git`, `rattler-build`, and `uv` from `conda-forge`, in the solve group of `default`. Each package that `build` and `default` both lock SHALL have the same record in both environments for each platform.
+
+#### Scenario: The build environment shares the compiler records of default
+- **WHEN** `pixi lock --check` passes and `pixi.lock` is read for `linux-64` and `linux-aarch64`
+- **THEN** `build` holds `gcc_impl`, `gxx_impl`, `gfortran_impl`, `cmake`, `make`, `git`, `rattler-build`, and `uv` for the platform, and each package name that `default` also holds has the same URL in both environments
