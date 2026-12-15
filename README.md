@@ -82,7 +82,7 @@ Each `inflexa-pkg` subcommand accepts `--json`. With `--json`, stdout holds one 
 - A failed `elf-audit` result can also hold `notes`, the facts of the run that can explain some failures. Each note has an `id` and a `text`, and stderr shows its `text` on a `note:` line.
 - Each other failure gives `error` with a `class` (`usage`, `io`, or `network`), the `message` of stderr, and an optional `target`.
 
-A `solve` result also lists each unused catalog package that Tier 2 dropped, with the requirements that forced the drop (`needed_by`). To get the JSON Schema of the result of a subcommand, run the subcommand with `--json-schema` and no other argument:
+A `solve` result also lists each unused catalog package that Tier 2 dropped, with the requirements that forced the drop (`needed_by`). The result lists each base package that the solve moved to a different version (`moved`), with the requirements that forced the move. When a different version of the forcing project package keeps the base version of the moved package, the move gives that requirement with `==<version>` as `pin`, with the `suggestion` `pin-base`. To get the JSON Schema of the result of a subcommand, run the subcommand with `--json-schema` and no other argument:
 
 ```bash
 cargo run --locked -p inflexa-pkg -- solve --json-schema

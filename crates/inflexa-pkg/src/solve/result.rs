@@ -30,6 +30,14 @@ pub enum Suggestion {
     NamedEnvironment,
 }
 
+/// A suggestion for a base package that a solve moved. It is a type of its own, so that the
+/// schema of `conflict.suggestion` does not list it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum MoveSuggestion {
+    PinBase,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub enum RequirementSource {
     #[serde(rename = "project")]
@@ -90,6 +98,24 @@ impl Requirement {
             exact_pin: false,
         }
     }
+
+    /// A catalog package pinned to its base version, as pass 1 of a solve requires it.
+    pub(crate) fn base_pin(name: &str, version: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            specifier: format!("=={version}"),
+            source: RequirementSource::BaseLock,
+            exact_pin: true,
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.specifier == "*" {
+            self.name.clone()
+        } else {
+            format!("{} {}", self.name, self.specifier)
+        }
+    }
 }
 
 /// A conda pin is one clause `==<version>` of an AND group, or an OR group whose branches each
@@ -131,15 +157,15 @@ pub struct SolveConflict {
     pub chain: Vec<Requirement>,
     #[serde(serialize_with = "serialize_redacted")]
     pub reason: String,
-    #[schemars(required, schema_with = "nullable_suggestion")]
+    #[schemars(required, schema_with = "nullable::<Suggestion>")]
     suggestion: Option<Suggestion>,
 }
 
-// `schemars` drops `null` from a required `Option`, but `suggestion` is always present and can be
-// null.
-fn nullable_suggestion(generator: &mut SchemaGenerator) -> Schema {
-    let suggestion = generator.subschema_for::<Suggestion>();
-    json_schema!({ "anyOf": [suggestion, { "type": "null" }] })
+// `schemars` drops `null` from a required `Option`, but a field of this schema is always present
+// and can be null.
+fn nullable<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
+    let schema = generator.subschema_for::<T>();
+    json_schema!({ "anyOf": [schema, { "type": "null" }] })
 }
 
 impl SolveConflict {
@@ -184,12 +210,48 @@ pub struct Dropped {
     pub needed_by: Vec<Requirement>,
 }
 
+/// One base package whose solved version differs from its base version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Moved {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub ecosystem: Ecosystem,
+    pub environment: String,
+    pub platform: String,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub reason: String,
+    pub needed_by: Vec<Requirement>,
+    #[serde(flatten)]
+    pub advice: MoveAdvice,
+}
+
+/// The suggestion of a move and its pin. `MoveAdvice::new` is the only constructor, thus
+/// `suggestion` is `pin-base` exactly when `pin` is not null.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MoveAdvice {
+    #[schemars(required, schema_with = "nullable::<MoveSuggestion>")]
+    suggestion: Option<MoveSuggestion>,
+    #[schemars(required, schema_with = "nullable::<Requirement>")]
+    pin: Option<Requirement>,
+}
+
+impl MoveAdvice {
+    pub(crate) fn new(pin: Option<Requirement>) -> Self {
+        Self {
+            suggestion: pin.as_ref().map(|_| MoveSuggestion::PinBase),
+            pin,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct SolveSummary {
     pub lock: String,
     pub platforms: Vec<String>,
     pub envs: BTreeMap<String, String>,
     pub dropped: Vec<Dropped>,
+    pub moved: Vec<Moved>,
 }
 
 impl Report for SolveSummary {
@@ -207,6 +269,33 @@ impl Report for SolveSummary {
                 first.platform,
                 names.join(", ")
             ));
+        }
+        for moved in &self.moved {
+            out.push_str(&format!(
+                "moved {} base package `{}` in `{}` ({}): {} -> {}, ",
+                variant_name(&moved.ecosystem),
+                moved.name,
+                moved.environment,
+                moved.platform,
+                moved.from,
+                moved.to,
+            ));
+            if moved.needed_by.is_empty() {
+                out.push_str("the base version does not solve alone");
+            } else {
+                let needed_by: Vec<String> =
+                    moved.needed_by.iter().map(Requirement::text).collect();
+                out.push_str(&format!("needed by {}", needed_by.join(", ")));
+            }
+            if let Some(pin) = &moved.advice.pin {
+                out.push_str(&format!(
+                    "; pin `{}` keeps `{}` at {}",
+                    pin.text(),
+                    moved.name,
+                    moved.from
+                ));
+            }
+            out.push('\n');
         }
         out.push_str(&format!("solved lockfile: {}\n", self.lock));
         for (name, path) in &self.envs {
@@ -306,6 +395,46 @@ mod tests {
         assert!(!conda("numpy 2.1.*").exact_pin);
         assert!(!conda("numpy >=2.1").exact_pin);
         assert!(!Requirement::base_lock("numpy").exact_pin);
+        assert!(Requirement::base_pin("numpy", "2.1.0").exact_pin);
+    }
+
+    #[test]
+    fn a_move_gives_its_pin_and_one_text_line() {
+        let moved = |pin| Moved {
+            name: "anndata".to_string(),
+            from: "0.13.2".to_string(),
+            to: "0.12.2".to_string(),
+            ecosystem: Ecosystem::Pypi,
+            environment: "default".to_string(),
+            platform: "linux-64".to_string(),
+            reason: String::new(),
+            needed_by: vec![pypi("mdvtools==1.4.0")],
+            advice: MoveAdvice::new(pin),
+        };
+        let with_pin = serde_json::to_value(moved(Some(pypi("mdvtools==1.2.4")))).expect("json");
+        assert_eq!(with_pin["suggestion"], "pin-base");
+        assert_eq!(with_pin["pin"]["specifier"], "==1.2.4");
+        let without = serde_json::to_value(moved(None)).expect("json");
+        assert!(
+            without["suggestion"].is_null() && without["pin"].is_null(),
+            "{without}"
+        );
+
+        let alone = Moved {
+            needed_by: Vec::new(),
+            ..moved(None)
+        };
+        let summary = SolveSummary {
+            lock: "project.lock".to_string(),
+            moved: vec![moved(Some(pypi("mdvtools==1.2.4"))), alone],
+            ..SolveSummary::default()
+        };
+        assert_eq!(
+            summary.format_report(),
+            "moved pypi base package `anndata` in `default` (linux-64): 0.13.2 -> 0.12.2, needed by mdvtools ==1.4.0; pin `mdvtools ==1.2.4` keeps `anndata` at 0.13.2\n\
+             moved pypi base package `anndata` in `default` (linux-64): 0.13.2 -> 0.12.2, the base version does not solve alone\n\
+             solved lockfile: project.lock\n"
+        );
     }
 
     #[test]

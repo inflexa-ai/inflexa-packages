@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use inflexa_pkg::error::{EXIT_CONFLICT, EXIT_ERROR, EXIT_NETWORK, EXIT_OK, EXIT_USAGE};
 use rattler_conda_types::RepoData;
-use rattler_lock::LockFile;
+use rattler_lock::{LockFile, PypiPackageData};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -238,6 +238,10 @@ fn wheel_metadata(name: &str, version: &str, requires_dist: &[&str]) -> String {
 }
 
 fn build_standard_local_pypi_routes() -> BTreeMap<String, (u16, String, Vec<u8>)> {
+    build_pep503_routes(standard_local_pypi_packages())
+}
+
+fn standard_local_pypi_packages() -> BTreeMap<&'static str, Vec<PypiWheelEntry>> {
     let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
     pkgs.insert(
         "numpy",
@@ -294,7 +298,7 @@ fn build_standard_local_pypi_routes() -> BTreeMap<String, (u16, String, Vec<u8>)
             is_wheel: false,
         }],
     );
-    build_pep503_routes(pkgs)
+    pkgs
 }
 
 fn write_base_lock_yaml(
@@ -612,7 +616,7 @@ fn pypi_versions_in_lock(lock_path: &Path, env_name: &str) -> BTreeMap<String, S
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_tier1_soft_prefers_base_pins_and_resolves_locked_sdists() {
+async fn scenario_tier1_keeps_base_pins_and_resolves_locked_sdists() {
     let tmp = TempDir::new().expect("tempdir");
     let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
     let (pypi_addr, downloads, server) =
@@ -689,6 +693,7 @@ bedtools = ">=2.31"
         !stdout.contains("tier 2:"),
         "unexpected Tier 2 drop: {stdout}"
     );
+    assert!(!stdout.contains("moved "), "unexpected move: {stdout}");
 
     // Tier 1 kept `core == 1.0.0`, `numpy == 2.1.0`, `annoy == 1.17.3` (locked sdist),
     // and added `extra-lib`, `polars`, and `bedtools` (in `tools` only).
@@ -722,6 +727,54 @@ bedtools = ">=2.31"
     assert_eq!(def_pypi.get("annoy").map(String::as_str), Some("1.17.3"));
 
     // Zero wheel or sdist archive downloads occurred during resolution.
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_pypi_base_pin_refuses_a_local_variant_of_the_base_version() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+    let mut pkgs = standard_local_pypi_packages();
+    pkgs.get_mut("numpy").expect("numpy").push(PypiWheelEntry {
+        filename: "numpy-2.1.0+cpu-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
+        metadata: wheel_metadata("numpy", "2.1.0+cpu", &[]),
+        is_wheel: true,
+    });
+    let (pypi_addr, downloads, server) = start_mock_http_server(build_pep503_routes(pkgs)).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        write_base_lock_yaml(&cf_url, &bio_url, &pypi_index, &pypi_base, false),
+    )
+    .expect("write base.lock");
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write channels.toml");
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[pypi-dependencies]\npolars = \">=1.0\"\n").expect("write project.toml");
+
+    let out_lock = tmp.path().join("project.lock");
+    let run = solve_json(
+        &base_lock,
+        &project,
+        &config,
+        &out_lock,
+        &tmp.path().join("cache"),
+    );
+    server.abort();
+
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["moved"], json!([]), "{}", run.doc);
+    let def_pypi = pypi_versions_in_lock(&out_lock, "default");
+    assert_eq!(def_pypi.get("numpy").map(String::as_str), Some("2.1.0"));
+    assert_eq!(def_pypi.get("polars").map(String::as_str), Some("1.30.0"));
     assert_eq!(downloads.load(Ordering::SeqCst), 0);
 }
 
@@ -853,6 +906,62 @@ numpy = ">=2.3"
         "{legacy}"
     );
 
+    // The final solve of Tier 2 moves requested and kept base packages, and reports each move.
+    // `core >=2.0` and `numpy >=2.3` exclude their base versions, thus each is the move of its
+    // package. The move of `alpha` names `core >=2.0`, a request on a base package, whose pin
+    // would undo that request.
+    let moved: Vec<Value> = run.doc["moved"]
+        .as_array()
+        .expect("moved")
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": entry["name"],
+                "from": entry["from"],
+                "to": entry["to"],
+                "ecosystem": entry["ecosystem"],
+                "needed_by": entry["needed_by"],
+                "suggestion": entry["suggestion"],
+                "pin": entry["pin"],
+            })
+        })
+        .collect();
+    assert_eq!(
+        moved,
+        [
+            json!({
+                "name": "alpha", "from": "1.0.0", "to": "2.0.0", "ecosystem": "conda",
+                "needed_by": [requirement("core", ">=2.0", "project")],
+                "suggestion": null, "pin": null,
+            }),
+            json!({
+                "name": "core", "from": "1.0.0", "to": "2.0.0", "ecosystem": "conda",
+                "needed_by": [requirement("core", ">=2.0", "project")],
+                "suggestion": null, "pin": null,
+            }),
+            json!({
+                "name": "numpy", "from": "2.1.0", "to": "2.4.0", "ecosystem": "pypi",
+                "needed_by": [requirement("numpy", ">=2.3", "project")],
+                "suggestion": null, "pin": null,
+            }),
+        ],
+        "{}",
+        run.doc
+    );
+    assert!(
+        run.doc["moved"]
+            .as_array()
+            .expect("moved")
+            .iter()
+            .all(|entry| entry["environment"] == "default"
+                && entry["platform"] == "linux-64"
+                && entry["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains(entry["name"].as_str().unwrap_or("?")))),
+        "{}",
+        run.doc
+    );
+
     assert_eq!(
         out.status.code(),
         Some(i32::from(EXIT_OK)),
@@ -872,6 +981,12 @@ numpy = ">=2.3"
         ),
         "stdout missing PyPI Tier 2 drop report for `legacy-pkg`: {stdout}\nlockfile:\n{}",
         fs::read_to_string(&out_lock).unwrap_or_default()
+    );
+    assert!(
+        stdout.contains(
+            "moved pypi base package `numpy` in `default` (linux-64): 2.1.0 -> 2.4.0, needed by numpy >=2.3\n"
+        ),
+        "stdout missing the move of `numpy`: {stdout}"
     );
 
     let def_conda = conda_versions_in_lock(&out_lock, "default");
@@ -2432,30 +2547,60 @@ packages:
     )
     .expect("write py313 project");
     let out_py313 = tmp.path().join("py313.lock");
-    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
-        .args(["solve", "--base-lock"])
-        .arg(&base_lock)
-        .args(["--project"])
-        .arg(&proj_py313)
-        .args(["--config"])
-        .arg(&config)
-        .args(["--output"])
-        .arg(&out_py313)
-        .args(["--cache-dir"])
-        .arg(tmp.path().join("cache-py313"))
-        .output()
-        .expect("run py313 upgrade solve");
-    server.abort();
-    assert_eq!(
-        out.status.code(),
-        Some(i32::from(EXIT_OK)),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let run = solve_json(
+        &base_lock,
+        &proj_py313,
+        &config,
+        &out_py313,
+        &tmp.path().join("cache-py313"),
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    server.abort();
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
     assert!(
-        stdout.contains("py312-only"),
-        "python 3.13 upgrade must drop py312-only, stdout: {stdout}"
+        run.stderr.contains("py312-only"),
+        "python 3.13 upgrade must drop py312-only, stderr: {}",
+        run.stderr
+    );
+    // The PyPI base `numpy ==2.1.0` has no cp313 wheel, thus its base version does not solve
+    // alone and no requirement is named.
+    let moved: Vec<Value> = run.doc["moved"]
+        .as_array()
+        .expect("moved")
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": entry["name"],
+                "ecosystem": entry["ecosystem"],
+                "from": entry["from"],
+                "to": entry["to"],
+                "needed_by": entry["needed_by"],
+                "suggestion": entry["suggestion"],
+                "pin": entry["pin"],
+            })
+        })
+        .collect();
+    assert_eq!(
+        moved,
+        [
+            json!({
+                "name": "python", "ecosystem": "conda", "from": "3.12.16", "to": "3.13.2",
+                "needed_by": [requirement("python", "==3.13.2", "project")],
+                "suggestion": null, "pin": null,
+            }),
+            json!({
+                "name": "numpy", "ecosystem": "pypi", "from": "2.1.0", "to": "2.4.0",
+                "needed_by": [], "suggestion": null, "pin": null,
+            }),
+        ],
+        "{}",
+        run.doc
+    );
+    assert!(
+        run.stderr.contains(
+            "moved pypi base package `numpy` in `default` (linux-64): 2.1.0 -> 2.4.0, the base version does not solve alone\n"
+        ),
+        "{}",
+        run.stderr
     );
     let pypi_313 = pypi_versions_in_lock(&out_py313, "default");
     assert_eq!(pypi_313.get("numpy").map(String::as_str), Some("2.4.0"));
@@ -4043,6 +4188,18 @@ async fn regression_scanpy_numpy_plan_solves_onto_one_numpy() {
     assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
     assert_eq!(run.doc["outcome"], "solved", "{}", run.doc);
     assert_eq!(run.doc["dropped"], json!([]), "{}", run.doc);
+    assert_eq!(
+        moves(&run.doc),
+        [move_of(
+            "numpy",
+            "2.5.5",
+            "2.5.2",
+            requirement("anndata", "==0.13.2", "project"),
+            Some(("anndata", "0.13.5")),
+        )],
+        "{}",
+        run.doc
+    );
 
     // One `numpy` record: one owner of `f2py`.
     for (name, version) in [
@@ -4057,6 +4214,32 @@ async fn regression_scanpy_numpy_plan_solves_onto_one_numpy() {
         assert_eq!(pypi_copies(&out_lock, name), [version], "{name}");
     }
     assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}
+
+// The fixture has no extras: uv warns on the unknown extra `lazy`, and solves as without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_scanpy_numpy_pin_keeps_the_extras_of_the_request() {
+    let fx = PypiFixture::start(SCANPY_BASE).await;
+    let out_lock = fx.tmp.path().join("project.lock");
+    let plan = SCANPY_PLAN.replace(
+        "anndata = \"==0.13.2\"",
+        "anndata = { version = \"==0.13.2\", extras = [\"lazy\"] }",
+    );
+    let run = fx.solve(&plan, &out_lock);
+
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    let moved = run.doc["moved"].as_array().expect("moved");
+    assert_eq!(moved.len(), 1, "{}", run.doc);
+    assert_eq!(
+        (&moved[0]["name"], &moved[0]["needed_by"], &moved[0]["pin"]),
+        (
+            &json!("numpy"),
+            &json!([requirement("anndata", "[lazy]==0.13.2", "project")]),
+            &requirement("anndata", "[lazy]==0.13.5", "project"),
+        ),
+        "{}",
+        run.doc
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4095,6 +4278,20 @@ async fn regression_scanpy_numpy_resolve_keeps_no_state_from_the_earlier_lock() 
     assert_eq!(first.code, i32::from(EXIT_OK), "stderr: {}", first.stderr);
     assert_eq!(pypi_copies(&out_lock, "numpy"), ["2.5.5"]);
     assert_eq!(pypi_copies(&out_lock, "matplotlib"), ["3.11.2"]);
+    // The pin of `matplotlib` is the request: its move names the pin and gets no suggestion. The
+    // pin of `pandas` equals its base version and moves nothing.
+    assert_eq!(
+        moves(&first.doc),
+        [move_of(
+            "matplotlib",
+            "3.11.1",
+            "3.11.2",
+            requirement("matplotlib", "==3.11.2", "project"),
+            None,
+        )],
+        "{}",
+        first.doc
+    );
 
     let request = format!("{SCANPY_PLAN}pandas = \"==2.3.3\"\n");
     let resolve = fx.solve(&request, &out_lock);
@@ -4141,6 +4338,7 @@ async fn regression_inflexa_mdvtools_keeps_the_base_anndata() {
     assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
     assert_eq!(run.doc["outcome"], "solved", "{}", run.doc);
     assert_eq!(run.doc["dropped"], json!([]), "{}", run.doc);
+    assert_eq!(run.doc["moved"], json!([]), "{}", run.doc);
 
     for &(name, version) in INFLEXA_MDVTOOLS_BASE {
         assert_eq!(pypi_copies(&out_lock, name), [version], "{name}");
@@ -4150,5 +4348,138 @@ async fn regression_inflexa_mdvtools_keeps_the_base_anndata() {
     let lock = fs::read_to_string(&out_lock).expect("read lockfile");
     assert!(lock.contains(&wheel), "{lock}");
     assert!(lock.contains(&sha256), "{lock}");
+    assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}
+
+/// The fields of each move that the regressions assert, without `reason`, which each move must
+/// give for its own package.
+fn moves(doc: &Value) -> Vec<Value> {
+    doc["moved"]
+        .as_array()
+        .expect("moved")
+        .iter()
+        .map(|entry| {
+            let name = entry["name"].as_str().expect("name");
+            assert!(
+                entry["reason"].as_str().is_some_and(|r| r.contains(name)),
+                "{entry}"
+            );
+            assert_eq!(
+                (
+                    &entry["environment"],
+                    &entry["platform"],
+                    &entry["ecosystem"]
+                ),
+                (&json!("default"), &json!("linux-64"), &json!("pypi")),
+                "{entry}"
+            );
+            json!({
+                "name": name,
+                "from": entry["from"],
+                "to": entry["to"],
+                "needed_by": entry["needed_by"],
+                "suggestion": entry["suggestion"],
+                "pin": entry["pin"],
+            })
+        })
+        .collect()
+}
+
+fn move_of(name: &str, from: &str, to: &str, needed_by: Value, pin: Option<(&str, &str)>) -> Value {
+    json!({
+        "name": name,
+        "from": from,
+        "to": to,
+        "needed_by": [needed_by],
+        "suggestion": pin.map(|_| "pin-base"),
+        "pin": pin.map(|(name, version)| requirement(name, &format!("=={version}"), "project")),
+    })
+}
+
+const MDVTOOLS_NO_PIN: &str = "[pypi-dependencies]\ninflexa-mdvtools = \"*\"\nmdvtools = \"*\"\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_mdvtools_with_no_pin_keeps_the_base() {
+    // The newest `mdvtools` must be a candidate that moves the base.
+    fixture_wheel("mdvtools", "1.4.0");
+    let fx = PypiFixture::start(INFLEXA_MDVTOOLS_BASE).await;
+    let out_lock = fx.tmp.path().join("project.lock");
+    let run = fx.solve(MDVTOOLS_NO_PIN, &out_lock);
+
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "solved", "{}", run.doc);
+    assert_eq!(run.doc["dropped"], json!([]), "{}", run.doc);
+    for &(name, version) in INFLEXA_MDVTOOLS_BASE {
+        assert_eq!(pypi_copies(&out_lock, name), [version], "{name}");
+    }
+    assert_eq!(pypi_copies(&out_lock, "mdvtools"), ["1.2.4"]);
+    assert_eq!(pypi_copies(&out_lock, "inflexa-mdvtools"), ["1.3.0.post1"]);
+    assert_eq!(run.doc["moved"], json!([]), "{}", run.doc);
+    assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_mdvtools_pin_reports_each_move() {
+    let fx = PypiFixture::start(INFLEXA_MDVTOOLS_BASE).await;
+    let out_lock = fx.tmp.path().join("project.lock");
+    let run = fx.solve(
+        "[pypi-dependencies]\ninflexa-mdvtools = \"*\"\nmdvtools = \"==1.4.0\"\n",
+        &out_lock,
+    );
+
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "solved", "{}", run.doc);
+    assert_eq!(run.doc["dropped"], json!([]), "{}", run.doc);
+    let pin = requirement("mdvtools", "==1.4.0", "project");
+    let keep = Some(("mdvtools", "1.2.4"));
+    assert_eq!(
+        moves(&run.doc),
+        [
+            move_of("anndata", "0.13.2", "0.12.2", pin.clone(), keep),
+            move_of("numpy", "2.5.2", "2.2.6", pin.clone(), keep),
+            move_of("pandas", "2.3.3", "2.3.2", pin.clone(), keep),
+            move_of("scanpy", "1.12.6", "1.11.4", pin, keep),
+        ],
+        "{}",
+        run.doc
+    );
+    assert_eq!(pypi_copies(&out_lock, "anndata"), ["0.12.2"]);
+    assert!(
+        run.stderr.contains(
+            "moved pypi base package `anndata` in `default` (linux-64): 0.13.2 -> 0.12.2, needed by mdvtools ==1.4.0; pin `mdvtools ==1.2.4` keeps `anndata` at 0.13.2\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}
+
+/// Each PyPI record of `default` by name, with its version, location, and hashes.
+fn pypi_records_in_lock(lock_path: &Path) -> BTreeMap<String, PypiPackageData> {
+    let raw = fs::read_to_string(lock_path).expect("read lockfile");
+    let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse lockfile");
+    let env = lock.environment("default").expect("default environment");
+    let platform = lock.platform("linux-64").expect("linux-64 platform");
+    env.pypi_packages(platform)
+        .expect("pypi packages")
+        .map(|pkg| (pkg.name().to_string(), pkg.clone()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_mdvtools_resolve_without_mdvtools_changes_nothing_else() {
+    let fx = PypiFixture::start(INFLEXA_MDVTOOLS_BASE).await;
+    let out_lock = fx.tmp.path().join("project.lock");
+    let first = fx.solve(MDVTOOLS_NO_PIN, &out_lock);
+    assert_eq!(first.code, i32::from(EXIT_OK), "stderr: {}", first.stderr);
+    assert_eq!(pypi_copies(&out_lock, "mdvtools"), ["1.2.4"]);
+    let mut earlier = pypi_records_in_lock(&out_lock);
+    assert!(earlier.remove("mdvtools").is_some());
+
+    let run = fx.solve("[pypi-dependencies]\ninflexa-mdvtools = \"*\"\n", &out_lock);
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "solved", "{}", run.doc);
+    assert_eq!(run.doc["moved"], json!([]), "{}", run.doc);
+    assert_eq!(pypi_records_in_lock(&out_lock), earlier);
     assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
 }

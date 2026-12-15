@@ -26,8 +26,8 @@ use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, build_gateway, conda_root, solve_conda};
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
 pub use crate::solve::result::{
-    ConflictRoot, Dropped, Ecosystem, Requirement, RequirementSource, SolveConflict, SolveResult,
-    SolveSummary, Solver, Suggestion,
+    ConflictRoot, Dropped, Ecosystem, Moved, Requirement, RequirementSource, SolveConflict,
+    SolveResult, SolveSummary, Solver, Suggestion,
 };
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -79,6 +79,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
     let gateway = build_gateway(cache_dir)?;
 
     let mut dropped = Vec::new();
+    let mut moved = Vec::new();
 
     let default_solved = solve_default_like_env(
         &gateway,
@@ -90,6 +91,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         &request.manifest.default_pypi,
         cache_dir,
         &mut dropped,
+        &mut moved,
     )
     .await?;
 
@@ -128,6 +130,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
                 &request.manifest.tools_conda,
             )?;
             dropped.extend(conda_out.dropped);
+            moved.extend(conda_out.moved);
 
             tools_solved.insert(
                 target.data.name.as_str().to_string(),
@@ -152,6 +155,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
             &env_manifest.pypi,
             cache_dir,
             &mut dropped,
+            &mut moved,
         )
         .await?;
 
@@ -186,6 +190,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
             .collect(),
         envs,
         dropped,
+        moved,
     })
 }
 
@@ -203,6 +208,7 @@ async fn solve_default_like_env(
     requested_pypi: &[pep508_rs::Requirement],
     cache_dir: &Path,
     dropped: &mut Vec<Dropped>,
+    moved: &mut Vec<Moved>,
 ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
     let mut solved = BTreeMap::new();
     for target in target_platforms {
@@ -223,6 +229,7 @@ async fn solve_default_like_env(
         .await?;
 
         dropped.extend(conda_out.dropped);
+        moved.extend(conda_out.moved);
 
         let base_python = find_python_version(&base_conda);
         let solved_python = find_python_version(&conda_out.records);
@@ -248,6 +255,7 @@ async fn solve_default_like_env(
             })
             .await?;
             dropped.extend(pypi_out.dropped);
+            moved.extend(pypi_out.moved);
             pypi_out.packages
         };
 
