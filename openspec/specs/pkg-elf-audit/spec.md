@@ -17,7 +17,7 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 - **THEN** `inflexa-pkg elf-audit` exits with code `1` and names the corrupt file in stderr
 
 ### Requirement: `DT_NEEDED` resolution obeys `RUNPATH`/`RPATH` precedence, `$ORIGIN`, and prefix boundaries
-`inflexa-pkg elf-audit` SHALL resolve each `DT_NEEDED` entry using Linux `ld.so` search rules (`DT_RUNPATH` supersedes both own and inherited `DT_RPATH` and is never inherited by dependencies; `DT_RPATH` propagates transitively along `DT_NEEDED` edges when the dependency has no `DT_RUNPATH`; a non-ELF or corrupt name match stops immediately with an error while a wrong-ABI valid ELF continues searching later search directories per glibc `open_verify`), expand `$ORIGIN` and `${ORIGIN}` relative to each ELF file's canonical directory, reject unsafe active `DT_RPATH`/`DT_RUNPATH` entries (empty colon-separated tokens, CWD-relative entries, escaping directory symlinks, or paths resolving outside the audited prefix), reject ELF file symlinks whose canonical target escapes the audited prefix root, verify that every resolved library is an ABI-compatible ELF regular file inside the prefix, fail with a named error when the inherited `DT_RPATH` search list of an ELF passes 256 unique directories, and ignore `LD_LIBRARY_PATH` completely.
+`inflexa-pkg elf-audit` SHALL resolve each `DT_NEEDED` entry using Linux `ld.so` search rules (`DT_RUNPATH` supersedes both own and inherited `DT_RPATH` and is never inherited by dependencies; `DT_RPATH` propagates transitively along `DT_NEEDED` edges when the dependency has no `DT_RUNPATH`; a non-ELF or corrupt name match stops immediately with an error while a wrong-ABI valid ELF continues searching later search directories per glibc `open_verify`), expand `$ORIGIN` and `${ORIGIN}` relative to the canonical directory of each ELF file of the prefix, and for an ELF file that a symlink reaches in the `--pkg-cache` root as `ld.so` does (a program, `ET_EXEC`, `DF_1_PIE`, or `PT_INTERP` without `DT_SONAME`, against the directory of its canonical path, and a library against the directory of the path that loads it), reject unsafe active `DT_RPATH`/`DT_RUNPATH` entries (empty colon-separated tokens, CWD-relative entries, escaping directory symlinks, or paths resolving outside the audited prefix and outside the `--pkg-cache` root), reject ELF file symlinks whose canonical target escapes the audited prefix root and the `--pkg-cache` root, verify that every resolved library is an ABI-compatible ELF regular file inside the prefix or the `--pkg-cache` root, fail with a named error when the inherited `DT_RPATH` search list of an ELF passes 256 unique directories, and ignore `LD_LIBRARY_PATH` completely.
 
 #### Scenario: Shared library linking an absent SONAME is rejected with file and SONAME
 - **WHEN** a shared library in `<prefix>/lib/libbroken.so` lists `DT_NEEDED` `libmissing.so.9` that does not exist in its `RPATH`/`RUNPATH` inside `<prefix>` and is not in the glibc floor
@@ -40,7 +40,7 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 - **THEN** `inflexa-pkg elf-audit` resolves `libfoo.so.1` inside `<prefix>` and exits with code `0`
 
 #### Scenario: Unsafe `RPATH`/`RUNPATH` entries and `LD_LIBRARY_PATH` fail the audit
-- **WHEN** an ELF binary defines an empty colon-separated token, a CWD-relative entry, or an out-of-prefix path in its active `DT_RPATH`/`DT_RUNPATH` (even if a later token resolves `DT_NEEDED`), or relies on `LD_LIBRARY_PATH` in the environment
+- **WHEN** an ELF binary defines an empty colon-separated token, a CWD-relative entry, or a path outside the prefix and outside the `--pkg-cache` root in its active `DT_RPATH`/`DT_RUNPATH` (even if a later token resolves `DT_NEEDED`), or relies on `LD_LIBRARY_PATH` in the environment
 - **THEN** `inflexa-pkg elf-audit` ignores `LD_LIBRARY_PATH`, rejects the unsafe search path or unresolved SONAME, and exits with code `1`
 
 #### Scenario: Transitively inherited `DT_RPATH` past 64 directories resolves without truncation
@@ -75,12 +75,63 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 - **THEN** `inflexa-pkg elf-audit` rejects the SONAME as unresolved and exits with code `1`
 
 ### Requirement: Separate prefix auditing enforces `/opt/env` and `/opt/tools` isolation
-`inflexa-pkg elf-audit` SHALL audit each `--prefix` independently so that a binary in one prefix (such as `/opt/tools`) cannot resolve a `DT_NEEDED` entry through an `RPATH` or `RUNPATH` pointing into another prefix (such as `/opt/env`) or outside its own prefix root.
+`inflexa-pkg elf-audit` SHALL audit each `--prefix` independently so that a binary in one prefix (such as `/opt/tools`) cannot resolve a `DT_NEEDED` entry through an `RPATH` or `RUNPATH` pointing into another prefix (such as `/opt/env`) or outside its own prefix root and the `--pkg-cache` root. The `--pkg-cache` root never holds a prefix.
 
 #### Scenario: Cross-prefix RPATH from `/opt/tools` into `/opt/env` is rejected
 - **WHEN** `inflexa-pkg elf-audit --prefix <env_prefix> --prefix <tools_prefix>` runs and an ELF binary in `<tools_prefix>` has `RPATH` pointing into `<env_prefix>/lib` where `libshared.so.1` exists (but `<tools_prefix>/lib` lacks `libshared.so.1`)
 - **THEN** `inflexa-pkg elf-audit` rejects the binary in `<tools_prefix>`, names the file and `libshared.so.1`, and exits with code `1`
 
 #### Scenario: File symlink escaping the audited prefix is rejected
-- **WHEN** `inflexa-pkg elf-audit --prefix <tools_prefix>` runs (alone or alongside `<env_prefix>`) and `<tools_prefix>/lib/libshared.so.1` is a symlink whose canonical target lies outside `<tools_prefix>` (such as `<env_prefix>/lib/libshared.so.1` or a host library directory)
+- **WHEN** `inflexa-pkg elf-audit --prefix <tools_prefix>` runs (alone or alongside `<env_prefix>`) and `<tools_prefix>/lib/libshared.so.1` is a symlink whose canonical target lies outside `<tools_prefix>` and outside the `--pkg-cache` root when one is given (such as `<env_prefix>/lib/libshared.so.1` or a host library directory)
 - **THEN** `inflexa-pkg elf-audit` rejects the escaping symlink and exits with code `1`
+
+### Requirement: Read-only package cache root
+`inflexa-pkg elf-audit` SHALL take one optional `--pkg-cache <path>`, the read-only package cache that `inflexa-pkg materialize --pkg-cache` linked the prefix to in symlink mode, make it canonical one time before the audit, and exit with an error before the audit when the path is missing or is not a directory, and SHALL exit with code `2` before it reads a prefix when the cache root is a prefix, holds a prefix, or is inside a prefix. A path whose canonical form is inside the prefix or inside the cache root SHALL be permitted. An ELF file that a symlink of the prefix reaches in the cache root SHALL be audited at its path in the prefix, and a library in an `RPATH`/`RUNPATH` directory of the cache root SHALL be read when a lookup first names it and audited as a dependency. Without `--pkg-cache`, the audit and its messages SHALL not change.
+
+#### Scenario: A prefix that materialize links into a read-only cache passes with the cache root
+- **WHEN** `inflexa-pkg materialize` makes a prefix in symlink mode from a read-only `pkg-cache/` on another mount, and `inflexa-pkg elf-audit --prefix <prefix> --pkg-cache <pkg-cache>` runs
+- **THEN** `inflexa-pkg elf-audit` audits each ELF file that a symlink reaches in the cache and exits with code `0`
+
+#### Scenario: Without the cache root, a symlink into the cache still fails
+- **WHEN** `inflexa-pkg elf-audit --prefix <prefix>` runs without `--pkg-cache` on the same prefix
+- **THEN** `inflexa-pkg elf-audit` reports each ELF file symlink into the cache as escaping the prefix and exits with code `1`
+
+#### Scenario: A symlink that escapes the prefix and the cache root fails
+- **WHEN** `inflexa-pkg elf-audit --prefix <prefix> --pkg-cache <pkg-cache>` runs and an ELF file symlink of the prefix, or an `RPATH`/`RUNPATH` directory, resolves outside both roots
+- **THEN** `inflexa-pkg elf-audit` exits with code `1` and names the symlink or the ELF file with its canonical target
+
+#### Scenario: An executable in the cache searches its own cache directory
+- **WHEN** `<prefix>/bin/tool` is a symlink to `<pkg-cache>/a/bin/tool` with `DT_RPATH` `$ORIGIN/../lib`, `libown.so.1` is in `<pkg-cache>/a/lib` with `DT_RPATH` `$ORIGIN` and the absent `DT_NEEDED` `libgone.so.1`, `<prefix>/lib/libown.so.1` is a symlink to it, and `libother.so.1` is only in `<prefix>/lib`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` resolves `libown.so.1` in the cache, reports `libother.so.1` as unresolved for `bin/tool`, reports `libgone.so.1` as unresolved for the cache path of `libown.so.1` and for `lib/libown.so.1`, and exits with code `1`, as `ld.so` sets `$ORIGIN` of a program from its canonical path
+
+#### Scenario: A library in the cache searches the directory of its symlink
+- **WHEN** `<prefix>/lib/libtop.so.1` is a symlink to `<pkg-cache>/b/lib/libtop.so.1` with `DT_RPATH` `$ORIGIN`, and its `DT_NEEDED` `libdep.so.1` is only in `<prefix>/lib`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` resolves `libdep.so.1` in `<prefix>/lib` and exits with code `0`
+
+#### Scenario: A position-independent executable in the cache searches its own cache directory
+- **WHEN** `<prefix>/bin/pie-flag` and `<prefix>/bin/pie-old` are symlinks to `ET_DYN` files with `PT_INTERP` in `<pkg-cache>/a/bin` with `DT_RPATH` `$ORIGIN/../lib`, `pie-flag` has `DF_1_PIE` and a `DT_SONAME`, `pie-old` has neither, and their `DT_NEEDED` `libother.so.1` is only in `<prefix>/lib`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libother.so.1` as unresolved for each of the two files and exits with code `1`, as each one is a program
+
+#### Scenario: A shared library with `PT_INTERP` in the cache searches the directory of its symlink
+- **WHEN** `<prefix>/lib/libq.so.5` is a symlink to an `ET_DYN` file with `PT_INTERP`, `DT_SONAME`, no `DF_1_PIE`, and `DT_RPATH` `$ORIGIN` in `<pkg-cache>/q/lib`, and its `DT_NEEDED` `libdep.so.1` is only in `<prefix>/lib`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` resolves `libdep.so.1` in `<prefix>/lib` and exits with code `0`, as the file is a library
+
+#### Scenario: A library that a root reaches in the cache is not a root again through its symlink
+- **WHEN** `<prefix>/bin/tool` is a symlink to a cache executable with `DT_RPATH` `$ORIGIN/../lib`, and `libmid.so.1` without `RPATH` finds `libleaf.so.1` only through that inherited `DT_RPATH`, and each library also has a symlink in `<prefix>/lib`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` audits `libmid.so.1` one time with the inherited `DT_RPATH` and exits with code `0`
+
+#### Scenario: Cache library symlinks in two directories each expand their own `$ORIGIN`
+- **WHEN** `<prefix>/lib/liba.so.1` and `<prefix>/lib/other/liba.so` are symlinks to one cache library with `DT_RPATH` `$ORIGIN`, and its `DT_NEEDED` `libdep.so.1` is only in `<prefix>/lib`
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libdep.so.1` as unresolved for `lib/other/liba.so` only and exits with code `1`
+
+#### Scenario: A cache lookup that escapes both roots fails, and a slash `DT_NEEDED` into the cache passes
+- **WHEN** a cache executable finds `libesc.so.1` in its cache search directory as a symlink to a path outside both roots, and `<prefix>/lib/libuser.so.1` has a `DT_NEEDED` with a slash that names a library in the cache root
+- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports the escaping cache symlink and the `DT_NEEDED` of the executable that resolves to it, resolves the slash `DT_NEEDED` in the cache, and exits with code `1`
+
+#### Scenario: An invalid cache root is an error before the audit
+- **WHEN** `inflexa-pkg elf-audit --prefix <prefix> --pkg-cache <path>` runs and `<path>` is missing or is a regular file
+- **THEN** `inflexa-pkg elf-audit` exits with a non-zero code before the audit and names `<path>`
+
+#### Scenario: A cache root that overlaps a prefix is a usage error
+- **WHEN** `inflexa-pkg elf-audit --prefix <prefix> --pkg-cache <path>` runs and `<path>` is `<prefix>`, a parent directory of `<prefix>`, or a directory inside `<prefix>`
+- **THEN** `inflexa-pkg elf-audit` exits with code `2` before it reads the prefix and names `<path>` and `<prefix>`
