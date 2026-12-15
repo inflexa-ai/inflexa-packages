@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Finds unpinned inputs in our reviewed Dockerfile: each image that it reads
 # (# syntax=, FROM, COPY --from=, RUN --mount=...,from=) and that is not a
-# stage of the file has a digest, and each ADD has a --checksum=sha256: flag. A
-# local file goes in with COPY. A download inside RUN is out of reach.
+# stage of the file has a digest, each ADD has a --checksum=sha256: flag, no
+# instruction names a live Debian mirror (a host of debian.org other than
+# snapshot.debian.org), and each RUN that calls apt names snapshot.debian.org.
+# A local file goes in with COPY. A download inside RUN other than apt is out
+# of reach.
 #
 # The check reads the plain instruction forms that the Dockerfile uses. It
 # refuses a heredoc and a line whose first word is not an instruction, thus a
@@ -33,12 +36,25 @@ awk '
   function pinned_or_stage(ref, line) {
     if (ref !~ /@sha256:[0-9a-f]{64}$/ && !stage(ref)) refuse("unpinned image " ref, line)
   }
-  function instruction(line,   n, w, i, j, k, ref, opts, cmd, sum) {
+  function live_mirror(line,   rest, host) {
+    rest = tolower(line)
+    while (match(rest, /[a-z0-9.-]*debian\.org/)) {
+      host = substr(rest, RSTART, RLENGTH)
+      if (host != "snapshot.debian.org") return host
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+    return ""
+  }
+  function instruction(line,   n, w, i, j, k, ref, opts, cmd, sum, host) {
     n = split(line, w, /[[:space:]]+/)
     if (w[1] == "") { for (i = 1; i < n; i++) w[i] = w[i + 1]; n-- }
     cmd = toupper(w[1])
     if (!(cmd in instructions)) { refuse("not an instruction that this check reads", line); return }
     if (line ~ /<</) { refuse("a heredoc, which this check does not read", line); return }
+    host = live_mirror(line)
+    if (host != "") refuse("live Debian mirror " host, line)
+    if (cmd == "RUN" && tolower(line) ~ /(^|[^[:alnum:]_.-])apt(-get)?[[:space:]]/ && tolower(line) !~ /snapshot\.debian\.org/)
+      refuse("apt without snapshot.debian.org", line)
     if (cmd == "FROM") {
       ref = ""
       for (i = 2; i <= n; i++) if (w[i] !~ /^--/) { ref = w[i]; break }
@@ -77,4 +93,4 @@ awk '
     exit bad
   }
 ' "$1"
-echo "each image and each ADD is pinned"
+echo "each image, each ADD, and each apt source is pinned"

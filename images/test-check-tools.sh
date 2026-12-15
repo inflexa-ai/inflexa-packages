@@ -83,6 +83,26 @@ expect "pins: an indented syntax directive without a digest fails" 1 "unpinned i
   pins '  # syntax=docker/dockerfile:1' "${base}"
 expect "pins: a syntax directive with a digest passes" 0 "is pinned" \
   pins "# syntax = docker/dockerfile:1@${digest}" "${base}"
+expect "pins: apt-get install without a snapshot source fails" 1 "apt without snapshot.debian.org" \
+  pins "${base}" 'RUN apt-get update && apt-get install -y ca-certificates'
+expect "pins: apt in upper case without a snapshot source fails" 1 "apt without snapshot.debian.org" \
+  pins "${base}" 'RUN APT-GET install -y ca-certificates'
+expect "pins: apt on a continued line without a snapshot source fails" 1 "apt without snapshot.debian.org" \
+  pins "${base}" 'RUN set -eux; \' '    apt install -y ca-certificates'
+expect "pins: apt called by its path without a snapshot source fails" 1 "apt without snapshot.debian.org" \
+  pins "${base}" 'RUN /usr/bin/apt-get update'
+expect "pins: a live Debian mirror in an ENV instruction fails" 1 "live Debian mirror deb.debian.org" \
+  pins "${base}" 'ENV MIRROR=http://deb.debian.org/debian'
+expect "pins: a live Debian mirror in upper case fails" 1 "live Debian mirror deb.debian.org" \
+  pins "${base}" 'ENV MIRROR=http://Deb.Debian.ORG/debian'
+expect "pins: a live Debian mirror fails" 1 "live Debian mirror deb.debian.org" \
+  pins "${base}" 'RUN echo "URIs: http://deb.debian.org/debian" > /etc/apt/sources.list.d/debian.sources'
+expect "pins: a live Debian mirror next to a snapshot source fails" 1 "live Debian mirror security.debian.org" \
+  pins "${base}" 'RUN echo http://snapshot.debian.org/archive/debian/x http://security.debian.org/debian-security; apt-get update'
+expect "pins: apt in a RUN with a snapshot source passes" 0 "is pinned" \
+  pins "${base}" 'ARG T=1' 'RUN echo "URIs: http://snapshot.debian.org/archive/debian/${T}" > /etc/apt/sources.list.d/debian.sources; apt-get update'
+expect "pins: a RUN without apt and without a mirror passes" 0 "is pinned" \
+  pins "${base}" 'RUN echo adapt-get'
 
 # Archives in the `docker save` layout. Each <kind>.want holds the expected
 # output: the gzip size, as `gzip -6` without a name or a time stamp gives it,
