@@ -29,8 +29,9 @@ use crate::lockfile::{
 };
 use crate::materialize::conda::{
     INSTALLER_DIRS, LinkStrategy, atomic_replace_path, create_symlink_replacing_existing,
-    ensure_no_escaping_ancestors, is_reserved_name, is_valid_script_name, probe_link_strategy,
-    reject_reserved_script, validate_relative_package_path, validate_symlink_target_within_root,
+    ensure_no_escaping_ancestors, is_reserved_name, is_valid_script_name, place_cache_file,
+    probe_link_strategy, reject_reserved_script, validate_relative_package_path,
+    validate_symlink_target_within_root,
 };
 
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
@@ -1742,6 +1743,9 @@ pub(crate) fn install_resolved_wheel(
                     format_error_chain(&err)
                 ))
             })?;
+            if strategy == LinkStrategy::Symlink {
+                copy_linked_wheel_programs(dir, wheel_file, layout)?;
+            }
             Ok(Some(strategy))
         }
         WheelSource::CustomArchive { path, sha256 } => {
@@ -1827,6 +1831,52 @@ pub(crate) fn install_resolved_wheel(
             Ok(None)
         }
     }
+}
+
+// `uv` with `LinkMode::Symlink` links each file of the wheel into the cache, and moves a link of
+// `.data/scripts` into `bin/`. A program among them must be a copy (#33), thus each installed path
+// of `RECORD` that links into the cached wheel goes through `place_cache_file`.
+fn copy_linked_wheel_programs(wheel_dir: &Path, wheel_file: &Path, layout: &Layout) -> Result<()> {
+    let dist_info_name = wheel_file
+        .parent()
+        .and_then(Path::file_name)
+        .ok_or_else(|| {
+            PkgError::Materialize(format!(
+                "cached wheel `{}` has invalid `.dist-info` path",
+                wheel_dir.display()
+            ))
+        })?;
+    let site_packages = &layout.scheme.purelib;
+    let record_path = site_packages.join(dist_info_name).join("RECORD");
+    let record_file = fs::File::open(&record_path).map_err(|source| PkgError::Io {
+        path: record_path.display().to_string(),
+        source,
+    })?;
+    let records = read_record(record_file).map_err(|err| {
+        PkgError::Materialize(format!(
+            "failed to read `{}`: {}",
+            record_path.display(),
+            format_error_chain(&err)
+        ))
+    })?;
+    let canonical_wheel_dir = fs::canonicalize(wheel_dir).map_err(|source| PkgError::Io {
+        path: wheel_dir.display().to_string(),
+        source,
+    })?;
+    for record in records {
+        let installed = normalize_lexical_path(&site_packages.join(&record.path));
+        let is_link = fs::symlink_metadata(&installed).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            continue;
+        }
+        let Ok(target) = fs::canonicalize(&installed) else {
+            continue;
+        };
+        if target.starts_with(&canonical_wheel_dir) && target.is_file() {
+            place_cache_file(&target, &installed)?;
+        }
+    }
+    Ok(())
 }
 
 /// `uv_install_wheel` copies `RECORD` preserving source mode bits and then rewrites it with
@@ -2146,7 +2196,7 @@ fn link_wheel_payload_tree(
     }
 
     match strategy {
-        LinkStrategy::Symlink => create_symlink_replacing_existing(src, dst),
+        LinkStrategy::Symlink => place_cache_file(src, dst).map(|_| ()),
         LinkStrategy::SameFilesystem { prefer_reflink } => {
             if prefer_reflink && atomic_replace_path(dst, |p| reflink_copy::reflink(src, p)).is_ok()
             {

@@ -159,12 +159,26 @@ pub fn build_elf64_le_dyn(spec: &Elf64Spec<'_>, soname: Option<&str>, flags_1: u
 }
 
 pub fn x86_64_elf(e_type: u16, needed: &[&str], rpaths: &[&str]) -> Vec<u8> {
+    x86_64_elf_with_interp(
+        e_type,
+        needed,
+        rpaths,
+        (e_type == header::ET_EXEC).then_some("/lib64/ld-linux-x86-64.so.2"),
+    )
+}
+
+pub fn x86_64_elf_with_interp(
+    e_type: u16,
+    needed: &[&str],
+    rpaths: &[&str],
+    interp: Option<&str>,
+) -> Vec<u8> {
     build_elf64_le(&Elf64Spec {
         e_type,
         e_machine: header::EM_X86_64,
         needed,
         rpaths,
         runpaths: &[],
-        interp: (e_type == header::ET_EXEC).then_some("/lib64/ld-linux-x86-64.so.2"),
+        interp,
     })
 }

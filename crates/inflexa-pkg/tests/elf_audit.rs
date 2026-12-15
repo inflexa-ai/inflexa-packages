@@ -1855,14 +1855,9 @@ fn scenario_walk_error_collects_failure_and_completes_graph_audit() {
     );
 }
 
-const ISSUE_33_NOTE: &str = "this prefix has executables in the package cache (symlink mode); unresolved DT_NEEDED findings on cache files may be the known #33 case";
-
-// The finding lines and the note lines of the stderr of a failed run.
-fn findings_and_notes(stderr: &str) -> (Vec<&str>, Vec<&str>) {
-    stderr
-        .lines()
-        .skip(1)
-        .partition(|line| !line.starts_with("note: "))
+// The finding lines of the stderr of a failed run.
+fn findings(stderr: &str) -> Vec<&str> {
+    stderr.lines().skip(1).collect()
 }
 
 fn run_elf_audit(prefixes: &[&Path], pkg_cache: Option<&Path>) -> std::process::Output {
@@ -1954,8 +1949,7 @@ fn scenario_an_executable_in_the_cache_searches_its_own_cache_directory() {
     assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
     let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
     let canonical_own = fs::canonicalize(&own).expect("canonical own");
-    let (findings, notes) = findings_and_notes(&stderr);
-    assert_eq!(notes, [format!("note: {ISSUE_33_NOTE}")], "{stderr}");
+    let findings = findings(&stderr);
     assert_eq!(
         findings,
         [
@@ -1976,6 +1970,29 @@ fn scenario_an_executable_in_the_cache_searches_its_own_cache_directory() {
         "the executable resolves `libown.so.1` in its cache directory, audits it there, and \
          misses `libother.so.1` of the prefix. The prefix symlink of `libown.so.1` expands its \
          `$ORIGIN` to `lib`, thus it is a second visit: {stderr}"
+    );
+
+    let run = json::run_json(
+        "elf-audit",
+        [
+            "--prefix".as_ref(),
+            prefix.as_os_str(),
+            "--pkg-cache".as_ref(),
+            cache.as_os_str(),
+        ],
+    );
+    assert_eq!(run.doc["outcome"], "failed", "{}", run.doc);
+    assert!(run.doc.get("notes").is_none(), "{}", run.doc);
+    let schema = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["elf-audit", "--json-schema"])
+        .output()
+        .expect("run elf-audit --json-schema");
+    assert!(schema.status.success(), "elf-audit --json-schema");
+    let schema: serde_json::Value =
+        serde_json::from_slice(&schema.stdout).expect("the schema parses as JSON");
+    assert!(
+        !schema.to_string().contains("\"notes\""),
+        "the elf-audit schema has no `notes`: {schema}"
     );
 }
 
@@ -2201,8 +2218,7 @@ fn scenario_a_cache_lookup_that_escapes_both_roots_fails_and_a_slash_dt_needed_i
     let cache_link = fs::canonicalize(&cache)
         .expect("canonical cache")
         .join("a-1.0-0/lib/libesc.so.1");
-    let (findings, notes) = findings_and_notes(&stderr);
-    assert_eq!(notes, [format!("note: {ISSUE_33_NOTE}")], "{stderr}");
+    let findings = findings(&stderr);
     assert_eq!(
         findings,
         [
@@ -2304,8 +2320,7 @@ fn scenario_a_position_independent_executable_in_the_cache_searches_its_own_cach
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
     let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
-    let (findings, notes) = findings_and_notes(&stderr);
-    assert_eq!(notes, [format!("note: {ISSUE_33_NOTE}")], "{stderr}");
+    let findings = findings(&stderr);
     assert_eq!(
         findings,
         ["pie-flag", "pie-old"].map(|name| format!(
@@ -2314,139 +2329,4 @@ fn scenario_a_position_independent_executable_in_the_cache_searches_its_own_cach
         )),
         "a program in the cache searches `a-1.0-0/lib`, not `lib` of the prefix: {stderr}"
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn scenario_a_failed_run_that_met_a_program_in_the_cache_prints_the_issue_33_note_once() {
-    let tmp = TempDir::new().expect("tempdir");
-    let prefix = tmp.path().join("env");
-    let cache = tmp.path().join("pkg-cache");
-
-    // The M8 case: `libmid.so.1` finds `libleaf.so.1` only through the inherited `DT_RPATH` of
-    // `bin/tool`, and its prefix symlink is a standalone root with its own `$ORIGIN`.
-    let tool = cache.join("a-1.0-0/bin/tool");
-    write_file(
-        &tool,
-        x86_64_elf(
-            header::ET_EXEC,
-            &["libmid.so.1"],
-            &["$ORIGIN/../lib:$ORIGIN/../lib2"],
-        ),
-    );
-    symlink_path(&tool, &prefix.join("bin/tool"));
-    let mid = cache.join("a-1.0-0/lib/libmid.so.1");
-    write_file(
-        &mid,
-        x86_64_elf(header::ET_DYN, &["libleaf.so.1"], &["$ORIGIN"]),
-    );
-    symlink_path(&mid, &prefix.join("lib/libmid.so.1"));
-    symlink_path(&mid, &prefix.join("lib/other/libmid.so"));
-    write_file(
-        &cache.join("a-1.0-0/lib2/libleaf.so.1"),
-        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
-    );
-
-    let out = run_elf_audit(&[&prefix], Some(&cache));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
-    let canonical_prefix = fs::canonicalize(&prefix).expect("canonical prefix");
-    let (findings, notes) = findings_and_notes(&stderr);
-    assert_eq!(
-        findings,
-        ["lib/libmid.so.1", "lib/other/libmid.so"].map(|file| format!(
-            "  {file} [{}]: unresolved DT_NEEDED `libleaf.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
-            canonical_prefix.display()
-        )),
-        "the findings keep their detail: {stderr}"
-    );
-    assert_eq!(notes, [format!("note: {ISSUE_33_NOTE}")], "{stderr}");
-    assert_eq!(
-        stderr.lines().last(),
-        Some(format!("note: {ISSUE_33_NOTE}").as_str()),
-        "the note follows the findings: {stderr}"
-    );
-
-    let run = json::run_json(
-        "elf-audit",
-        [
-            "--prefix".as_ref(),
-            prefix.as_os_str(),
-            "--pkg-cache".as_ref(),
-            cache.as_os_str(),
-        ],
-    );
-    assert_eq!(run.code, i32::from(EXIT_ERROR));
-    assert_eq!(run.doc["outcome"], "failed", "{}", run.doc);
-    assert_eq!(
-        run.doc["notes"],
-        serde_json::json!([{ "id": "#33", "text": ISSUE_33_NOTE }]),
-        "{}",
-        run.doc
-    );
-    assert_eq!(run.stderr, stderr, "--json keeps the error text on stderr");
-}
-
-#[cfg(unix)]
-#[test]
-fn scenario_a_run_without_a_program_in_the_cache_or_without_findings_has_no_note() {
-    let tmp = TempDir::new().expect("tempdir");
-    let prefix = tmp.path().join("env");
-    let cache = tmp.path().join("pkg-cache");
-
-    // Only a library in the cache, with a true finding. `PT_INTERP` with `DT_SONAME` makes it a
-    // library for M6, as `libc.so.6`.
-    let lib = cache.join("b-1.0-0/lib/libb.so.1");
-    write_file(
-        &lib,
-        build_elf64_le_dyn(
-            &Elf64Spec {
-                e_type: header::ET_DYN,
-                e_machine: header::EM_X86_64,
-                needed: &["libgone.so.1"],
-                rpaths: &[],
-                runpaths: &[],
-                interp: Some("/lib64/ld-linux-x86-64.so.2"),
-            },
-            Some("libb.so.1"),
-            0,
-        ),
-    );
-    symlink_path(&lib, &prefix.join("lib/libb.so.1"));
-
-    let args = |cache: Option<&Path>| -> Vec<std::ffi::OsString> {
-        let mut args = vec!["--prefix".into(), prefix.clone().into_os_string()];
-        if let Some(cache) = cache {
-            args.extend(["--pkg-cache".into(), cache.as_os_str().to_owned()]);
-        }
-        args
-    };
-    for cache in [Some(cache.as_path()), None] {
-        let out = run_elf_audit(&[&prefix], cache);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
-        let (findings, notes) = findings_and_notes(&stderr);
-        assert_eq!(findings.len(), 1, "{stderr}");
-        assert!(notes.is_empty(), "{stderr}");
-        let run = json::run_json("elf-audit", args(cache));
-        assert_eq!(run.doc["outcome"], "failed", "{}", run.doc);
-        assert!(run.doc.get("notes").is_none(), "{}", run.doc);
-    }
-
-    // A program in the cache and no finding: the run passes with no note.
-    fs::remove_file(prefix.join("lib/libb.so.1")).expect("remove the failing link");
-    let tool = cache.join("a-1.0-0/bin/tool");
-    write_file(&tool, x86_64_elf(header::ET_EXEC, &["libc.so.6"], &[]));
-    symlink_path(&tool, &prefix.join("bin/tool"));
-    let out = run_elf_audit(&[&prefix], Some(&cache));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(i32::from(EXIT_OK)), "{stderr}");
-    assert!(
-        !stdout.contains("note:") && !stderr.contains("note:"),
-        "{stdout}{stderr}"
-    );
-    let run = json::run_json("elf-audit", args(Some(&cache)));
-    assert_eq!(run.doc["outcome"], "passed", "{}", run.doc);
-    assert!(run.doc.get("notes").is_none(), "{}", run.doc);
 }

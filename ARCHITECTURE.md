@@ -123,7 +123,7 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 
 ### Materialization, caches, and Chromium traps
 
-- **Cross-mount hardlinks fail with `EXDEV`:** Hardlinks work only inside one filesystem. `inflexa-pkg materialize` must use symlinks from a read-only CSI SquashFS mount into container scratch storage, and hardlinks or reflinks on one local disk.
+- **Cross-mount hardlinks fail with `EXDEV`:** Hardlinks work only inside one filesystem. `inflexa-pkg materialize` must use symlinks from a read-only CSI SquashFS mount into container scratch storage, and hardlinks or reflinks on one local disk. In symlink mode, `materialize` copies each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path (#33).
 - **Numba cache safety and CPU parity:** Never share a writable Numba cache across analyses because `.nbc` files hold executable machine code. Numba skips read-only cache directories after a write probe, thus seed a writable copy per analysis. Pin `NUMBA_CPU_NAME=generic` on `arm64` across `provisioner`, `runtime`, and `sandbox`.
 - **Chromium for `kaleido`:** `kaleido >= 1.x` ships no browser and drives `BROWSER_PATH` over CDP. Do not repackage Chromium into `/opt/env` or install it in `ghcr.io/inflexa-ai/runtime`. Install official signed Debian `chromium-headless-shell` (or `chromium`) directly in `ghcr.io/inflexa-ai/sandbox` on `amd64` and `arm64`, and set `BROWSER_PATH` there. `import kaleido` passes `load-check` in `runtime` with no browser, and `fig.write_image()` runs in `sandbox` acceptance tests.
 

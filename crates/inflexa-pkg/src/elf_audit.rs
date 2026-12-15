@@ -84,24 +84,7 @@ pub struct PrefixAuditReport {
 pub struct ElfAuditFailure {
     pub prefixes: Vec<PrefixAuditReport>,
     pub failures: Vec<AuditFailure>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<AuditNote>,
 }
-
-/// A fact of the run that can explain some failures, with the issue that it comes from.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AuditNote {
-    pub id: &'static str,
-    pub text: &'static str,
-}
-
-// Until #33, `materialize` links each executable into the cache in symlink mode. An executable
-// in the cache then gets `$ORIGIN` in its cache package, and the audit can report a dependency of
-// a cache file that the executable finds through its inherited `DT_RPATH` (M8).
-const ISSUE_33_NOTE: AuditNote = AuditNote {
-    id: "#33",
-    text: "this prefix has executables in the package cache (symlink mode); unresolved DT_NEEDED findings on cache files may be the known #33 case",
-};
 
 impl std::fmt::Display for ElfAuditFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -116,7 +99,6 @@ impl std::fmt::Display for ElfAuditFailure {
                     sanitize_single_line(&failure.detail)
                 )
             })
-            .chain(self.notes.iter().map(|note| format!("note: {}", note.text)))
             .collect();
         f.write_str(&lines.join("\n"))
     }
@@ -168,7 +150,6 @@ struct ParsedElf {
     real_path: PathBuf,
     abi: ElfAbi,
     is_executable: bool,
-    is_program: bool,
     needed: Vec<String>,
     has_runpath: bool,
     own_rpaths: Vec<PathBuf>,
@@ -259,10 +240,9 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
     let pkg_cache = resolve_pkg_cache(request.pkg_cache.as_deref(), &canonical_prefixes)?;
     let mut reports = Vec::with_capacity(canonical_prefixes.len());
     let mut all_failures = BTreeSet::new();
-    let mut met_cache_program = false;
 
     for prefix in &canonical_prefixes {
-        let (audited, failures, cache_program) = audit_single_prefix(Roots {
+        let (audited, failures) = audit_single_prefix(Roots {
             prefix,
             pkg_cache: pkg_cache.as_deref(),
         })?;
@@ -271,18 +251,12 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
             elf_files_audited: audited,
         });
         all_failures.extend(failures);
-        met_cache_program |= cache_program;
     }
 
     if !all_failures.is_empty() {
         return Err(PkgError::ElfAudit(ElfAuditFailure {
             prefixes: reports,
             failures: all_failures.into_iter().collect(),
-            notes: if met_cache_program {
-                vec![ISSUE_33_NOTE]
-            } else {
-                Vec::new()
-            },
         }));
     }
 
@@ -349,9 +323,8 @@ pub(crate) fn display_rel(path: &Path, prefix: &Path) -> String {
     }
 }
 
-// Gives the count of the prefix ELF files, the failures, and whether the audit met a program in
-// the package cache.
-fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure>, bool)> {
+// Gives the count of the prefix ELF files and the failures.
+fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure>)> {
     let mut auditor = PrefixAuditor {
         roots,
         parsed_elfs: BTreeMap::new(),
@@ -389,11 +362,7 @@ fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure
         .keys()
         .filter(|path| roots.in_prefix(path))
         .count();
-    let met_cache_program = auditor
-        .parsed_elfs
-        .values()
-        .any(|elf| elf.is_program && !roots.in_prefix(&elf.real_path));
-    Ok((audited, auditor.failures, met_cache_program))
+    Ok((audited, auditor.failures))
 }
 
 impl PrefixAuditor<'_> {
@@ -790,6 +759,141 @@ fn effective_search_dirs(
     }
 }
 
+// The ELF header and the program headers of an `ET_EXEC` or `ET_DYN` file.
+pub(crate) struct ElfHead {
+    hdr: header::Header,
+    class: u8,
+    data: u8,
+    ctx: Ctx,
+    phdrs: Vec<ProgramHeader>,
+}
+
+impl ElfHead {
+    fn has_interp(&self) -> bool {
+        self.phdrs
+            .iter()
+            .any(|ph| ph.p_type == program_header::PT_INTERP)
+    }
+
+    // The kernel can run the file, thus it can be `/proc/self/exe` and take `$ORIGIN` from its
+    // canonical path. A static PIE has neither mark and needs no `$ORIGIN`. This is not the M6 role
+    // (`is_program` of `parse_elf_dynamic_info`): M6 gives `$ORIGIN` of a file that `ld.so` loads,
+    // thus there a library with `PT_INTERP`, such as `libc.so.6`, is a library.
+    pub(crate) fn can_be_proc_self_exe(&self) -> bool {
+        self.hdr.e_type == header::ET_EXEC || self.has_interp()
+    }
+}
+
+pub(crate) enum ElfHeadError {
+    Io(&'static str, std::io::Error),
+    Malformed(String),
+}
+
+impl std::fmt::Display for ElfHeadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(context, err) => write!(f, "{context}: {err}"),
+            Self::Malformed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+// Reads from the start of `file`. Gives `None` for a file that is not an `ET_EXEC` or `ET_DYN` ELF
+// file. A program header table out of the file is malformed, not an I/O error.
+pub(crate) fn read_elf_head(
+    file: &mut File,
+    file_len: u64,
+) -> std::result::Result<Option<ElfHead>, ElfHeadError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| ElfHeadError::Io("failed to read ELF header", err))?;
+    let hdr_buf =
+        read_at_most(file, 64).map_err(|err| ElfHeadError::Io("failed to read ELF header", err))?;
+    let malformed = |msg: String| Err(ElfHeadError::Malformed(msg));
+
+    if hdr_buf.len() < 4 || &hdr_buf[..4] != header::ELFMAG {
+        return Ok(None);
+    }
+    if hdr_buf.len() < 52 {
+        return malformed("truncated ELF header".to_string());
+    }
+
+    let class = hdr_buf[header::EI_CLASS];
+    let container = match class {
+        header::ELFCLASS32 => Container::Little,
+        header::ELFCLASS64 => {
+            if hdr_buf.len() < 64 {
+                return malformed("truncated 64-bit ELF header".to_string());
+            }
+            Container::Big
+        }
+        other => return malformed(format!("unsupported ELF class {other}")),
+    };
+
+    let data = hdr_buf[header::EI_DATA];
+    let endian = match data {
+        header::ELFDATA2LSB => Endian::Little,
+        header::ELFDATA2MSB => Endian::Big,
+        other => return malformed(format!("unsupported ELF endianness {other}")),
+    };
+
+    let ctx = Ctx::new(container, endian);
+    let hdr = match Elf::parse_header(&hdr_buf) {
+        Ok(hdr) => hdr,
+        Err(err) => return malformed(format!("invalid ELF header: {err}")),
+    };
+
+    if hdr.e_type != header::ET_EXEC && hdr.e_type != header::ET_DYN {
+        return Ok(None);
+    }
+
+    let mut head = ElfHead {
+        hdr,
+        class,
+        data,
+        ctx,
+        phdrs: Vec::new(),
+    };
+    if hdr.e_phnum == 0 {
+        return Ok(Some(head));
+    }
+
+    let expected_phentsize = ProgramHeader::size(ctx);
+    if usize::from(hdr.e_phentsize) != expected_phentsize {
+        return malformed(format!(
+            "invalid ELF program header entry size {} (expected {expected_phentsize})",
+            hdr.e_phentsize
+        ));
+    }
+
+    let phnum = usize::from(hdr.e_phnum);
+    let Some(phdr_total) = phnum.checked_mul(expected_phentsize) else {
+        return malformed("ELF program header table size overflow".to_string());
+    };
+    if phdr_total > MAX_PHDRS_BYTES {
+        return malformed(format!(
+            "ELF program header table ({phdr_total} bytes) exceeds limit of {MAX_PHDRS_BYTES} bytes"
+        ));
+    }
+
+    let phdr_bytes = match read_exact_at(file, file_len, hdr.e_phoff, phdr_total) {
+        Ok(bytes) => bytes,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            return malformed(format!("failed to read ELF program headers: {err}"));
+        }
+        Err(err) => return Err(ElfHeadError::Io("failed to read ELF program headers", err)),
+    };
+    head.phdrs = match ProgramHeader::parse(&phdr_bytes, 0, phnum, ctx) {
+        Ok(phdrs) => phdrs,
+        Err(err) => return malformed(format!("invalid ELF program headers: {err}")),
+    };
+    Ok(Some(head))
+}
+
 // `$ORIGIN` obeys `ld.so`: a program gets the directory of its canonical path (`/proc/self/exe`),
 // and a library the directory of the path that loads it, with no symlink resolved. The open reads
 // `real_path`, the canonical path, and resolves no symlink of the prefix again.
@@ -808,41 +912,20 @@ fn parse_elf_dynamic_info(
     }
     let file_len = file_meta.len();
 
-    let hdr_buf =
-        read_at_most(&mut file, 64).map_err(|err| format!("failed to read ELF header: {err}"))?;
-
-    if hdr_buf.len() < 4 || &hdr_buf[..4] != header::ELFMAG {
-        return Ok((None, Vec::new()));
-    }
-    if hdr_buf.len() < 52 {
-        return Err("truncated ELF header".to_string());
-    }
-
-    let class = hdr_buf[header::EI_CLASS];
-    let container = match class {
-        header::ELFCLASS32 => Container::Little,
-        header::ELFCLASS64 => {
-            if hdr_buf.len() < 64 {
-                return Err("truncated 64-bit ELF header".to_string());
-            }
-            Container::Big
-        }
-        other => return Err(format!("unsupported ELF class {other}")),
+    let head = match read_elf_head(&mut file, file_len) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok((None, Vec::new())),
+        Err(err) => return Err(err.to_string()),
     };
-
-    let data = hdr_buf[header::EI_DATA];
-    let endian = match data {
-        header::ELFDATA2LSB => Endian::Little,
-        header::ELFDATA2MSB => Endian::Big,
-        other => return Err(format!("unsupported ELF endianness {other}")),
-    };
-
-    let ctx = Ctx::new(container, endian);
-    let hdr = Elf::parse_header(&hdr_buf).map_err(|err| format!("invalid ELF header: {err}"))?;
-
-    if hdr.e_type != header::ET_EXEC && hdr.e_type != header::ET_DYN {
-        return Ok((None, Vec::new()));
-    }
+    let has_interp = head.has_interp();
+    let can_be_proc_self_exe = head.can_be_proc_self_exe();
+    let ElfHead {
+        hdr,
+        class,
+        data,
+        ctx,
+        phdrs,
+    } = head;
 
     let abi = ElfAbi {
         class,
@@ -850,13 +933,12 @@ fn parse_elf_dynamic_info(
         machine: hdr.e_machine,
     };
 
-    if hdr.e_phnum == 0 {
+    if phdrs.is_empty() {
         return Ok((
             Some(ParsedElf {
                 real_path: real_path.to_path_buf(),
                 abi,
-                is_executable: hdr.e_type == header::ET_EXEC,
-                is_program: hdr.e_type == header::ET_EXEC,
+                is_executable: can_be_proc_self_exe,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -865,33 +947,6 @@ fn parse_elf_dynamic_info(
             Vec::new(),
         ));
     }
-
-    let expected_phentsize = ProgramHeader::size(ctx);
-    if usize::from(hdr.e_phentsize) != expected_phentsize {
-        return Err(format!(
-            "invalid ELF program header entry size {} (expected {expected_phentsize})",
-            hdr.e_phentsize
-        ));
-    }
-
-    let phnum = usize::from(hdr.e_phnum);
-    let phdr_total = phnum
-        .checked_mul(expected_phentsize)
-        .ok_or_else(|| "ELF program header table size overflow".to_string())?;
-    if phdr_total > MAX_PHDRS_BYTES {
-        return Err(format!(
-            "ELF program header table ({phdr_total} bytes) exceeds limit of {MAX_PHDRS_BYTES} bytes"
-        ));
-    }
-
-    let phdr_bytes = read_exact_at(&mut file, file_len, hdr.e_phoff, phdr_total)
-        .map_err(|err| format!("failed to read ELF program headers: {err}"))?;
-    let phdrs = ProgramHeader::parse(&phdr_bytes, 0, phnum, ctx)
-        .map_err(|err| format!("invalid ELF program headers: {err}"))?;
-
-    let has_interp = phdrs
-        .iter()
-        .any(|ph| ph.p_type == program_header::PT_INTERP);
 
     let Some((dyn_idx, dyn_phdr)) = phdrs
         .iter()
@@ -902,8 +957,7 @@ fn parse_elf_dynamic_info(
             Some(ParsedElf {
                 real_path: real_path.to_path_buf(),
                 abi,
-                is_executable: hdr.e_type == header::ET_EXEC || has_interp,
-                is_program: hdr.e_type == header::ET_EXEC || has_interp,
+                is_executable: can_be_proc_self_exe,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -918,8 +972,7 @@ fn parse_elf_dynamic_info(
             Some(ParsedElf {
                 real_path: real_path.to_path_buf(),
                 abi,
-                is_executable: hdr.e_type == header::ET_EXEC || has_interp,
-                is_program: hdr.e_type == header::ET_EXEC || has_interp,
+                is_executable: can_be_proc_self_exe,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -950,8 +1003,7 @@ fn parse_elf_dynamic_info(
             Some(ParsedElf {
                 real_path: real_path.to_path_buf(),
                 abi,
-                is_executable: hdr.e_type == header::ET_EXEC || has_interp,
-                is_program: hdr.e_type == header::ET_EXEC || has_interp,
+                is_executable: can_be_proc_self_exe,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -962,7 +1014,7 @@ fn parse_elf_dynamic_info(
     };
 
     let is_pie = (dyn_section.info.flags_1 & dynamic::DF_1_PIE) != 0;
-    let is_executable = hdr.e_type == header::ET_EXEC || has_interp || is_pie;
+    let is_executable = can_be_proc_self_exe || is_pie;
 
     let mut needed_offsets = Vec::new();
     let mut seen_needed_offsets = HashSet::new();
@@ -1023,7 +1075,6 @@ fn parse_elf_dynamic_info(
                 real_path: real_path.to_path_buf(),
                 abi,
                 is_executable,
-                is_program,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -1104,7 +1155,6 @@ fn parse_elf_dynamic_info(
             real_path: real_path.to_path_buf(),
             abi,
             is_executable,
-            is_program,
             needed,
             has_runpath,
             own_rpaths,
@@ -1304,7 +1354,7 @@ fn is_in_glibc_floor_abi(soname: &str, class: u8, data: u8, e_machine: u16) -> b
     GLIBC_FLOOR_SONAMES.binary_search(&soname).is_ok()
 }
 
-fn read_at_most(file: &mut File, max_len: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_at_most(file: &mut File, max_len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(max_len);
     let limit = u64::try_from(max_len).unwrap_or(u64::MAX);
     file.take(limit).read_to_end(&mut buf)?;
