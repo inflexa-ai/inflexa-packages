@@ -120,13 +120,13 @@ Defines `inflexa-pkg elf-audit`, which inspects every ELF executable and shared 
 - **WHEN** `<prefix>/bin/tool` is a symlink to a cache executable with `DT_RPATH` `$ORIGIN/../lib`, and `libmid.so.1` without `RPATH` finds `libleaf.so.1` only through that inherited `DT_RPATH`, and each library also has a symlink in `<prefix>/lib`
 - **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` audits `libmid.so.1` one time with the inherited `DT_RPATH` and exits with code `0`
 
-#### Scenario: A possible false finding of a cache library names issue 33
-- **WHEN** a cache executable with `DT_RPATH` `$ORIGIN/../lib:$ORIGIN/../lib2` reaches the cache library `libmid.so.1` with `DT_RPATH` `$ORIGIN`, `libmid.so.1` finds `libleaf.so.1` only in `lib2` through the inherited `DT_RPATH`, and `<prefix>/lib/libmid.so.1` is a symlink to it
-- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libleaf.so.1` as unresolved for `lib/libmid.so.1`, and the detail ends with `may be the known #33 case (executable in cache; materialize copies executables after #33)`
+#### Scenario: A failed run that met a program in the cache prints the issue 33 note once
+- **WHEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` fails, and the audit met a program (`ET_EXEC`, `DF_1_PIE`, or `PT_INTERP` without `DT_SONAME`) whose canonical path is in the cache root
+- **THEN** the findings keep their detail, the last line of stderr is `note: this prefix has executables in the package cache (symlink mode); unresolved DT_NEEDED findings on cache files may be the known #33 case`, and the JSON result holds `notes` with one entry, `id` `#33` and this `text`
 
-#### Scenario: The issue 33 note is absent on a true finding and in the two-directory case
-- **WHEN** the same cache library is also reached by a cache program without `lib2`, by a program of the prefix through `lib/libmid.so.1`, and by `dlopen` of a second symlink `lib/other/libmid.so`
-- **THEN** `inflexa-pkg elf-audit --pkg-cache <pkg-cache>` reports `libleaf.so.1` as unresolved for the cache path of `libmid.so.1`, for `lib/libmid.so.1`, and for `lib/other/libmid.so`, each without the note, and exits with code `1`
+#### Scenario: A run without a program in the cache or without findings has no note
+- **WHEN** `inflexa-pkg elf-audit` fails and met no program in the cache root (also without `--pkg-cache`), or passes
+- **THEN** stderr holds no note line, and the JSON result has no `notes`
 
 #### Scenario: Cache library symlinks in two directories each expand their own `$ORIGIN`
 - **WHEN** `<prefix>/lib/liba.so.1` and `<prefix>/lib/other/liba.so` are symlinks to one cache library with `DT_RPATH` `$ORIGIN`, and its `DT_NEEDED` `libdep.so.1` is only in `<prefix>/lib`

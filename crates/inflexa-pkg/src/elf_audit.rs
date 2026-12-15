@@ -84,7 +84,24 @@ pub struct PrefixAuditReport {
 pub struct ElfAuditFailure {
     pub prefixes: Vec<PrefixAuditReport>,
     pub failures: Vec<AuditFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<AuditNote>,
 }
+
+/// A fact of the run that can explain some failures, with the issue that it comes from.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AuditNote {
+    pub id: &'static str,
+    pub text: &'static str,
+}
+
+// Until #33, `materialize` links each executable into the cache in symlink mode. An executable
+// in the cache then gets `$ORIGIN` in its cache package, and the audit can report a dependency of
+// a cache file that the executable finds through its inherited `DT_RPATH` (M8).
+const ISSUE_33_NOTE: AuditNote = AuditNote {
+    id: "#33",
+    text: "this prefix has executables in the package cache (symlink mode); unresolved DT_NEEDED findings on cache files may be the known #33 case",
+};
 
 impl std::fmt::Display for ElfAuditFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,6 +116,7 @@ impl std::fmt::Display for ElfAuditFailure {
                     sanitize_single_line(&failure.detail)
                 )
             })
+            .chain(self.notes.iter().map(|note| format!("note: {}", note.text)))
             .collect();
         f.write_str(&lines.join("\n"))
     }
@@ -150,6 +168,7 @@ struct ParsedElf {
     real_path: PathBuf,
     abi: ElfAbi,
     is_executable: bool,
+    is_program: bool,
     needed: Vec<String>,
     has_runpath: bool,
     own_rpaths: Vec<PathBuf>,
@@ -202,19 +221,7 @@ struct PrefixAuditor<'a> {
     probed_cache_paths: HashSet<PathBuf>,
     failures: BTreeSet<AuditFailure>,
     visited_any: HashSet<LoadIdentity>,
-    resolved_under_cache_program: HashSet<(PathBuf, String)>,
-    unresolved: Vec<Unresolved>,
 }
-
-struct Unresolved {
-    elf_path: PathBuf,
-    real_path: PathBuf,
-    needed: String,
-    root_is_program: bool,
-}
-
-const MAYBE_ISSUE_33: &str =
-    "may be the known #33 case (executable in cache; materialize copies executables after #33)";
 
 // What decides the result of a visit, apart from the inherited `DT_RPATH`: the file, and its own
 // search directories after the expansion of `$ORIGIN`. Two load paths of one file in one directory
@@ -252,9 +259,10 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
     let pkg_cache = resolve_pkg_cache(request.pkg_cache.as_deref(), &canonical_prefixes)?;
     let mut reports = Vec::with_capacity(canonical_prefixes.len());
     let mut all_failures = BTreeSet::new();
+    let mut met_cache_program = false;
 
     for prefix in &canonical_prefixes {
-        let (audited, failures) = audit_single_prefix(Roots {
+        let (audited, failures, cache_program) = audit_single_prefix(Roots {
             prefix,
             pkg_cache: pkg_cache.as_deref(),
         })?;
@@ -263,12 +271,18 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
             elf_files_audited: audited,
         });
         all_failures.extend(failures);
+        met_cache_program |= cache_program;
     }
 
     if !all_failures.is_empty() {
         return Err(PkgError::ElfAudit(ElfAuditFailure {
             prefixes: reports,
             failures: all_failures.into_iter().collect(),
+            notes: if met_cache_program {
+                vec![ISSUE_33_NOTE]
+            } else {
+                Vec::new()
+            },
         }));
     }
 
@@ -335,7 +349,9 @@ pub(crate) fn display_rel(path: &Path, prefix: &Path) -> String {
     }
 }
 
-fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure>)> {
+// Gives the count of the prefix ELF files, the failures, and whether the audit met a program in
+// the package cache.
+fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure>, bool)> {
     let mut auditor = PrefixAuditor {
         roots,
         parsed_elfs: BTreeMap::new(),
@@ -344,8 +360,6 @@ fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure
         probed_cache_paths: HashSet::new(),
         failures: BTreeSet::new(),
         visited_any: HashSet::new(),
-        resolved_under_cache_program: HashSet::new(),
-        unresolved: Vec::new(),
     };
 
     for entry in WalkDir::new(roots.prefix)
@@ -369,14 +383,17 @@ fn audit_single_prefix(roots: Roots<'_>) -> Result<(usize, BTreeSet<AuditFailure
     }
 
     auditor.run_graph_audit();
-    auditor.record_unresolved();
 
     let audited = auditor
         .parsed_elfs
         .keys()
         .filter(|path| roots.in_prefix(path))
         .count();
-    Ok((audited, auditor.failures))
+    let met_cache_program = auditor
+        .parsed_elfs
+        .values()
+        .any(|elf| elf.is_program && !roots.in_prefix(&elf.real_path));
+    Ok((audited, auditor.failures, met_cache_program))
 }
 
 impl PrefixAuditor<'_> {
@@ -586,43 +603,6 @@ impl PrefixAuditor<'_> {
         seen
     }
 
-    // A cache library has one identity per load path (M8). Its prefix symlink is a standalone root
-    // without the inherited `DT_RPATH` of a cache executable, thus a dependency that only that
-    // `DT_RPATH` finds is a false finding. The note marks a finding that can be this case: a root
-    // that is not a program, a load path that `materialize` made for the file, and a cache
-    // program that resolves the same `DT_NEEDED` of the file. The finding can still be real.
-    fn record_unresolved(&mut self) {
-        for entry in std::mem::take(&mut self.unresolved) {
-            let mut detail = format!(
-                "unresolved DT_NEEDED `{}` (not found in prefix RPATH/RUNPATH or glibc floor)",
-                entry.needed
-            );
-            if !entry.root_is_program
-                && self.is_materialized_link(&entry.elf_path, &entry.real_path)
-                && self
-                    .resolved_under_cache_program
-                    .contains(&(entry.real_path, entry.needed))
-            {
-                detail.push_str("; ");
-                detail.push_str(MAYBE_ISSUE_33);
-            }
-            self.record_failure(&entry.elf_path, detail);
-        }
-    }
-
-    // `materialize` links `<prefix>/<path>` to `<pkg-cache>/<package>/<path>`.
-    fn is_materialized_link(&self, path: &Path, real_path: &Path) -> bool {
-        let (Some(rel), Some(cache)) = (
-            path.strip_prefix(self.roots.prefix).ok(),
-            self.roots.pkg_cache,
-        ) else {
-            return false;
-        };
-        real_path
-            .strip_prefix(cache)
-            .is_ok_and(|cached| cached.components().skip(1).eq(rel.components()))
-    }
-
     fn audit_from_root(&mut self, root: &Path) {
         // Iterative BFS matching glibc ld.so load-once-per-process semantics: each ELF is visited
         // at most once per root, preventing stack overflow and exponential state blowup on DAGs/cycles.
@@ -630,13 +610,6 @@ impl PrefixAuditor<'_> {
         let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
 
         queue.push_back((root.to_path_buf(), Vec::new()));
-        let (root_is_program, root_is_cache_program) =
-            self.parsed_elfs.get(root).map_or((false, false), |elf| {
-                (
-                    elf.is_executable,
-                    elf.is_executable && !self.roots.in_prefix(&elf.real_path),
-                )
-            });
 
         while let Some((elf_path, inherited_rpaths)) = queue.pop_front() {
             if !visited_in_root.insert(elf_path.clone()) {
@@ -661,10 +634,6 @@ impl PrefixAuditor<'_> {
             for needed in &elf.needed {
                 match self.resolve_needed(needed, elf.abi, &search_dirs) {
                     ResolveOutcome::Resolved(dep_key) => {
-                        if root_is_cache_program {
-                            self.resolved_under_cache_program
-                                .insert((elf.real_path.clone(), needed.clone()));
-                        }
                         if self.parsed_elfs.contains_key(&dep_key)
                             && !visited_in_root.contains(&dep_key)
                         {
@@ -713,12 +682,12 @@ impl PrefixAuditor<'_> {
                         if !needed.contains('/') && is_in_glibc_floor(needed, elf.abi) {
                             continue;
                         }
-                        self.unresolved.push(Unresolved {
-                            elf_path: elf_path.clone(),
-                            real_path: elf.real_path.clone(),
-                            needed: needed.clone(),
-                            root_is_program,
-                        });
+                        self.record_failure(
+                            &elf_path,
+                            format!(
+                                "unresolved DT_NEEDED `{needed}` (not found in prefix RPATH/RUNPATH or glibc floor)"
+                            ),
+                        );
                     }
                 }
             }
@@ -887,6 +856,7 @@ fn parse_elf_dynamic_info(
                 real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC,
+                is_program: hdr.e_type == header::ET_EXEC,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -933,6 +903,7 @@ fn parse_elf_dynamic_info(
                 real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC || has_interp,
+                is_program: hdr.e_type == header::ET_EXEC || has_interp,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -948,6 +919,7 @@ fn parse_elf_dynamic_info(
                 real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC || has_interp,
+                is_program: hdr.e_type == header::ET_EXEC || has_interp,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -979,6 +951,7 @@ fn parse_elf_dynamic_info(
                 real_path: real_path.to_path_buf(),
                 abi,
                 is_executable: hdr.e_type == header::ET_EXEC || has_interp,
+                is_program: hdr.e_type == header::ET_EXEC || has_interp,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -1040,12 +1013,17 @@ fn parse_elf_dynamic_info(
         }
     }
 
+    // An older linker writes no `DF_1_PIE`, thus `PT_INTERP` without `DT_SONAME` also marks a
+    // program. A shared library with `PT_INTERP` (such as `libc.so.6`) has a `DT_SONAME`.
+    let is_program = hdr.e_type == header::ET_EXEC || is_pie || (has_interp && !has_soname);
+
     if needed_offsets.is_empty() && rpath_offsets.is_empty() && runpath_offsets.is_empty() {
         return Ok((
             Some(ParsedElf {
                 real_path: real_path.to_path_buf(),
                 abi,
                 is_executable,
+                is_program,
                 needed: Vec::new(),
                 has_runpath: false,
                 own_rpaths: Vec::new(),
@@ -1082,9 +1060,6 @@ fn parse_elf_dynamic_info(
         }
     }
 
-    // An older linker writes no `DF_1_PIE`, thus `PT_INTERP` without `DT_SONAME` also marks a
-    // program. A shared library with `PT_INTERP` (such as `libc.so.6`) has a `DT_SONAME`.
-    let is_program = hdr.e_type == header::ET_EXEC || is_pie || (has_interp && !has_soname);
     let origin_dir = if is_program { real_path } else { path }
         .parent()
         .ok_or_else(|| "ELF path has no parent directory".to_string())?;
@@ -1129,6 +1104,7 @@ fn parse_elf_dynamic_info(
             real_path: real_path.to_path_buf(),
             abi,
             is_executable,
+            is_program,
             needed,
             has_runpath,
             own_rpaths,
