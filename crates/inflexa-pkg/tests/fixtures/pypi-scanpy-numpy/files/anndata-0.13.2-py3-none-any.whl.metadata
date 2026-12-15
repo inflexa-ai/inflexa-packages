@@ -1,0 +1,7 @@
+Metadata-Version: 2.1
+Name: anndata
+Version: 0.13.2
+Requires-Python: >=3.12
+Requires-Dist: h5py>=3.11
+Requires-Dist: numpy==2.5.2
+Requires-Dist: pandas>=2.3

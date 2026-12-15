@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "api-version": "1.1"
+  },
+  "name": "pandas",
+  "files": [
+    {
+      "filename": "pandas-2.3.3-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "../../files/pandas-2.3.3-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "hashes": {
+        "sha256": "b3d11d2fda7eb164ef27ffc14b4fcab16a80e1ce67e9f57e19ec0afaf715ba89"
+      },
+      "requires-python": ">=3.9",
+      "core-metadata": true
+    }
+  ]
+}
