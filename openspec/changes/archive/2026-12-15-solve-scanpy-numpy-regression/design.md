@@ -16,7 +16,7 @@ The real metadata of `anndata 0.13.2` needs `numpy>=2.1`. The issue states that 
 
 ### 2. A static tree with two route rules
 
-Each index page is `simple/<name>/index.json` with relative file URLs (`../../files/<file>`), and each wheel metadata is `files/<file>.metadata`. The index pages give `"core-metadata": true`, not a hash, so that a hand edit of a metadata file needs no other change. The test loads the tree into the routes of the existing server: `simple/<name>/index.json` at `/simple/<name>/` with the media type `application/vnd.pypi.simple.v1+json`, and `files/<file>.metadata` at `/files/<file>.metadata`. The wheels are not in the tree: `solve` reads only metadata, and the tests assert zero archive downloads. A plain directory server answers `/simple/<name>/` with a directory listing, thus a server for #10 must use the same route rule.
+Each index page is `simple/<name>/index.json` with relative file URLs (`../../files/<file>`), and each wheel metadata is `files/<file>.metadata`. The index pages give `"core-metadata": true`, not a hash, so that a hand edit of a metadata file needs no other change. The test loads the tree into the routes of the existing server: `simple/<name>/index.json` at `/simple/<name>/` with the media type `application/vnd.pypi.simple.v1+json`, and `files/<file>.metadata` at `/files/<file>.metadata`. The wheels are not in the tree: `solve` reads only metadata, and the tests assert zero archive downloads. A plain directory server answers `/simple/<name>/` with a directory listing, thus a server for #10 must use the same route rules.
 
 ### 3. The cases
 
