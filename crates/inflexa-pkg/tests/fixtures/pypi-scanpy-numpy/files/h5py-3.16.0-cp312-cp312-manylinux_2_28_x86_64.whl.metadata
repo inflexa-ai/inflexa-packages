@@ -1,0 +1,5 @@
+Metadata-Version: 2.1
+Name: h5py
+Version: 3.16.0
+Requires-Python: >=3.10
+Requires-Dist: numpy>=1.21.2

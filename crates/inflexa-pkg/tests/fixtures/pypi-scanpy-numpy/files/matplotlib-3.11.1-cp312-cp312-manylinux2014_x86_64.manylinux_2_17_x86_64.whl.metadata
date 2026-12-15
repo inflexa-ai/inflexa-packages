@@ -1,0 +1,6 @@
+Metadata-Version: 2.1
+Name: matplotlib
+Version: 3.11.1
+Requires-Python: >=3.11
+Requires-Dist: contourpy>=1.0.1
+Requires-Dist: numpy>=1.25

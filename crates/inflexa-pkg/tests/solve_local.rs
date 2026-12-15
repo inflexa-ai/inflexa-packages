@@ -3827,3 +3827,294 @@ packages:
     assert_eq!(downloads_a.load(Ordering::SeqCst), 0);
     assert_eq!(downloads_b.load(Ordering::SeqCst), 0);
 }
+
+const SCANPY_NUMPY_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/pypi-scanpy-numpy"
+);
+
+const SCANPY_PLAN: &str = r#"
+[pypi-dependencies]
+anndata = "==0.13.2"
+contourpy = "*"
+h5py = "*"
+matplotlib = "*"
+scanpy = "*"
+"#;
+
+fn fixture_routes() -> RouteMap {
+    let root = Path::new(SCANPY_NUMPY_FIXTURE);
+    let mut routes = RouteMap::new();
+    for entry in fs::read_dir(root.join("simple")).expect("read simple/") {
+        let dir = entry.expect("simple/ entry").path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let name = dir
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        routes.insert(
+            format!("/simple/{name}/"),
+            (
+                200,
+                "application/vnd.pypi.simple.v1+json".to_string(),
+                fs::read(dir.join("index.json")).expect("read index.json"),
+            ),
+        );
+    }
+    for entry in fs::read_dir(root.join("files")).expect("read files/") {
+        let path = entry.expect("files/ entry").path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        routes.insert(
+            format!("/files/{name}"),
+            (
+                200,
+                "text/plain; charset=utf-8".to_string(),
+                fs::read(&path).expect("read metadata"),
+            ),
+        );
+    }
+    routes
+}
+
+fn fixture_wheel(name: &str, version: &str) -> (String, String) {
+    let index: Value = serde_json::from_slice(
+        &fs::read(Path::new(SCANPY_NUMPY_FIXTURE).join(format!("simple/{name}/index.json")))
+            .expect("read index.json"),
+    )
+    .expect("parse index.json");
+    let prefix = format!("{name}-{version}-");
+    let file = index["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .find(|file| {
+            file["filename"]
+                .as_str()
+                .is_some_and(|f| f.starts_with(&prefix))
+        })
+        .expect("wheel in fixture");
+    (
+        file["filename"].as_str().expect("filename").to_string(),
+        file["hashes"]["sha256"]
+            .as_str()
+            .expect("sha256")
+            .to_string(),
+    )
+}
+
+struct ScanpyNumpy {
+    tmp: TempDir,
+    base_lock: std::path::PathBuf,
+    config: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
+    downloads: Arc<AtomicUsize>,
+}
+
+impl ScanpyNumpy {
+    async fn start() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+        let (addr, downloads, _server) = start_mock_http_server(fixture_routes()).await;
+        let files = format!("http://{addr}/files");
+        let index = format!("http://{addr}/simple");
+        let cf = cf_url.trim_end_matches('/');
+        let bio = bio_url.trim_end_matches('/');
+
+        let catalog = [
+            ("numpy", "2.5.5"),
+            ("pandas", "2.3.3"),
+            ("contourpy", "1.4.0"),
+            ("matplotlib", "3.11.1"),
+        ];
+        let mut env_lines = String::new();
+        let mut pkg_blocks = String::new();
+        for (name, version) in catalog {
+            let (filename, sha256) = fixture_wheel(name, version);
+            env_lines.push_str(&format!("        - pypi: {files}/{filename}\n"));
+            pkg_blocks.push_str(&format!(
+                "  - pypi: {files}/{filename}\n    name: {name}\n    version: \"{version}\"\n    sha256: \"{sha256}\"\n"
+            ));
+        }
+        let base_lock = tmp.path().join("pixi.lock");
+        fs::write(
+            &base_lock,
+            format!(
+                r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - {index}
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+{env_lines}  tools:
+    channels:
+      - url: {cf}/
+      - url: {bio}/
+    packages:
+      linux-64:
+        - conda: {bio}/linux-64/samtools-1.22.1-h0_0.conda
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - conda: {bio}/linux-64/samtools-1.22.1-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+{pkg_blocks}"#
+            ),
+        )
+        .expect("write base.lock");
+
+        let config = tmp.path().join("channels.toml");
+        fs::write(
+            &config,
+            format!(
+                "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+            ),
+        )
+        .expect("write channels.toml");
+        let cache_dir = tmp.path().join("cache");
+        Self {
+            tmp,
+            base_lock,
+            config,
+            cache_dir,
+            downloads,
+        }
+    }
+
+    fn solve(&self, project_toml: &str, output: &Path) -> json::JsonRun {
+        let project = self.tmp.path().join("project.toml");
+        fs::write(&project, project_toml).expect("write project.toml");
+        solve_json(
+            &self.base_lock,
+            &project,
+            &self.config,
+            output,
+            &self.cache_dir,
+        )
+    }
+}
+
+/// The versions of each PyPI record of `name` in `default`. A map by name would hide a second copy.
+fn pypi_copies(lock_path: &Path, name: &str) -> Vec<String> {
+    let raw = fs::read_to_string(lock_path).expect("read lockfile");
+    let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse lockfile");
+    let env = lock.environment("default").expect("default environment");
+    let platform = lock.platform("linux-64").expect("linux-64 platform");
+    env.pypi_packages(platform)
+        .expect("pypi packages")
+        .filter(|pkg| pkg.name().as_ref() == name)
+        .map(|pkg| pkg.version_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_scanpy_numpy_plan_solves_onto_one_numpy() {
+    let fx = ScanpyNumpy::start().await;
+    let out_lock = fx.tmp.path().join("project.lock");
+    let run = fx.solve(SCANPY_PLAN, &out_lock);
+
+    assert_eq!(run.code, i32::from(EXIT_OK), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "solved", "{}", run.doc);
+    assert_eq!(run.doc["dropped"], json!([]), "{}", run.doc);
+
+    // One `numpy` record: one owner of `f2py`.
+    for (name, version) in [
+        ("numpy", "2.5.2"),
+        ("matplotlib", "3.11.1"),
+        ("anndata", "0.13.2"),
+        ("scanpy", "1.12.6"),
+        ("pandas", "2.3.3"),
+        ("h5py", "3.16.0"),
+        ("contourpy", "1.4.0"),
+    ] {
+        assert_eq!(pypi_copies(&out_lock, name), [version], "{name}");
+    }
+    assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_scanpy_numpy_pinned_numpy_gives_the_chain() {
+    let fx = ScanpyNumpy::start().await;
+    let out_lock = fx.tmp.path().join("project.lock");
+    let run = fx.solve(&format!("{SCANPY_PLAN}numpy = \"==2.5.5\"\n"), &out_lock);
+
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "stderr: {}", run.stderr);
+    assert_eq!(run.doc["outcome"], "conflict", "{}", run.doc);
+    let conflict = &run.doc["conflict"];
+    assert_eq!(conflict["root"]["ecosystem"], "pypi");
+    assert_eq!(conflict["solver"], "pubgrub");
+    assert_eq!(
+        conflict["chain"],
+        json!([
+            requirement("anndata", "==0.13.2", "project"),
+            requirement("numpy", "==2.5.5", "project"),
+        ]),
+        "{conflict}"
+    );
+    assert_eq!(conflict["suggestion"], "relax-pin");
+    assert!(run.doc.get("stale_lock").is_none(), "{}", run.doc);
+    assert!(!out_lock.exists(), "a conflict must not write project.lock");
+    assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_scanpy_numpy_resolve_keeps_no_state_from_the_earlier_lock() {
+    let fx = ScanpyNumpy::start().await;
+    let out_lock = fx.tmp.path().join("project.lock");
+
+    // The earlier lock differs from the base catalog where the plan leaves a choice.
+    let earlier = "[pypi-dependencies]\npandas = \"==2.3.3\"\nmatplotlib = \"==3.11.2\"\n";
+    let first = fx.solve(earlier, &out_lock);
+    assert_eq!(first.code, i32::from(EXIT_OK), "stderr: {}", first.stderr);
+    assert_eq!(pypi_copies(&out_lock, "numpy"), ["2.5.5"]);
+    assert_eq!(pypi_copies(&out_lock, "matplotlib"), ["3.11.2"]);
+
+    let request = format!("{SCANPY_PLAN}pandas = \"==2.3.3\"\n");
+    let resolve = fx.solve(&request, &out_lock);
+    assert_eq!(
+        resolve.code,
+        i32::from(EXIT_OK),
+        "stderr: {}",
+        resolve.stderr
+    );
+    assert_eq!(resolve.doc["outcome"], "solved", "{}", resolve.doc);
+    assert_eq!(resolve.doc["dropped"], json!([]), "{}", resolve.doc);
+    assert_eq!(pypi_copies(&out_lock, "numpy"), ["2.5.2"]);
+    assert_eq!(pypi_copies(&out_lock, "matplotlib"), ["3.11.1"]);
+
+    let fresh_lock = fx.tmp.path().join("fresh").join("project.lock");
+    let fresh = fx.solve(&request, &fresh_lock);
+    assert_eq!(fresh.code, i32::from(EXIT_OK), "stderr: {}", fresh.stderr);
+    assert_eq!(
+        fs::read_to_string(&out_lock).expect("read re-solved lock"),
+        fs::read_to_string(&fresh_lock).expect("read fresh lock"),
+        "the re-solve must equal a solve with no earlier lock"
+    );
+    assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
+}

@@ -1,0 +1,26 @@
+{
+  "meta": {
+    "api-version": "1.1"
+  },
+  "name": "matplotlib",
+  "files": [
+    {
+      "filename": "matplotlib-3.11.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "url": "../../files/matplotlib-3.11.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "hashes": {
+        "sha256": "ba8f811b8ddfac493734d6af0b2dff96919d0c28ca0d641858dab4262777c6ea"
+      },
+      "requires-python": ">=3.11",
+      "core-metadata": true
+    },
+    {
+      "filename": "matplotlib-3.11.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "url": "../../files/matplotlib-3.11.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "hashes": {
+        "sha256": "df4f7784aca81a94f254c0a2767d592ee25f407e488f5fa7203e51093fb6ca27"
+      },
+      "requires-python": ">=3.11",
+      "core-metadata": true
+    }
+  ]
+}

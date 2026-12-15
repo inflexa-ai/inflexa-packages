@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "api-version": "1.1"
+  },
+  "name": "contourpy",
+  "files": [
+    {
+      "filename": "contourpy-1.4.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "../../files/contourpy-1.4.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "hashes": {
+        "sha256": "875f42444c9cf48d56f724f2637e60d0f73b3b12c9041e1484580a233edf9591"
+      },
+      "requires-python": ">=3.12",
+      "core-metadata": true
+    }
+  ]
+}

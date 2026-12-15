@@ -1,0 +1,26 @@
+{
+  "meta": {
+    "api-version": "1.1"
+  },
+  "name": "numpy",
+  "files": [
+    {
+      "filename": "numpy-2.5.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "../../files/numpy-2.5.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "hashes": {
+        "sha256": "3cdec01fa790a186d430433fdd4d4ffb70eed6f0eeb4bf05c8dbe2dce0a9bcb8"
+      },
+      "requires-python": ">=3.12",
+      "core-metadata": true
+    },
+    {
+      "filename": "numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "../../files/numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "hashes": {
+        "sha256": "704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507"
+      },
+      "requires-python": ">=3.12",
+      "core-metadata": true
+    }
+  ]
+}

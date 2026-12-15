@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "api-version": "1.1"
+  },
+  "name": "scanpy",
+  "files": [
+    {
+      "filename": "scanpy-1.12.6-py3-none-any.whl",
+      "url": "../../files/scanpy-1.12.6-py3-none-any.whl",
+      "hashes": {
+        "sha256": "de858733ad284fa29b556e39c1607ca5db62c2a75c25c1cf09f1b7f9653a38eb"
+      },
+      "requires-python": ">=3.12",
+      "core-metadata": true
+    }
+  ]
+}
