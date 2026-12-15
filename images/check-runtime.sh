@@ -104,6 +104,22 @@ check_user() {
   fi
 }
 
+check_apt_source() {
+  local name="runtime apt source is one snapshot of snapshot.debian.org" sources uris stamps
+  sources="$(docker run --rm --network none "${image}" sh -c 'cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true')"
+  uris="$(grep -c '^URIs:' <<<"${sources}" || true)"
+  stamps="$(sed -nE 's|^URIs: http://snapshot\.debian\.org/archive/debian(-security)?/([0-9]{8}T[0-9]{6}Z)$|\2|p' <<<"${sources}" | sort -u)"
+  if [[ "${uris}" -gt 0 && -n "${stamps}" && "$(wc -l <<<"${stamps}")" -eq 1 &&
+        "$(grep -cE '^URIs: http://snapshot\.debian\.org/archive/debian(-security)?/[0-9]{8}T[0-9]{6}Z$' <<<"${sources}")" -eq "${uris}" &&
+        "$(grep -c '^Check-Valid-Until: no$' <<<"${sources}")" -eq "${uris}" &&
+        "$(grep -c '^Signed-By: /usr/share/keyrings/debian-archive-keyring\.pgp$' <<<"${sources}")" -eq "${uris}" ]] &&
+     ! grep -qiE '^(deb[[:space:]]|deb-src[[:space:]]|Trusted:)' <<<"${sources}"; then
+    pass "${name} (${stamps})"
+  else
+    fail "${name}" "$(tr '\n' ' ' <<<"${sources}")"
+  fi
+}
+
 check_environment() {
   local name="runtime environment equals the contract" actual expected
   actual="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${image}" | sed '/^$/d' | sort)"
@@ -198,6 +214,7 @@ check_size
 check_inflexa_pkg_size
 check_compilers
 check_user
+check_apt_source
 check_environment
 check_mount_points
 check_offline

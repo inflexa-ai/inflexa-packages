@@ -104,7 +104,7 @@ docker run --rm -v "$PWD:/src:ro" \
 
 `images/Dockerfile` builds two images from the repository root:
 
-- `runtime` (`ghcr.io/inflexa-ai/runtime`): digest-pinned `debian:trixie-slim`, `ca-certificates`, the user `sandbox` (uid `1000`), the empty mount points `/opt/env` and `/opt/tools`, and the `inflexa-pkg` release binary. It has no compiler.
+- `runtime` (`ghcr.io/inflexa-ai/runtime`): digest-pinned `debian:trixie-slim`, `ca-certificates` from a fixed `snapshot.debian.org` timestamp, the user `sandbox` (uid `1000`), the empty mount points `/opt/env` and `/opt/tools`, and the `inflexa-pkg` release binary. It has no compiler.
 - `provisioner` (`ghcr.io/inflexa-ai/provisioner`): `runtime`, plus the `build` environment of `pixi.lock` at `/opt/build` (conda GCC, G++, `gfortran`, `cmake`, `make`, `git`, `rattler-build`, and `uv`) and `inflexa-r-recipes`.
 
 ```bash
