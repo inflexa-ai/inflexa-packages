@@ -15,6 +15,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `load-check`, `elf-audit`, `sbom`, and the CLI frame for later subcommands).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `images/`: the `Dockerfile` of the `runtime` and `provisioner` container images, their checks, and the offline check fixture (`images/smoke/`).
+- `scripts/base-catalog/`: the build, the check, the tests, and the publication of the SquashFS base catalog image, and the fixture of the tests (`scripts/base-catalog/smoke/`).
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
 ## Run `inflexa-pkg solve`
@@ -139,6 +140,35 @@ images/check-provisioner.sh inflexa-provisioner:dev inflexa-runtime:dev
 ```
 
 `.github/workflows/images.yml` builds and checks both images on `linux/amd64` and `linux/arm64` for each pull request. A push to `main` publishes the checked images with a CycloneDX SBOM and a provenance attestation. Pin the digest of the manifest list `:<commit sha>` that the job summary gives. The tag `:latest` is for persons only.
+
+## Build the SquashFS base catalog image
+
+`scripts/base-catalog/build.sh` packs `pixi.lock` into one deterministic read-only SquashFS image, `base-catalog-<version>-<arch>.sqfs`, with the layout of `ARCHITECTURE.md`. The same lockfile gives the same SHA-256 on each builder. The build runs in the `base-catalog` stage of `images/Dockerfile`:
+
+```bash
+docker build -f images/Dockerfile --target runtime -t inflexa-runtime:base-catalog .
+docker build -f images/Dockerfile --target base-catalog -t inflexa-base-catalog:base-catalog .
+scripts/base-catalog/build.sh --builder inflexa-base-catalog:base-catalog \
+  --manifest pixi.toml --lock pixi.lock --arch amd64 --version <version> --out dist
+```
+
+The output directory holds the image and its SHA-256 file. `base-env/` holds hardlinks into `pkg-cache/`. Thus a consumer mounts `base-env/` at `/opt/env` and mounts no `pkg-cache/`.
+
+`scripts/base-catalog/check.sh` mounts the image read-only with a loop device, compares it with the lockfile, and runs `inflexa-pkg load-check` in the `runtime` image with no network. Root is necessary on Linux:
+
+```bash
+sudo scripts/base-catalog/check.sh --image dist/base-catalog-<version>-amd64.sqfs \
+  --builder inflexa-base-catalog:base-catalog --runtime inflexa-runtime:base-catalog \
+  --arch amd64 --version <version> --lock pixi.lock
+```
+
+On a runner whose user has docker and no sudo, `scripts/base-catalog/host-run.sh <command>` runs the command as root in the mount namespace of the host. `scripts/base-catalog/test.sh` builds the fixture of `scripts/base-catalog/smoke/` two times. It runs each scenario of the spec and each defect that a check reports. Run it as root, with docker.
+
+`scripts/base-catalog/publish.sh` writes the image and its SHA-256 file of each architecture to `s3://<bucket>/base-catalog/<file name>`. A version is published one time: a second write of the same key fails when the object has other bytes. `sha256-file.sh` reads a SHA-256 file: it must hold one line with the sha256 of the image and its file name. `publish.sh` also takes `--sha256 <arch>=<sha256>` for each architecture, the sha256 that `build` exported for the checked image. The image must have that sha256, or the script stops before the first write.
+
+`.github/workflows/base-catalog.yml` has the jobs `test`, `build`, and `publish`. `test` runs on each pull request and on each push to `main` that changes the workflow, the scripts, or `images/Dockerfile`: it builds the fixture image, checks it, and runs the tests on GitHub-hosted runners. `build` makes the real catalog on the self-hosted builders, two times per architecture, and checks one image. It runs each week with `continue-on-error` and writes the image size and the result of the check into the run summary. It also runs on `workflow_dispatch`.
+
+`publish` runs only from a dispatch on `main`, in the environment `base-catalog-publish`, and runs `publish.sh`. The job reads the repository variables `BASE_CATALOG_ROLE_ARN`, `BASE_CATALOG_BUCKET`, and `BASE_CATALOG_REGION`. When one is absent, the job fails before it assumes the role. On the builders, sudo is not necessary for the runner user: the check runs through `host-run.sh` in a privileged container.
 
 ## Contribute
 

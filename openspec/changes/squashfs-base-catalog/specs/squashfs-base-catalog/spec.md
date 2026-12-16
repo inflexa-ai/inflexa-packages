@@ -1,0 +1,337 @@
+## Purpose
+This specification defines the deterministic read-only SquashFS image of the base catalog: its build from the lockfile of the catalog, the check of an image against that lockfile, its publication to the artifact bucket, and the workflow that builds, checks, and publishes it. A node hydrates the image and exposes the two prefixes and the package cache of the catalog read-only.
+
+## ADDED Requirements
+
+### Requirement: Deterministic SquashFS base catalog image
+The repository SHALL provide `scripts/base-catalog/build.sh`, which builds one read-only SquashFS image `base-catalog-<version>-<arch>.sqfs` from a manifest and a lockfile in `pixi.lock` format, in one run of the `base-catalog` stage of `images/Dockerfile` at fixed paths and with the PATH of the stage, with zstd, the time 0 for each file and for the image, root as the owner of each file, no extended attribute, and no path or time of the host in the image. Two builds with the same lockfile, version, and architecture SHALL give the same bytes, and the output directory SHALL hold the image and a `sha256sum` file `<image>.sha256` beside it. The builder image SHALL be for the architecture of `--arch`. The lockfile SHALL hold wheels and conda archives only: a pypi record that is not a wheel, a conda record that is not an archive, or a file name that is not one path component SHALL stop `build.sh` before `pixi`, and `build.sh` SHALL name the record. Each wheel SHALL come over HTTPS.
+
+#### Scenario: Two builds of one lockfile give the same bytes
+- **WHEN** `scripts/base-catalog/build.sh` runs two times with the same manifest, lockfile, version, and architecture
+- **THEN** the two images have the same SHA-256 and the two SHA-256 files have the same content
+
+#### Scenario: Another version gives other bytes
+- **WHEN** `scripts/base-catalog/build.sh` runs with another version and the same manifest and lockfile
+- **THEN** the image has another name, `manifest.json` names the other version, and the bytes differ
+
+#### Scenario: A program of the catalog with the name of a tool does not run in the build
+- **WHEN** the builder image has a program with the name of a tool of the stage in `/opt/env/bin`, the first directory of the PATH of the runtime image
+- **THEN** `build.sh` runs the tool of the stage and exits with code `0`
+
+#### Scenario: A record of the lockfile without a hex sha256 stops the build
+- **WHEN** the `sha256` of a record of the lockfile is not 64 hexadecimal digits
+- **THEN** `build.sh` exits with a non-zero code, names the record, and does not start `pixi`
+
+#### Scenario: A pypi record that is not a wheel fails the build before pixi
+- **WHEN** the file of a pypi record of the lockfile does not end in `.whl`
+- **THEN** `build.sh` exits with a non-zero code, names the record, and does not start `pixi`
+
+#### Scenario: A file name that is not one path component fails the build before pixi
+- **WHEN** the file name of a record of the lockfile is not one path component: it holds a percent escape, or it starts with a dot
+- **THEN** `build.sh` exits with a non-zero code, names the record, and does not start `pixi`
+
+#### Scenario: A conda record that is not an archive fails the build before pixi
+- **WHEN** the file of a conda record of the lockfile ends in neither `.conda` nor `.tar.bz2`
+- **THEN** `build.sh` exits with a non-zero code, names the record, and does not start `pixi`
+
+#### Scenario: A lockfile with refused records names each one
+- **WHEN** the lockfile holds a pypi record that is not a wheel, a conda record that is not an archive, and a record without a hex sha256
+- **THEN** `build.sh` exits with a non-zero code, names the three records in one run, and does not start `pixi`
+
+#### Scenario: A conda archive that is not name-version-build stops the build
+- **WHEN** the file of a conda record of the lockfile is not `<name>-<version>-<build>` followed by `.conda` or `.tar.bz2`
+- **THEN** `build.sh` exits with a non-zero code with one error that names the record, and prints no record list
+
+#### Scenario: A record whose URL names no file stops the build
+- **WHEN** the URL of a record of the lockfile has no path with a file name, or does not parse
+- **THEN** `build.sh` exits with a non-zero code with one error that names the record, and prints no record list
+
+#### Scenario: A wheel whose URL is not HTTPS fails the build
+- **WHEN** the URL of a wheel of the lockfile has another scheme than HTTPS
+- **THEN** `build.sh` exits with a non-zero code, names the wheel, and unpacks nothing of it
+
+#### Scenario: A wheel whose sha256 is not the one of the lockfile fails the build
+- **WHEN** the lockfile names another `sha256` for a wheel than the wheel that its URL gives
+- **THEN** `build.sh` exits with a non-zero code, names the wheel, and unpacks nothing of it
+
+#### Scenario: The build refuses what it cannot build
+- **WHEN** `scripts/base-catalog/build.sh` runs with an unknown architecture, a version with another character than letters, digits, dot, underscore, or hyphen, a builder image that docker does not have or that is for another architecture, a manifest and a lockfile in two directories, or a lockfile that is not fresh for the manifest
+- **THEN** `build.sh` exits with a non-zero code and names the cause before it starts the builder container
+
+### Requirement: Layout of the image
+The image SHALL hold `pkg-cache/<name>-<version>-<build>/` for each conda package of the `default` and `tools` environments on the platform, `pkg-cache/wheels/<wheel>/` for each PyPI wheel of these environments, unpacked only after its sha256 matched the `sha256` of the lockfile, and nothing else below `pkg-cache/`: each directory has the name that the lockfile gives, and no file sits beside the directories. The image SHALL hold `base-env/` and `base-tools/` with `default` and `tools` materialized at `/opt/env` and `/opt/tools`, an empty `warm-cache/`, `base.lock` byte-equal to the lockfile, `manifest.json`, and `sbom.cdx.json`. Each file that a prefix shares with `pkg-cache/` SHALL be a hardlink in the image. `manifest.json` SHALL be JSON with exactly these keys: the schema number, the version, the architecture, the platform, the image name, the counts of the conda packages and of the wheels of `pkg-cache/`, the directory, the contract path, and the count of the conda packages of each prefix, the note that `warm-cache/` is empty until #8, and the sha256 of `base.lock` and of `sbom.cdx.json`. `sbom.cdx.json` SHALL be the CycloneDX 1.6 SBOM of the packages of the two environments on the platform, without serial number and without time.
+
+#### Scenario: The image holds the layout of the contract
+- **WHEN** the image is mounted read-only
+- **THEN** `base-env/`, `base-tools/`, `pkg-cache/`, and `warm-cache/` are directories, `warm-cache/` is empty, and `base.lock`, `manifest.json`, and `sbom.cdx.json` are files
+
+#### Scenario: The package cache holds each package of the lockfile
+- **WHEN** the directories of `pkg-cache/` and of `pkg-cache/wheels/` are compared with the lockfile
+- **THEN** `pkg-cache/` holds one directory with the name of each conda archive and `pkg-cache/wheels/` one directory with the name of each PyPI wheel of the `default` and `tools` environments on the platform in the lockfile, no other directory and no file is there, and `manifest.json` names these counts
+
+#### Scenario: A package directory with another name fails the check
+- **WHEN** a directory of `pkg-cache/` has a name that the lockfile does not give, or a file sits beside the package directories
+- **THEN** `check.sh` exits with code `1` and names the directory or the file
+
+#### Scenario: The prefixes are materialized at their contract paths with hardlinks
+- **WHEN** `base-env/` and `base-tools/` are inspected
+- **THEN** a file with a prefix placeholder of `base-env/` names `/opt/env`, each symlink of a prefix resolves inside the prefix in the view of a consumer (an absolute target is below the contract path of that prefix), and each file that a record of a prefix lists is in the prefix, with its inode in `pkg-cache/` when the record lists it as a hardlink without a prefix placeholder
+
+#### Scenario: The packages of a prefix are those of its environment in the lockfile
+- **WHEN** the records of `conda-meta/` and the `*.dist-info` directories of `site-packages/` of each prefix are compared with the packages of the environment of that prefix in the lockfile
+- **THEN** each package of the lockfile has its record, and each record is a package of the lockfile
+
+#### Scenario: A prefix without a package of its environment fails
+- **WHEN** the record of a package is removed from `conda-meta/` of a prefix and the count in `manifest.json` is adjusted
+- **THEN** `check.sh` exits with code `1` and names the package
+
+#### Scenario: A prefix without a file that a record lists fails
+- **WHEN** a file that the record of a package lists is absent from the prefix
+- **THEN** `check.sh` exits with code `1` and names the file
+
+#### Scenario: An absolute symlink through an absolute symlink of the prefix passes
+- **WHEN** a symlink of a prefix has an absolute target below the contract path, and a directory of that target is an absolute symlink of the prefix
+- **THEN** the check of the links reports nothing
+
+#### Scenario: A prefix without a library fails load-check
+- **WHEN** `libX11.so.6` is removed from `base-env/lib/` of the image
+- **THEN** `inflexa-pkg load-check --prefix /opt/env` exits `1` and names the library
+
+#### Scenario: A symlink of a prefix to a path outside its prefix fails
+- **WHEN** a symlink of `base-env/` points with an absolute target to a path outside `/opt/env`, or with a target that resolves outside the prefix (`..` in an absolute target, or a relative target), or its target does not resolve
+- **THEN** the check of the links reports the symlink and its target
+
+#### Scenario: A prefix with a package as copies fails
+- **WHEN** the files that the record of a package lists as hardlinks are copies with one link in a prefix, or each file of the prefix is a copy
+- **THEN** the check of the packages and the hardlinks reports the files that are not a hardlink into `pkg-cache/`
+
+#### Scenario: A setuid file of the image fails
+- **WHEN** a file of the image has the setuid or the setgid bit, or an entry is a device, a FIFO, or a socket
+- **THEN** `check.sh` exits with code `1` and names the entry
+
+#### Scenario: A FIFO of the image fails
+- **WHEN** an entry of the image is a FIFO
+- **THEN** `check.sh` exits with code `1` and names the entry
+
+### Requirement: Check of an image against the lockfile
+The repository SHALL provide `scripts/base-catalog/check.sh --image <sqfs> --builder <image> --runtime <image> --arch <amd64|arm64> --version <version> --lock <pixi.lock>`. The image SHALL have the contract name `base-catalog-<version>-<arch>.sqfs` with its SHA-256 file beside it, else `check.sh` SHALL exit with code `2`. The repository SHALL provide `scripts/base-catalog/sha256-file.sh <image>`, which SHALL pass only when the file `<image>.sha256` holds exactly one line with the sha256 of the image and the file name of the image. `check.sh` SHALL need root, SHALL read the SHA-256 file through `sha256-file.sh` first and stop when it does not match, SHALL stop before the mount with a non-zero code and name the tool when `find`, `bash`, or `realpath` is not on its PATH or resolves inside `/opt/env` on its host. Each container that `check.sh` runs SHALL have the PATH of the stage (`/usr/bin:/bin`), thus no program of the image under test runs as the checker. `check.sh` SHALL mount the image with `mount -t squashfs -o loop,ro`, and SHALL exit with code `1` and name each failed check when one of these fails: the mount; the layout; the read-only mount; `base.lock` equal to the lockfile; `manifest.json`, `sbom.cdx.json`, the package directories, the packages of the prefixes, and the hardlinks of the prefixes against the lockfile; the links of the prefixes; the setuid and setgid bits and the file types; the read of each regular file and each directory as uid 1000; and `inflexa-pkg load-check --prefix /opt/env --prefix /opt/tools` in the `runtime` image as uid 1000 with no network and no Linux capability. Each container of `check.sh` that only reads the image SHALL have no network, no Linux capability, and `no-new-privileges`, and SHALL run the `inflexa-pkg` of the `runtime` image, not a program of the prefix.
+
+The repository SHALL provide `scripts/base-catalog/host-run.sh <command> [args...]`, which SHALL run a command of the repository as root in the mount namespace of the docker host from a `--privileged --pid=host` container of the builder image, for a runner whose user has docker and no sudo. The shell on the host SHALL have the PATH and the HOME of root on the host, not those of the image, and that environment SHALL start before `nsenter`, because the lookup of the next program after the change of the namespace uses the PATH of the caller.
+
+#### Scenario: A read-only loop mount exposes the prefixes and the package cache
+- **WHEN** `check.sh` mounts the image with `mount -t squashfs -o loop,ro`
+- **THEN** `base-env/`, `base-tools/`, and `pkg-cache/` are readable at once and a write into the mount fails
+
+#### Scenario: The first program of the host is looked up with the PATH of the host
+- **WHEN** `/opt/env/bin/env` of the host is a program that exits with code `1`, and `host-run.sh` runs a command
+- **THEN** the program of `/opt/env/bin` does not run, the command runs with the PATH of the host, and `host-run.sh` exits with code `0`
+
+#### Scenario: The image passes each check
+- **WHEN** `check.sh` runs on the image of a build of the lockfile
+- **THEN** it exits with code `0` and prints `all base catalog checks passed`
+
+#### Scenario: A tool of the check that resolves inside /opt/env stops the check
+- **WHEN** `check.sh` starts on a host where its PATH resolves `find`, `bash`, or `realpath` inside `/opt/env`
+- **THEN** `check.sh` exits with a non-zero code, names the tool, and mounts nothing
+
+#### Scenario: A link of the image that names a file of the host fails the layout check
+- **WHEN** the file of a prefix placeholder in the image is a symlink to a file that is not in the image
+- **THEN** `check.sh` exits with code `1`, the check of the layout names the file, and no file of the host is read
+
+#### Scenario: A manifest with an extra or a missing nested key fails the check
+- **WHEN** `manifest.json` holds a nested key that the build does not write, or lacks a nested key that the build writes
+- **THEN** `check.sh` exits with code `1` and names the key
+
+#### Scenario: A tool of the check that is not on the PATH stops the check
+- **WHEN** `check.sh` starts on a host where its PATH does not hold `find`, `bash`, or `realpath`
+- **THEN** `check.sh` exits with a non-zero code, names the tool, and mounts nothing
+
+#### Scenario: A program of the prefix with the name of a tool of the check does not hide a link that leaves the prefix
+- **WHEN** `base-env/bin/` of the image holds `bash`, `readlink`, `realpath`, and `find` that print nothing, and a symlink of the prefix resolves outside the prefix
+- **THEN** `check.sh` exits with code `1` and the check of the links reports the link
+
+#### Scenario: A container of the check that does not start gives a named failure
+- **WHEN** a container of `check.sh` cannot start
+- **THEN** `check.sh` exits with code `1` and prints a `FAIL:` line with the text of the error
+
+#### Scenario: A SHA-256 file that names another file fails before the mount
+- **WHEN** the SHA-256 file beside the image holds the sha256 and the name of another file that is there
+- **THEN** `check.sh` exits with code `1`, names the SHA-256 check, and mounts nothing
+
+#### Scenario: A SHA-256 file with a NUL byte fails before the mount
+- **WHEN** the SHA-256 file beside the image differs from its one expected line by a NUL byte
+- **THEN** `check.sh` exits with code `1`, names the SHA-256 check, and mounts nothing
+
+#### Scenario: A SHA-256 file with a second line fails before the mount
+- **WHEN** the SHA-256 file beside the image has a second line
+- **THEN** `check.sh` exits with code `1`, names the SHA-256 check, and mounts nothing
+
+#### Scenario: An image without its SHA-256 file fails before the mount
+- **WHEN** the file `<image>.sha256` is absent
+- **THEN** `check.sh` exits with code `2`
+
+#### Scenario: The shell on the host has the PATH of the host
+- **WHEN** `host-run.sh` runs a command that prints its `PATH`
+- **THEN** the PATH is that of root on the host, without `/opt/env/bin`
+
+#### Scenario: A changed byte of the image fails the checksum check
+- **WHEN** one byte of a copy of the image differs from the image that the SHA-256 file names, and the copy without the change passed each check
+- **THEN** `check.sh` exits with code `1`, names the SHA-256 check, and mounts nothing
+
+#### Scenario: A file that is not a SquashFS image fails the loop mount
+- **WHEN** the image argument is a file that `mount -t squashfs` refuses
+- **THEN** `check.sh` exits with code `1` and names the loop mount
+
+#### Scenario: An image without its contract name fails before the mount
+- **WHEN** the image argument has another name than `base-catalog-<version>-<arch>.sqfs`
+- **THEN** `check.sh` exits with code `2` and names the contract name
+
+#### Scenario: A pkg-cache directory that the lockfile names fails the check
+- **WHEN** a package directory is removed from `pkg-cache/` and the image is packed again
+- **THEN** `check.sh` exits with code `1` and names the directory
+
+#### Scenario: A manifest.json with another version fails the manifest check
+- **WHEN** `manifest.json` of the image names another version than the argument `--version`, has a key that the build does not write, has no key that the build writes, or names a count that the image does not hold
+- **THEN** `check.sh` exits with code `1` and names the two versions, the key, or the count
+
+#### Scenario: An sbom.cdx.json without the packages of the lockfile fails
+- **WHEN** the components of `sbom.cdx.json` are not the conda packages and the PyPI wheels of the lockfile
+- **THEN** `check.sh` exits with code `1` and names a package that is absent or a component that the lockfile does not name
+
+#### Scenario: An sbom.cdx.json with a serial number fails
+- **WHEN** `sbom.cdx.json` has a serial number or a time
+- **THEN** `check.sh` exits with code `1` and names the file
+
+#### Scenario: A file that uid 1000 cannot read fails
+- **WHEN** a regular file of `base-env/` has the mode `0600`
+- **THEN** `check.sh` exits with code `1` and names the file
+
+### Requirement: Four rules of the check and the publication
+`scripts/base-catalog/check.sh` and `scripts/base-catalog/publish.sh` SHALL obey four rules, word for word:
+1. The host touches no path of the image: no read, no write, no docker -v mount, no blocking open. All host-image interaction goes through a container that mounts the image read-only, or through lstat on the host. lstat before each -v (refuse a link or a non-directory), the write probe runs inside the container (or touch -h), never cmp, cat, or realpath of an image path on the host.
+2. The special-file check runs first and is fatal: it is the first check of check.sh, and the spec states the order.
+3. manifest.json is compared to one literal at every level. The test iterates the cases: any one key missing or renamed, at any depth, fails.
+4. publish has two strict phases: read and verify every checksum (a failure writes nothing), then write all. Collect, then act; not a reordering of one loop.
+
+This is the order of `check.sh`. Before the mount: the SHA-256 file. After the mount: the bind sources (`lstat`: the mountpoint, `base-env`, and `base-tools` are directories and not links), then the special files (a failure stops the check), the layout, the read-only mount, `base.lock`, the manifest and the SBOM, the symlinks of the prefixes, the permissions for uid 1000, and `load-check`.
+
+#### Scenario: An entry at the path of the write probe fails the check and writes nothing on the host
+- **WHEN** the image holds a symlink, a file, or a directory at the path of the write probe
+- **THEN** `check.sh` exits with code `1`, names the entry, and the host holds no file at the target of the symlink
+
+#### Scenario: A probe that does not refuse fails the read-only check
+- **WHEN** the probe of the read-only mount exits with code `0`, fails with another message than `Read-only file system`, or its container does not start
+- **THEN** `check.sh` exits with code `1` and names the exit status and the message of the probe
+
+#### Scenario: A prefix that is a link fails the check before its mounts
+- **WHEN** `base-env` or `base-tools` of the image is a symlink
+- **THEN** `check.sh` exits with code `1`, names the directory, and runs no container
+
+#### Scenario: A special file fails the check first and stops the check
+- **WHEN** the image holds a FIFO in place of `base.lock`
+- **THEN** `check.sh` exits with code `1` with one failed check, the check of the special files, and no other check opens a file of the image
+
+#### Scenario: Any one key of manifest.json missing or renamed fails the check
+- **WHEN** one key of the shape of `manifest.json` is absent or has another name, at any depth
+- **THEN** `check.sh` exits with code `1` and names the key
+
+#### Scenario: An object at a leaf of manifest.json fails the check
+- **WHEN** a leaf of `manifest.json` is an object or an array, for example the note of `warm-cache/`
+- **THEN** `check.sh` exits with code `1` and names the leaf
+
+#### Scenario: Another text at the note of warm-cache fails the check
+- **WHEN** `manifest.json` holds another text than the build at the note of `warm-cache/`
+- **THEN** `check.sh` exits with code `1` and names the leaf and the two texts
+
+#### Scenario: A Boolean where the build writes the schema number fails the check
+- **WHEN** a leaf of `manifest.json` that the build writes as a number is a Boolean or a float
+- **THEN** `check.sh` exits with code `1` and names the leaf and the two values
+
+#### Scenario: A version with an absent object and a failing object writes nothing
+- **WHEN** the bucket holds no object of one architecture, and an object of another architecture with other bytes or without a stored checksum
+- **THEN** `publish.sh` exits with a non-zero code, names the object, and writes nothing
+
+### Requirement: Tests of the build, the check, and the publication on a fixture
+The repository SHALL provide `scripts/base-catalog/test.sh`, which SHALL need root and docker, SHALL build the `runtime` and `base-catalog` images of `images/Dockerfile`, and SHALL run each scenario of the requirements above on the fixture `scripts/base-catalog/smoke/` (an environment `default` with a Python and PyPI wheels and an environment `tools`) on the architecture of the docker daemon. Each defect SHALL come from an image that `unsquashfs` and `mksquashfs` make from a good image, and the same image without the defect SHALL pass each check. The publication SHALL run in `test.sh` against a fake of the AWS CLI that keeps the bucket in a directory. The assertion of the snapshot source of the `base-catalog` stage SHALL have one case with a variant of `images/Dockerfile` that names a live mirror. The PATH of the stage in the build SHALL have one case with a builder image that has programs named `curl` and `inflexa-pkg` in `/opt/env/bin`. Each script of the directory SHALL print its usage and exit with code `2` without its arguments.
+
+#### Scenario: The fixture tests pass
+- **WHEN** `scripts/base-catalog/test.sh` runs
+- **THEN** it prints `ok:` for each scenario and each defect and exits with code `0`
+
+### Requirement: One-time publication to the artifact bucket
+The repository SHALL provide `scripts/base-catalog/publish.sh --bucket <name> --directory <dir> --version <version> --sha256 <arch>=<sha256>... <arch>...`, which SHALL need the AWS CLI and credentials for the bucket. It SHALL exit with code `2` when an architecture has no `--sha256`. For each architecture it SHALL take the two named files `base-catalog-<version>-<arch>.sqfs` and its `.sha256`, never another file of the directory. Before the first write, it SHALL make sure of each pair: the image is there, it is at most 5368709120 bytes (the limit of `put-object`), `sha256-file.sh` passes for it, and the sha256 of the image is the value that `--sha256` gives for that architecture (the value that `build` exported). For each file it SHALL read the SHA-256 that the bucket stores for `base-catalog/<file name>`, with the checksum mode of S3 enabled (`--checksum-mode ENABLED`): without it S3 gives no checksum. Each error of the bucket but a missing key SHALL stop the script, and a refused write SHALL stop the script. An absent object SHALL be written one time, with its SHA-256 as the stored checksum, and a write SHALL fail when the object is there. An object that is there SHALL have the SHA-256 of the file ("already published"): an object with other bytes or without a stored SHA-256 SHALL fail the script. The script SHALL print one table row for each object with its size and its state.
+
+#### Scenario: The first publication writes each object
+- **WHEN** `publish.sh` runs and the bucket holds no object of the version
+- **THEN** it writes the image and its SHA-256 file of each architecture and prints `published` for each
+
+#### Scenario: The second publication writes nothing
+- **WHEN** `publish.sh` runs again and each object has the SHA-256 of its file
+- **THEN** it writes nothing and prints `already published` for each
+
+#### Scenario: An object of a version with other bytes fails the publication
+- **WHEN** the bucket holds `base-catalog/<file name>` with a stored SHA-256 that differs from the file of the run
+- **THEN** `publish.sh` exits with a non-zero code, names the object, and writes nothing
+
+#### Scenario: An error of the bucket fails the publication before a write
+- **WHEN** the bucket refuses the read of an object
+- **THEN** `publish.sh` exits with a non-zero code, names the object and the error, and writes nothing
+
+#### Scenario: An object without a stored SHA-256 fails the publication
+- **WHEN** the bucket holds an object of the version without a stored checksum
+- **THEN** `publish.sh` exits with a non-zero code and names the object
+
+#### Scenario: An absent file fails the publication
+- **WHEN** the directory holds not the two files of an architecture
+- **THEN** `publish.sh` exits with a non-zero code and names the file
+
+#### Scenario: A pair that disagrees fails the publication before the first write
+- **WHEN** the SHA-256 file of an architecture names another file or is absent, and the pair of another architecture is correct
+- **THEN** `publish.sh` exits with a non-zero code, names the SHA-256 file, and writes nothing
+
+#### Scenario: An image over the limit of put-object fails the publication before the first write
+- **WHEN** an image of the directory is larger than 5368709120 bytes
+- **THEN** `publish.sh` exits with a non-zero code, names the limit, and writes nothing
+
+#### Scenario: A refused write stops the publication
+- **WHEN** the bucket refuses the write of an object
+- **THEN** `publish.sh` exits with a non-zero code, names the object and the error, and writes no other object
+
+#### Scenario: An image with other bytes than the sha256 that build exported fails the publication before the first write
+- **WHEN** `publish.sh` takes `--sha256 <arch>=<sha256>`, and the sha256 of the image of that architecture differs from it
+- **THEN** `publish.sh` exits with a non-zero code, names the image and the two sha256 values, and writes nothing
+
+#### Scenario: A publication without the sha256 of an architecture fails before the first write
+- **WHEN** `publish.sh` runs without `--sha256` for an architecture that it must publish
+- **THEN** `publish.sh` exits with code `2`, names the architecture, and writes nothing
+
+#### Scenario: The publication after a refused write completes the pair
+- **WHEN** the bucket holds the image of a version with its stored SHA-256 and not its SHA-256 file
+- **THEN** `publish.sh` writes the SHA-256 file only and prints `already published` for the image
+
+### Requirement: The workflow
+`.github/workflows/base-catalog.yml` SHALL define three jobs. `test` SHALL run on each pull request and on each push to `main` that changes the workflow, `scripts/base-catalog/`, or `images/Dockerfile`, on GitHub-hosted `linux/amd64` and `linux/arm64` runners, with `contents: read` and no secret, and never on a self-hosted runner: it SHALL build the fixture image, run `check.sh` on it through `host-run.sh`, and run `test.sh` through `host-run.sh`. `build` SHALL run on a weekly `schedule` and on `workflow_dispatch` only, on the self-hosted builders, SHALL have `continue-on-error` on the schedule, SHALL stop before the build when the docker root or the workspace lacks the headroom, SHALL build the image of the commit two times with the commit SHA as the version, SHALL write the size and the SHA-256 of each build into the run summary before it compares the bytes, SHALL fail when the bytes differ, SHALL run `check.sh` through `host-run.sh` on one image, SHALL export the sha256 of that image as the job output `sha256_<arch>`, SHALL write the image size and the output of `check.sh` into the run summary, and SHALL upload the image and its SHA-256 file by name. `publish` SHALL need `build`, SHALL run only from a dispatch on `main` in the environment `base-catalog-publish` with `id-token: write` and `contents: read`, SHALL fail with a message that names the variable before it assumes a role when `BASE_CATALOG_ROLE_ARN`, `BASE_CATALOG_BUCKET`, or `BASE_CATALOG_REGION` is absent, SHALL assume the role through the GitHub OIDC token, and SHALL run `publish.sh` with `--sha256 <arch>=<sha256>` for each architecture, with the sha256 that `build` exported.
+
+#### Scenario: A pull request tests the fixture and publishes nothing
+- **WHEN** a pull request that changes the workflow, the scripts, or the Dockerfile targets `main`
+- **THEN** `test` runs on the two GitHub-hosted runners, and no job has a secret or a self-hosted runner
+
+#### Scenario: The weekly run reports the real catalog
+- **WHEN** the schedule starts the workflow
+- **THEN** `build` runs on the self-hosted builders with `continue-on-error`, and the run summary holds the size and the SHA-256 of each image and the output of `check.sh`; `publish` does not run
+
+#### Scenario: A dispatch builds, proves, and checks the catalog
+- **WHEN** a maintainer dispatches the workflow
+- **THEN** `build` of each architecture fails when the second build has other bytes, and uploads the image and its SHA-256 file by name
+
+#### Scenario: A dispatch from main publishes
+- **WHEN** a maintainer dispatches the workflow on `main`
+- **THEN** `publish` assumes the role and runs `publish.sh` for the two architectures
+
+#### Scenario: A dispatch from another branch publishes nothing
+- **WHEN** a maintainer dispatches the workflow on a branch other than `main`
+- **THEN** `publish` does not run
+
+#### Scenario: A missing repository variable fails the publication before the role
+- **WHEN** one of the three repository variables is empty
+- **THEN** `publish` fails with an error that names the variable, before the step that assumes the role

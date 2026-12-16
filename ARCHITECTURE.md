@@ -57,11 +57,12 @@ Keep these contracts identical across repositories.
 
 `base-catalog-<version>-<arch>.sqfs` holds these paths:
 
-- `/pkg-cache/<name>-<version>-<build>/`: unpacked immutable content-addressed packages.
-- `/base-env/`: pre-materialized `/opt/env` for instant unmodified project startup.
-- `/base-tools/`: pre-materialized `/opt/tools` mounted read-only for bioinformatics CLI binaries.
-- `/warm-cache/numba-cache/` and `/warm-cache/matplotlib_config/`: proven warm caches.
+- `/pkg-cache/<name>-<version>-<build>/`: unpacked immutable conda packages, and `/pkg-cache/wheels/<name>-<version>-<tags>/`: unpacked PyPI wheels.
+- `/base-env/` and `/base-tools/`: `default` and `tools`, materialized at `/opt/env` and `/opt/tools` with hardlinks into `/pkg-cache/`. Each prefix is self-contained: a consumer mounts `base-env/` at `/opt/env` and does not mount `pkg-cache/`. Inside one image a hardlink has no second real path, thus `/proc/self/exe` and `$ORIGIN` stay in the prefix. A project prefix that `materialize` makes with symlinks into `pkg-cache/` is on another mount and must have that mount.
+- `/warm-cache/numba-cache/` and `/warm-cache/matplotlib_config/`: proven warm caches (#8). Until #8, `warm-cache/` is an empty directory.
 - `/base.lock`, `/manifest.json`, and `/sbom.cdx.json`.
+
+`scripts/base-catalog/build.sh` makes the image from `pixi.lock`, and the same lockfile gives the same bytes on each builder: one run of the builder image at fixed paths, `mksquashfs` with zstd, the time 0, and root as the owner of each file. `scripts/base-catalog/check.sh` mounts the image read-only with a loop device and runs `inflexa-pkg load-check` in `ghcr.io/inflexa-ai/runtime` with the two prefixes at their contract paths.
 
 ### Per-project storage layout
 
@@ -126,6 +127,19 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 - **Cross-mount hardlinks fail with `EXDEV`:** Hardlinks work only inside one filesystem. `inflexa-pkg materialize` must use symlinks from a read-only CSI SquashFS mount into container scratch storage, and hardlinks or reflinks on one local disk. In symlink mode, `materialize` copies each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path (#33).
 - **Numba cache safety and CPU parity:** Never share a writable Numba cache across analyses because `.nbc` files hold executable machine code. Numba skips read-only cache directories after a write probe, thus seed a writable copy per analysis. Pin `NUMBA_CPU_NAME=generic` on `arm64` across `provisioner`, `runtime`, and `sandbox`.
 - **Chromium for `kaleido`:** `kaleido >= 1.x` ships no browser and drives `BROWSER_PATH` over CDP. Do not repackage Chromium into `/opt/env` or install it in `ghcr.io/inflexa-ai/runtime`. Install official signed Debian `chromium-headless-shell` (or `chromium`) directly in `ghcr.io/inflexa-ai/sandbox` on `amd64` and `arm64`, and set `BROWSER_PATH` there. `import kaleido` passes `load-check` in `runtime` with no browser, and `fig.write_image()` runs in `sandbox` acceptance tests.
+
+### Test fakes
+
+- **A fake must be stricter than the service, never looser.** The fake of the AWS CLI in `scripts/base-catalog/test.sh` gave the stored checksum of an object without `--checksum-mode ENABLED`, where S3 gives none. The first publication on the real bucket would have stopped after the image upload, and that version would have been blocked. When a fake stands in for a service, read the contract of the service, and make the fake refuse what the service refuses.
+
+### Checks of a built image
+
+`scripts/base-catalog/check.sh` and `scripts/base-catalog/publish.sh` obey four closed rules (card C281):
+
+1. The host touches no path of the image: no read, no write, no docker -v mount, no blocking open. All host-image interaction goes through a container that mounts the image read-only, or through lstat on the host. lstat before each -v (refuse a link or a non-directory), the write probe runs inside the container (or touch -h), never cmp, cat, or realpath of an image path on the host.
+2. The special-file check runs first and is fatal: it is the first check of check.sh, and the spec states the order.
+3. manifest.json is compared to one literal at every level. The test iterates the cases: any one key missing or renamed, at any depth, fails.
+4. publish has two strict phases: read and verify every checksum (a failure writes nothing), then write all. Collect, then act; not a reordering of one loop.
 
 ### Cloud runtime and concurrency traps
 

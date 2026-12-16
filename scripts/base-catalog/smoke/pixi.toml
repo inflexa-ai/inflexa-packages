@@ -1,0 +1,27 @@
+# Fixture of the SquashFS base catalog checks (`scripts/base-catalog/test.sh`).
+# `xorg-libx11` and `less` are here because `load-check` runs `wish8.6` and
+# `zstdless` of the `python` dependencies, which need them. The PyPI wheels
+# cover a pure wheel (`six`), wheels with console scripts (`pygments`,
+# `markdown-it-py`), and a wheel with native code for each platform (`numpy`).
+[workspace]
+name = "base-catalog-smoke"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+[dependencies]
+python = "3.12.*"
+pyyaml = "*"
+less = "*"
+xorg-libx11 = "*"
+
+[pypi-dependencies]
+six = "*"
+rich = "*"
+numpy = "*"
+
+# `jq` is a CLI that links `libonig`: `load-check` runs `jq --help`.
+[feature.tools.dependencies]
+jq = "*"
+
+[environments]
+tools = { features = ["tools"], no-default-feature = true }

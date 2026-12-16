@@ -1,0 +1,278 @@
+name: Base Catalog
+
+# Builds the SquashFS base catalog image (openspec spec `squashfs-base-catalog`).
+# `test` builds the small fixture image on each pull request and on each push
+# to `main`, on GitHub-hosted runners, with no secret: it checks the image and
+# runs the tests. `build` makes the real catalog on the self-hosted builders,
+# two times for each architecture, and checks one image. It runs each week
+# (`continue-on-error`: the image size and the result of `check.sh` go to the
+# run summary) and on a dispatch. `publish` uploads the image and its SHA-256
+# file to the artifact bucket, and only from a dispatch on `main`, through the
+# GitHub OIDC token, a role and a bucket named by repository variables. A
+# schedule and a dispatch are not fork triggers, thus the self-hosted builders
+# never run the code of a fork.
+#
+# The runner user has no sudo on the builders. `check.sh` and `test.sh` need
+# root for the loop mount, thus they run through `scripts/base-catalog/host-run.sh`:
+# a privileged container that enters the mount namespace of the host.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/base-catalog.yml"
+      - "scripts/base-catalog/**"
+      - "images/Dockerfile"
+      - "images/Dockerfile.dockerignore"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/base-catalog.yml"
+      - "scripts/base-catalog/**"
+      - "images/Dockerfile"
+      - "images/Dockerfile.dockerignore"
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ github.sha }}
+
+jobs:
+  test:
+    name: Test the base catalog on the fixture (${{ matrix.arch }})
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    concurrency:
+      group: base-catalog-test-${{ github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the runtime and builder images
+        run: |
+          set -euo pipefail
+          docker build --quiet --file images/Dockerfile --target runtime \
+            --tag inflexa-runtime:base-catalog "${GITHUB_WORKSPACE}"
+          docker build --quiet --file images/Dockerfile --target base-catalog \
+            --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
+
+      - name: Build the fixture image
+        run: |
+          set -euo pipefail
+          mkdir -p out/fixture
+          scripts/base-catalog/build.sh --builder inflexa-base-catalog:base-catalog \
+            --manifest scripts/base-catalog/smoke/pixi.toml --lock scripts/base-catalog/smoke/pixi.lock \
+            --arch "${{ matrix.arch }}" --version fixture --out out/fixture
+
+      - name: Check the fixture image
+        run: |
+          set -euo pipefail
+          {
+            echo '```'
+            scripts/base-catalog/host-run.sh scripts/base-catalog/check.sh \
+              --image "out/fixture/base-catalog-fixture-${{ matrix.arch }}.sqfs" \
+              --builder inflexa-base-catalog:base-catalog --runtime inflexa-runtime:base-catalog \
+              --arch "${{ matrix.arch }}" --version fixture --lock scripts/base-catalog/smoke/pixi.lock
+            echo '```'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Test the build, the check, and the publication
+        run: scripts/base-catalog/host-run.sh scripts/base-catalog/test.sh
+
+  build:
+    name: Build the base catalog (${{ matrix.arch }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: '["self-hosted", "inflexa-builder"]'
+          - arch: arm64
+            runner: '["self-hosted", "inflexa-builder-arm64"]'
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 150
+    # The run of the week reports and does not block: a dispatch must pass.
+    continue-on-error: ${{ github.event_name == 'schedule' }}
+    concurrency:
+      group: base-catalog-build-${{ matrix.arch }}
+      cancel-in-progress: false
+    outputs:
+      sha256_amd64: ${{ steps.checked.outputs.sha256_amd64 }}
+      sha256_arm64: ${{ steps.checked.outputs.sha256_arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report the disks
+        run: |
+          set -euo pipefail
+          df -h / /mnt "${RUNNER_TEMP}" 2>/dev/null || df -h
+          root="$(docker info --format '{{.DockerRootDir}}')"
+          echo "docker root: ${root}"
+          # The staging tree of the real catalog is about 15 GB and each image
+          # about 5 GB: the build stops here, not after an hour. The images go
+          # to the workspace, which can be another file system.
+          headroom=$((40 * 1024 * 1024 * 1024))
+          free="$(df --output=avail -B1 "${root}" | tail -n 1 | tr -d ' ')"
+          echo "free under the docker root: ${free} bytes, needed: ${headroom} bytes"
+          if [[ "${free}" -lt "${headroom}" ]]; then
+            echo "::error::the docker root lacks the headroom for the catalog build"
+            exit 1
+          fi
+          images=$((12 * 1024 * 1024 * 1024))
+          free="$(df --output=avail -B1 . | tail -n 1 | tr -d ' ')"
+          echo "free under the workspace: ${free} bytes, needed: ${images} bytes"
+          if [[ "${free}" -lt "${images}" ]]; then
+            echo "::error::the workspace lacks the room for the two images of the catalog build"
+            exit 1
+          fi
+
+      - name: Build the runtime and builder images
+        run: |
+          set -euo pipefail
+          docker build --quiet --file images/Dockerfile --target runtime \
+            --tag inflexa-runtime:base-catalog "${GITHUB_WORKSPACE}"
+          docker build --quiet --file images/Dockerfile --target base-catalog \
+            --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
+
+      - name: Build the image two times from the lockfile
+        run: |
+          set -euo pipefail
+          {
+            echo "| Architecture | Build | Bytes | SHA-256 |"
+            echo "| --- | --- | --- | --- |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          name="base-catalog-${VERSION}-${{ matrix.arch }}.sqfs"
+          for run in first second; do
+            mkdir -p "out/${run}"
+            scripts/base-catalog/build.sh \
+              --builder inflexa-base-catalog:base-catalog \
+              --manifest pixi.toml --lock pixi.lock --arch "${{ matrix.arch }}" \
+              --version "${VERSION}" --out "out/${run}" >"${RUNNER_TEMP}/build-${run}.log" 2>&1 ||
+              { cat "${RUNNER_TEMP}/build-${run}.log"; exit 1; }
+            tail -n 3 "${RUNNER_TEMP}/build-${run}.log"
+            # The row goes to the summary before the comparison: a run whose
+            # builds differ must report what it built.
+            sha="$(cut -d ' ' -f 1 "out/${run}/${name}.sha256")"
+            echo "| ${{ matrix.arch }} | ${run} | $(wc -c <"out/${run}/${name}") | \`${sha}\` |" >> "${GITHUB_STEP_SUMMARY}"
+          done
+
+      - name: The two builds give the same bytes
+        run: |
+          set -euo pipefail
+          name="base-catalog-${VERSION}-${{ matrix.arch }}.sqfs"
+          cmp "out/first/${name}" "out/second/${name}"
+          cmp "out/first/${name}.sha256" "out/second/${name}.sha256"
+          rm -rf out/second
+
+      - name: Check the image against the lockfile
+        run: |
+          set -euo pipefail
+          {
+            echo '```'
+            scripts/base-catalog/host-run.sh scripts/base-catalog/check.sh \
+              --image "out/first/base-catalog-${VERSION}-${{ matrix.arch }}.sqfs" \
+              --builder inflexa-base-catalog:base-catalog --runtime inflexa-runtime:base-catalog \
+              --arch "${{ matrix.arch }}" --version "${VERSION}" --lock pixi.lock
+            echo '```'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Export the sha256 of the checked image
+        id: checked
+        # Each leg of the matrix exports a name of its own: the outputs of the
+        # legs are combined.
+        run: |
+          set -euo pipefail
+          echo "sha256_${{ matrix.arch }}=$(cut -d ' ' -f 1 "out/first/base-catalog-${VERSION}-${{ matrix.arch }}.sqfs.sha256")" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-catalog-${{ matrix.arch }}
+          path: |
+            out/first/base-catalog-${{ env.VERSION }}-${{ matrix.arch }}.sqfs
+            out/first/base-catalog-${{ env.VERSION }}-${{ matrix.arch }}.sqfs.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    name: Publish the images to the artifact bucket
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: base-catalog-publish
+      cancel-in-progress: false
+    environment:
+      name: base-catalog-publish
+      deployment: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the repository variables
+        env:
+          ROLE_ARN: ${{ vars.BASE_CATALOG_ROLE_ARN }}
+          BUCKET: ${{ vars.BASE_CATALOG_BUCKET }}
+          REGION: ${{ vars.BASE_CATALOG_REGION }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for entry in "BASE_CATALOG_ROLE_ARN=${ROLE_ARN}" "BASE_CATALOG_BUCKET=${BUCKET}" "BASE_CATALOG_REGION=${REGION}"; do
+            name="${entry%%=*}"
+            if [[ -z "${entry#*=}" ]]; then
+              echo "::error::the repository variable ${name} is not set; the publish cannot assume its role or name its bucket"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: base-catalog-*
+          merge-multiple: true
+          path: dist
+
+      - name: Assume the publish role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.BASE_CATALOG_ROLE_ARN }}
+          aws-region: ${{ vars.BASE_CATALOG_REGION }}
+          role-session-name: base-catalog-publish-${{ github.run_id }}
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - name: Publish the images and the SHA-256 files
+        # A version is published one time (scripts/base-catalog/publish.sh).
+        env:
+          BUCKET: ${{ vars.BASE_CATALOG_BUCKET }}
+          SHA256_AMD64: ${{ needs.build.outputs.sha256_amd64 }}
+          SHA256_ARM64: ${{ needs.build.outputs.sha256_arm64 }}
+          AWS_MAX_ATTEMPTS: "8"
+          AWS_RETRY_MODE: adaptive
+        run: |
+          set -euo pipefail
+          export AWS_MAX_ATTEMPTS AWS_RETRY_MODE
+          scripts/base-catalog/publish.sh --bucket "${BUCKET}" --directory dist --version "${VERSION}" \
+            --sha256 "amd64=${SHA256_AMD64}" --sha256 "arm64=${SHA256_ARM64}" amd64 arm64 | tee -a "${GITHUB_STEP_SUMMARY}"
