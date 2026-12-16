@@ -1,0 +1,33 @@
+## MODIFIED Requirements
+
+### Requirement: Mandatory license resolution across Conda and PyPI packages
+`inflexa-pkg sbom` SHALL resolve every selected Conda package license from the lockfile record. When `--pkg-cache` is omitted, `inflexa-pkg sbom` SHALL resolve every selected PyPI package license from PEP 658 wheel Core Metadata (`<wheel_url>.metadata`), falling back to the PyPI JSON API (`<index-origin>/pypi/<name>/<version>/json`) only when `.metadata` is absent (HTTP 404, including source distributions). When `--pkg-cache` is set, `inflexa-pkg sbom` SHALL resolve every selected PyPI wheel license offline from `--pkg-cache` without making network requests. In both modes, `inflexa-pkg sbom` SHALL fail before writing output if any selected package has no resolved license.
+
+#### Scenario: Conda and PyPI licenses resolve into CycloneDX license entries
+- **WHEN** a lockfile contains Conda packages with `license` metadata, PyPI wheels serving PEP 658 `.metadata` (including `License-Expression`, `License`, or specific `License ::` classifiers), and PyPI source distributions resolved through the PyPI JSON API, and `inflexa-pkg sbom` runs without `--pkg-cache`
+- **THEN** `inflexa-pkg sbom` maps single SPDX IDs to `license.id`, compound SPDX expressions to `expression`, and non-SPDX or ambiguous declarations to `license.name` (preserving multiline declared text in `license.text` when no classifier exists), validates the resulting CycloneDX 1.6 BOM, and writes the SBOM
+
+#### Scenario: Package with missing or placeholder license fails and names every offending package
+- **WHEN** a lockfile contains one or more selected Conda or PyPI packages with no license metadata (including a wheel whose HTTP 200 `.metadata` or local `*.dist-info/METADATA` omits license headers) or only placeholder values (`UNKNOWN`, `NONE`, `N/A`, `NOASSERTION`, or bare `License :: OSI Approved`)
+- **THEN** `inflexa-pkg sbom` exits with code `2`, prints an error naming every offending package in sorted order to stderr with terminal control characters (including newlines in individual values) escaped, and writes no output file
+
+#### Scenario: Non-404 PyPI metadata network error fails cleanly
+- **WHEN** `inflexa-pkg sbom` runs without `--pkg-cache` and fetching PyPI `.metadata` or JSON API metadata fails with a transport error or non-404 HTTP status (such as HTTP 500 or connection refused)
+- **THEN** `inflexa-pkg sbom` exits with code `4`, prints a sanitized diagnostic naming the failing package or endpoint to stderr, and writes no output file
+
+## ADDED Requirements
+
+### Requirement: Offline PyPI wheel license resolution from `--pkg-cache`
+`inflexa-pkg sbom` SHALL accept an optional `--pkg-cache <dir>` flag. When `--pkg-cache <dir>` is set, `inflexa-pkg sbom` SHALL validate that `<dir>` exists and is a directory before reading package metadata (even when no PyPI packages are selected), SHALL resolve every selected PyPI wheel license solely from `*.dist-info/METADATA` inside its unpacked directory under `<dir>/<wheel-stem>/` or `<dir>/wheels/<wheel-stem>/` (where `<wheel-stem>` is the URL path basename without `.whl`), SHALL refuse distinct lock records mapping to the same wheel directory unless their lock `sha256` values are identical, SHALL NOT require unselected platforms or environments to exist in `<dir>`, and SHALL make zero network requests. When `--pkg-cache` is omitted, online resolution via PEP 658 `.metadata` and the PyPI JSON API SHALL remain unchanged.
+
+#### Scenario: Offline SBOM generation from `--pkg-cache` makes zero network requests
+- **WHEN** `inflexa-pkg sbom --pkg-cache <dir>` runs on a lockfile containing Conda packages and selected PyPI wheels whose unpacked directories exist in `<dir>/wheels/<wheel-stem>/` or `<dir>/<wheel-stem>/` with valid `*.dist-info/METADATA` license headers (and optionally unselected PyPI entries absent from `<dir>`), even when the lockfile's PyPI URLs point to a local server that fails or records any request
+- **THEN** `inflexa-pkg sbom` exits with code `0`, makes zero network requests, emits a deterministic valid CycloneDX 1.6 JSON SBOM whose license entries match PEP 639 `License-Expression`, `License`, and `Classifier` resolution rules, and produces byte-identical output across repeated runs
+
+#### Scenario: Offline wheel with absent or placeholder license fails with missing-license error
+- **WHEN** `inflexa-pkg sbom --pkg-cache <dir>` runs on a lockfile containing a selected unpacked PyPI wheel whose `*.dist-info/METADATA` has valid `Name` and `Version` headers but omits license metadata or contains only placeholder values (`UNKNOWN`, `NONE`, `N/A`, `NOASSERTION`, or bare `License :: OSI Approved`)
+- **THEN** `inflexa-pkg sbom` exits with code `2`, prints an error naming every offending package in sorted order to stderr, makes zero network requests, and writes no output file
+
+#### Scenario: Invalid `--pkg-cache`, missing wheel, non-wheel entry, or corrupt local metadata fails closed offline
+- **WHEN** `inflexa-pkg sbom --pkg-cache <dir>` runs and `<dir>` is missing or not a directory (including on a Conda-only lockfile), or a selected PyPI entry is not a `.whl`, or its unpacked wheel directory is absent from `<dir>`, or distinct locked entries map to the same wheel directory without identical `sha256`, or it does not contain exactly one regular `*.dist-info` directory with a regular `METADATA` file, or `METADATA` exceeds the size limit, fails to parse, or has a `Name` or `Version` that does not match the locked package
+- **THEN** `inflexa-pkg sbom` exits with a non-zero exit code (not network exit code `4`), prints a diagnostic naming the failing path or package to stderr, makes zero network requests, and writes no output file

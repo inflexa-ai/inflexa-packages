@@ -2,7 +2,7 @@ mod license;
 mod pypi;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use cyclonedx_bom::external_models::uri::{Purl, Uri};
@@ -29,12 +29,12 @@ use url::Url;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::error::{PkgError, Result, write_atomic};
+use crate::error::{PkgError, Result, sanitize_single_line, write_atomic};
 use crate::output::{ErrorReport, Report, serialize_path};
 use crate::sbom::license::{resolve_conda_license, resolve_pypi_license};
 use crate::sbom::pypi::{
     DEFAULT_PYPI_ORIGIN, PypiArtifactQuery, fetch_pypi_licenses, index_origin_from_url,
-    redact_url_for_error, strip_url_for_sbom,
+    read_pypi_licenses_from_pkg_cache, redact_url_for_error, strip_url_for_sbom,
 };
 use crate::solve::{read_lockfile, strip_url_credentials};
 
@@ -44,6 +44,7 @@ pub struct SbomRequest {
     pub output_path: PathBuf,
     pub platforms: Option<Vec<Subdir>>,
     pub environments: Option<Vec<String>>,
+    pub pkg_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -107,6 +108,7 @@ struct CollectedConda {
 
 struct CollectedPypi {
     canonical_location: String,
+    raw_url: String,
     url: Url,
     name: String,
     version: String,
@@ -131,6 +133,7 @@ pub async fn generate_sbom(request: SbomRequest) -> Result<SbomSummary> {
         &lock,
         request.platforms.as_deref(),
         request.environments.as_deref(),
+        request.pkg_cache.as_deref(),
     )
     .await?;
 
@@ -148,8 +151,10 @@ pub async fn render_sbom_json(
     lock: &LockFile,
     platform_filter: Option<&[Subdir]>,
     env_filter: Option<&[String]>,
+    pkg_cache: Option<&Path>,
 ) -> Result<(String, usize, usize)> {
-    let (conda_items, pypi_items) = collect_artifacts(lock, platform_filter, env_filter)?;
+    let (conda_items, pypi_items) =
+        collect_artifacts(lock, platform_filter, env_filter, pkg_cache.is_some())?;
 
     let pypi_queries: Vec<PypiArtifactQuery> = pypi_items
         .values()
@@ -162,10 +167,14 @@ pub async fn render_sbom_json(
                 .index_origin
                 .clone()
                 .unwrap_or_else(|| DEFAULT_PYPI_ORIGIN.to_string()),
+            sha256: item.sha256.clone(),
         })
         .collect();
 
-    let pypi_metadata = fetch_pypi_licenses(&pypi_queries).await?;
+    let pypi_metadata = match pkg_cache {
+        Some(cache_dir) => read_pypi_licenses_from_pkg_cache(&pypi_queries, cache_dir)?,
+        None => fetch_pypi_licenses(&pypi_queries).await?,
+    };
 
     let mut missing_licenses: Vec<String> = Vec::new();
     let mut built_components: Vec<BuiltComponent> =
@@ -257,6 +266,7 @@ fn collect_artifacts(
     lock: &LockFile,
     platform_filter: Option<&[Subdir]>,
     env_filter: Option<&[String]>,
+    offline_pkg_cache: bool,
 ) -> Result<(
     BTreeMap<String, CollectedConda>,
     BTreeMap<String, CollectedPypi>,
@@ -344,6 +354,7 @@ fn collect_artifacts(
                                 env_name,
                                 &platform_name,
                                 env_index_origin.as_deref(),
+                                offline_pkg_cache,
                             )?;
                         }
                         PypiPackageData::Source(source) => {
@@ -434,22 +445,27 @@ fn collect_pypi_dist(
     env_name: &str,
     platform_name: &str,
     env_index_origin: Option<&str>,
+    offline_pkg_cache: bool,
 ) -> Result<()> {
-    let url = match dist.location.inner() {
+    let (url, raw_url) = match dist.location.inner() {
         UrlOrPath::Url(url) => {
             if !matches!(url.scheme(), "https" | "http") {
                 return Err(PkgError::Lock(format!(
-                    "unsupported PyPI URL scheme {:?} for {:?} in `{env_name}` ({platform_name})",
+                    "unsupported PyPI URL scheme {:?} for {:?} in `{}` ({})",
                     url.scheme(),
-                    redact_url_for_error(url)
+                    redact_url_for_error(url),
+                    sanitize_single_line(env_name),
+                    sanitize_single_line(platform_name)
                 )));
             }
-            strip_url_for_sbom(url)
+            (strip_url_for_sbom(url), url.as_str().to_string())
         }
         UrlOrPath::Path(path) => {
             return Err(PkgError::Lock(format!(
-                "unsupported local PyPI path {:?} in `{env_name}` ({platform_name})",
-                path.as_str()
+                "unsupported local PyPI path {:?} in `{}` ({})",
+                path.as_str(),
+                sanitize_single_line(env_name),
+                sanitize_single_line(platform_name)
             )));
         }
     };
@@ -482,14 +498,20 @@ fn collect_pypi_dist(
         .map(|d| encode_hex(d.as_slice()));
 
     if let Some(existing) = pypi_map.get_mut(&canonical_location) {
+        let offline_raw_url_conflict = offline_pkg_cache
+            && existing.raw_url != raw_url
+            && !(existing.sha256.is_some() && existing.sha256 == sha256);
         if existing.name != name
             || existing.version != version
             || existing.sha256 != sha256
             || existing.md5 != md5
+            || offline_raw_url_conflict
         {
             return Err(PkgError::Lock(format!(
-                "conflicting PyPI lockfile entries share location {:?} in `{env_name}` ({platform_name})",
-                redact_url_for_error(&url)
+                "conflicting PyPI lockfile entries share location {:?} in `{}` ({})",
+                redact_url_for_error(&url),
+                sanitize_single_line(env_name),
+                sanitize_single_line(platform_name)
             )));
         }
         if existing.index_origin.is_none() {
@@ -508,6 +530,7 @@ fn collect_pypi_dist(
         canonical_location.clone(),
         CollectedPypi {
             canonical_location,
+            raw_url,
             url,
             name,
             version,

@@ -6,10 +6,11 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cyclonedx_bom::models::bom::{Bom, SpecVersion};
 use cyclonedx_bom::validation::Validate;
-use inflexa_pkg::error::{EXIT_NETWORK, EXIT_OK, EXIT_USAGE};
+use inflexa_pkg::error::{EXIT_ERROR, EXIT_NETWORK, EXIT_OK, EXIT_USAGE};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1723,4 +1724,1940 @@ fn scenario_verify_release_binary_script_enforces_linux_and_darwin_contracts() {
             String::from_utf8_lossy(&real_ok.stderr)
         );
     }
+}
+
+async fn start_counting_fail_server() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind counting fail HTTP server");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                if socket.read(&mut buf).await.is_err() {
+                    return;
+                }
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\nConnection: close\r\n\r\nunexpected";
+                if socket.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                if socket.shutdown().await.is_err() {}
+            });
+        }
+    });
+
+    (addr, hits, handle)
+}
+
+fn write_unpacked_wheel_metadata(wheel_dir: &Path, dist_info_name: &str, metadata_bytes: &[u8]) {
+    let dist_info = wheel_dir.join(dist_info_name);
+    fs::create_dir_all(&dist_info).expect("create dist-info dir");
+    fs::write(dist_info.join("METADATA"), metadata_bytes).expect("write METADATA");
+}
+
+#[tokio::test]
+async fn scenario_offline_pkg_cache_resolves_local_wheels_deterministically_with_zero_network_requests()
+ {
+    let (addr, hits, server) = start_counting_fail_server().await;
+    let base_url = format!("http://{addr}");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let pkg_cache = tmp.path().join("pkg-cache");
+    // Unpacked under `pkg-cache/wheels/<stem>/` (base-catalog build.sh layout).
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        b"Metadata-Version: 2.4\nName: Alpha\nVersion: 1.2.3\nLicense-Expression: LicenseRef-NVIDIA-Proprietary\n",
+    );
+    // Unpacked directly under `pkg-cache/<stem>/` (materialize cache layout).
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("beta-0.5.0-py3-none-any"),
+        "beta-0.5.0.dist-info",
+        b"Metadata-Version: 2.1\nName: beta\nVersion: 0.5.0\nLicense: MIT License\nClassifier: License :: OSI Approved :: MIT License\n",
+    );
+    // Build tag, local version, non-normalized PEP 427 names, and second index unpacked under
+    // the URL basename without `.whl` (matching `scripts/base-catalog/lock-packages.py`).
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/buildtag-1.0.0-2-py3-none-any"),
+        "buildtag-1.0.0.dist-info",
+        b"Metadata-Version: 2.1\nName: buildtag\nVersion: 1.0.0\nLicense: Apache-2.0\n",
+    );
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/gamma-02.0.0+Local_1-py3-none-any"),
+        "gamma-2.0.0+local.1.dist-info",
+        b"Metadata-Version: 2.1\nName: gamma\nVersion: 2.0.0+local.1\nClassifier: License :: OSI Approved :: ISC License (ISCL)\n",
+    );
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/PyYAML-6.0.2-py3-none-any"),
+        "PyYAML-6.0.2.dist-info",
+        b"Metadata-Version: 2.1\nName: PyYAML\nVersion: 6.0.2\nLicense: MIT\n",
+    );
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/ruamel.yaml-0.18.6-py3-none-any"),
+        "ruamel.yaml-0.18.6.dist-info",
+        b"Metadata-Version: 2.1\nName: ruamel.yaml\nVersion: 0.18.6\nLicense: MIT\n",
+    );
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/secondpkg-1.0.0-py3-none-any"),
+        "secondpkg-1.0.0.dist-info",
+        b"Metadata-Version: 2.1\nName: secondpkg\nVersion: 1.0.0\nLicense: BSD-3-Clause\n",
+    );
+
+    let lock_path = tmp.path().join("pixi.lock");
+    let lock_yaml = format!(
+        r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+- name: linux-aarch64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    - {base_url}/second-index/simple
+    packages:
+      linux-64:
+      - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2025b-h78e105d_0.conda
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+      - pypi: {base_url}/packages/beta-0.5.0-py3-none-any.whl
+      - pypi: {base_url}/packages/buildtag-1.0.0-2-py3-none-any.whl
+      - pypi: {base_url}/packages/gamma-02.0.0+Local_1-py3-none-any.whl
+      - pypi: {base_url}/packages/PyYAML-6.0.2-py3-none-any.whl
+      - pypi: {base_url}/packages/ruamel.yaml-0.18.6-py3-none-any.whl
+      - pypi: {base_url}/second-index/packages/secondpkg-1.0.0-py3-none-any.whl
+      linux-aarch64:
+      - pypi: {base_url}/packages/unselected_arch-1.0.0-py3-none-any.whl
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/unselected_env-1.0.0-py3-none-any.whl
+packages:
+- conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2025b-h78e105d_0.conda
+  sha256: {SHA256_A}
+  license: LicenseRef-Public-Domain
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+- pypi: {base_url}/packages/beta-0.5.0-py3-none-any.whl
+  name: beta
+  version: 0.5.0
+  sha256: {SHA256_B}
+- pypi: {base_url}/packages/buildtag-1.0.0-2-py3-none-any.whl
+  name: buildtag
+  version: 1.0.0
+  sha256: {SHA256_C}
+- pypi: {base_url}/packages/gamma-02.0.0+Local_1-py3-none-any.whl
+  name: gamma
+  version: 2.0.0+local.1
+  sha256: {SHA256_C}
+- pypi: {base_url}/packages/PyYAML-6.0.2-py3-none-any.whl
+  name: pyyaml
+  version: 6.0.2
+  sha256: {SHA256_D}
+- pypi: {base_url}/packages/ruamel.yaml-0.18.6-py3-none-any.whl
+  name: ruamel-yaml
+  version: 0.18.6
+  sha256: {SHA256_E}
+- pypi: {base_url}/second-index/packages/secondpkg-1.0.0-py3-none-any.whl
+  name: secondpkg
+  version: 1.0.0
+  sha256: {SHA256_A}
+- pypi: {base_url}/packages/unselected_arch-1.0.0-py3-none-any.whl
+  name: unselected-arch
+  version: 1.0.0
+  sha256: {SHA256_D}
+- pypi: {base_url}/packages/unselected_env-1.0.0-py3-none-any.whl
+  name: unselected-env
+  version: 1.0.0
+  sha256: {SHA256_E}
+"#
+    );
+    fs::write(&lock_path, &lock_yaml).expect("write lockfile");
+
+    let out1 = tmp.path().join("sbom1.cdx.json");
+    let out2 = tmp.path().join("sbom2.cdx.json");
+    let lock_str = lock_path.to_str().expect("utf8 lock");
+    let cache_str = pkg_cache.to_str().expect("utf8 cache");
+
+    let run1 = run_sbom_cli_async(&[
+        "--lockfile",
+        lock_str,
+        "--platform",
+        "linux-64",
+        "--environment",
+        "default",
+        "--pkg-cache",
+        cache_str,
+        "--output",
+        out1.to_str().expect("utf8 out1"),
+    ])
+    .await;
+    assert_eq!(
+        run1.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    let run2 = run_sbom_cli_async(&[
+        "--lockfile",
+        lock_str,
+        "--platform",
+        "linux-64",
+        "--environment",
+        "default",
+        "--pkg-cache",
+        cache_str,
+        "--output",
+        out2.to_str().expect("utf8 out2"),
+    ])
+    .await;
+    assert_eq!(
+        run2.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "offline --pkg-cache mode must make zero network requests"
+    );
+
+    let bytes1 = fs::read(&out1).expect("read out1");
+    let bytes2 = fs::read(&out2).expect("read out2");
+    assert_eq!(bytes1, bytes2, "two offline runs must emit identical bytes");
+
+    let parsed_bom = Bom::parse_from_json_with_version(bytes1.as_slice(), SpecVersion::V1_6)
+        .expect("parse CycloneDX 1.6 JSON");
+    assert!(
+        parsed_bom.validate_version(SpecVersion::V1_6).passed(),
+        "SBOM must pass CycloneDX 1.6 validation"
+    );
+
+    let doc: Value = serde_json::from_slice(&bytes1).expect("parse JSON");
+    assert!(doc.get("serialNumber").is_none());
+    assert!(doc["metadata"].get("timestamp").is_none());
+
+    let components = doc["components"].as_array().expect("components array");
+    let by_name: BTreeMap<&str, &Value> = components
+        .iter()
+        .map(|c| (c["name"].as_str().expect("name"), c))
+        .collect();
+    assert_eq!(
+        by_name.keys().copied().collect::<Vec<_>>(),
+        vec![
+            "alpha",
+            "beta",
+            "buildtag",
+            "gamma",
+            "pyyaml",
+            "ruamel-yaml",
+            "secondpkg",
+            "tzdata",
+        ]
+    );
+    assert_eq!(
+        by_name["alpha"]["licenses"][0]["expression"],
+        "LicenseRef-NVIDIA-Proprietary"
+    );
+    assert_eq!(by_name["beta"]["licenses"][0]["license"]["id"], "MIT");
+    assert_eq!(
+        by_name["buildtag"]["licenses"][0]["license"]["id"],
+        "Apache-2.0"
+    );
+    assert_eq!(by_name["gamma"]["licenses"][0]["license"]["id"], "ISC");
+    assert_eq!(by_name["pyyaml"]["licenses"][0]["license"]["id"], "MIT");
+    assert_eq!(
+        by_name["ruamel-yaml"]["licenses"][0]["license"]["id"],
+        "MIT"
+    );
+    assert_eq!(
+        by_name["secondpkg"]["licenses"][0]["license"]["id"],
+        "BSD-3-Clause"
+    );
+    assert_eq!(
+        by_name["tzdata"]["licenses"][0]["expression"],
+        "LicenseRef-Public-Domain"
+    );
+
+    // Offline `--json` output conforms to the `SbomResult` schema.
+    let out_json = tmp.path().join("sbom-json.cdx.json");
+    let json_run = tokio::task::spawn_blocking({
+        let lock_path = lock_path.clone();
+        let pkg_cache = pkg_cache.clone();
+        let out_json = out_json.clone();
+        move || {
+            json::run_json(
+                "sbom",
+                [
+                    "--lockfile".as_ref(),
+                    lock_path.as_os_str(),
+                    "--platform".as_ref(),
+                    "linux-64".as_ref(),
+                    "--environment".as_ref(),
+                    "default".as_ref(),
+                    "--pkg-cache".as_ref(),
+                    pkg_cache.as_os_str(),
+                    "--output".as_ref(),
+                    out_json.as_os_str(),
+                ],
+            )
+        }
+    })
+    .await
+    .expect("join json sbom task");
+    assert_eq!(
+        json_run.code,
+        i32::from(EXIT_OK),
+        "stderr: {}",
+        json_run.stderr
+    );
+    assert_eq!(json_run.doc["outcome"], "written", "{}", json_run.doc);
+    assert_eq!(json_run.doc["conda"], 1, "{}", json_run.doc);
+    assert_eq!(json_run.doc["pypi"], 7, "{}", json_run.doc);
+    assert_eq!(json_run.doc["components"], 8, "{}", json_run.doc);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn scenario_offline_pkg_cache_absent_or_placeholder_license_fails_with_usage_code() {
+    let (addr, hits, server) = start_counting_fail_server().await;
+    let base_url = format!("http://{addr}");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let pkg_cache = tmp.path().join("pkg-cache");
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/no_license-1.0.0-py3-none-any"),
+        "no_license-1.0.0.dist-info",
+        b"Metadata-Version: 2.1\nName: no-license\nVersion: 1.0.0\n",
+    );
+    write_unpacked_wheel_metadata(
+        &pkg_cache.join("wheels/placeholder_pkg-2.0.0-py3-none-any"),
+        "placeholder_pkg-2.0.0.dist-info",
+        b"Metadata-Version: 2.1\nName: placeholder-pkg\nVersion: 2.0.0\nLicense: UNKNOWN\nClassifier: License :: OSI Approved\n",
+    );
+
+    let lock_path = tmp.path().join("pixi.lock");
+    let lock_yaml = format!(
+        r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/placeholder_pkg-2.0.0-py3-none-any.whl
+      - pypi: {base_url}/packages/no_license-1.0.0-py3-none-any.whl
+packages:
+- pypi: {base_url}/packages/placeholder_pkg-2.0.0-py3-none-any.whl
+  name: placeholder-pkg
+  version: 2.0.0
+  sha256: {SHA256_A}
+- pypi: {base_url}/packages/no_license-1.0.0-py3-none-any.whl
+  name: no-license
+  version: 1.0.0
+  sha256: {SHA256_B}
+"#
+    );
+    fs::write(&lock_path, &lock_yaml).expect("write lockfile");
+
+    let out = tmp.path().join("sbom.cdx.json");
+    let run = run_sbom_cli_async(&[
+        "--lockfile",
+        lock_path.to_str().expect("utf8 lock"),
+        "--pkg-cache",
+        pkg_cache.to_str().expect("utf8 cache"),
+        "--output",
+        out.to_str().expect("utf8 out"),
+    ])
+    .await;
+
+    assert_eq!(run.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(!out.exists(), "no output file must be written on failure");
+
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let pos_no_license = stderr
+        .find("pypi no-license 1.0.0")
+        .unwrap_or_else(|| panic!("stderr missing no-license: {stderr}"));
+    let pos_placeholder = stderr
+        .find("pypi placeholder-pkg 2.0.0")
+        .unwrap_or_else(|| panic!("stderr missing placeholder-pkg: {stderr}"));
+    assert!(
+        pos_no_license < pos_placeholder,
+        "offending packages must be sorted: {stderr}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn scenario_offline_pkg_cache_fails_closed_on_invalid_cache_missing_wheel_sdist_and_corrupt_metadata()
+ {
+    let (addr, hits, server) = start_counting_fail_server().await;
+    let base_url = format!("http://{addr}");
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1 & 2: Invalid --pkg-cache on a Conda-only lockfile must still fail upfront.
+    let conda_only_lock = tmp.path().join("conda-only.lock");
+    fs::write(
+        &conda_only_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    packages:
+      linux-64:
+      - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2025b-h78e105d_0.conda
+packages:
+- conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2025b-h78e105d_0.conda
+  sha256: {SHA256_A}
+  license: LicenseRef-Public-Domain
+"#
+        ),
+    )
+    .expect("write conda-only lock");
+
+    let out = tmp.path().join("sbom.cdx.json");
+    let missing_cache = tmp.path().join("does-not-exist");
+    let run_missing_cache = run_sbom_cli_async(&[
+        "--lockfile",
+        conda_only_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        missing_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_missing_cache.status.code(), Some(i32::from(EXIT_ERROR)));
+    let missing_cache_stderr = String::from_utf8_lossy(&run_missing_cache.stderr);
+    assert!(
+        missing_cache_stderr.contains("does-not-exist")
+            && missing_cache_stderr.contains("failed to access"),
+        "stderr: {missing_cache_stderr}"
+    );
+    assert!(!out.exists());
+
+    // Valid --pkg-cache on a Conda-only lockfile succeeds offline.
+    let valid_conda_cache = tmp.path().join("valid-conda-cache");
+    fs::create_dir_all(&valid_conda_cache).expect("create valid conda cache");
+    let conda_out = tmp.path().join("conda-only.cdx.json");
+    let run_conda_ok = run_sbom_cli_async(&[
+        "--lockfile",
+        conda_only_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        valid_conda_cache.to_str().expect("utf8"),
+        "--output",
+        conda_out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(
+        run_conda_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_conda_ok.stderr)
+    );
+    assert!(conda_out.exists());
+
+    // Offline `--json` error conforms to the `SbomResult` schema.
+    let json_err = tokio::task::spawn_blocking({
+        let conda_only_lock = conda_only_lock.clone();
+        let missing_cache = missing_cache.clone();
+        let out = out.clone();
+        move || {
+            json::run_json(
+                "sbom",
+                [
+                    "--lockfile".as_ref(),
+                    conda_only_lock.as_os_str(),
+                    "--pkg-cache".as_ref(),
+                    missing_cache.as_os_str(),
+                    "--output".as_ref(),
+                    out.as_os_str(),
+                ],
+            )
+        }
+    })
+    .await
+    .expect("join json error task");
+    assert_eq!(json_err.code, i32::from(EXIT_ERROR));
+    assert_eq!(json_err.doc["outcome"], "error", "{}", json_err.doc);
+    assert_eq!(json_err.doc["error"]["class"], "io", "{}", json_err.doc);
+    assert!(
+        json_err.doc["error"]["target"]
+            .as_str()
+            .is_some_and(|t| t.contains("does-not-exist")),
+        "{}",
+        json_err.doc
+    );
+    assert!(!out.exists());
+
+    let file_as_cache = tmp.path().join("not-a-dir");
+    fs::write(&file_as_cache, b"hello").expect("write file");
+    let run_file_cache = run_sbom_cli_async(&[
+        "--lockfile",
+        conda_only_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        file_as_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_file_cache.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_file_cache.stderr).contains("is not a directory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_file_cache.stderr)
+    );
+    assert!(!out.exists());
+
+    // Helper for single-wheel lockfile.
+    let wheel_lock = tmp.path().join("wheel.lock");
+    fs::write(
+        &wheel_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+packages:
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+"#
+        ),
+    )
+    .expect("write wheel lock");
+
+    // 3: Missing unpacked wheel in --pkg-cache.
+    let empty_cache = tmp.path().join("empty-cache");
+    fs::create_dir_all(&empty_cache).expect("create empty cache");
+    let run_missing_wheel = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        empty_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_missing_wheel.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_missing_wheel.stderr).contains("absent from `--pkg-cache`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_missing_wheel.stderr)
+    );
+    assert!(!out.exists());
+
+    // Offline `--json` error for `PkgError::Lock` (cache does not satisfy the lock).
+    let json_lock_err = tokio::task::spawn_blocking({
+        let wheel_lock = wheel_lock.clone();
+        let empty_cache = empty_cache.clone();
+        let out = out.clone();
+        move || {
+            json::run_json(
+                "sbom",
+                [
+                    "--lockfile".as_ref(),
+                    wheel_lock.as_os_str(),
+                    "--pkg-cache".as_ref(),
+                    empty_cache.as_os_str(),
+                    "--output".as_ref(),
+                    out.as_os_str(),
+                ],
+            )
+        }
+    })
+    .await
+    .expect("join json lock error task");
+    assert_eq!(json_lock_err.code, i32::from(EXIT_USAGE));
+    assert_eq!(
+        json_lock_err.doc["outcome"], "error",
+        "{}",
+        json_lock_err.doc
+    );
+    assert_eq!(
+        json_lock_err.doc["error"]["class"], "usage",
+        "{}",
+        json_lock_err.doc
+    );
+    assert!(
+        json_lock_err.doc["error"].get("target").is_none(),
+        "{}",
+        json_lock_err.doc
+    );
+    assert!(!out.exists());
+
+    // 3b: Unreadable `--pkg-cache` or `<pkg-cache>/wheels` fails with EXIT_ERROR (`PkgError::Io`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable_cache = tmp.path().join("unreadable-cache");
+        fs::create_dir_all(&unreadable_cache).expect("create unreadable cache");
+        fs::set_permissions(&unreadable_cache, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 cache");
+        let enforces_chmod = fs::read_dir(&unreadable_cache).is_err();
+        if enforces_chmod {
+            for lock_path in [&conda_only_lock, &wheel_lock] {
+                let run_unreadable = run_sbom_cli_async(&[
+                    "--lockfile",
+                    lock_path.to_str().expect("utf8"),
+                    "--pkg-cache",
+                    unreadable_cache.to_str().expect("utf8"),
+                    "--output",
+                    out.to_str().expect("utf8"),
+                ])
+                .await;
+                assert_eq!(
+                    run_unreadable.status.code(),
+                    Some(i32::from(EXIT_ERROR)),
+                    "lock={}, stderr: {}",
+                    lock_path.display(),
+                    String::from_utf8_lossy(&run_unreadable.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&run_unreadable.stderr).contains("failed to access"),
+                    "stderr: {}",
+                    String::from_utf8_lossy(&run_unreadable.stderr)
+                );
+                assert!(!out.exists());
+            }
+        }
+        fs::set_permissions(&unreadable_cache, fs::Permissions::from_mode(0o755))
+            .expect("restore cache perms");
+
+        let unreadable_wheels_cache = tmp.path().join("unreadable-wheels-cache");
+        let unreadable_wheels_dir = unreadable_wheels_cache.join("wheels");
+        fs::create_dir_all(&unreadable_wheels_dir).expect("create unreadable wheels");
+        fs::set_permissions(&unreadable_wheels_dir, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 wheels");
+        if enforces_chmod {
+            let run_unreadable_wheels = run_sbom_cli_async(&[
+                "--lockfile",
+                wheel_lock.to_str().expect("utf8"),
+                "--pkg-cache",
+                unreadable_wheels_cache.to_str().expect("utf8"),
+                "--output",
+                out.to_str().expect("utf8"),
+            ])
+            .await;
+            assert_eq!(
+                run_unreadable_wheels.status.code(),
+                Some(i32::from(EXIT_ERROR)),
+                "stderr: {}",
+                String::from_utf8_lossy(&run_unreadable_wheels.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&run_unreadable_wheels.stderr).contains("failed to access"),
+                "stderr: {}",
+                String::from_utf8_lossy(&run_unreadable_wheels.stderr)
+            );
+            assert!(!out.exists());
+        }
+        fs::set_permissions(&unreadable_wheels_dir, fs::Permissions::from_mode(0o755))
+            .expect("restore wheels perms");
+    }
+
+    // 4: Non-wheel sdist entry with --pkg-cache.
+    let sdist_lock = tmp.path().join("sdist.lock");
+    fs::write(
+        &sdist_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/delta-3.1.0.tar.gz
+packages:
+- pypi: {base_url}/packages/delta-3.1.0.tar.gz
+  name: delta
+  version: 3.1.0
+  sha256: {SHA256_D}
+"#
+        ),
+    )
+    .expect("write sdist lock");
+    let run_sdist = run_sbom_cli_async(&[
+        "--lockfile",
+        sdist_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        empty_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_sdist.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_sdist.stderr).contains("non-wheel"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_sdist.stderr)
+    );
+    assert!(!out.exists());
+
+    // 6: Wheel directory missing *.dist-info.
+    let no_dist_info_cache = tmp.path().join("no-dist-info-cache");
+    fs::create_dir_all(no_dist_info_cache.join("wheels/alpha-1.2.3-py3-none-any"))
+        .expect("create wheel dir");
+    let run_no_dist = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        no_dist_info_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_no_dist.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_no_dist.stderr).contains("missing a `*.dist-info`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_no_dist.stderr)
+    );
+    assert!(!out.exists());
+
+    // 7: Wheel directory with two *.dist-info directories.
+    let multi_dist_cache = tmp.path().join("multi-dist-cache");
+    let multi_wheel = multi_dist_cache.join("wheels/alpha-1.2.3-py3-none-any");
+    write_unpacked_wheel_metadata(
+        &multi_wheel,
+        "alpha-1.2.3.dist-info",
+        b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+    );
+    write_unpacked_wheel_metadata(
+        &multi_wheel,
+        "extra-1.2.3.dist-info",
+        b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+    );
+    let run_multi_dist = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        multi_dist_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_multi_dist.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_multi_dist.stderr)
+            .contains("must contain exactly one `*.dist-info`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_multi_dist.stderr)
+    );
+    assert!(!out.exists());
+
+    // 8: Symlinked METADATA file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_meta_cache = tmp.path().join("sym-meta-cache");
+        let real_meta = tmp.path().join("real-metadata");
+        fs::write(
+            &real_meta,
+            b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+        )
+        .expect("write real metadata");
+        let dist_info =
+            sym_meta_cache.join("wheels/alpha-1.2.3-py3-none-any/alpha-1.2.3.dist-info");
+        fs::create_dir_all(&dist_info).expect("create dist-info");
+        symlink(&real_meta, dist_info.join("METADATA")).expect("symlink METADATA");
+        let run_sym_meta = run_sbom_cli_async(&[
+            "--lockfile",
+            wheel_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            sym_meta_cache.to_str().expect("utf8"),
+            "--output",
+            out.to_str().expect("utf8"),
+        ])
+        .await;
+        assert_eq!(run_sym_meta.status.code(), Some(i32::from(EXIT_USAGE)));
+        assert!(
+            String::from_utf8_lossy(&run_sym_meta.stderr).contains("not a regular file"),
+            "stderr: {}",
+            String::from_utf8_lossy(&run_sym_meta.stderr)
+        );
+        assert!(!out.exists());
+    }
+
+    // 9: Corrupt METADATA.
+    let corrupt_cache = tmp.path().join("corrupt-cache");
+    write_unpacked_wheel_metadata(
+        &corrupt_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        b"not valid core metadata\n",
+    );
+    let run_corrupt = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        corrupt_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_corrupt.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_corrupt.stderr).contains("failed to parse wheel METADATA"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_corrupt.stderr)
+    );
+    assert!(!out.exists());
+
+    // 10: Exact 2 MiB METADATA passes; 2 MiB + 1 byte fails.
+    let exact_limit_cache = tmp.path().join("exact-limit-cache");
+    let mut exact =
+        b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n\n".to_vec();
+    exact.resize(2 * 1024 * 1024, b'x');
+    write_unpacked_wheel_metadata(
+        &exact_limit_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        &exact,
+    );
+    let exact_out = tmp.path().join("exact-limit.cdx.json");
+    let run_exact = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        exact_limit_cache.to_str().expect("utf8"),
+        "--output",
+        exact_out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(
+        run_exact.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "exact 2 MiB METADATA must pass; stderr: {}",
+        String::from_utf8_lossy(&run_exact.stderr)
+    );
+
+    let oversize_cache = tmp.path().join("oversize-cache");
+    let mut huge = b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n\n".to_vec();
+    huge.resize(2 * 1024 * 1024 + 1, b'x');
+    write_unpacked_wheel_metadata(
+        &oversize_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        &huge,
+    );
+    let run_oversize = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        oversize_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_oversize.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_oversize.stderr).contains("exceeds maximum size"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_oversize.stderr)
+    );
+    assert!(!out.exists());
+
+    // 11: Name mismatch in METADATA.
+    let bad_name_cache = tmp.path().join("bad-name-cache");
+    write_unpacked_wheel_metadata(
+        &bad_name_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        b"Metadata-Version: 2.1\nName: other-pkg\nVersion: 1.2.3\nLicense: MIT\n",
+    );
+    let run_bad_name = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        bad_name_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_bad_name.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_bad_name.stderr).contains("does not match locked package"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_bad_name.stderr)
+    );
+    assert!(!out.exists());
+
+    // 12: Version mismatch in METADATA.
+    let bad_ver_cache = tmp.path().join("bad-ver-cache");
+    write_unpacked_wheel_metadata(
+        &bad_ver_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        b"Metadata-Version: 2.1\nName: alpha\nVersion: 9.9.9\nLicense: MIT\n",
+    );
+    let run_bad_ver = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        bad_ver_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_bad_ver.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_bad_ver.stderr).contains("does not match locked version"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_bad_ver.stderr)
+    );
+    assert!(!out.exists());
+
+    // 13: Literal `.dist-info` directory (empty prefix) is rejected.
+    let bare_dist_cache = tmp.path().join("bare-dist-cache");
+    write_unpacked_wheel_metadata(
+        &bare_dist_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        ".dist-info",
+        b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+    );
+    let run_bare_dist = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        bare_dist_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_bare_dist.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_bare_dist.stderr).contains("missing a `*.dist-info`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_bare_dist.stderr)
+    );
+    assert!(!out.exists());
+
+    // 14: Regular file as `*.dist-info` and symlinked `*.dist-info` are rejected.
+    let file_dist_cache = tmp.path().join("file-dist-cache");
+    let file_dist_wheel = file_dist_cache.join("wheels/alpha-1.2.3-py3-none-any");
+    fs::create_dir_all(&file_dist_wheel).expect("create wheel dir");
+    fs::write(file_dist_wheel.join("alpha-1.2.3.dist-info"), b"not a dir")
+        .expect("write file dist-info");
+    let run_file_dist = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        file_dist_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_file_dist.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_file_dist.stderr).contains("non-directory `.dist-info`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_file_dist.stderr)
+    );
+    assert!(!out.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dist_cache = tmp.path().join("sym-dist-cache");
+        let real_dist = tmp.path().join("real-dist-info");
+        fs::create_dir_all(&real_dist).expect("create real dist-info");
+        fs::write(
+            real_dist.join("METADATA"),
+            b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+        )
+        .expect("write real METADATA");
+        let sym_dist_wheel = sym_dist_cache.join("wheels/alpha-1.2.3-py3-none-any");
+        fs::create_dir_all(&sym_dist_wheel).expect("create sym-dist wheel");
+        symlink(&real_dist, sym_dist_wheel.join("alpha-1.2.3.dist-info"))
+            .expect("symlink dist-info");
+        let run_sym_dist = run_sbom_cli_async(&[
+            "--lockfile",
+            wheel_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            sym_dist_cache.to_str().expect("utf8"),
+            "--output",
+            out.to_str().expect("utf8"),
+        ])
+        .await;
+        assert_eq!(run_sym_dist.status.code(), Some(i32::from(EXIT_USAGE)));
+        assert!(
+            String::from_utf8_lossy(&run_sym_dist.stderr).contains("non-directory `.dist-info`"),
+            "stderr: {}",
+            String::from_utf8_lossy(&run_sym_dist.stderr)
+        );
+        assert!(!out.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_cache = tmp.path().join("non-utf8-dist-cache");
+        let non_utf8_wheel = non_utf8_cache.join("wheels/alpha-1.2.3-py3-none-any");
+        write_unpacked_wheel_metadata(
+            &non_utf8_wheel,
+            "alpha-1.2.3.dist-info",
+            b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+        );
+        let bad_name = OsStr::from_bytes(b"\xffbad.dist-info");
+        fs::create_dir_all(non_utf8_wheel.join(bad_name)).expect("create non-utf8 dist-info");
+        let run_non_utf8 = run_sbom_cli_async(&[
+            "--lockfile",
+            wheel_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            non_utf8_cache.to_str().expect("utf8"),
+            "--output",
+            out.to_str().expect("utf8"),
+        ])
+        .await;
+        assert_eq!(run_non_utf8.status.code(), Some(i32::from(EXIT_USAGE)));
+        assert!(
+            String::from_utf8_lossy(&run_non_utf8.stderr)
+                .contains("must contain exactly one `*.dist-info`"),
+            "stderr: {}",
+            String::from_utf8_lossy(&run_non_utf8.stderr)
+        );
+        assert!(!out.exists());
+    }
+
+    // 15: Missing METADATA and directory METADATA are rejected.
+    let missing_meta_cache = tmp.path().join("missing-meta-cache");
+    fs::create_dir_all(
+        missing_meta_cache.join("wheels/alpha-1.2.3-py3-none-any/alpha-1.2.3.dist-info"),
+    )
+    .expect("create empty dist-info");
+    let run_missing_meta = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        missing_meta_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_missing_meta.status.code(), Some(i32::from(EXIT_USAGE)));
+    let missing_meta_stderr = String::from_utf8_lossy(&run_missing_meta.stderr);
+    assert!(
+        missing_meta_stderr.contains("METADATA") && missing_meta_stderr.contains("is missing"),
+        "stderr: {missing_meta_stderr}"
+    );
+    assert!(!out.exists());
+
+    let dir_meta_cache = tmp.path().join("dir-meta-cache");
+    fs::create_dir_all(
+        dir_meta_cache.join("wheels/alpha-1.2.3-py3-none-any/alpha-1.2.3.dist-info/METADATA"),
+    )
+    .expect("create METADATA dir");
+    let run_dir_meta = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        dir_meta_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_dir_meta.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_dir_meta.stderr).contains("not a regular file"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_dir_meta.stderr)
+    );
+    assert!(!out.exists());
+
+    // 16: Non-directory cached wheel path is treated as absent.
+    let file_wheel_cache = tmp.path().join("file-wheel-cache");
+    fs::create_dir_all(file_wheel_cache.join("wheels")).expect("create wheels");
+    fs::write(
+        file_wheel_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        b"not a dir",
+    )
+    .expect("write file wheel");
+    let run_file_wheel = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        file_wheel_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_file_wheel.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_file_wheel.stderr).contains("absent from `--pkg-cache`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_file_wheel.stderr)
+    );
+    assert!(!out.exists());
+
+    // 17: Uppercase `.WHL` is rejected as non-wheel.
+    let upper_whl_lock = tmp.path().join("upper-whl.lock");
+    fs::write(
+        &upper_whl_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.WHL
+packages:
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.WHL
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+"#
+        ),
+    )
+    .expect("write upper-whl lock");
+    let run_upper_whl = run_sbom_cli_async(&[
+        "--lockfile",
+        upper_whl_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        empty_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_upper_whl.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_upper_whl.stderr).contains("non-wheel"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_upper_whl.stderr)
+    );
+    assert!(!out.exists());
+
+    // 18: Shared folder, shared identity:
+    // (a) distinct URLs with different sha256 fail with EXIT_USAGE (`PkgError::Lock`)
+    // (b) distinct URLs with absent sha256 (including MD5-only) fail with EXIT_USAGE
+    // (c) distinct URLs with identical sha256 succeed and emit both components
+    // (d) hashless URLs differing only by query string fail with EXIT_USAGE
+    let conflict_cache = tmp.path().join("conflict-cache");
+    write_unpacked_wheel_metadata(
+        &conflict_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+    );
+
+    let conflict_lock = tmp.path().join("conflict-hash.lock");
+    fs::write(
+        &conflict_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+packages:
+- pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+- pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_B}
+"#
+        ),
+    )
+    .expect("write conflict lock");
+    let run_conflict = run_sbom_cli_async(&[
+        "--lockfile",
+        conflict_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        conflict_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_conflict.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_conflict.stderr).contains("conflicting PyPI lockfile entries"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_conflict.stderr)
+    );
+    assert!(!out.exists());
+
+    let md5_only_lock = tmp.path().join("md5-only-conflict.lock");
+    fs::write(
+        &md5_only_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+packages:
+- pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  md5: {MD5_A}
+- pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  md5: {MD5_A}
+"#
+        ),
+    )
+    .expect("write md5-only conflict lock");
+    let run_md5_only = run_sbom_cli_async(&[
+        "--lockfile",
+        md5_only_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        conflict_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_md5_only.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_md5_only.stderr).contains("conflicting PyPI lockfile entries"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_md5_only.stderr)
+    );
+    assert!(!out.exists());
+
+    let same_sha_lock = tmp.path().join("same-sha-mirrors.lock");
+    fs::write(
+        &same_sha_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+packages:
+- pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+- pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+"#
+        ),
+    )
+    .expect("write same-sha lock");
+    let same_sha_out = tmp.path().join("same-sha.cdx.json");
+    let run_same_sha = run_sbom_cli_async(&[
+        "--lockfile",
+        same_sha_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        conflict_cache.to_str().expect("utf8"),
+        "--output",
+        same_sha_out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(
+        run_same_sha.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_same_sha.stderr)
+    );
+    let same_sha_doc: Value =
+        serde_json::from_slice(&fs::read(&same_sha_out).expect("read same-sha")).expect("json");
+    assert_eq!(
+        same_sha_doc["components"]
+            .as_array()
+            .expect("components")
+            .len(),
+        2
+    );
+
+    let query_conflict_lock = tmp.path().join("query-conflict.lock");
+    fs::write(
+        &query_conflict_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=a
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=b
+packages:
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=a
+  name: alpha
+  version: 1.2.3
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=b
+  name: alpha
+  version: 1.2.3
+"#
+        ),
+    )
+    .expect("write query-conflict lock");
+    let run_query_conflict = run_sbom_cli_async(&[
+        "--lockfile",
+        query_conflict_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        conflict_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(
+        run_query_conflict.status.code(),
+        Some(i32::from(EXIT_USAGE))
+    );
+    assert!(
+        String::from_utf8_lossy(&run_query_conflict.stderr)
+            .contains("conflicting PyPI lockfile entries"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_query_conflict.stderr)
+    );
+    assert!(!out.exists());
+
+    // (e) Conflicting mirrors with differing locked version fail with EXIT_USAGE BEFORE reading METADATA.
+    let conflict_ver_lock = tmp.path().join("conflict-ver.lock");
+    fs::write(
+        &conflict_ver_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+packages:
+- pypi: {base_url}/mirror-a/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 2.0.0
+  sha256: {SHA256_A}
+- pypi: {base_url}/mirror-b/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_B}
+"#
+        ),
+    )
+    .expect("write conflict-ver lock");
+    let run_conflict_ver = run_sbom_cli_async(&[
+        "--lockfile",
+        conflict_ver_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        conflict_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_conflict_ver.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_conflict_ver.stderr)
+            .contains("conflicting PyPI lockfile entries"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_conflict_ver.stderr)
+    );
+    assert!(!out.exists());
+
+    // (f) Differing query strings with identical sha256 succeed offline; with MD5-only fail with EXIT_USAGE.
+    let same_sha_query_lock = tmp.path().join("same-sha-query.lock");
+    fs::write(
+        &same_sha_query_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?token=one
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?token=two
+packages:
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?token=one
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?token=two
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+"#
+        ),
+    )
+    .expect("write same-sha-query lock");
+    let same_sha_query_out = tmp.path().join("same-sha-query.cdx.json");
+    let run_same_sha_query = run_sbom_cli_async(&[
+        "--lockfile",
+        same_sha_query_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        conflict_cache.to_str().expect("utf8"),
+        "--output",
+        same_sha_query_out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(
+        run_same_sha_query.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_same_sha_query.stderr)
+    );
+    let same_sha_doc: Value = serde_json::from_str(
+        &fs::read_to_string(&same_sha_query_out).expect("read same-sha-query SBOM"),
+    )
+    .expect("parse same-sha-query SBOM");
+    let same_sha_components = same_sha_doc["components"]
+        .as_array()
+        .expect("components array");
+    assert_eq!(same_sha_components.len(), 1);
+    let same_sha_envs: Vec<&str> = same_sha_components[0]["properties"]
+        .as_array()
+        .expect("properties")
+        .iter()
+        .filter(|p| p["name"] == "inflexa:environment")
+        .filter_map(|p| p["value"].as_str())
+        .collect();
+    assert_eq!(same_sha_envs, vec!["default", "tools"]);
+
+    let md5_query_lock = tmp.path().join("md5-query-conflict.lock");
+    fs::write(
+        &md5_query_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=a
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=b
+packages:
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=a
+  name: alpha
+  version: 1.2.3
+  md5: {MD5_A}
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl?build=b
+  name: alpha
+  version: 1.2.3
+  md5: {MD5_A}
+"#
+        ),
+    )
+    .expect("write md5-query lock");
+    let run_md5_query = run_sbom_cli_async(&[
+        "--lockfile",
+        md5_query_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        conflict_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_md5_query.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(
+        String::from_utf8_lossy(&run_md5_query.stderr)
+            .contains("conflicting PyPI lockfile entries"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_md5_query.stderr)
+    );
+    assert!(!out.exists());
+
+    // (g) Directory alias (`seen_by_id`, Pass 2):
+    //     - two distinct present wheel names for the same installed directory with identical
+    //       sha256 succeed and emit both components
+    //     - the same two present wheel names with different sha256 fail with EXIT_USAGE
+    //       (`PkgError::Lock`), both when METADATA is valid and when METADATA is corrupt
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let alias_valid_cache = tmp.path().join("alias-valid-cache");
+        let valid_dir_a = alias_valid_cache.join("wheels/alpha-1.2.3-py3-none-any");
+        write_unpacked_wheel_metadata(
+            &valid_dir_a,
+            "alpha-1.2.3.dist-info",
+            b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n",
+        );
+        symlink(
+            &valid_dir_a,
+            alias_valid_cache.join("wheels/alpha_alias-1.2.3-py3-none-any"),
+        )
+        .expect("symlink valid alias wheel dir");
+
+        let alias_same_sha_lock = tmp.path().join("alias-same-sha.lock");
+        fs::write(
+            &alias_same_sha_lock,
+            format!(
+                r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha_alias-1.2.3-py3-none-any.whl
+packages:
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+- pypi: {base_url}/packages/alpha_alias-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+"#
+            ),
+        )
+        .expect("write alias-same-sha lock");
+        let alias_same_out = tmp.path().join("alias-same-sha.cdx.json");
+        let run_alias_same = run_sbom_cli_async(&[
+            "--lockfile",
+            alias_same_sha_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            alias_valid_cache.to_str().expect("utf8"),
+            "--output",
+            alias_same_out.to_str().expect("utf8"),
+        ])
+        .await;
+        assert_eq!(
+            run_alias_same.status.code(),
+            Some(i32::from(EXIT_OK)),
+            "stderr: {}",
+            String::from_utf8_lossy(&run_alias_same.stderr)
+        );
+        let alias_same_doc: Value =
+            serde_json::from_slice(&fs::read(&alias_same_out).expect("read alias-same-sha SBOM"))
+                .expect("parse alias-same-sha SBOM");
+        assert_eq!(
+            alias_same_doc["components"]
+                .as_array()
+                .expect("components")
+                .len(),
+            2
+        );
+
+        let alias_cache = tmp.path().join("alias-cache");
+        let dir_a = alias_cache.join("wheels/alpha-1.2.3-py3-none-any");
+        write_unpacked_wheel_metadata(&dir_a, "alpha-1.2.3.dist-info", b"corrupt metadata\n");
+        symlink(
+            &dir_a,
+            alias_cache.join("wheels/alpha_alias-1.2.3-py3-none-any"),
+        )
+        .expect("symlink alias wheel dir");
+        let alias_lock = tmp.path().join("alias-conflict.lock");
+        fs::write(
+            &alias_lock,
+            format!(
+                r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/alpha_alias-1.2.3-py3-none-any.whl
+packages:
+- pypi: {base_url}/packages/alpha-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_A}
+- pypi: {base_url}/packages/alpha_alias-1.2.3-py3-none-any.whl
+  name: alpha
+  version: 1.2.3
+  sha256: {SHA256_B}
+"#
+            ),
+        )
+        .expect("write alias lock");
+        for cache_dir in [&alias_valid_cache, &alias_cache] {
+            let run_alias = run_sbom_cli_async(&[
+                "--lockfile",
+                alias_lock.to_str().expect("utf8"),
+                "--pkg-cache",
+                cache_dir.to_str().expect("utf8"),
+                "--output",
+                out.to_str().expect("utf8"),
+            ])
+            .await;
+            assert_eq!(run_alias.status.code(), Some(i32::from(EXIT_USAGE)));
+            assert!(
+                String::from_utf8_lossy(&run_alias.stderr)
+                    .contains("conflicting PyPI lockfile entries"),
+                "stderr: {}",
+                String::from_utf8_lossy(&run_alias.stderr)
+            );
+            assert!(!out.exists());
+        }
+    }
+
+    // (i) Offline path and parser diagnostics escape embedded newlines and control characters.
+    let newline_cache = tmp.path().join("bad\nFORGED");
+    let run_newline = run_sbom_cli_async(&[
+        "--lockfile",
+        conda_only_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        newline_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_newline.status.code(), Some(i32::from(EXIT_ERROR)));
+    let newline_stderr = String::from_utf8_lossy(&run_newline.stderr);
+    assert!(
+        newline_stderr.contains("\\nFORGED") && !newline_stderr.contains("\nFORGED"),
+        "stderr must escape embedded newline: {newline_stderr:?}"
+    );
+
+    let rfc2047_cache = tmp.path().join("rfc2047-newline-cache");
+    write_unpacked_wheel_metadata(
+        &rfc2047_cache.join("wheels/alpha-1.2.3-py3-none-any"),
+        "alpha-1.2.3.dist-info",
+        b"Metadata-Version: 2.1\nName: =?utf-8?q?bad=0AFORGED?=\nVersion: 1.2.3\nLicense: MIT\n",
+    );
+    let run_rfc2047 = run_sbom_cli_async(&[
+        "--lockfile",
+        wheel_lock.to_str().expect("utf8"),
+        "--pkg-cache",
+        rfc2047_cache.to_str().expect("utf8"),
+        "--output",
+        out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(run_rfc2047.status.code(), Some(i32::from(EXIT_USAGE)));
+    let rfc2047_stderr = String::from_utf8_lossy(&run_rfc2047.stderr);
+    assert!(
+        rfc2047_stderr.contains("invalid package Name")
+            && rfc2047_stderr.contains("\\nFORGED")
+            && !rfc2047_stderr.contains("\nFORGED"),
+        "stderr must escape parser newline: {rfc2047_stderr:?}"
+    );
+
+    // (j) Reserved `wheels` container directory is skipped (both exact `wheels.whl` and case-variant `Wheels.whl`).
+    for wheel_file in ["wheels.whl", "Wheels.whl"] {
+        let stem = wheel_file.strip_suffix(".whl").expect("whl");
+        let wheels_name_cache = tmp.path().join(format!("wheels-name-cache-{stem}"));
+        write_unpacked_wheel_metadata(
+            &wheels_name_cache.join("wheels").join(stem),
+            "wheels-1.0.0.dist-info",
+            b"Metadata-Version: 2.1\nName: wheels\nVersion: 1.0.0\nLicense: MIT\n",
+        );
+        let wheels_name_lock = tmp.path().join(format!("wheels-name-{stem}.lock"));
+        fs::write(
+            &wheels_name_lock,
+            format!(
+                r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {base_url}/simple
+    packages:
+      linux-64:
+      - pypi: {base_url}/packages/{wheel_file}
+packages:
+- pypi: {base_url}/packages/{wheel_file}
+  name: wheels
+  version: 1.0.0
+  sha256: {SHA256_A}
+"#
+            ),
+        )
+        .expect("write wheels-name lock");
+        let wheels_name_out = tmp.path().join(format!("wheels-name-{stem}.cdx.json"));
+        let run_wheels_name = run_sbom_cli_async(&[
+            "--lockfile",
+            wheels_name_lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            wheels_name_cache.to_str().expect("utf8"),
+            "--output",
+            wheels_name_out.to_str().expect("utf8"),
+        ])
+        .await;
+        assert_eq!(
+            run_wheels_name.status.code(),
+            Some(i32::from(EXIT_OK)),
+            "wheel_file={wheel_file}, stderr: {}",
+            String::from_utf8_lossy(&run_wheels_name.stderr)
+        );
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "none of the offline failure paths may make network requests"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn scenario_online_hashless_query_urls_still_deduplicate_into_one_component() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut online_routes: RouteMap = BTreeMap::new();
+    online_routes.insert(
+        "/packages/alpha-1.2.3-py3-none-any.whl.metadata".to_string(),
+        (
+            200,
+            "text/plain",
+            b"Metadata-Version: 2.1\nName: alpha\nVersion: 1.2.3\nLicense: MIT\n".to_vec(),
+        ),
+    );
+    let (online_addr, online_server) = start_test_server(online_routes).await;
+    let online_base = format!("http://{online_addr}");
+    let online_query_lock = tmp.path().join("online-query-dedup.lock");
+    fs::write(
+        &online_query_lock,
+        format!(
+            r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {online_base}/simple
+    packages:
+      linux-64:
+      - pypi: {online_base}/packages/alpha-1.2.3-py3-none-any.whl?build=a
+  tools:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - {online_base}/simple
+    packages:
+      linux-64:
+      - pypi: {online_base}/packages/alpha-1.2.3-py3-none-any.whl?build=b
+packages:
+- pypi: {online_base}/packages/alpha-1.2.3-py3-none-any.whl?build=a
+  name: alpha
+  version: 1.2.3
+- pypi: {online_base}/packages/alpha-1.2.3-py3-none-any.whl?build=b
+  name: alpha
+  version: 1.2.3
+"#
+        ),
+    )
+    .expect("write online-query-dedup lock");
+    let online_out = tmp.path().join("online-query.cdx.json");
+    let run_online_dedup = run_sbom_cli_async(&[
+        "--lockfile",
+        online_query_lock.to_str().expect("utf8"),
+        "--output",
+        online_out.to_str().expect("utf8"),
+    ])
+    .await;
+    assert_eq!(
+        run_online_dedup.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_online_dedup.stderr)
+    );
+    let online_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&online_out).expect("read online SBOM"))
+            .expect("parse online SBOM");
+    let components = online_doc["components"]
+        .as_array()
+        .expect("components array");
+    assert_eq!(components.len(), 1);
+    let envs: Vec<&str> = components[0]["properties"]
+        .as_array()
+        .expect("properties")
+        .iter()
+        .filter(|p| p["name"] == "inflexa:environment")
+        .filter_map(|p| p["value"].as_str())
+        .collect();
+    assert_eq!(envs, vec!["default", "tools"]);
+    online_server.abort();
 }
