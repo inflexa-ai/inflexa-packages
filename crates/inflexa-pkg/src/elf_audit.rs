@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::error::{PkgError, Result, sanitize_single_line};
+use crate::error::{PkgError, Result, canonical_dir, sanitize_single_line};
 use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted};
 
 const MAX_PHDRS_BYTES: usize = 4 * 1024 * 1024;
@@ -295,23 +295,6 @@ pub(crate) fn resolve_pkg_cache(
         )));
     }
     Ok(Some(cache))
-}
-
-fn canonical_dir(raw: &Path, flag: &str) -> Result<PathBuf> {
-    let meta = fs::metadata(raw).map_err(|source| PkgError::Io {
-        path: raw.display().to_string(),
-        source,
-    })?;
-    if !meta.is_dir() {
-        return Err(PkgError::Usage(format!(
-            "{flag} `{}` is not a directory",
-            raw.display()
-        )));
-    }
-    fs::canonicalize(raw).map_err(|source| PkgError::Io {
-        path: raw.display().to_string(),
-        source,
-    })
 }
 
 pub(crate) fn display_rel(path: &Path, prefix: &Path) -> String {

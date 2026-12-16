@@ -62,6 +62,10 @@ pub struct SbomArgs {
     /// Environment(s) to include (repeatable; defaults to all environments in the lockfile)
     #[arg(long = "environment")]
     pub environments: Vec<String>,
+
+    /// Read unpacked PyPI wheel `*.dist-info/METADATA` from `pkg-cache/` offline (zero network requests)
+    #[arg(long)]
+    pub pkg_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

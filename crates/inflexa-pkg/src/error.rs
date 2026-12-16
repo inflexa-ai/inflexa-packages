@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
 
@@ -215,9 +215,30 @@ pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
-pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {
+pub(crate) fn canonical_dir(raw: &Path, flag: &str) -> Result<PathBuf> {
+    let raw_display = sanitize_single_line(&raw.display().to_string());
+    let meta = fs::metadata(raw).map_err(|source| PkgError::Io {
+        path: raw_display.clone(),
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(PkgError::Usage(format!(
+            "{flag} `{raw_display}` is not a directory"
+        )));
+    }
+    fs::canonicalize(raw).map_err(|source| PkgError::Io {
+        path: raw_display,
+        source,
+    })
+}
+
+pub(crate) fn read_bytes_bounded(
+    path: &Path,
+    max_bytes: usize,
+    on_oversize: impl FnOnce() -> PkgError,
+) -> Result<Vec<u8>> {
     let io_err = |source| PkgError::Io {
-        path: path.display().to_string(),
+        path: sanitize_single_line(&path.display().to_string()),
         source,
     };
     let file = File::open(path).map_err(io_err)?;
@@ -227,13 +248,22 @@ pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String>
     let mut buf = Vec::new();
     file.take(limit).read_to_end(&mut buf).map_err(io_err)?;
     if buf.len() > max_bytes {
-        return Err(PkgError::Usage(format!(
-            "file `{}` exceeds maximum size of {max_bytes} bytes",
-            path.display()
-        )));
+        return Err(on_oversize());
     }
-    String::from_utf8(buf)
-        .map_err(|err| io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))
+    Ok(buf)
+}
+
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {
+    let buf = read_bytes_bounded(path, max_bytes, || {
+        PkgError::Usage(format!(
+            "file `{}` exceeds maximum size of {max_bytes} bytes",
+            sanitize_single_line(&path.display().to_string())
+        ))
+    })?;
+    String::from_utf8(buf).map_err(|err| PkgError::Io {
+        path: sanitize_single_line(&path.display().to_string()),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })
 }
 
 pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {

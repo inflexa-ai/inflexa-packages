@@ -72,6 +72,7 @@ fn scenario_version_and_help_succeed() {
     assert!(stdout.contains("--output"), "got: {stdout}");
     assert!(stdout.contains("--platform"), "got: {stdout}");
     assert!(stdout.contains("--environment"), "got: {stdout}");
+    assert!(stdout.contains("--pkg-cache"), "got: {stdout}");
 }
 
 #[test]

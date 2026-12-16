@@ -33,6 +33,16 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     normalized
 }
 
+/// The unpacked wheel directory name in `pkg-cache/`: the URL path basename without `.whl`,
+/// matching `scripts/base-catalog/lock-packages.py`.
+pub(crate) fn wheel_cache_dir_name(url: &Url) -> Option<&str> {
+    let file_name = url.path_segments()?.next_back()?;
+    let stem = file_name.strip_suffix(".whl")?;
+    let mut components = Path::new(stem).components();
+    (matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none())
+        .then_some(stem)
+}
+
 pub(crate) fn parse_major_minor_version(raw: &str) -> Option<(u16, u16)> {
     let ver_part = raw.split('=').next().unwrap_or(raw).trim();
     let mut parts = ver_part.split('.');
@@ -238,4 +248,133 @@ fn extract_records_for_platform(
     }
 
     Ok((conda, pypi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_cache_dir_name;
+    use url::Url;
+
+    #[test]
+    fn wheel_cache_dir_name_handles_plain_build_tag_local_version_and_second_index() {
+        let cases = [
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/alpha-1.2.3-py3-none-any.whl",
+                Some("alpha-1.2.3-py3-none-any"),
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/PyYAML-6.0.2-cp312-cp312-manylinux_2_17_x86_64.whl",
+                Some("PyYAML-6.0.2-cp312-cp312-manylinux_2_17_x86_64"),
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/numpy-2.1.0-1-cp312-cp312-manylinux_2_17_x86_64.whl",
+                Some("numpy-2.1.0-1-cp312-cp312-manylinux_2_17_x86_64"),
+            ),
+            (
+                "https://download.pytorch.org/whl/cu124/torch-2.6.0+cu124-cp312-cp312-linux_x86_64.whl",
+                Some("torch-2.6.0+cu124-cp312-cp312-linux_x86_64"),
+            ),
+            (
+                "https://packages.inflexa.dev/pypi/simple/my_pkg-1.0.0-py3-none-any.whl",
+                Some("my_pkg-1.0.0-py3-none-any"),
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/delta-3.1.0.tar.gz",
+                None,
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/alpha-1.2.3-py3-none-any.WHL",
+                None,
+            ),
+            ("https://example.com/.whl", None),
+            ("https://example.com/..whl", None),
+            ("https://example.com/...whl", None),
+            (
+                "https://example.com/packages/alpha-1.2.3-py3-none-any.whl/",
+                None,
+            ),
+        ];
+        for (raw, expected) in cases {
+            let url = Url::parse(raw).expect("valid url");
+            assert_eq!(wheel_cache_dir_name(&url), expected, "url: {raw}");
+        }
+    }
+
+    #[test]
+    fn wheel_cache_dir_name_matches_lock_packages_py_on_same_inputs() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/base-catalog/lock-packages.py");
+        assert!(
+            script.is_file(),
+            "missing parity script: {}",
+            script.display()
+        );
+
+        let inputs = [
+            "https://files.pythonhosted.org/packages/ab/cd/alpha-1.2.3-py3-none-any.whl",
+            "https://files.pythonhosted.org/packages/ab/cd/PyYAML-6.0.2-cp312-cp312-manylinux_2_17_x86_64.whl",
+            "https://files.pythonhosted.org/packages/ab/cd/numpy-2.1.0-1-cp312-cp312-manylinux_2_17_x86_64.whl",
+            "https://download.pytorch.org/whl/cu124/torch-2.6.0+cu124-cp312-cp312-linux_x86_64.whl",
+            "https://packages.inflexa.dev/pypi/simple/my_pkg-1.0.0-py3-none-any.whl",
+            "https://example.com/packages/alpha-1.2.3-py3-none-any.whl?token=abc#frag",
+            "https://files.pythonhosted.org/packages/ab/cd/delta-3.1.0.tar.gz",
+            "https://files.pythonhosted.org/packages/ab/cd/alpha-1.2.3-py3-none-any.WHL",
+            "https://example.com/.whl",
+            "https://example.com/..whl",
+            "https://example.com/...whl",
+            "https://example.com/packages/.",
+            "https://example.com/packages/..",
+            "https://example.com/packages/./..",
+            "https://example.com/packages/./..whl",
+            "https://example.com/packages/a/../.whl",
+            "https://example.com/packages/./alpha-1.2.3-py3-none-any.whl",
+            "https://example.com/packages/a/../alpha-1.2.3-py3-none-any.whl",
+            "https://example.com/packages/alpha-1.2.3-py3-none-any.whl/",
+        ];
+
+        let py_code = r#"
+import importlib.util, json, sys, types
+sys.modules["yaml"] = types.ModuleType("yaml")
+spec = importlib.util.spec_from_file_location("lock_packages", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+out = []
+for raw in sys.argv[2:]:
+    try:
+        out.append(mod.directory("pypi", raw))
+    except (mod.Refusal, ValueError):
+        out.append(None)
+print(json.dumps(out))
+"#;
+
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(py_code)
+            .arg(&script)
+            .args(inputs)
+            .output()
+            .expect("run python3 parity check against lock-packages.py");
+        assert!(
+            output.status.success(),
+            "python3 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let py_results: Vec<Option<String>> =
+            serde_json::from_slice(&output.stdout).expect("parse python parity JSON");
+        assert_eq!(py_results.len(), inputs.len());
+
+        for (raw, py_res) in inputs.iter().zip(py_results.iter()) {
+            let url = Url::parse(raw).expect("valid url");
+            let rust_res = wheel_cache_dir_name(&url);
+            assert_eq!(
+                rust_res.map(str::as_bytes),
+                py_res.as_deref().map(str::as_bytes),
+                "Rust vs lock-packages.py parity mismatch for {raw}: rust={rust_res:?} python={py_res:?}"
+            );
+        }
+    }
 }

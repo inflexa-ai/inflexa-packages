@@ -6687,3 +6687,87 @@ fn scenario_an_executable_with_a_cross_package_origin_dependency_passes_the_audi
         );
     }
 }
+
+#[test]
+fn scenario_url_wheel_dir_name_takes_precedence_for_non_normalized_wheels() {
+    let work = TempDir::new().expect("tempdir");
+    let subdir = host_subdir();
+    let archives = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    fs::create_dir_all(pkg_cache.join("wheels")).expect("create wheels dir");
+
+    let python = cached_conda_package(&archives, &pkg_cache, &python_spec(subdir));
+
+    // Build a valid wheel for `ruamel-yaml 0.18.6` and unpack it under the non-normalized URL
+    // basename `ruamel.yaml-0.18.6-py3-none-any` (matching `lock-packages.py`), alongside a
+    // differently-populated normalized directory to prove `url_wheel_dir` takes precedence.
+    let (wheel_path, _) = build_wheel_archive(
+        &archives,
+        &wheel_spec(
+            "ruamel-yaml",
+            "0.18.6",
+            wheel_files(&[("ruamel_marker.py", b"SOURCE = 'url_stem'\n")]),
+            Vec::new(),
+        ),
+    );
+    let url_stem_dir = pkg_cache.join("wheels/ruamel.yaml-0.18.6-py3-none-any");
+    cache_wheel_archive(&wheel_path, &url_stem_dir);
+
+    let (norm_wheel_path, _) = build_wheel_archive(
+        &archives,
+        &wheel_spec(
+            "ruamel-yaml",
+            "0.18.6",
+            wheel_files(&[("ruamel_marker.py", b"SOURCE = 'normalized_stem'\n")]),
+            Vec::new(),
+        ),
+    );
+    cache_wheel_archive(
+        &norm_wheel_path,
+        &pkg_cache.join("wheels/ruamel_yaml-0.18.6-py3-none-any"),
+    );
+
+    let pypi = PypiPackageData::Distribution(Box::new(PypiDistributionData {
+        name: "ruamel-yaml".parse().expect("pkg name"),
+        version: "0.18.6".parse().expect("version"),
+        location: rattler_lock::UrlOrPath::Url(
+            Url::parse(
+                "https://files.pythonhosted.org/packages/ruamel.yaml-0.18.6-py3-none-any.whl",
+            )
+            .expect("wheel url"),
+        )
+        .into(),
+        hash: None,
+        requires_dist: Vec::new(),
+        requires_python: None,
+        index_url: None,
+    }));
+
+    let lock = work.path().join("project.lock");
+    lock_with(&lock, subdir, vec![python], vec![pypi]);
+
+    let prefix = work.path().join("env");
+    let out = run_materialize(&lock, &pkg_cache, None, &prefix, work.path());
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        stderr_of(&out)
+    );
+    let installed =
+        fs::read_to_string(prefix.join("lib/python3.12/site-packages/ruamel_marker.py"))
+            .expect("read installed marker");
+    assert_eq!(installed, "SOURCE = 'url_stem'\n");
+
+    // If the URL-stem directory is incomplete, materialize fails closed rather than falling back.
+    fs::remove_dir_all(url_stem_dir.join("ruamel_yaml-0.18.6.dist-info"))
+        .expect("corrupt url_stem dir");
+    let prefix2 = work.path().join("env2");
+    let bad = run_materialize(&lock, &pkg_cache, None, &prefix2, work.path());
+    assert_eq!(bad.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert!(
+        stderr_of(&bad).contains("is incomplete"),
+        "stderr: {}",
+        stderr_of(&bad)
+    );
+}

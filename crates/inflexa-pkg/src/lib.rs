@@ -178,6 +178,7 @@ async fn execute_sbom(args: SbomArgs) -> Result<SbomSummary> {
         output_path: args.output,
         platforms,
         environments,
+        pkg_cache: args.pkg_cache,
     })
     .await
 }

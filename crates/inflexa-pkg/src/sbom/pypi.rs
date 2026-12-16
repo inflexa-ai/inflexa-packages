@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use futures_util::stream::{self, StreamExt};
@@ -7,7 +9,10 @@ use serde::Deserialize;
 use url::Url;
 use uv_pypi_types::Metadata23;
 
-use crate::error::{PkgError, Result, format_error_chain};
+use crate::error::{
+    PkgError, Result, canonical_dir, format_error_chain, read_bytes_bounded, sanitize_single_line,
+};
+use crate::lockfile::wheel_cache_dir_name;
 use crate::sbom::license::PypiLicenseMetadata;
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
 
@@ -30,6 +35,7 @@ pub(crate) struct PypiArtifactQuery {
     pub name: String,
     pub version: String,
     pub index_origin: String,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,11 +128,15 @@ pub(crate) async fn fetch_pypi_licenses(
                                 detail: format!("failed to parse PEP 658 wheel METADATA: {err}"),
                             })?;
                         verify_metadata_identity(
-                            &redacted_meta_url,
                             &query.name,
                             &query.version,
                             parsed.name.as_str(),
                             parsed.version.as_str(),
+                            "remote metadata",
+                            |detail| PkgError::Network {
+                                target: redacted_meta_url.clone(),
+                                detail,
+                            },
                         )?;
                         return Ok(Phase1Outcome::Resolved {
                             canonical_location: query.canonical_location.clone(),
@@ -208,11 +218,15 @@ pub(crate) async fn fetch_pypi_licenses(
                                                 }
                                             })?;
                                         verify_metadata_identity(
-                                            &redacted_api_url,
                                             &key.name,
                                             &key.version,
                                             actual_name,
                                             actual_version,
+                                            "remote metadata",
+                                            |detail| PkgError::Network {
+                                                target: redacted_api_url.clone(),
+                                                detail,
+                                            },
                                         )?;
                                         PypiLicenseMetadata {
                                             license_expression: info.license_expression,
@@ -245,49 +259,296 @@ pub(crate) async fn fetch_pypi_licenses(
     Ok(resolved)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DirIdentity {
+    #[cfg(unix)]
+    DevIno(u64, u64),
+    Path(PathBuf),
+}
+
+fn dir_identity(path: &Path) -> Result<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).map_err(|source| PkgError::Io {
+            path: sanitize_single_line(&path.display().to_string()),
+            source,
+        })?;
+        if meta.ino() != 0 {
+            return Ok(DirIdentity::DevIno(meta.dev(), meta.ino()));
+        }
+    }
+    let canonical = fs::canonicalize(path).map_err(|source| PkgError::Io {
+        path: sanitize_single_line(&path.display().to_string()),
+        source,
+    })?;
+    Ok(DirIdentity::Path(canonical))
+}
+
+struct ParsedWheelMetadata {
+    metadata_path_display: String,
+    name: String,
+    version: String,
+    license: PypiLicenseMetadata,
+}
+
+pub(crate) fn read_pypi_licenses_from_pkg_cache(
+    queries: &[PypiArtifactQuery],
+    pkg_cache: &Path,
+) -> Result<BTreeMap<String, PypiLicenseMetadata>> {
+    let canonical_cache = canonical_dir(pkg_cache, "--pkg-cache")?;
+    fs::read_dir(&canonical_cache).map_err(|source| PkgError::Io {
+        path: sanitize_single_line(&canonical_cache.display().to_string()),
+        source,
+    })?;
+
+    // Pass 1: resolve wheel folder names and check Rule 1 by name before any disk access.
+    let mut query_stems: Vec<(&PypiArtifactQuery, &str)> = Vec::with_capacity(queries.len());
+    let mut seen_by_name: BTreeMap<&str, &PypiArtifactQuery> = BTreeMap::new();
+    for query in queries {
+        let Some(wheel_dir_name) = wheel_cache_dir_name(&query.url) else {
+            return Err(PkgError::Lock(format!(
+                "offline `--pkg-cache` mode requires unpacked PyPI wheels, but `{} {}` points to non-wheel `{}`",
+                sanitize_single_line(&query.name),
+                sanitize_single_line(&query.version),
+                sanitize_single_line(&redact_url_for_error(&query.url))
+            )));
+        };
+        if let Some(prev) = seen_by_name.get(wheel_dir_name)
+            && !artifacts_prove_same_sha256(prev, query)
+        {
+            return Err(PkgError::Lock(format!(
+                "conflicting PyPI lockfile entries `{}` and `{}` map to cached wheel directory `{wheel_dir_name}`",
+                sanitize_single_line(&redact_url_for_error(&prev.url)),
+                sanitize_single_line(&redact_url_for_error(&query.url)),
+            )));
+        }
+        seen_by_name.insert(wheel_dir_name, query);
+        query_stems.push((query, wheel_dir_name));
+    }
+
+    // Pass 2: locate every wheel directory and check Rule 1 by filesystem identity before parsing
+    // any `METADATA`, so directory aliases with conflicting hashes always exit with `PkgError::Lock`.
+    let mut located: Vec<(&PypiArtifactQuery, PathBuf, DirIdentity)> =
+        Vec::with_capacity(query_stems.len());
+    let mut seen_by_id: BTreeMap<DirIdentity, &PypiArtifactQuery> = BTreeMap::new();
+    for (query, wheel_dir_name) in query_stems {
+        let wheel_dir = locate_cached_wheel_dir(&canonical_cache, wheel_dir_name, query)?;
+        let id = dir_identity(&wheel_dir)?;
+        if let Some(prev) = seen_by_id.get(&id)
+            && !artifacts_prove_same_sha256(prev, query)
+        {
+            return Err(PkgError::Lock(format!(
+                "conflicting PyPI lockfile entries `{}` and `{}` map to cached wheel directory `{}`",
+                sanitize_single_line(&redact_url_for_error(&prev.url)),
+                sanitize_single_line(&redact_url_for_error(&query.url)),
+                sanitize_single_line(&wheel_dir.display().to_string()),
+            )));
+        }
+        seen_by_id.insert(id.clone(), query);
+        located.push((query, wheel_dir, id));
+    }
+
+    // Pass 3: parse each unique wheel directory once and verify identity for every query.
+    let mut parsed_by_id: BTreeMap<DirIdentity, ParsedWheelMetadata> = BTreeMap::new();
+    let mut resolved = BTreeMap::new();
+    for (query, wheel_dir, id) in located {
+        let parsed = match parsed_by_id.entry(id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(parse_wheel_metadata(&wheel_dir)?)
+            }
+        };
+        verify_metadata_identity(
+            &query.name,
+            &query.version,
+            &parsed.name,
+            &parsed.version,
+            "wheel METADATA",
+            |detail| PkgError::Lock(format!("`{}`: {detail}", parsed.metadata_path_display)),
+        )?;
+        resolved.insert(query.canonical_location.clone(), parsed.license.clone());
+    }
+    Ok(resolved)
+}
+
+fn artifacts_prove_same_sha256(a: &PypiArtifactQuery, b: &PypiArtifactQuery) -> bool {
+    a.sha256.is_some() && a.sha256 == b.sha256
+}
+
+fn parse_wheel_metadata(wheel_dir: &Path) -> Result<ParsedWheelMetadata> {
+    let dist_info_dir = find_single_dist_info_dir(wheel_dir)?;
+    let metadata_path = dist_info_dir.join("METADATA");
+    let metadata_path_display = sanitize_single_line(&metadata_path.display().to_string());
+    let metadata_meta = fs::symlink_metadata(&metadata_path).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            PkgError::Lock(format!(
+                "wheel metadata `{metadata_path_display}` is missing"
+            ))
+        } else {
+            PkgError::Io {
+                path: metadata_path_display.clone(),
+                source,
+            }
+        }
+    })?;
+    if !metadata_meta.file_type().is_file() {
+        return Err(PkgError::Lock(format!(
+            "wheel metadata `{metadata_path_display}` is not a regular file"
+        )));
+    }
+
+    let bytes = read_bytes_bounded(&metadata_path, MAX_PEP658_BYTES, || {
+        PkgError::Lock(format!(
+            "wheel metadata `{metadata_path_display}` exceeds maximum size of {MAX_PEP658_BYTES} bytes"
+        ))
+    })?;
+    let parsed = Metadata23::parse(&bytes).map_err(|err| {
+        PkgError::Lock(format!(
+            "failed to parse wheel METADATA `{metadata_path_display}`: {}",
+            sanitize_single_line(&err.to_string())
+        ))
+    })?;
+
+    Ok(ParsedWheelMetadata {
+        metadata_path_display,
+        name: parsed.name,
+        version: parsed.version,
+        license: PypiLicenseMetadata {
+            license_expression: parsed.license_expression,
+            license: parsed.license,
+            classifiers: parsed.classifiers,
+        },
+    })
+}
+
+fn probe_existing_dir(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(source) => Err(PkgError::Io {
+            path: sanitize_single_line(&path.display().to_string()),
+            source,
+        }),
+    }
+}
+
+fn locate_cached_wheel_dir(
+    canonical_cache: &Path,
+    wheel_dir_name: &str,
+    query: &PypiArtifactQuery,
+) -> Result<PathBuf> {
+    if !wheel_dir_name.eq_ignore_ascii_case("wheels") {
+        let top_level = canonical_cache.join(wheel_dir_name);
+        if probe_existing_dir(&top_level)? {
+            return Ok(top_level);
+        }
+    }
+    let under_wheels = canonical_cache.join("wheels").join(wheel_dir_name);
+    if probe_existing_dir(&under_wheels)? {
+        return Ok(under_wheels);
+    }
+
+    Err(PkgError::Lock(format!(
+        "unpacked wheel for PyPI package `{} {}` (`{}.whl`) is absent from `--pkg-cache` `{}` (offline mode never downloads)",
+        sanitize_single_line(&query.name),
+        sanitize_single_line(&query.version),
+        sanitize_single_line(wheel_dir_name),
+        sanitize_single_line(&canonical_cache.display().to_string())
+    )))
+}
+
+fn find_single_dist_info_dir(wheel_dir: &Path) -> Result<PathBuf> {
+    const DIST_INFO_SUFFIX: &[u8] = b".dist-info";
+    let wheel_dir_display = sanitize_single_line(&wheel_dir.display().to_string());
+    let mut found: Option<PathBuf> = None;
+    for entry in fs::read_dir(wheel_dir).map_err(|source| PkgError::Io {
+        path: wheel_dir_display.clone(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PkgError::Io {
+            path: wheel_dir_display.clone(),
+            source,
+        })?;
+        let file_name = entry.file_name();
+        let bytes = file_name.as_encoded_bytes();
+        if bytes.len() <= DIST_INFO_SUFFIX.len() || !bytes.ends_with(DIST_INFO_SUFFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let path_display = sanitize_single_line(&path.display().to_string());
+        let meta = fs::symlink_metadata(&path).map_err(|source| PkgError::Io {
+            path: path_display.clone(),
+            source,
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(PkgError::Lock(format!(
+                "cached wheel `{wheel_dir_display}` has non-directory `.dist-info` entry `{path_display}`"
+            )));
+        }
+        if found.replace(path).is_some() {
+            return Err(PkgError::Lock(format!(
+                "unpacked wheel `{wheel_dir_display}` must contain exactly one `*.dist-info` directory"
+            )));
+        }
+    }
+
+    found.ok_or_else(|| {
+        PkgError::Lock(format!(
+            "unpacked wheel `{wheel_dir_display}` is missing a `*.dist-info` directory"
+        ))
+    })
+}
+
 fn verify_metadata_identity(
-    target: &str,
     expected_name: &str,
     expected_version: &str,
     actual_name: &str,
     actual_version: &str,
+    source_label: &str,
+    make_err: impl Fn(String) -> PkgError,
 ) -> Result<()> {
     let exp_name = pep508_rs::PackageName::from_str(expected_name).map_err(|err| {
         PkgError::Lock(format!(
-            "invalid locked PyPI package name {expected_name:?}: {err}"
+            "invalid locked PyPI package name {expected_name:?}: {}",
+            sanitize_single_line(&err.to_string())
         ))
     })?;
-    let act_name =
-        pep508_rs::PackageName::from_str(actual_name.trim()).map_err(|err| PkgError::Network {
-            target: target.to_string(),
-            detail: format!("invalid package Name {actual_name:?} in remote metadata: {err}"),
-        })?;
+    let act_name = pep508_rs::PackageName::from_str(actual_name.trim()).map_err(|err| {
+        make_err(format!(
+            "invalid package Name {actual_name:?} in {source_label}: {}",
+            sanitize_single_line(&err.to_string())
+        ))
+    })?;
     if exp_name != act_name {
-        return Err(PkgError::Network {
-            target: target.to_string(),
-            detail: format!(
-                "remote metadata package Name {actual_name:?} does not match locked package {expected_name:?}"
-            ),
-        });
+        return Err(make_err(format!(
+            "{source_label} package Name {actual_name:?} does not match locked package {expected_name:?}"
+        )));
     }
 
     let exp_version = pep440_rs::Version::from_str(expected_version).map_err(|err| {
         PkgError::Lock(format!(
-            "invalid locked PyPI version {expected_version:?} for {expected_name}: {err}"
+            "invalid locked PyPI version {expected_version:?} for {expected_name}: {}",
+            sanitize_single_line(&err.to_string())
         ))
     })?;
-    let act_version =
-        pep440_rs::Version::from_str(actual_version.trim()).map_err(|err| PkgError::Network {
-            target: target.to_string(),
-            detail: format!("invalid package Version {actual_version:?} in remote metadata: {err}"),
-        })?;
+    let act_version = pep440_rs::Version::from_str(actual_version.trim()).map_err(|err| {
+        make_err(format!(
+            "invalid package Version {actual_version:?} in {source_label}: {}",
+            sanitize_single_line(&err.to_string())
+        ))
+    })?;
     if exp_version != act_version {
-        return Err(PkgError::Network {
-            target: target.to_string(),
-            detail: format!(
-                "remote metadata Version {actual_version:?} does not match locked version {expected_version:?} for {expected_name}"
-            ),
-        });
+        return Err(make_err(format!(
+            "{source_label} Version {actual_version:?} does not match locked version {expected_version:?} for {expected_name}"
+        )));
     }
 
     Ok(())

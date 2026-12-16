@@ -26,6 +26,7 @@ use crate::error::{PkgError, Result, format_error_chain, read_file_bounded};
 use crate::lockfile::{
     DEFAULT_GLIBC_VERSION, DEFAULT_OSX_VERSION, build_uv_platform_tags,
     extract_virtual_version_from_strs, normalize_lexical_path, redact_url_or_path,
+    wheel_cache_dir_name,
 };
 use crate::materialize::conda::{
     INSTALLER_DIRS, LinkStrategy, atomic_replace_path, create_symlink_replacing_existing,
@@ -177,10 +178,15 @@ pub(crate) fn resolve_pypi_wheels(
         }
 
         let exact_wheel_filename = extract_locked_wheel_filename(dist)?;
+        let url_wheel_dir = match dist.location.inner() {
+            UrlOrPath::Url(url) => wheel_cache_dir_name(url),
+            UrlOrPath::Path(_) => None,
+        };
         let choice = resolve_single_locked_pypi(
             &name,
             &version,
             exact_wheel_filename.as_ref(),
+            url_wheel_dir,
             dist.hash.as_ref(),
             pkg_cache_dir,
             &cached_index_cell,
@@ -1427,6 +1433,7 @@ fn resolve_single_locked_pypi(
     name: &UvPackageName,
     version: &UvVersion,
     exact_wheel: Option<&WheelFilename>,
+    url_wheel_dir: Option<&str>,
     locked_hash: Option<&PackageHashes>,
     pkg_cache_dir: &Path,
     cached_index_cell: &OnceCell<CachedWheelIndex>,
@@ -1438,46 +1445,55 @@ fn resolve_single_locked_pypi(
     if let Some(wf) = exact_wheel {
         let exact_name = wf.to_string();
         let exact_stem = wf.stem();
+        let mut stems: Vec<&str> = Vec::with_capacity(2);
+        if let Some(url_stem) = url_wheel_dir {
+            stems.push(url_stem);
+        }
+        if !stems.contains(&exact_stem.as_str()) {
+            stems.push(exact_stem.as_str());
+        }
 
-        for candidate_root in [
-            pkg_cache_dir.join(&exact_stem),
-            pkg_cache_dir.join("wheels").join(&exact_stem),
-        ] {
-            if candidate_root.is_dir() {
-                let canonical =
-                    fs::canonicalize(&candidate_root).map_err(|source| PkgError::Io {
-                        path: candidate_root.display().to_string(),
-                        source,
+        for stem in stems {
+            for candidate_root in [
+                pkg_cache_dir.join(stem),
+                pkg_cache_dir.join("wheels").join(stem),
+            ] {
+                if candidate_root.is_dir() {
+                    let canonical =
+                        fs::canonicalize(&candidate_root).map_err(|source| PkgError::Io {
+                            path: candidate_root.display().to_string(),
+                            source,
+                        })?;
+                    let found = inspect_unpacked_wheel_dir(&canonical)?.ok_or_else(|| {
+                        PkgError::Materialize(format!(
+                            "cached wheel directory `{}` is incomplete (missing `.dist-info` metadata/WHEEL/RECORD)",
+                            canonical.display()
+                        ))
                     })?;
-                let found = inspect_unpacked_wheel_dir(&canonical)?.ok_or_else(|| {
-                    PkgError::Materialize(format!(
-                        "cached wheel directory `{}` is incomplete (missing `.dist-info` metadata/WHEEL/RECORD)",
-                        canonical.display()
-                    ))
-                })?;
-                if &found.name != name || &found.version != version {
-                    return Err(PkgError::Materialize(format!(
-                        "cached wheel `{}` metadata mismatch: expected `{name} {version}`, found `{} {}`",
-                        found.dir.display(),
-                        found.name,
-                        found.version
-                    )));
+                    if &found.name != name || &found.version != version {
+                        return Err(PkgError::Materialize(format!(
+                            "cached wheel `{}` metadata mismatch: expected `{name} {version}`, found `{} {}`",
+                            found.dir.display(),
+                            found.name,
+                            found.version
+                        )));
+                    }
+                    if !wheel_tags_match_locked(&found.name, &found.version, &found.tags, wf) {
+                        return Err(PkgError::Materialize(format!(
+                            "cached wheel `{}` `WHEEL` tags do not match locked wheel `{exact_name}`",
+                            found.dir.display()
+                        )));
+                    }
+                    let destinations = preflight_cached_wheel(&found, target_tags, layout)?;
+                    return Ok(ResolvedWheel {
+                        filename: wf.clone(),
+                        source: WheelSource::CachedDir {
+                            dir: found.dir,
+                            wheel_file: found.wheel_file,
+                        },
+                        destinations,
+                    });
                 }
-                if !wheel_tags_match_locked(&found.name, &found.version, &found.tags, wf) {
-                    return Err(PkgError::Materialize(format!(
-                        "cached wheel `{}` `WHEEL` tags do not match locked wheel `{exact_name}`",
-                        found.dir.display()
-                    )));
-                }
-                let destinations = preflight_cached_wheel(&found, target_tags, layout)?;
-                return Ok(ResolvedWheel {
-                    filename: wf.clone(),
-                    source: WheelSource::CachedDir {
-                        dir: found.dir,
-                        wheel_file: found.wheel_file,
-                    },
-                    destinations,
-                });
             }
         }
 
