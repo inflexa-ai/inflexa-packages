@@ -16,7 +16,7 @@ This document gives the settled architecture decisions, shared interface contrac
 | --- | --- | --- |
 | `r-base 4.6.2`, `python 3.12`, native C, C++, and Fortran shared libraries | `conda-forge` | Native ABI floor for `linux-64` and `linux-aarch64` in `/opt/env` |
 | Bioinformatics command-line tools (`samtools`, `bcftools`, `bedtools`, `vcftools`, `tabix`, `mageck`, `cellsnp-lite`, `plink2`, and `linux-64` `eagle2`) | `bioconda` | Isolated in the `tools` environment (`/opt/tools`). Never pull `bioconductor-*` or `r-*` packages from `bioconda`. |
-| Python analysis libraries | PyPI (through `rattler` and `uv`) | Full PEP 508 constraints in the lockfile |
+| Python analysis libraries | PyPI (through `rattler` and `uv`), or `conda-forge` when PyPI has no Linux wheel for the target | Full PEP 508 constraints in the lockfile. Bounds on conda-solved Python packages live in `[dependencies]`. |
 | R packages (CRAN, Bioconductor `3.24`, pinned GitHub, pinned git) | Upstream CRAN, `bioconductor.org` (`3.24`), and pinned git repositories | Compile once with `rattler-build` against `conda-forge` `r-base 4.6.2` into `https://packages.inflexa.dev` |
 
 - **Per-project isolation:** The base catalog stays immutable and read-only. Each project owns `project.toml`, `project.lock`, and `custom-pkgs/`. There is no shared dynamic binary cache across projects, no `deps.json`, and no persistent symlink farm.

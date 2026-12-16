@@ -1562,3 +1562,212 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
         "unexpected stderr: {stderr}"
     );
 }
+
+fn parse_major_minor_patch(version: &str) -> (u64, u64, u64) {
+    let mut parts = version.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("invalid major version in {version:?}"));
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("invalid minor version in {version:?}"));
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
+#[test]
+fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
+    let root = repo_root();
+
+    // Constrained conda-solved Python packages must declare their bounds in `[dependencies]`.
+    let pixi_raw = fs::read_to_string(root.join("pixi.toml")).expect("read pixi.toml");
+    let pixi: toml::Value = toml::from_str(&pixi_raw).expect("parse pixi.toml");
+    let deps = pixi.get("dependencies").expect("dependencies table");
+    let pypi_deps = pixi
+        .get("pypi-dependencies")
+        .expect("pypi-dependencies table");
+
+    for (name, expected) in [
+        ("brotli-python", "*"),
+        ("pandas", "<3"),
+        ("python-dateutil", "<3"),
+        ("mpmath", "<1.4"),
+        ("pillow", ">=13"),
+        ("statsmodels", ">=0.14.5"),
+        ("pyvis", "==0.3.1"),
+    ] {
+        assert_eq!(
+            deps.get(name).and_then(toml::Value::as_str),
+            Some(expected),
+            "pixi.toml [dependencies] must pin {name} = {expected:?}"
+        );
+    }
+    for moved in ["pandas", "Pillow", "pillow", "statsmodels"] {
+        assert!(
+            pypi_deps.get(moved).is_none(),
+            "pixi.toml [pypi-dependencies] must not duplicate conda-solved bound {moved:?}"
+        );
+    }
+
+    let lock = rattler_lock::LockFile::from_path(&root.join("pixi.lock")).expect("read pixi.lock");
+    let default_env = lock.environment("default").expect("default environment");
+
+    let expected_conda_replacements = [
+        "autograd-gamma",
+        "blitzgsea",
+        "brain-isotopic-distribution",
+        "brotli-python",
+        "docrep",
+        "ecos",
+        "fbpca",
+        "flowio",
+        "loompy",
+        "matplotlib-venn",
+        "minisom",
+        "ms_deisotope",
+        "ms_peak_picker",
+        "nglview",
+        "pims",
+        "python-annoy",
+        "pyvis",
+        "scikit-survival",
+    ];
+
+    let expected_part2_x64 = [
+        "airr",
+        "cell2location",
+        "cooltools",
+        "csscompressor",
+        "macs3",
+        "pywgcna",
+        "rpy2-rinterface",
+    ];
+    let expected_part2_arm64 = [
+        "airr",
+        "cell2location",
+        "cooltools",
+        "csscompressor",
+        "ncls",
+        "pybigwig",
+        "pywgcna",
+        "rpy2-rinterface",
+        "sorted-nearest",
+    ];
+
+    for (plat_name, expected_sdists) in [
+        ("linux-64", expected_part2_x64.as_slice()),
+        ("linux-aarch64", expected_part2_arm64.as_slice()),
+    ] {
+        let conda_names: std::collections::BTreeSet<String> = default_env
+            .conda_packages_by_platform()
+            .find(|(p, _)| p.name().to_string() == plat_name)
+            .expect("platform in default conda packages")
+            .1
+            .map(|pkg| {
+                assert!(
+                    pkg.location()
+                        .as_str()
+                        .starts_with("https://conda.anaconda.org/conda-forge/"),
+                    "unexpected channel for {}: {}",
+                    pkg.name().as_normalized(),
+                    pkg.location()
+                );
+                pkg.name().as_normalized().to_owned()
+            })
+            .collect();
+
+        for name in expected_conda_replacements {
+            assert!(
+                conda_names.contains(name),
+                "default ({plat_name}) must lock `{name}` from conda-forge"
+            );
+        }
+
+        let mut pypi_versions = std::collections::BTreeMap::new();
+        let mut non_wheels = Vec::new();
+        let mut zopfli_is_wheel = false;
+
+        let (_, pypi_pkgs) = default_env
+            .pypi_packages_by_platform()
+            .find(|(p, _)| p.name().to_string() == plat_name)
+            .expect("platform in default pypi packages");
+
+        for pkg in pypi_pkgs {
+            let name = pkg.name().to_string();
+            let version = pkg.version().expect("pypi package version").to_string();
+            let loc = pkg.location().inner().as_str();
+            if name == "zopfli" && loc.ends_with(".whl") {
+                zopfli_is_wheel = true;
+            }
+            if !loc.ends_with(".whl") {
+                non_wheels.push(name.clone());
+            }
+            pypi_versions.insert(name, version);
+        }
+
+        non_wheels.sort();
+        assert_eq!(
+            non_wheels, expected_sdists,
+            "default ({plat_name}) non-wheel PyPI records must match documented Part 2 list"
+        );
+        assert!(
+            zopfli_is_wheel,
+            "default ({plat_name}) must lock `zopfli` as a PyPI wheel for fonttools[woff]"
+        );
+
+        let spatialdata = pypi_versions
+            .get("spatialdata")
+            .expect("spatialdata locked");
+        assert!(
+            parse_major_minor_patch(spatialdata) >= (0, 9, 0),
+            "default ({plat_name}) spatialdata regressed to {spatialdata}"
+        );
+        let squidpy = pypi_versions.get("squidpy").expect("squidpy locked");
+        assert!(
+            parse_major_minor_patch(squidpy) >= (1, 8, 3),
+            "default ({plat_name}) squidpy regressed to {squidpy}"
+        );
+        let datamol = pypi_versions.get("datamol").expect("datamol locked");
+        assert!(
+            parse_major_minor_patch(datamol) >= (0, 13, 0),
+            "default ({plat_name}) datamol regressed to {datamol}"
+        );
+        let sympy = pypi_versions.get("sympy").expect("sympy locked");
+        assert_eq!(
+            sympy, "1.14.0",
+            "default ({plat_name}) sympy must stay on stable 1.14.0, got {sympy}"
+        );
+    }
+}
+
+#[test]
+fn scenario_tools_environment_supplies_libx11_for_tk() {
+    let root = repo_root();
+    let lock = rattler_lock::LockFile::from_path(&root.join("pixi.lock")).expect("read pixi.lock");
+    let tools_env = lock.environment("tools").expect("tools environment");
+
+    for plat_name in ["linux-64", "linux-aarch64"] {
+        let (_, conda_pkgs) = tools_env
+            .conda_packages_by_platform()
+            .find(|(p, _)| p.name().to_string() == plat_name)
+            .expect("platform in tools conda packages");
+        let has_xorg_libx11 = conda_pkgs.into_iter().any(|pkg| {
+            pkg.name().as_normalized() == "xorg-libx11"
+                && pkg
+                    .location()
+                    .as_str()
+                    .starts_with("https://conda.anaconda.org/conda-forge/")
+        });
+        assert!(
+            has_xorg_libx11,
+            "tools ({plat_name}) must lock `xorg-libx11` from conda-forge for tk"
+        );
+    }
+
+    verify_lock_file(&root.join("pixi.lock")).expect("committed pixi.lock must pass check-lock");
+}
