@@ -76,11 +76,40 @@ pigz = "*"
 parallel = "*"
 p7zip = "*"
 
-# Python analysis packages resolved from PyPI into `/opt/env`.
+# Python packages resolved from `conda-forge` because PyPI lacks Linux wheels
+# for one or both Linux architectures.
+autograd-gamma = "*"
+blitzgsea = "*"
+# Preserve Python `brotli` module for weasyprint's `fonttools[woff]` (conda `brotli` is C/CLI only).
+brotli-python = "*"
+docrep = "*"
+fbpca = "*"
+flowio = "*"
+loompy = "*"
+matplotlib-venn = "*"
+minisom = "*"
+ms_deisotope = "*"
+nglview = "*"
+pims = "*"
+python-annoy = "*"
+# Pin pyvis ==0.3.1 to match pywgcna 2.2.1.
+pyvis = "==0.3.1"
+scikit-survival = "*"
+# Constrain conda-solved Python packages in `[dependencies]` so bounds steer the
+# conda solve directly: snapatac2 (>=2.7) and lifelines (0.30.3) require pandas <3,
+# botocore (via s3fs/spatialdata/datamol) requires python-dateutil <3, sympy 1.14.0
+# requires mpmath <1.4, and pillow >=13 carries security fixes absent from 12.x.
+pandas = "<3"
+python-dateutil = "<3"
+mpmath = "<1.4"
+pillow = ">=13"
+statsmodels = ">=0.14.5"
+
+# Python analysis packages resolved from PyPI (or satisfied by `conda-forge`
+# when pulled transitively by `[dependencies]`) into `/opt/env`.
 [pypi-dependencies]
 # Core scientific / storage layer
 numpy = "*"
-pandas = "*"
 scipy = "*"
 # Pin JAX <0.10: 0.10.0 removed xla_pmap_p while numpyro still imports it.
 jax = "<0.10"
@@ -105,16 +134,12 @@ dash = "*"
 # kaleido 1.x drives an external browser over CDP (`BROWSER_PATH` in sandbox).
 kaleido = "*"
 nbformat = "*"
-# Floor Pillow >=13 for security fixes absent from 12.x.
-Pillow = ">=13"
 
 # ML / statistics
 scikit-learn = "*"
-statsmodels = ">=0.14.5"
 formulaic = "*"
 pingouin = "*"
 lifelines = "*"
-scikit-survival = "*"
 scikit-posthocs = "*"
 xgboost = "*"
 shap = "*"
@@ -181,7 +206,6 @@ pymzml = "*"
 matchms = "*"
 # Floor spectrum-utils >=0.5: 0.4.2 requires numba 0.53.1 (rejects Python >=3.10).
 spectrum-utils = ">=0.5"
-ms-deisotope = "*"
 
 # Microbiome
 scikit-bio = "*"
@@ -201,11 +225,12 @@ deepchem = { version = "*", extras = ["jax"] }
 
 # Reporting / export
 weasyprint = "*"
+# Preserve WOFF 1.0 support for weasyprint's `fonttools[woff]` (paired with `brotli-python` in `[dependencies]`).
+zopfli = "*"
 Jinja2 = "*"
 python-pptx = "*"
 orjson = "*"
 rnanorm = "*"
-matplotlib-venn = "*"
 adjustText = "*"
 openpyxl = "*"
 
@@ -235,6 +260,8 @@ channels = ["conda-forge", "bioconda"]
 # Pin Python 3.12 so `mageck` selects build `_8` (py312) instead of build `_9`
 # (py310), which pulls `bioconductor-depmap`, `r-base`, and `texlive-core`.
 python = { version = "3.12.*", channel = "conda-forge" }
+# `python` pulls `tk`, whose `libtk8.6.so` links `libX11.so.6` without declaring `xorg-libx11`.
+xorg-libx11 = { version = "*", channel = "conda-forge" }
 # Pin samtools (1.22.1) and bcftools (1.22) so both Linux arches ship identical
 # versions under the `linux-aarch64` `cellsnp-lite` `htslib (<1.23)` cap.
 samtools = { version = "==1.22.1", channel = "bioconda" }
