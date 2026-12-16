@@ -81,6 +81,19 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 RUN cargo build --locked --release -p inflexa-r-recipes
 
+# Builder of the SquashFS base catalog image (scripts/base-catalog/build.sh):
+# the runtime image, the pinned `pixi`, and the tools that fill `pkg-cache/`
+# and pack the image. The apt source of the runtime image is one snapshot of
+# snapshot.debian.org, thus these tools are pinned too.
+FROM runtime AS base-catalog
+USER 0:0
+COPY --from=fetch --chmod=0755 /fetch/pixi /usr/local/bin/pixi
+RUN set -eux; \
+    grep -q '^URIs: http://snapshot.debian.org/archive/debian/' /etc/apt/sources.list.d/debian.sources; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends squashfs-tools curl unzip python3 python3-yaml; \
+    rm -rf /var/lib/apt/lists/*
+
 FROM runtime AS provisioner
 COPY --from=toolchain /opt/build /opt/build
 COPY --from=r-recipes /src/target/release/inflexa-r-recipes /usr/local/bin/inflexa-r-recipes
