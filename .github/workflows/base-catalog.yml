@@ -114,6 +114,8 @@ jobs:
     outputs:
       sha256_amd64: ${{ steps.checked.outputs.sha256_amd64 }}
       sha256_arm64: ${{ steps.checked.outputs.sha256_arm64 }}
+      bytes_amd64: ${{ steps.checked.outputs.bytes_amd64 }}
+      bytes_arm64: ${{ steps.checked.outputs.bytes_arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -193,13 +195,15 @@ jobs:
             echo '```'
           } | tee -a "${GITHUB_STEP_SUMMARY}"
 
-      - name: Export the sha256 of the checked image
+      - name: Export the sha256 and the size of the checked image
         id: checked
         # Each leg of the matrix exports a name of its own: the outputs of the
         # legs are combined.
         run: |
           set -euo pipefail
-          echo "sha256_${{ matrix.arch }}=$(cut -d ' ' -f 1 "out/first/base-catalog-${VERSION}-${{ matrix.arch }}.sqfs.sha256")" >> "${GITHUB_OUTPUT}"
+          image="out/first/base-catalog-${VERSION}-${{ matrix.arch }}.sqfs"
+          echo "sha256_${{ matrix.arch }}=$(cut -d ' ' -f 1 "${image}.sha256")" >> "${GITHUB_OUTPUT}"
+          echo "bytes_${{ matrix.arch }}=$(wc -c <"${image}")" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -248,6 +252,33 @@ jobs:
           done
           exit "${missing}"
 
+      - name: Check the room for the images
+        # publish.sh reads each object of the version before the first write,
+        # thus the images of the two architectures are on the runner together.
+        # publish.sh also copies one part of 134217728 bytes at a time into
+        # its temporary directory, which the publish step puts in the
+        # workspace. download-artifact extracts each zip as a stream, thus it
+        # writes no copy of an image beside the image.
+        env:
+          BYTES_AMD64: ${{ needs.build.outputs.bytes_amd64 }}
+          BYTES_ARM64: ${{ needs.build.outputs.bytes_arm64 }}
+        run: |
+          set -euo pipefail
+          for bytes in "${BYTES_AMD64}" "${BYTES_ARM64}"; do
+            if [[ ! "${bytes}" =~ ^[0-9]+$ ]]; then
+              echo "::error::build exported no size of an image: '${bytes}'"
+              exit 1
+            fi
+          done
+          needed=$((BYTES_AMD64 + BYTES_ARM64 + 134217728 + 1024 * 1024 * 1024))
+          free="$(df --output=avail -B1 . | tail -n 1 | tr -d ' ')"
+          df -h .
+          echo "free under the workspace: ${free} bytes, needed: ${needed} bytes"
+          if [[ "${free}" -lt "${needed}" ]]; then
+            echo "::error::the workspace lacks the room for the images: ${free} bytes free, ${needed} bytes needed"
+            exit 1
+          fi
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: base-catalog-*
@@ -274,5 +305,7 @@ jobs:
         run: |
           set -euo pipefail
           export AWS_MAX_ATTEMPTS AWS_RETRY_MODE
+          mkdir -p .publish-tmp
+          export TMPDIR="${PWD}/.publish-tmp"
           scripts/base-catalog/publish.sh --bucket "${BUCKET}" --directory dist --version "${VERSION}" \
             --sha256 "amd64=${SHA256_AMD64}" --sha256 "arm64=${SHA256_ARM64}" amd64 arm64 | tee -a "${GITHUB_STEP_SUMMARY}"

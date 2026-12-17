@@ -6,7 +6,7 @@
 #   scripts/base-catalog/test.sh
 # Needs root (check.sh mounts the image) and docker, on Linux with overlayfs
 # support on $TMPDIR (for example ext4 or tmpfs, not overlayfs), python3, and
-# 1.5 GB in its temporary directory. Without sudo, run it through
+# 2.5 GB in its temporary directory. Without sudo, run it through
 # scripts/base-catalog/host-run.sh. It builds the `runtime` and `base-catalog`
 # images of images/Dockerfile.
 #
@@ -189,12 +189,20 @@ stage_pair() {
 
 # The defect cases of publish.sh run against a fake of the AWS CLI that keeps
 # the bucket in a directory: `<key>` is the object, `<key>.stored` its stored
-# SHA-256, `.puts` the log of the writes. A bucket with "forbidden" in its name
-# denies each request, and a bucket with "nowrite" the write of each image.
-# publish.sh runs
-# with bash, thus it gets the function from the environment.
+# SHA-256, `.puts` the log of the requests that can make an object, and
+# `.uploads/<id>/` each open multipart upload. The fake refuses each request
+# that S3 refuses, and some that S3 takes (C280: a fake is stricter than the
+# service). A bucket with "forbidden" in its name denies each request,
+# "nowrite" the start of the upload of each image, "nopart" each part,
+# "noabort" each abort, and "nosidecar" each put-object. With "race" another
+# writer makes the key of an image when its upload starts, and with "corrupt"
+# a completion stores another checksum. With "noisy" each call prints a warning
+# on its standard error, as the AWS CLI can on a success. FAKE_CREATE_HOOK is a bash command that
+# runs when an upload starts, for example to change the image.
+# publish.sh runs with bash, thus it gets the function from the environment.
 aws() {
-  local operation bucket="" key="" body="" if_none_match="" checksum_mode="" object
+  local operation bucket="" key="" body="" if_none_match="" checksum_mode="" algorithm="" type=""
+  local sha256="" upload_id="" part_number="" parts="" size="" object upload digest count
   [[ "${1:-}" == s3api ]] || { echo "fake aws: unknown command ${1:-}" >&2; return 254; }
   operation="$2"
   shift 2
@@ -205,19 +213,24 @@ aws() {
       --body) body="$2"; shift 2 ;;
       --if-none-match) if_none_match="$2"; shift 2 ;;
       --checksum-mode) checksum_mode="$2"; shift 2 ;;
-      --checksum-algorithm | --output | --query) shift 2 ;;
+      --checksum-algorithm) algorithm="$2"; shift 2 ;;
+      --checksum-type) type="$2"; shift 2 ;;
+      --checksum-sha256) sha256="$2"; shift 2 ;;
+      --upload-id) upload_id="$2"; shift 2 ;;
+      --part-number) part_number="$2"; shift 2 ;;
+      --multipart-upload) parts="$2"; shift 2 ;;
+      --mpu-object-size) size="$2"; shift 2 ;;
+      --output | --query) shift 2 ;;
       *) echo "fake aws: unknown argument $1" >&2; return 254 ;;
     esac
   done
+  [[ "${bucket}" != *noisy* ]] || echo "warning: a notice of the AWS CLI on its standard error" >&2
   if [[ "${bucket}" == *forbidden* ]]; then
     echo "An error occurred (403) when calling the ${operation} operation: Access Denied" >&2
     return 254
   fi
-  if [[ "${bucket}" == *nowrite* && "${operation}" == put-object && "${key}" == *.sqfs ]]; then
-    echo "An error occurred (403) when calling the PutObject operation: Access Denied" >&2
-    return 254
-  fi
   object="${FAKE_S3_DIR:?}/${key}"
+  upload="${FAKE_S3_DIR}/.uploads/${upload_id}"
   case "${operation}" in
     head-object)
       if [[ ! -f "${object}" ]]; then
@@ -228,16 +241,139 @@ aws() {
       if [[ "${checksum_mode}" == "ENABLED" && -f "${object}.stored" ]]; then cat "${object}.stored"; else echo "None"; fi
       ;;
     put-object)
+      # The script writes an image with a multipart upload only: put-object
+      # takes at most 5368709120 bytes.
+      if [[ "${key}" == *.sqfs ]]; then
+        echo "fake aws: put-object of an image: ${key}" >&2
+        return 254
+      fi
       echo "put ${key}" >>"${FAKE_S3_DIR}/.puts"
+      if [[ "${bucket}" == *nosidecar* ]]; then
+        echo "An error occurred (403) when calling the PutObject operation: Access Denied" >&2
+        return 254
+      fi
+      digest="$(openssl dgst -sha256 -binary "${body}" | base64 | tr -d '\n')"
+      if [[ "${sha256}" != "${digest}" ]]; then
+        echo "An error occurred (BadDigest) when calling the PutObject operation: the SHA-256 is not the one of the body" >&2
+        return 254
+      fi
       if [[ -n "${if_none_match}" && -e "${object}" ]]; then
         echo "An error occurred (412) when calling the PutObject operation: PreconditionFailed" >&2
         return 254
       fi
       mkdir -p "$(dirname "${object}")"
       cp "${body}" "${object}"
-      openssl dgst -sha256 -binary "${body}" | base64 | tr -d '\n' >"${object}.stored"
-      echo >>"${object}.stored"
+      printf '%s\n' "${digest}" >"${object}.stored"
       echo "\"ETag\""
+      ;;
+    create-multipart-upload)
+      if [[ "${bucket}" == *nowrite* ]]; then
+        echo "An error occurred (403) when calling the CreateMultipartUpload operation: Access Denied" >&2
+        return 254
+      fi
+      # SHA-256 has the composite type only.
+      if [[ "${algorithm}" != SHA256 || "${type}" != COMPOSITE ]]; then
+        echo "fake aws: create-multipart-upload without --checksum-algorithm SHA256 --checksum-type COMPOSITE" >&2
+        return 254
+      fi
+      upload_id="upload-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+      mkdir -p "${FAKE_S3_DIR}/.uploads/${upload_id}"
+      printf '%s\n' "${key}" >"${FAKE_S3_DIR}/.uploads/${upload_id}/key"
+      if [[ "${bucket}" == *race* ]]; then
+        mkdir -p "$(dirname "${object}")"
+        printf 'another writer' | tee "${object}" | openssl dgst -sha256 -binary | base64 >"${object}.stored"
+      fi
+      [[ -z "${FAKE_CREATE_HOOK:-}" ]] || bash -c "${FAKE_CREATE_HOOK}"
+      echo "${upload_id}"
+      ;;
+    upload-part)
+      if [[ ! -d "${upload}" || "$(cat "${upload}/key")" != "${key}" ]]; then
+        echo "An error occurred (NoSuchUpload) when calling the UploadPart operation: the upload does not exist" >&2
+        return 254
+      fi
+      if [[ ! "${part_number}" =~ ^[1-9][0-9]*$ || "${part_number}" -gt 10000 ]]; then
+        echo "An error occurred (InvalidArgument) when calling the UploadPart operation: part number ${part_number}" >&2
+        return 254
+      fi
+      if [[ "${bucket}" == *nopart* ]]; then
+        echo "An error occurred (403) when calling the UploadPart operation: Access Denied" >&2
+        return 254
+      fi
+      digest="$(openssl dgst -sha256 -binary "${body}" | base64 | tr -d '\n')"
+      # A composite upload needs the checksum of each part.
+      if [[ "${sha256}" != "${digest}" ]]; then
+        echo "An error occurred (BadDigest) when calling the UploadPart operation: the SHA-256 is not the one of the part" >&2
+        return 254
+      fi
+      cp "${body}" "${upload}/${part_number}"
+      printf '%s\n' "${digest}" >"${upload}/${part_number}.sha256"
+      echo "\"etag-${part_number}-${digest:0:8}\"" | tee "${upload}/${part_number}.etag"
+      ;;
+    complete-multipart-upload)
+      if [[ ! -d "${upload}" || "$(cat "${upload}/key")" != "${key}" ]]; then
+        echo "An error occurred (NoSuchUpload) when calling the CompleteMultipartUpload operation: the upload does not exist" >&2
+        return 254
+      fi
+      echo "put ${key}" >>"${FAKE_S3_DIR}/.puts"
+      # The parts: consecutive from 1, each the uploaded part with its ETag and
+      # its checksum, each but the last at least 5 MiB, all of the size that
+      # the request names.
+      if ! count="$(python3 -I - "${parts#file://}" "${upload}" "${size}" <<'EOF'
+import json, os, sys
+parts = json.load(open(sys.argv[1]))["Parts"]
+upload = sys.argv[2]
+if not sys.argv[3].isdigit():
+    sys.exit("fake aws: complete-multipart-upload without --mpu-object-size")
+for number, part in enumerate(parts, 1):
+    if set(part) != {"PartNumber", "ETag", "ChecksumSHA256"} or part["PartNumber"] != number:
+        sys.exit(f"InvalidPartOrder: part {number}: {part}")
+    path = os.path.join(upload, str(number))
+    if not os.path.exists(path):
+        sys.exit(f"InvalidPart: part {number} is not uploaded")
+    if part["ETag"] != open(path + ".etag").read().strip() or part["ChecksumSHA256"] != open(path + ".sha256").read().strip():
+        sys.exit(f"InvalidPart: part {number} has another ETag or checksum")
+    if number < len(parts) and os.path.getsize(path) < 5 * 1024 * 1024:
+        sys.exit(f"EntityTooSmall: part {number}")
+if not parts:
+    sys.exit("MalformedXML: no part")
+if sum(os.path.getsize(os.path.join(upload, str(n))) for n in range(1, len(parts) + 1)) != int(sys.argv[3]):
+    sys.exit("InvalidRequest: the parts have another size than x-amz-mp-object-size")
+print(len(parts))
+EOF
+      )"; then
+        echo "An error occurred when calling the CompleteMultipartUpload operation" >&2
+        return 254
+      fi
+      if [[ "${if_none_match}" != "*" ]]; then
+        echo "fake aws: complete-multipart-upload without --if-none-match '*'" >&2
+        return 254
+      fi
+      # Like S3, a refused completion leaves the upload open.
+      if [[ -e "${object}" ]]; then
+        echo "An error occurred (PreconditionFailed) when calling the CompleteMultipartUpload operation: At least one of the pre-conditions you specified did not hold" >&2
+        return 254
+      fi
+      mkdir -p "$(dirname "${object}")"
+      : >"${object}"
+      for ((part_number = 1; part_number <= count; part_number++)); do
+        cat "${upload}/${part_number}" >>"${object}"
+        base64 -d "${upload}/${part_number}.sha256"
+      done | openssl dgst -sha256 -binary | base64 | tr -d '\n' >"${object}.stored"
+      echo "-${count}" >>"${object}.stored"
+      [[ "${bucket}" != *corrupt* ]] || echo "AAAA-${count}" >"${object}.stored"
+      rm -rf "${upload}"
+      echo "\"ETag-${count}\""
+      ;;
+    abort-multipart-upload)
+      if [[ "${bucket}" == *noabort* ]]; then
+        echo "An error occurred (403) when calling the AbortMultipartUpload operation: Access Denied" >&2
+        return 254
+      fi
+      if [[ ! -d "${upload}" || "$(cat "${upload}/key")" != "${key}" ]]; then
+        echo "An error occurred (NoSuchUpload) when calling the AbortMultipartUpload operation: the upload does not exist" >&2
+        return 254
+      fi
+      rm -rf "${upload}"
       ;;
     *) echo "fake aws: unknown operation ${operation}" >&2; return 254 ;;
   esac
@@ -265,6 +401,44 @@ writes() {
   [[ ! -f "${work}/bucket/.puts" ]] || count="$(wc -l <"${work}/bucket/.puts")"
   echo "the bucket got ${count} write(s)"
   [[ "${count}" -eq "$1" ]]
+}
+
+# open_uploads <count>: the bucket holds this count of open multipart uploads.
+open_uploads() {
+  local count=0
+  [[ ! -d "${work}/bucket/.uploads" ]] || count="$(find "${work}/bucket/.uploads" -mindepth 1 -maxdepth 1 | wc -l)"
+  echo "the bucket holds ${count} open upload(s)"
+  [[ "${count}" -eq "$1" ]]
+}
+
+# composite <file>: the composite SHA-256 that S3 stores for a multipart upload
+# of the file in parts of 134217728 bytes, computed apart from publish.sh.
+composite() {
+  python3 -I - "$1" <<'EOF'
+import base64, hashlib, sys
+digests = []
+with open(sys.argv[1], "rb") as f:
+    while part := f.read(134217728):
+        digests.append(hashlib.sha256(part).digest())
+print(base64.b64encode(hashlib.sha256(b"".join(digests)).digest()).decode() + f"-{len(digests)}")
+EOF
+}
+
+# stored <key> <value>: the bucket stores this checksum for the key.
+stored() {
+  local value
+  value="$(cat "${work}/bucket/$1.stored")"
+  echo "s3://$1 stores ${value}"
+  [[ "${value}" == "$2" ]]
+}
+
+# pair <directory> <version>: an image of the version in the directory, with the
+# bytes of stdin, and its SHA-256 file.
+pair() {
+  local name="base-catalog-$2-${arch}.sqfs"
+  mkdir -p "$1"
+  cat >"$1/${name}"
+  (cd "$1" && sha256sum "${name}" >"${name}.sha256")
 }
 
 # log_lines <regular expression> <count>: the log of the last build holds this
@@ -1977,12 +2151,21 @@ rm "${work}/pairs/base-catalog-${version}-${other_arch}.sqfs.sha256"
 expect "an image without its SHA-256 file fails the publication before the first write" 1 "SHA-256 file" \
   publish ok "${work}/pairs" "${version}" "${arch}" "${other_arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 0" writes 0
-truncate -s 5368709121 "${work}/large/base-catalog-large-${arch}.sqfs"
-expect "an image over the limit of put-object fails the publication before the first write" 1 "5368709120" \
+# A sparse file: the check of the size reads no byte of it.
+truncate -s 1342177280001 "${work}/large/base-catalog-large-${arch}.sqfs"
+expect "an image of more than 10000 parts fails the publication before the first write" 1 "1342177280000" \
   publish ok "${work}/large" large "${arch}"
+expect "the refused publication writes nothing" 0 "the bucket got 0" writes 0
+pair "${work}/empty" empty </dev/null
+expect "an empty image fails the publication before the first write" 1 "base-catalog-empty-${arch}.sqfs is empty" \
+  publish ok "${work}/empty" empty "${arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 0" writes 0
 expect "the first publication writes each object" 0 "| published |" publish ok "${work}/a" "${version}" "${arch}"
 expect "the first publication writes two objects" 0 "the bucket got 2" writes 2
+expect "the first publication stores the composite SHA-256 of the image" 0 "stores" \
+  stored "base-catalog/base-catalog-${version}-${arch}.sqfs" "$(composite "$(image a)")"
+expect "the first publication stores the SHA-256 of the SHA-256 file" 0 "stores" \
+  stored "base-catalog/base-catalog-${version}-${arch}.sqfs.sha256" "$(openssl dgst -sha256 -binary "$(image a).sha256" | base64)"
 expect "the second publication writes nothing" 0 "| already published |" publish ok "${work}/a" "${version}" "${arch}"
 expect "the second publication leaves the two objects" 0 "the bucket got 2" writes 2
 expect "an image with other bytes than the sha256 that build exported fails the publication before the first write" 1 \
@@ -2015,7 +2198,7 @@ expect "the refused write stops the publication before the SHA-256 file" 0 "the 
 # next publication completes it.
 stage_pair "${work}/halfdir" half "${arch}"
 cp "${work}/halfdir/base-catalog-half-${arch}.sqfs" "${work}/bucket/base-catalog/"
-openssl dgst -sha256 -binary "$(image a)" | base64 >"${work}/bucket/base-catalog/base-catalog-half-${arch}.sqfs.stored"
+composite "$(image a)" >"${work}/bucket/base-catalog/base-catalog-half-${arch}.sqfs.stored"
 expect "the publication after a refused write of the SHA-256 file completes the pair" 0 "| published |" \
   publish ok "${work}/halfdir" half "${arch}"
 expect "the publication writes the SHA-256 file only" 0 "the bucket got 3" writes 3
@@ -2034,6 +2217,95 @@ rm "${work}/bucket/base-catalog/base-catalog-phases-${other_arch}.sqfs.stored"
 expect "a version with an absent object and an object without a stored checksum fails the publication before the first write" \
   1 "without a stored SHA-256" publish ok "${work}/phases" phases "${arch}" "${other_arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 3" writes 3
+# put-object stored the plain SHA-256 of the image: the composite value differs.
+cp "$(image a)" "${work}/bucket/base-catalog/base-catalog-plain-${arch}.sqfs"
+openssl dgst -sha256 -binary "$(image a)" | base64 >"${work}/bucket/base-catalog/base-catalog-plain-${arch}.sqfs.stored"
+mkdir -p "${work}/plain"
+pair "${work}/plain" plain <"$(image a)"
+expect "an image that put-object stored fails the publication" 1 "base-catalog-plain-${arch}.sqfs is there with other bytes" \
+  publish ok "${work}/plain" plain "${arch}"
+expect "the refused publication writes nothing" 0 "the bucket got 3" writes 3
+# The part size and one byte more: the last part of the second image has 1 byte.
+head -c 134217728 /dev/zero | pair "${work}/one" one
+expect "an image of the part size goes up in one part" 0 "| published |" publish ok "${work}/one" one "${arch}"
+expect "the image of the part size has the composite value of one part" 0 "-1" \
+  stored "base-catalog/base-catalog-one-${arch}.sqfs" "$(composite "${work}/one/base-catalog-one-${arch}.sqfs")"
+expect "the bucket holds the bytes of the image of one part" 0 "" \
+  cmp "${work}/one/base-catalog-one-${arch}.sqfs" "${work}/bucket/base-catalog/base-catalog-one-${arch}.sqfs"
+rm -rf "${work}/one" "${work}/bucket/base-catalog/base-catalog-one-${arch}.sqfs"{,.stored}
+{ head -c 134217728 /dev/zero; printf x; } | pair "${work}/two" two
+expect "an image one byte over the part size goes up in two parts" 0 "| published |" publish ok "${work}/two" two "${arch}"
+expect "the image one byte over the part size has the composite value of two parts" 0 "-2" \
+  stored "base-catalog/base-catalog-two-${arch}.sqfs" "$(composite "${work}/two/base-catalog-two-${arch}.sqfs")"
+expect "the bucket holds the bytes of the image of two parts" 0 "" \
+  cmp "${work}/two/base-catalog-two-${arch}.sqfs" "${work}/bucket/base-catalog/base-catalog-two-${arch}.sqfs"
+expect "the two publications write four objects" 0 "the bucket got 7" writes 7
+# absent_two: the bucket holds no object of the version "two". A script that
+# goes on after a failure then writes the SHA-256 file, and the count shows it.
+absent_two() {
+  rm -f "${work}/bucket/base-catalog/base-catalog-two-${arch}.sqfs"{,.stored,.sha256,.sha256.stored}
+}
+image_two="${work}/two/base-catalog-two-${arch}.sqfs"
+absent_two
+expect "a refused part aborts the upload" 1 "part 1: An error occurred (403) when calling the UploadPart operation" \
+  publish nopart "${work}/two" two "${arch}"
+expect "the refused part leaves no open upload" 0 "0 open upload" open_uploads 0
+expect "the refused part writes no object" 0 "the bucket got 7" writes 7
+expect "a failed abort names the error of the part" 1 "part 1: An error occurred (403) when calling the UploadPart operation" \
+  publish nopart-noabort "${work}/two" two "${arch}"
+rm -rf "${work}/bucket/.uploads"
+expect "a failed abort names the open upload" 1 "cannot abort the upload upload-" \
+  publish nopart-noabort "${work}/two" two "${arch}"
+expect "the failed abort leaves the upload open" 0 "1 open upload" open_uploads 1
+rm -rf "${work}/bucket/.uploads"
+expect "a key that appears between the two phases refuses the completion" 1 "PreconditionFailed" \
+  publish race "${work}/two" two "${arch}"
+expect "the refused completion leaves no open upload" 0 "0 open upload" open_uploads 0
+expect "the refused completion stops the publication before the SHA-256 file" 0 "the bucket got 8" writes 8
+absent_two
+# Phase 2 sends the part digests of phase 1: an image that changes after phase
+# 1 does not go up.
+export FAKE_CREATE_HOOK="printf y | dd of='${image_two}' bs=1 seek=7 conv=notrunc status=none"
+expect "an image that changes between the two phases fails its part" 1 "BadDigest" \
+  publish ok "${work}/two" two "${arch}"
+unset FAKE_CREATE_HOOK
+expect "the changed image leaves no open upload" 0 "0 open upload" open_uploads 0
+expect "the changed image writes no object" 0 "the bucket got 8" writes 8
+{ head -c 134217728 /dev/zero; printf x; } | pair "${work}/two" two
+export FAKE_CREATE_HOOK="rm '${image_two}'"
+expect "a local failure after the start of an upload aborts it" 1 "No such file or directory" \
+  publish ok "${work}/two" two "${arch}"
+unset FAKE_CREATE_HOOK
+expect "the local failure leaves no open upload" 0 "0 open upload" open_uploads 0
+expect "the local failure writes no object" 0 "the bucket got 8" writes 8
+{ head -c 134217728 /dev/zero; printf x; } | pair "${work}/two" two
+expect "a stored checksum that differs after the write fails the publication" 1 "after the write" \
+  publish corrupt "${work}/two" two "${arch}"
+expect "the publication stops before the SHA-256 file" 0 "the bucket got 9" writes 9
+absent_two
+expect "the publication of the image of two parts again" 0 "| published |" publish ok "${work}/two" two "${arch}"
+rm -f "${work}/bucket/base-catalog/base-catalog-two-${arch}.sqfs.sha256"{,.stored}
+expect "a refused write of the SHA-256 file stops the publication" 1 \
+  "cannot write s3://nosidecar/base-catalog/base-catalog-two-${arch}.sqfs.sha256: An error occurred (403)" \
+  publish nosidecar "${work}/two" two "${arch}"
+expect "the refused write of the SHA-256 file is the last write" 0 "the bucket got 12" writes 12
+# A warning of the AWS CLI on a success changes no value of publish.sh.
+absent_two
+expect "a warning of the AWS CLI on a success changes no value" 0 "| published |" publish noisy "${work}/two" two "${arch}"
+expect "the noisy publication stores the composite SHA-256 of the image" 0 "stores" \
+  stored "base-catalog/base-catalog-two-${arch}.sqfs" "$(composite "${image_two}")"
+# The SHA-256 file follows from the image that phase 1 read: a SHA-256 file that
+# changes after phase 1 does not reach the bucket.
+absent_two
+cp "${image_two}.sha256" "${work}/two.sha256"
+export FAKE_CREATE_HOOK="printf 'other bytes' >'${image_two}.sha256'"
+expect "a SHA-256 file that changes between the two phases does not reach the bucket" 0 "| published |" \
+  publish ok "${work}/two" two "${arch}"
+unset FAKE_CREATE_HOOK
+expect "the bucket holds the SHA-256 file of the checked image" 0 "" \
+  cmp "${work}/two.sha256" "${work}/bucket/base-catalog/base-catalog-two-${arch}.sqfs.sha256"
+rm -rf "${work}/two"
+absent_two
 
 if [[ "${failures}" -ne 0 ]]; then
   echo "${failures} base catalog test(s) failed" >&2
