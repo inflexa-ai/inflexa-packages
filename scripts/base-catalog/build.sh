@@ -20,10 +20,8 @@
 #   3. `mksquashfs` packs the tree with fixed times, root ownership, and zstd.
 #
 # The network inputs are the conda archives and the wheels of the lockfile,
-# both checked against its sha256, and the license metadata that
-# `inflexa-pkg sbom` reads for each PyPI wheel (its PEP 658 `.metadata` object,
-# else the JSON API of its version). That metadata is the one input that the
-# lockfile has no hash for.
+# both checked against its sha256. `inflexa-pkg sbom --pkg-cache` reads the
+# license of each PyPI wheel from its unpacked wheel, with no network request.
 set -euo pipefail
 export LC_ALL=C
 
@@ -136,7 +134,7 @@ docker run --rm \
 
     cp "${lock}" /work/stage/base.lock
     inflexa-pkg sbom --lockfile "${lock}" --platform "${PLATFORM}" \
-      --environment default --environment tools --output /work/stage/sbom.cdx.json
+      --environment default --environment tools --pkg-cache /pkg-cache --output /work/stage/sbom.cdx.json
 
     # The mount points of the runtime image are directories of an image layer, which
     # `mv` cannot rename: it copies them and loses the hardlinks.

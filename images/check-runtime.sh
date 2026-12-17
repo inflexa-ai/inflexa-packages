@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Checks of the runtime image (openspec spec `container-images`).
 #   images/check-runtime.sh <runtime image>
-# Needs docker and python3. The check of the offline run takes the pinned `pixi`
-# from the `fetch` stage of images/Dockerfile, and fills the fixture pkg-cache
-# with it in a container of the image, with network. The run itself is offline.
+# Needs docker and python3. The setup of the offline checks takes the pinned
+# `pixi` from the `fetch` stage of images/Dockerfile, and fills the fixture
+# pkg-cache with it in a container of the image, with network. The offline
+# checks run with no network. The check of `solve --json` needs the network.
 set -euo pipefail
 export LC_ALL=C
 
@@ -20,6 +21,24 @@ readonly max_compressed=100000000
 readonly max_inflexa_pkg=60000000
 readonly contract_path="/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin"
 arch="$(docker image inspect --format '{{.Architecture}}' "${image}")"
+case "${arch}" in
+  amd64) platform="linux-64" ;;
+  arm64) platform="linux-aarch64" ;;
+  *)
+    echo "unknown architecture of ${image}: ${arch}" >&2
+    exit 2
+    ;;
+esac
+readonly platform
+# Each version bump merges before its pin, thus the expected version comes
+# from the pin, not from crates/inflexa-pkg/Cargo.toml.
+pinned_version="$(sed -nE 's|^ +https://github\.com/inflexa-ai/inflexa-packages/releases/download/inflexa-pkg-v([0-9]+\.[0-9]+\.[0-9]+)/inflexa-pkg-linux-[a-z0-9]+ .*$|\1|p' \
+  "${root}/images/Dockerfile" | sort -u)"
+if [[ -z "${pinned_version}" || "${pinned_version}" == *$'\n'* ]]; then
+  echo "images/Dockerfile must pin one inflexa-pkg release, found: ${pinned_version:-none}" >&2
+  exit 2
+fi
+readonly pinned_version
 failures=()
 work="$(mktemp -d)"
 volume="runtime-smoke-$$"
@@ -156,31 +175,34 @@ check_mount_points() {
   fi
 }
 
-check_offline() {
-  local name="runtime runs inflexa-pkg materialize and load-check offline" out rc
+# fill_fixture: the setup of the offline checks. It fills the fixture
+# pkg-cache in the volume with the pinned `pixi` of the `fetch` stage.
+fill_fixture() {
   if ! docker build --quiet --file "${root}/images/Dockerfile" --target fetch --platform "linux/${arch}" \
     --output "type=local,dest=${work}/fetch" "${root}" >/dev/null; then
-    fail "${name}" "cannot build the fetch stage for pixi"
-    return
+    echo "cannot build the fetch stage for pixi" >&2
+    return 1
   fi
-  # One volume at /opt holds the lock, pkg-cache/, and the prefix /opt/env, so
-  # materialize uses hardlinks. load-check refuses symlinks into a cache on
-  # another mount (#30).
   # pixi goes in on stdin: a bind mount of a temporary file of the host is
   # empty on a Docker host that does not share that directory.
   docker volume create "${volume}" >/dev/null
-  if ! docker run --rm -i --user 0:0 -v "${volume}:/opt" -v "${here}/smoke:/src:ro" "${image}" sh -ec '
+  docker run --rm -i --user 0:0 -v "${volume}:/opt" -v "${here}/smoke:/src:ro" "${image}" sh -ec '
       cat > /tmp/pixi
       chmod 0755 /tmp/pixi
       mkdir -p /opt/smoke /opt/env
       cp /src/pixi.toml /src/pixi.lock /opt/smoke/
       PIXI_CACHE_DIR=/opt/cache /tmp/pixi install --locked --manifest-path /opt/smoke/pixi.toml >/dev/null
       chown -R 1000:1000 /opt
-    ' < "${work}/fetch/fetch/pixi"; then
-    fail "${name}" "cannot fill the fixture pkg-cache"
-    return
-  fi
+    ' < "${work}/fetch/fetch/pixi"
+}
 
+readonly offline_name="runtime runs inflexa-pkg materialize and load-check offline"
+readonly symlink_name="runtime checks a symlink-mode prefix with --pkg-cache offline"
+
+check_offline() {
+  local name="${offline_name}" out rc
+  # One volume at /opt holds the lock, pkg-cache/, and the prefix /opt/env, so
+  # materialize uses hardlinks.
   rc=0
   out="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
     -v "${volume}:/opt" "${image}" sh -ec '
@@ -189,7 +211,7 @@ check_offline() {
       inflexa-pkg load-check --prefix /opt/env
     ' 2>&1)" || rc=$?
   echo "${out}"
-  if [[ "${rc}" -ne 0 ]] || ! grep -q '^inflexa-pkg 0\.1\.0$' <<<"${out}" || ! grep -q '^load-check ok: /opt/env' <<<"${out}"; then
+  if [[ "${rc}" -ne 0 ]] || ! grep -qxF "inflexa-pkg ${pinned_version}" <<<"${out}" || ! grep -q '^load-check ok: /opt/env' <<<"${out}"; then
     fail "${name}" "materialize and load-check on the fixture exited ${rc}"
     return
   fi
@@ -208,6 +230,53 @@ check_offline() {
   fi
 }
 
+check_symlink_mode() {
+  local name="${symlink_name}" out rc=0
+  # The read-only cache and the tmpfs prefix are on different devices, thus
+  # materialize links in symlink mode. Without --pkg-cache, load-check refuses
+  # each symlink into the cache.
+  out="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+    -v "${volume}:/cache:ro" --tmpfs /opt/env:exec,uid=1000,gid=1000,mode=0755 "${image}" sh -ec '
+      inflexa-pkg materialize --lock /cache/smoke/pixi.lock --pkg-cache /cache/cache/pkgs --prefix /opt/env
+      inflexa-pkg load-check --prefix /opt/env --pkg-cache /cache/cache/pkgs
+      rc=0
+      inflexa-pkg load-check --prefix /opt/env || rc=$?
+      echo "load-check without --pkg-cache exited ${rc}"
+    ' 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -q 'mode: symlink)$' <<<"${out}" && grep -q '^load-check ok: /opt/env' <<<"${out}" &&
+     grep -qx 'load-check without --pkg-cache exited 1' <<<"${out}" && grep -q 'symlink escapes prefix to `/cache/cache/pkgs/' <<<"${out}"; then
+    pass "${name}"
+  else
+    echo "${out}"
+    fail "${name}" "expected symlink mode, load-check --pkg-cache ok, and exit 1 with 'symlink escapes prefix to /cache/cache/pkgs/' without --pkg-cache (exit ${rc})"
+  fi
+}
+
+check_solve_json() {
+  local name="runtime solves the fixture project with --json" out rc=0
+  # lz4-c is not in the fixture lockfile, thus the solve must add it. solve
+  # writes each record into an environment, thus no record is unreferenced.
+  out="$(docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /work:uid=1000,gid=1000 --workdir /work -v "${here}/smoke/pixi.lock:/smoke/pixi.lock:ro" \
+    "${image}" sh -ec '
+      printf "[dependencies]\nlz4-c = \"*\"\n" > project.toml
+      inflexa-pkg solve --json --base-lock /smoke/pixi.lock --project project.toml --output project.lock \
+        --platform "$1" --cache-dir /work/cache
+      grep -q "/$1/lz4-c-" project.lock || { echo "project.lock has no lz4-c for $1" >&2; exit 1; }
+    ' sh "${platform}" 2>"${work}/solve.err")" || rc=$?
+  if [[ "${rc}" -eq 0 ]] && python3 -I -c '
+import json, sys
+result = json.load(sys.stdin)
+sys.exit(0 if result.get("outcome") == "solved" else 1)
+' <<<"${out}"; then
+    pass "${name}"
+  else
+    echo "${out}"
+    cat "${work}/solve.err"
+    fail "${name}" "solve --json exited ${rc}, expected 0, one JSON document with outcome solved, and lz4-c in project.lock"
+  fi
+}
+
 summary "| Image | Architecture | Compressed bytes | Bytes without compression |"
 summary "| --- | --- | --- | --- |"
 check_size
@@ -217,7 +286,14 @@ check_user
 check_apt_source
 check_environment
 check_mount_points
-check_offline
+if fill_fixture; then
+  check_offline
+  check_symlink_mode
+else
+  fail "${offline_name}" "cannot fill the fixture pkg-cache"
+  fail "${symlink_name}" "cannot fill the fixture pkg-cache"
+fi
+check_solve_json
 
 if [[ "${#failures[@]}" -ne 0 ]]; then
   echo "${#failures[@]} runtime check(s) failed" >&2

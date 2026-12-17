@@ -9,14 +9,14 @@ ARG TARGETARCH
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
 
 FROM base AS fetch-amd64
-ADD --checksum=sha256:4e72c5db9d2baeb84354e26647092e95ed5c950d3801c997bc95bf8ba4fb7833 \
-    https://github.com/inflexa-ai/inflexa-packages/releases/download/inflexa-pkg-v0.1.0/inflexa-pkg-linux-amd64 /fetch/inflexa-pkg
+ADD --checksum=sha256:5f1e0ecaa0c71994747951bb927686928f27a4962236d589a52e2f2220691a51 \
+    https://github.com/inflexa-ai/inflexa-packages/releases/download/inflexa-pkg-v0.2.0/inflexa-pkg-linux-amd64 /fetch/inflexa-pkg
 ADD --checksum=sha256:7aed9ee27a0570cd53b7d59d213a303fbe0a61b879928393ce394951bae4b1c7 \
     https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-x86_64-unknown-linux-musl /fetch/pixi
 
 FROM base AS fetch-arm64
-ADD --checksum=sha256:552e8f8fac6197e859ebfcccab78b330e49f2250ed699ef6f15771c0dd3690bb \
-    https://github.com/inflexa-ai/inflexa-packages/releases/download/inflexa-pkg-v0.1.0/inflexa-pkg-linux-arm64 /fetch/inflexa-pkg
+ADD --checksum=sha256:ed4acb12485e6d1a6975680d87af81de29500b2202eef68a85107814115bb294 \
+    https://github.com/inflexa-ai/inflexa-packages/releases/download/inflexa-pkg-v0.2.0/inflexa-pkg-linux-arm64 /fetch/inflexa-pkg
 ADD --checksum=sha256:65cd4fd19239ca084d44cf00fbc2c9e49e84ef17dacd2276340bac220789f940 \
     https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-aarch64-unknown-linux-musl /fetch/pixi
 
