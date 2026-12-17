@@ -31,14 +31,14 @@ readonly here root fixture="${here}/smoke" version="test"
 readonly runtime="inflexa-runtime:base-catalog-test" builder="inflexa-base-catalog:base-catalog-test"
 
 case "$(docker info --format '{{.Architecture}}')" in
-  aarch64 | arm64) arch="arm64" other_arch="amd64" ;;
-  x86_64 | amd64) arch="amd64" other_arch="arm64" ;;
+  aarch64 | arm64) arch="arm64" other_arch="amd64" platform="linux-aarch64" ;;
+  x86_64 | amd64) arch="amd64" other_arch="arm64" platform="linux-64" ;;
   *)
     echo "unknown architecture of the docker daemon" >&2
     exit 2
     ;;
 esac
-readonly arch other_arch
+readonly arch other_arch platform
 
 work="$(mktemp -d)"
 # The directory of the host that holds the programs of the window, when this
@@ -511,6 +511,21 @@ build "${work}/other" "${fixture}" other
 expect "another version gives other bytes" 1 "differ" cmp "$(image a)" "${work}/other/base-catalog-other-${arch}.sqfs"
 expect "another version names the other version in manifest.json" 0 "all base catalog checks passed" \
   check "${work}/other/base-catalog-other-${arch}.sqfs" other
+
+# offline_sbom <image>: the SBOM that `inflexa-pkg sbom --pkg-cache` makes with
+# no network from base.lock and pkg-cache/ of the image has the bytes of its
+# sbom.cdx.json.
+offline_sbom() {
+  docker run --rm --network none --mount "type=bind,source=$(dirname "$1"),target=/w,readonly" \
+    --env "PLATFORM=${platform}" "${builder}" bash -euo pipefail -c '
+      export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      unsquashfs -quiet -no-progress -no-xattrs -dest /tmp/x "/w/$1" base.lock sbom.cdx.json pkg-cache >/dev/null
+      inflexa-pkg sbom --lockfile /tmp/x/base.lock --platform "${PLATFORM}" \
+        --environment default --environment tools --pkg-cache /tmp/x/pkg-cache --output /tmp/sbom.cdx.json
+      cmp /tmp/sbom.cdx.json /tmp/x/sbom.cdx.json
+    ' bash "$(basename "$1")"
+}
+expect "the SBOM of the image is the offline SBOM of its pkg-cache" 0 "" offline_sbom "$(image a)"
 
 echo "== the build refuses what it cannot build"
 mkdir -p "${work}/stale" "${work}/digest" "${work}/refused"
