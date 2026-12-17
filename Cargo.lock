@@ -2466,10 +2466,22 @@ dependencies = [
 name = "inflexa-catalog"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "hex",
+ "inflexa-pkg",
+ "rattler_conda_types",
+ "rattler_digest",
  "rattler_lock",
+ "regex",
+ "reqwest",
  "serde",
+ "serde_json",
  "tempfile",
+ "tokio",
  "toml",
+ "url",
+ "walkdir",
+ "yaml_serde",
 ]
 
 [[package]]

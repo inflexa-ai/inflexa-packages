@@ -543,7 +543,7 @@ fn scenario_cli_checks_use_conda_paths_json_metadata_for_eagle2_and_files_fallba
         &prefix.join("bin/eagle"),
         r#"#!/bin/sh
 if [ -n "${LD_LIBRARY_PATH:-}" ] || [ -n "${PYTHONPATH:-}" ] || [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
-  echo "env leaked into CLI" >&2
+  echo "eagle: error while loading shared libraries: env-leaked.so: env leaked into CLI" >&2
   exit 127
 fi
 echo "Eagle v2.4.1"
@@ -618,7 +618,7 @@ exit 0
 
 #[cfg(unix)]
 #[test]
-fn scenario_broken_cli_soname_long_traceback_signal_stdout_exit3_and_escaping_symlink() {
+fn scenario_broken_cli_soname_long_output_signal_stdout_and_escaping_symlink() {
     let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
     let tmp = TempDir::new().expect("tempdir");
     let prefix = tmp.path().join("tools");
@@ -630,13 +630,13 @@ fn scenario_broken_cli_soname_long_traceback_signal_stdout_exit3_and_escaping_sy
         "0",
         &[
             "bin/broken_elf",
-            "bin/huge_traceback_cli",
+            "bin/huge_output_cli",
             "bin/stdout_loader_err",
-            "bin/stdout_exit1",
-            "bin/custom_dlopen_err",
+            "bin/stdout_symbol_err",
             "bin/signal_crash",
-            "bin/exit3_fail",
-            "bin/nonexec",
+            "bin/redacted_loader_err",
+            "bin/nonexec_skipped",
+            "bin/exit3_passes",
             "bin/escape_link",
         ],
     );
@@ -650,34 +650,37 @@ echo "broken_elf: error while loading shared libraries: libmissing_cli.so.3: can
 exit 127
 "#,
     );
-    // Traceback at byte 0 followed by >140 KiB of frames before final ImportError SONAME.
+    // Banner at byte 0 followed by >140 KiB of output before final loader SONAME error.
     write_executable(
-        &prefix.join("bin/huge_traceback_cli"),
+        &prefix.join("bin/huge_output_cli"),
         r#"#!/bin/sh
 printf 'Traceback (most recent call last):\n' >&2
 dd if=/dev/zero bs=1024 count=150 2>/dev/null | tr '\0' 'A' >&2
-printf '\nImportError: liblate_cli.so.8: cannot open shared object file: No such file or directory\n' >&2
+printf '\nhuge_output_cli: error while loading shared libraries: liblate_cli.so.8: cannot open shared object file: No such file or directory\n' >&2
 exit 1
 "#,
     );
     write_executable(
         &prefix.join("bin/stdout_loader_err"),
-        "#!/bin/sh\necho 'usage: tool [options]' >&2\necho 'libstdout.so.2: cannot open shared object file'\nexit 127\n",
+        "#!/bin/sh\necho 'usage: tool [options]' >&2\necho 'tool: error while loading shared libraries: libstdout.so.2: cannot open shared object file'\nexit 127\n",
     );
     write_executable(
-        &prefix.join("bin/stdout_exit1"),
-        "#!/bin/sh\necho 'ImportError: libstdout1.so.3: cannot open shared object file'\nexit 1\n",
-    );
-    write_executable(
-        &prefix.join("bin/custom_dlopen_err"),
-        "#!/bin/sh\necho 'dlopen failed: libcustom.so.5' >&2\nexit 1\n",
+        &prefix.join("bin/stdout_symbol_err"),
+        "#!/bin/sh\necho 'tool: symbol lookup error: libstdout1.so.3: undefined symbol: missing_fn'\nexit 1\n",
     );
     write_executable(&prefix.join("bin/signal_crash"), "#!/bin/sh\nkill -9 $$\n");
     write_executable(
-        &prefix.join("bin/exit3_fail"),
-        "#!/bin/sh\necho 'unexpected error from https://alice:s3cret@index.example/simple' >&2\nexit 3\n",
+        &prefix.join("bin/redacted_loader_err"),
+        "#!/bin/sh\necho 'error while loading shared libraries: libcred.so.1 (https://alice:s3cret@index.example/simple)' >&2\nexit 127\n",
     );
-    write_file(&prefix.join("bin/nonexec"), "#!/bin/sh\nexit 0\n");
+    write_file(
+        &prefix.join("bin/nonexec_skipped"),
+        "#!/bin/sh\nkill -9 $$\n",
+    );
+    write_executable(
+        &prefix.join("bin/exit3_passes"),
+        "#!/bin/sh\necho 'usage: exit3_passes' >&2\nexit 3\n",
+    );
     std::os::unix::fs::symlink(Path::new("/bin/sh"), prefix.join("bin/escape_link"))
         .expect("create escaping symlink");
 
@@ -718,20 +721,16 @@ exit 1
         "brokenpkg",
         "bin/broken_elf",
         "libmissing_cli.so.3",
-        "bin/huge_traceback_cli",
+        "bin/huge_output_cli",
         "liblate_cli.so.8",
         "bin/stdout_loader_err",
         "libstdout.so.2",
-        "bin/stdout_exit1",
+        "bin/stdout_symbol_err",
         "libstdout1.so.3",
-        "bin/custom_dlopen_err",
-        "libcustom.so.5",
         "bin/signal_crash",
         "terminated by signal",
-        "bin/exit3_fail",
-        "exited with status 3",
-        "bin/nonexec",
-        "execute permissions",
+        "bin/redacted_loader_err",
+        "libcred.so.1",
         "bin/escape_link",
         "escapes prefix",
         "corrupt.json",
@@ -741,6 +740,14 @@ exit 1
             "stderr missing {expected:?}: {stderr}"
         );
     }
+    assert!(
+        !stderr.contains("bin/nonexec_skipped"),
+        "non-executable bin/* regular file must be skipped: {stderr}"
+    );
+    assert!(
+        !stderr.contains("bin/exit3_passes"),
+        "non-zero exit without loader error must pass: {stderr}"
+    );
 
     // Each stderr line after the header is a finding line or an indented child-output line.
     for line in stderr.lines().skip(1) {
@@ -759,15 +766,15 @@ exit 1
         indented.iter().any(|line| line.contains("libstdout.so.2")),
         "no indented child-output line holds the stdout loader error: {stderr}"
     );
-    // A loader error on stdout with an empty stderr fails an exit code of 1.
+    // A symbol lookup error on stdout with an empty stderr fails.
     assert!(
         stderr
             .lines()
-            .any(|line| line.contains("bin/stdout_exit1") && line.contains("libstdout1.so.3")),
-        "no finding line holds the stdout-only loader error before exit 1: {stderr}"
+            .any(|line| line.contains("bin/stdout_symbol_err") && line.contains("libstdout1.so.3")),
+        "no finding line holds the stdout-only symbol lookup error: {stderr}"
     );
     // Child output stays visible: one indented line holds the truncation marker of the long
-    // traceback, and another holds the late ImportError with the absent SONAME.
+    // output, and another holds the late loader error with the absent SONAME.
     assert!(
         indented
             .iter()
@@ -777,8 +784,8 @@ exit 1
     assert!(
         indented
             .iter()
-            .any(|line| line.contains("ImportError: liblate_cli.so.8")),
-        "no indented child-output line holds the late ImportError: {stderr}"
+            .any(|line| line.contains("error while loading shared libraries: liblate_cli.so.8")),
+        "no indented child-output line holds the late loader error: {stderr}"
     );
 }
 
@@ -1614,5 +1621,184 @@ fn scenario_load_check_dangling_symlink_in_a_cache_directory_is_a_finding() {
                 .display()
         )],
         "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_cli_non_exec_skipped_and_only_loader_errors_signals_fail() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Passing prefix: non-executable regular file `bin/ksu` (0644) is skipped and excluded from
+    // `cli_binaries_checked`, and healthy binaries exiting 1, 3, 127, or 255 without dynamic-loader
+    // errors or signals pass.
+    let ok_prefix = tmp.path().join("ok-tools");
+    write_prefix_record(
+        &ok_prefix,
+        "krb5",
+        "1.21",
+        "0",
+        &[
+            "bin/ksu",
+            "bin/rra_exit255",
+            "bin/compile_et_exit127",
+            "bin/cpan_exit25",
+            "bin/usage_exit3",
+        ],
+    );
+    write_file(&ok_prefix.join("bin/ksu"), "#!/bin/sh\nkill -9 $$\n");
+    fs::set_permissions(ok_prefix.join("bin/ksu"), fs::Permissions::from_mode(0o644))
+        .expect("chmod 0644 ksu");
+    write_executable(
+        &ok_prefix.join("bin/rra_exit255"),
+        "#!/bin/sh\necho 'usage: RRA' >&2\nexit 255\n",
+    );
+    write_executable(
+        &ok_prefix.join("bin/compile_et_exit127"),
+        "#!/bin/sh\necho 'compile_et: gawk: not found' >&2\nexit 127\n",
+    );
+    write_executable(
+        &ok_prefix.join("bin/cpan_exit25"),
+        "#!/bin/sh\necho 'CPAN requires configuration' >&2\nexit 25\n",
+    );
+    write_executable(
+        &ok_prefix.join("bin/usage_exit3"),
+        "#!/bin/sh\necho 'ImportError: optional extra missing' >&2\nexit 3\n",
+    );
+
+    let ok_run = json::run_json("load-check", ["--prefix".as_ref(), ok_prefix.as_os_str()]);
+    assert_eq!(
+        ok_run.code,
+        i32::from(EXIT_OK),
+        "non-exec skip and non-zero exits without loader error must pass: stderr={}\ndoc={}",
+        ok_run.stderr,
+        ok_run.doc
+    );
+    assert_eq!(ok_run.doc["outcome"], "passed", "{}", ok_run.doc);
+    assert_eq!(
+        ok_run.doc["prefixes"][0]["cli_binaries_checked"], 4,
+        "skipped non-executable bin/ksu must be excluded from cli_binaries_checked: {}",
+        ok_run.doc
+    );
+
+    // Failing prefix: dynamic-loader errors on any exit status (including 0 and >128 KiB late),
+    // symbol lookup errors on stdout, signals, and escaping symlinks even to non-exec targets fail.
+    let bad_prefix = tmp.path().join("bad-tools");
+    write_prefix_record(
+        &bad_prefix,
+        "badpkg",
+        "1.0",
+        "0",
+        &[
+            "bin/exit0_loader_err",
+            "bin/symbol_err_stdout",
+            "bin/late_loader_err",
+            "bin/escape_nonexec",
+            "bin/signal_die",
+        ],
+    );
+    write_executable(
+        &bad_prefix.join("bin/exit0_loader_err"),
+        "#!/bin/sh\necho 'wrapper: error while loading shared libraries: libzero.so.1: cannot open shared object file (https://alice:s3cret@index.example/simple)' >&2\nexit 0\n",
+    );
+    write_executable(
+        &bad_prefix.join("bin/symbol_err_stdout"),
+        "#!/bin/sh\necho 'tool: symbol lookup error: tool: undefined symbol: missing_sym_v2'\nexit 0\n",
+    );
+    write_executable(
+        &bad_prefix.join("bin/late_loader_err"),
+        r#"#!/bin/sh
+printf 'banner start\n' >&2
+dd if=/dev/zero bs=1024 count=150 2>/dev/null | tr '\0' 'A' >&2
+printf '\ntool: error while loading shared libraries: liblate_cli.so.8: cannot open shared object file\n' >&2
+exit 127
+"#,
+    );
+    let outside_nonexec = tmp.path().join("outside-nonexec");
+    write_file(&outside_nonexec, "not executable\n");
+    fs::set_permissions(&outside_nonexec, fs::Permissions::from_mode(0o644))
+        .expect("chmod 0644 outside");
+    std::os::unix::fs::symlink(&outside_nonexec, bad_prefix.join("bin/escape_nonexec"))
+        .expect("symlink outside nonexec");
+    write_executable(
+        &bad_prefix.join("bin/signal_die"),
+        "#!/bin/sh\nkill -9 $$\n",
+    );
+
+    let out = Command::new(bin)
+        .args(["load-check", "--prefix"])
+        .arg(&bad_prefix)
+        .output()
+        .expect("run load-check on bad-tools");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    for expected in [
+        "bin/exit0_loader_err",
+        "libzero.so.1",
+        "index.example",
+        "bin/symbol_err_stdout",
+        "missing_sym_v2",
+        "bin/late_loader_err",
+        "liblate_cli.so.8",
+        "bin/escape_nonexec",
+        "escapes prefix",
+        "bin/signal_die",
+        "terminated by signal",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "stderr missing {expected:?}: {stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("s3cret"),
+        "URL credentials must be redacted: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_cli_failed_spawn_is_not_counted_in_cli_binaries_checked_cf51() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("spawn-fail");
+    write_prefix_record(
+        &prefix,
+        "spawnpkg",
+        "1.0",
+        "0",
+        &["bin/ok_tool", "bin/bad_shebang"],
+    );
+    write_executable(&prefix.join("bin/ok_tool"), "#!/bin/sh\nexit 0\n");
+    write_executable(
+        &prefix.join("bin/bad_shebang"),
+        "#!/nonexistent/inflexa-missing-interp\n",
+    );
+
+    let run = json::run_json("load-check", ["--prefix".as_ref(), prefix.as_os_str()]);
+    assert_eq!(run.code, i32::from(EXIT_ERROR), "doc: {}", run.doc);
+    assert_eq!(run.doc["outcome"], "failed", "doc: {}", run.doc);
+    assert_eq!(
+        run.doc["prefixes"][0]["cli_binaries_checked"], 1,
+        "failed spawn must NOT increment cli_binaries_checked (CF51): {}",
+        run.doc
+    );
+    let failures = run.doc["failures"].as_array().expect("failures array");
+    assert_eq!(failures.len(), 1, "doc: {}", run.doc);
+    assert!(
+        failures[0]["target"]
+            .as_str()
+            .is_some_and(|t| t.contains("bin/bad_shebang")),
+        "doc: {}",
+        run.doc
+    );
+    assert!(
+        failures[0]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("failed to spawn process")),
+        "doc: {}",
+        run.doc
     );
 }

@@ -23,6 +23,8 @@ pub enum Commands {
     Solve(SolveArgs),
     /// Assemble `/opt/env` or `/opt/tools` offline from a solved lockfile, `pkg-cache/`, and `custom-pkgs/`
     Materialize(MaterializeArgs),
+    /// Extract verified `.conda`, `.tar.bz2`, and `.whl` archives into an unpacked `pkg-cache/` directory
+    Extract(ExtractArgs),
     /// Run offline Python, R, and CLI import/load checks on a prefix
     LoadCheck(LoadCheckArgs),
     /// Audit ELF binaries and shared libraries in a prefix
@@ -130,6 +132,40 @@ pub struct MaterializeArgs {
     /// Target platform subdir (defaults to the current host platform)
     #[arg(long)]
     pub platform: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExtractArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    /// Path to the solved lockfile in `pixi.lock` format (mutually exclusive with `--archive`)
+    #[arg(long, conflicts_with = "archives")]
+    pub lock: Option<PathBuf>,
+
+    /// Path(s) to content-addressed archive store(s) (`<dir>/conda/<sha256>.{conda,tar.bz2}`, `<dir>/pypi/<sha256>.whl`) (repeatable)
+    #[arg(long = "archives-dir", conflicts_with = "archives")]
+    pub archives_dirs: Vec<PathBuf>,
+
+    /// Standalone `.conda`, `.tar.bz2`, or `.whl` archive to verify and extract (repeatable; mutually exclusive with `--lock`)
+    #[arg(long = "archive", conflicts_with = "lock")]
+    pub archives: Vec<PathBuf>,
+
+    /// Target output `pkg-cache/` directory (created fresh; must not already exist unless empty)
+    #[arg(long, required_unless_present = "json_schema")]
+    pub out: Option<PathBuf>,
+
+    /// Target platform subdir (defaults to the current host platform)
+    #[arg(long)]
+    pub platform: Option<String>,
+
+    /// Environment(s) to extract from `--lock` (repeatable; defaults to `default`)
+    #[arg(long = "env", conflicts_with = "archives")]
+    pub envs: Vec<String>,
+
+    /// Prebuilt PyPI `.whl` archive for a locked sdist in `--lock` (repeatable)
+    #[arg(long = "wheel", conflicts_with = "archives")]
+    pub wheels: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]

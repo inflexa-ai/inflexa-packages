@@ -29,6 +29,7 @@ fn scenario_version_and_help_succeed() {
     for expected in [
         "solve",
         "materialize",
+        "extract",
         "load-check",
         "elf-audit",
         "sbom",
@@ -408,7 +409,14 @@ numpy = "<2.2"
     assert_eq!(PkgError::Solve("boom".to_string()).code(), EXIT_ERROR);
 }
 
-const SUBCOMMANDS: [&str; 5] = ["solve", "materialize", "load-check", "elf-audit", "sbom"];
+const SUBCOMMANDS: [&str; 6] = [
+    "solve",
+    "materialize",
+    "extract",
+    "load-check",
+    "elf-audit",
+    "sbom",
+];
 
 #[test]
 fn scenario_schema_without_the_required_arguments() {
@@ -493,6 +501,7 @@ fn scenario_usage_error_as_a_result() {
         (vec!["solve", "--json", "--no-such-flag"], "--no-such-flag"),
         (vec!["load-check", "--json"], "--prefix"),
         (vec!["materialize", "--json"], "--pkg-cache"),
+        (vec!["extract", "--json"], "--out"),
         (vec!["solve", "--json", "--json-schema"], "--json-schema"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))

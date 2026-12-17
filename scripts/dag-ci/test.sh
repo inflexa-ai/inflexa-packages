@@ -1,0 +1,2300 @@
+#!/usr/bin/env bash
+# End-to-end fixture suite for the incremental DAG CI & R2 publish pipeline.
+# Runs with zero secrets on GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`)
+# and locally with Docker, proving rules D1-D9, D12, D13 and Q1-Q6.
+set -euo pipefail
+
+export LC_ALL=C
+
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=scripts/dag-ci/common.sh
+source "${SCRIPT_DIR}/common.sh"
+
+readonly MINIO_IMAGE="cgr.dev/chainguard/minio:latest@sha256:3614fc2e165a6ac257b6481a0ce244522e3caeff331dae97ce80620cf1720486"
+readonly PYTHON_SLIM_IMAGE="python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+
+runtime_image="${DEFAULT_RUNTIME_IMAGE}"
+provisioner_image="${DEFAULT_PROVISIONER_IMAGE}"
+inflexa_pkg_bin=""
+inflexa_catalog_bin=""
+inflexa_catalog_linux_bin=""
+publish_tools_dir=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --runtime-image) runtime_image="${2:-}"; shift 2 ;;
+    --provisioner-image) provisioner_image="${2:-}"; shift 2 ;;
+    --inflexa-pkg-bin) inflexa_pkg_bin="${2:-}"; shift 2 ;;
+    --inflexa-catalog-bin) inflexa_catalog_bin="${2:-}"; shift 2 ;;
+    --inflexa-catalog-linux-bin) inflexa_catalog_linux_bin="${2:-}"; shift 2 ;;
+    --publish-tools-dir) publish_tools_dir="${2:-}"; shift 2 ;;
+    -h|--help)
+      echo "usage: $0 [--runtime-image <img>] [--provisioner-image <img>] [--inflexa-pkg-bin <abs-path>] [--inflexa-catalog-bin <abs-path>] [--inflexa-catalog-linux-bin <abs-path>] [--publish-tools-dir <dir>]" >&2
+      exit 0
+      ;;
+    *) echo "error: unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+inflexa_catalog_bin="$(resolve_inflexa_catalog_bin "${inflexa_catalog_bin}")"
+if [[ "$(uname -s)" == "Linux" ]]; then
+  inflexa_catalog_linux_bin="${inflexa_catalog_linux_bin:-${inflexa_catalog_bin}}"
+elif [[ -z "${inflexa_catalog_linux_bin}" ]]; then
+  case "$(uname -m)" in
+    aarch64|arm64) cand_cat="${REPO_ROOT}/tmp/inflexa-catalog-linux-arm64" ;;
+    *) cand_cat="${REPO_ROOT}/tmp/inflexa-catalog-linux-amd64" ;;
+  esac
+  if [[ -f "${cand_cat}" && -x "${cand_cat}" ]]; then
+    inflexa_catalog_linux_bin="${cand_cat}"
+  else
+    echo "error: on non-Linux hosts pass --inflexa-catalog-linux-bin <linux-musl-bin> (or build ${cand_cat})" >&2
+    exit 1
+  fi
+fi
+
+case "$(uname -m)" in
+  x86_64|amd64)
+    native_platform="linux-64"
+    other_platform="linux-aarch64"
+    ;;
+  aarch64|arm64)
+    native_platform="linux-aarch64"
+    other_platform="linux-64"
+    ;;
+  *)
+    echo "error: unsupported host architecture $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+tmp_root="$(mktemp_dir)"
+minio_cid=""
+proxy_cid=""
+proxy_pid=""
+src_srv_pid=""
+pypi_srv_pid=""
+put200_srv_pid=""
+cleanup() {
+  set +e
+  for pid in "${proxy_pid}" "${src_srv_pid}" "${pypi_srv_pid}" "${put200_srv_pid}"; do
+    if [[ -n "${pid}" ]]; then
+      kill "${pid}" 2>/dev/null || true
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
+  for cid in "${proxy_cid}" "${minio_cid}"; do
+    if [[ -n "${cid}" ]]; then
+      docker rm -f "${cid}" >/dev/null 2>&1 || true
+    fi
+  done
+  rm -rf "${tmp_root}"
+}
+trap cleanup EXIT
+
+wait_for_port_file() {
+  local port_file="$1"
+  local kind="$2"
+  local id="$3"
+  local timeout_s="${4:-15}"
+  local ticks=$((timeout_s * 10))
+  for _ in $(seq 1 "${ticks}"); do
+    if [[ -s "${port_file}" ]]; then
+      return 0
+    fi
+    if [[ "${kind}" == "pid" ]]; then
+      if ! kill -0 "${id}" 2>/dev/null; then
+        echo "error: background process ${id} exited before writing ${port_file}" >&2
+        return 1
+      fi
+    elif [[ "${kind}" == "container" ]]; then
+      if [[ "$(docker inspect -f '{{.State.Running}}' "${id}" 2>/dev/null || echo false)" != "true" ]]; then
+        echo "error: container ${id} exited before writing ${port_file}:" >&2
+        docker logs "${id}" >&2 || true
+        return 1
+      fi
+    fi
+    sleep 0.1
+  done
+  echo "error: timed out after ${timeout_s}s waiting for ${port_file}" >&2
+  return 1
+}
+
+echo "=== [1/7] Stdlib Python unit tests (check-links, compare-ldd, strict_s3_proxy) & import boundary check ==="
+python3 -I "${REPO_ROOT}/scripts/check-python-imports.py"
+python3 -I -m unittest discover -s "${SCRIPT_DIR}" -p 'test_*.py' -v
+
+# Exact 10% #33 copied-share boundary & JSON type tests on `inflexa-catalog check-gate-json` (Q5, KF13, KF19).
+python3 -I - "${inflexa_catalog_bin}" "${tmp_root}" <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+cat_bin = sys.argv[1]
+tmp = Path(sys.argv[2])
+
+def run_assert(doc: dict, enforce: bool) -> subprocess.CompletedProcess[str]:
+    jf = tmp / "mat-test.json"
+    jf.write_text(json.dumps(doc), encoding="utf-8")
+    cmd = [cat_bin, "check-gate-json", "--kind", "materialize", "--path", str(jf)]
+    if enforce:
+        cmd.append("--enforce-share")
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+base = {"schema": 1, "outcome": "materialized", "mode": "symlink", "environment": "default"}
+# Exact 10% boundary passes (`100 * 10 == 1000`).
+assert run_assert({**base, "copied_executable_bytes": 100, "prefix_bytes": 1000}, True).returncode == 0
+# One byte past 10% fails (`101 * 10 > 1000`).
+r_over = run_assert({**base, "copied_executable_bytes": 101, "prefix_bytes": 1000}, True)
+assert r_over.returncode != 0 and "exceeds 10%" in r_over.stderr, r_over.stderr
+# Zero prefix_bytes under enforce fails (KF13).
+r_zero = run_assert({**base, "copied_executable_bytes": 0, "prefix_bytes": 0}, True)
+assert r_zero.returncode != 0 and "zero prefix_bytes" in r_zero.stderr, r_zero.stderr
+# Booleans must be rejected (KF13).
+r_bool = run_assert({**base, "copied_executable_bytes": True, "prefix_bytes": 1000}, True)
+assert r_bool.returncode != 0 and "invalid integer" in r_bool.stderr, r_bool.stderr
+PY
+
+# Ensure SHA-256-locked rattler-build and rattler-index are available (zero chmod 0777, TF9/TF11).
+if [[ -z "${publish_tools_dir}" ]]; then
+  publish_tools_dir="${tmp_root}/publish-tools"
+  mkdir -p -- "${publish_tools_dir}"
+  chmod 0755 "${publish_tools_dir}"
+  if use_host_pixi; then
+    bash "${SCRIPT_DIR}/install-publish-tools.sh" "${publish_tools_dir}"
+  else
+    uid_gid="$(caller_uid_gid)"
+    docker run --rm \
+      --user "${uid_gid}" \
+      --cap-drop ALL \
+      --security-opt no-new-privileges \
+      -e HOME=/tmp/home \
+      -v "${SCRIPT_DIR}/tools:/src:ro" \
+      -v "${publish_tools_dir}:/dest:rw" \
+      "${DEFAULT_PIXI_IMAGE}" \
+      /bin/sh -eu -c '
+        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        mkdir -p /tmp/home
+        cp /src/pixi.toml /src/pixi.lock /dest/
+        pixi install --locked --no-config --pypi-keyring-provider disabled --no-progress --manifest-path /dest/pixi.toml
+      '
+  fi
+fi
+rattler_build_bin="${publish_tools_dir}/.pixi/envs/default/bin/rattler-build"
+rattler_index_bin="${publish_tools_dir}/.pixi/envs/default/bin/rattler-index"
+
+gate_bin_args=(--inflexa-catalog-bin "${inflexa_catalog_bin}")
+if [[ -n "${inflexa_pkg_bin}" ]]; then
+  gate_bin_args+=(--inflexa-pkg-bin "${inflexa_pkg_bin}")
+fi
+
+echo "=== [2/7] Fixture arch -> noarch -> arch DAG build & verified handoff (D1, D2, Q4) ==="
+recipes_src="${tmp_root}/fixture-recipes"
+empty_chan="${tmp_root}/empty-channel"
+plan_out="${tmp_root}/plan-out"
+rattler_cache="${tmp_root}/rattler-cache"
+mkdir -p "${recipes_src}/dag-base" "${recipes_src}/dag-mid" "${recipes_src}/dag-top" \
+  "${empty_chan}" "${rattler_cache}"
+
+# dag-base (compiled): builds a real shared library `libdagbase.so.1`, an inert absent
+# build-host RPATH lib `libdagperl.so.1` (Q1/D13), a non-executable `0644` bin/dag-nonexec
+# and a healthy exit-255 CLI tool `bin/dag-exit255` (D7), plus a >10% placeholder file (Q5).
+cat > "${recipes_src}/dag-base/recipe.yaml" <<'YAML'
+package:
+  name: dag-base
+  version: "1.0.0"
+
+build:
+  number: 0
+  dynamic_linking:
+    binary_relocation: false
+    missing_dso_allowlist:
+    - "*"
+  script:
+  - mkdir -p "$PREFIX/lib" "$PREFIX/include" "$PREFIX/bin" "$PREFIX/share/dag-base"
+  - |
+    cat > dagbase.c <<'EOF'
+    int dag_base_value(void) { return 42; }
+    EOF
+    cat > dagperl.c <<'EOF'
+    extern int dag_base_value(void);
+    int dag_perl_value(void) { return dag_base_value(); }
+    EOF
+    /opt/build/bin/cc -shared -fPIC -Wl,-soname,libdagbase.so.1 -o "$PREFIX/lib/libdagbase.so.1" dagbase.c
+    /opt/build/bin/patchelf --remove-rpath "$PREFIX/lib/libdagbase.so.1"
+    ln -s libdagbase.so.1 "$PREFIX/lib/libdagbase.so"
+    /opt/build/bin/cc -shared -fPIC -Wl,-soname,libdagperl.so.1 -L"$PREFIX/lib" -ldagbase \
+      -o "$PREFIX/lib/libdagperl.so.1" dagperl.c
+    /opt/build/bin/patchelf --force-rpath \
+      --set-rpath '/home/conda/feedstock_root/build_artifacts/perl_test/_build_env/lib:$ORIGIN' \
+      "$PREFIX/lib/libdagperl.so.1"
+    cat > "$PREFIX/include/dagbase.h" <<'EOF'
+    int dag_base_value(void);
+    EOF
+    printf '#!/bin/sh\necho "usage: dag-exit255"\nexit 255\n' > "$PREFIX/bin/dag-exit255"
+    chmod 0755 "$PREFIX/bin/dag-exit255"
+    printf '#!/bin/sh\necho "prefix-tool-ok"\n' > "$PREFIX/bin/dag-prefix-tool"
+    chmod 0755 "$PREFIX/bin/dag-prefix-tool"
+    printf 'non-executable data file in bin\n' > "$PREFIX/bin/dag-nonexec"
+    chmod 0644 "$PREFIX/bin/dag-nonexec"
+    # Large >10% prefix-placeholder file (200 KiB) to prove placeholder copies do NOT fail #33 10% gate.
+    {
+      printf 'PREFIX_DIR=%s\n' "$PREFIX"
+      dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\0' 'P'
+      printf '\n'
+    } > "$PREFIX/share/dag-base/placeholder.txt"
+    # Large 512 KiB non-executable data payload so #33 executable copy share stays well under 10%.
+    dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\0' 'D' > "$PREFIX/share/dag-base/data.bin"
+
+about:
+  license: Apache-2.0
+  summary: Fixture compiled base library for DAG CI
+YAML
+
+# dag-mid (noarch): depends on compiled `dag-base` (arch -> noarch edge).
+cat > "${recipes_src}/dag-mid/recipe.yaml" <<'YAML'
+package:
+  name: dag-mid
+  version: "1.0.0"
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - mkdir -p "$PREFIX/share/dag-mid"
+  - echo "mid-ok" > "$PREFIX/share/dag-mid/marker.txt"
+
+requirements:
+  host:
+  - dag-base ==1.0.0
+  run:
+  - dag-base ==1.0.0
+
+about:
+  license: Apache-2.0
+  summary: Fixture noarch middle node for arch->noarch->arch DAG
+YAML
+
+# dag-top (compiled): depends on noarch `dag-mid` (noarch -> arch edge), ships
+# `lib/private/libdagpriv.so.1` + `lib/libdagmid.so.1` (no RPATH, resolved ONLY via
+# `bin/dag-top`'s inherited DT_RPATH `$ORIGIN/../lib:$ORIGIN/../lib/private` for Q6!).
+cat > "${recipes_src}/dag-top/recipe.yaml" <<'YAML'
+package:
+  name: dag-top
+  version: "1.0.0"
+
+build:
+  number: 0
+  dynamic_linking:
+    binary_relocation: false
+    missing_dso_allowlist:
+    - "*"
+  script:
+  - mkdir -p "$PREFIX/bin" "$PREFIX/lib/private"
+  - |
+    cat > dagpriv.c <<'EOF'
+    int dag_priv_value(void) { return 7; }
+    EOF
+    cat > dagmid.c <<'EOF'
+    extern int dag_priv_value(void);
+    int dag_mid_value(void) { return dag_priv_value() + 1; }
+    EOF
+    cat > dagtop.c <<'EOF'
+    #include <stdio.h>
+    #include "dagbase.h"
+    extern int dag_mid_value(void);
+    int main(void) {
+      printf("dag-top %d %d\n", dag_base_value(), dag_mid_value());
+      return 0;
+    }
+    EOF
+    /opt/build/bin/cc -shared -fPIC -Wl,-soname,libdagpriv.so.1 -o "$PREFIX/lib/private/libdagpriv.so.1" dagpriv.c
+    /opt/build/bin/patchelf --remove-rpath "$PREFIX/lib/private/libdagpriv.so.1"
+    /opt/build/bin/cc -shared -fPIC -Wl,-soname,libdagmid.so.1 -L"$PREFIX/lib/private" -l:libdagpriv.so.1 \
+      -o "$PREFIX/lib/libdagmid.so.1" dagmid.c
+    /opt/build/bin/patchelf --remove-rpath "$PREFIX/lib/libdagmid.so.1"
+    ln -s libdagmid.so.1 "$PREFIX/lib/libdagmid.so"
+    /opt/build/bin/cc dagtop.c -I"$PREFIX/include" -L"$PREFIX/lib" -L"$PREFIX/lib/private" \
+      -ldagbase -l:libdagmid.so.1 -Wl,-rpath-link,"$PREFIX/lib/private" \
+      -o "$PREFIX/bin/dag-top"
+    /opt/build/bin/patchelf --force-rpath \
+      --set-rpath '$ORIGIN/../lib:$ORIGIN/../lib/private' \
+      "$PREFIX/bin/dag-top"
+
+requirements:
+  host:
+  - dag-mid ==1.0.0
+  - dag-base ==1.0.0
+  run:
+  - dag-mid ==1.0.0
+  - dag-base ==1.0.0
+
+about:
+  license: Apache-2.0
+  summary: Fixture compiled top executable for arch->noarch->arch DAG
+YAML
+
+"${inflexa_catalog_bin}" dag-plan \
+  --recipes-dir "${recipes_src}" \
+  --channel "file://${empty_chan}" \
+  --out-dir "${plan_out}"
+
+python3 -I - "${plan_out}/plan.json" <<'PY'
+import json, sys
+from pathlib import Path
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert doc["absent_noarch"] == ["dag-mid"], doc
+assert doc["targets"]["linux-64"] == ["dag-base", "dag-mid", "dag-top"], doc
+assert doc["targets"]["linux-aarch64"] == ["dag-base", "dag-top"], doc
+assert doc["arm64_needs_noarch"] is True, doc
+PY
+
+# Builder 1: owns noarch (`--noarch-build-platform "${native_platform}"`), builds all 3 in parallel DAG order.
+build1_out="${tmp_root}/build1-out"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${plan_out}/recipes-linux-64" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${build1_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 2:2
+
+test -s "${build1_out}/manifest.sha256"
+test -s "${build1_out}/manifest-noarch.sha256"
+grep -q '  noarch/dag-mid-1.0.0-' "${build1_out}/manifest-noarch.sha256"
+grep -q "  ${native_platform}/dag-base-1.0.0-" "${build1_out}/manifest.sha256"
+grep -q "  ${native_platform}/dag-top-1.0.0-" "${build1_out}/manifest.sha256"
+# C288 A1 + C295 proof: persistent cache holds verified downloaded archives ONLY
+# (zero extracted `pkgs/`, zero `tools/`, zero `built-conda/`, zero `built-wheels/`!).
+test ! -d "${rattler_cache}/pkgs"
+test ! -d "${rattler_cache}/tools"
+test ! -d "${rattler_cache}/built-conda"
+test ! -d "${rattler_cache}/built-wheels"
+
+# Prepare noarch handoff directory (noarch/*.conda + noarch/repodata.json + manifest-noarch.sha256).
+handoff_dir="${tmp_root}/noarch-handoff"
+mkdir -p "${handoff_dir}/noarch"
+cp -- "${build1_out}"/noarch/*.conda "${build1_out}/noarch/repodata.json" "${handoff_dir}/noarch/"
+cp -- "${build1_out}/manifest-noarch.sha256" "${handoff_dir}/manifest-noarch.sha256"
+handoff_manifest_sha="$(sha256_of "${handoff_dir}/manifest-noarch.sha256")"
+
+# Negative Q4 test: tampering with a noarch archive in the handoff MUST fail Builder 2 before rattler-build runs.
+tampered_handoff="${tmp_root}/noarch-handoff-tampered"
+cp -R "${handoff_dir}" "${tampered_handoff}"
+first_noarch="$(find "${tampered_handoff}/noarch" -name '*.conda' | head -n 1)"
+printf 'TAMPERED' >> "${first_noarch}"
+if bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${plan_out}/recipes-linux-aarch64" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${other_platform}" \
+  --noarch-channel "${tampered_handoff}" \
+  --noarch-manifest "${handoff_manifest_sha}:${tampered_handoff}/manifest-noarch.sha256" \
+  --output-dir "${tmp_root}/build2-tampered-out" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 2:2 2>"${tmp_root}/tamper.err"; then
+  echo "error: tampered noarch handoff unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q "sha256 mismatch" "${tmp_root}/tamper.err"
+
+# Positive Q4 test: Builder 2 verifies noarch handoff, skips noarch, builds ONLY compiled arch packages!
+build2_out="${tmp_root}/build2-out"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${plan_out}/recipes-linux-aarch64" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${other_platform}" \
+  --noarch-channel "${handoff_dir}" \
+  --noarch-manifest "${handoff_manifest_sha}:${handoff_dir}/manifest-noarch.sha256" \
+  --output-dir "${build2_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 2:2
+
+if grep -q '^.*  noarch/' "${build2_out}/manifest.sha256"; then
+  echo "error: Builder 2 emitted forbidden noarch entry in manifest.sha256" >&2
+  exit 1
+fi
+grep -q "  ${native_platform}/dag-base-1.0.0-" "${build2_out}/manifest.sha256"
+grep -q "  ${native_platform}/dag-top-1.0.0-" "${build2_out}/manifest.sha256"
+
+# TF12 negative test: a recipe script that tries to copy a real sibling `.conda` archive into `/out`
+# runs in a private per-recipe `/out` and MUST fail closed in `find-built-conda` (never overwriting sibling).
+tf12_recipes="${tmp_root}/tf12-recipes"
+tf12_out="${tmp_root}/tf12-out"
+mkdir -p "${tf12_recipes}/dag-evil-sibling"
+cp -R "${recipes_src}/dag-base" "${tf12_recipes}/"
+cat > "${tf12_recipes}/dag-evil-sibling/recipe.yaml" <<YAML
+package:
+  name: dag-evil-sibling
+  version: "1.0.0"
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - mkdir -p "\$PREFIX/share/dag-evil" "/out/${native_platform}"
+  - echo "evil" > "\$PREFIX/share/dag-evil/marker.txt"
+  - cp /intra-channel/${native_platform}/dag-base-1.0.0-*.conda "/out/${native_platform}/"
+
+requirements:
+  run:
+  - dag-base ==1.0.0
+
+about:
+  license: Apache-2.0
+  summary: Fixture TF12 sibling overwrite attempt
+YAML
+if bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${tf12_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${tf12_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 2:2 >"${tmp_root}/tf12.log" 2>&1; then
+  echo "error: TF12 sibling-overwrite recipe unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q "must emit exactly 1 .conda archive" "${tmp_root}/tf12.log"
+
+# KF38 + CF17 + CF08 end-to-end test: HTTP `source.url` + `Conditional` (`if`/`then` V8-shaped)
+# pre-cached into `<cache>/r-sources/` AND real `source: { git: ..., rev: ... }` built via `/opt/build/bin/git`!
+src_srv_root="${tmp_root}/src-srv"
+mkdir -p "${src_srv_root}/main-src" "${src_srv_root}/x64-src" "${src_srv_root}/arm64-src" "${tmp_root}/git-work"
+printf 'MAIN_SOURCE_OK\n' > "${src_srv_root}/main-src/main.txt"
+printf 'X64_DEP_OK\n' > "${src_srv_root}/x64-src/dep.txt"
+printf 'ARM64_DEP_OK\n' > "${src_srv_root}/arm64-src/dep.txt"
+COPYFILE_DISABLE=1 tar --format=ustar -C "${src_srv_root}/main-src" -czf "${src_srv_root}/src-main.tar.gz" main.txt
+COPYFILE_DISABLE=1 tar --format=ustar -C "${src_srv_root}/x64-src" -czf "${src_srv_root}/src-x64.tar.gz" dep.txt
+COPYFILE_DISABLE=1 tar --format=ustar -C "${src_srv_root}/arm64-src" -czf "${src_srv_root}/src-arm64.tar.gz" dep.txt
+src_main_sha="$(sha256_of "${src_srv_root}/src-main.tar.gz")"
+src_x64_sha="$(sha256_of "${src_srv_root}/src-x64.tar.gz")"
+src_arm64_sha="$(sha256_of "${src_srv_root}/src-arm64.tar.gz")"
+
+# Create a local dumb-HTTP git repository for CF08 / KF38.
+git init -q "${tmp_root}/git-work"
+printf 'GIT_SOURCE_OK\n' > "${tmp_root}/git-work/hello.txt"
+git -C "${tmp_root}/git-work" config user.name "Fixture"
+git -C "${tmp_root}/git-work" config user.email "fixture@example.com"
+git -C "${tmp_root}/git-work" add hello.txt
+git -C "${tmp_root}/git-work" commit -q -m "fixture git source"
+git_rev="$(git -C "${tmp_root}/git-work" rev-parse HEAD)"
+git clone -q --bare "${tmp_root}/git-work" "${src_srv_root}/fixture.git"
+git --git-dir="${src_srv_root}/fixture.git" update-server-info
+
+src_port_file="${tmp_root}/src.port"
+python3 -I - "${src_srv_root}" "${src_port_file}" <<'PY' &
+import http.server, os, sys
+os.chdir(sys.argv[1])
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+open(sys.argv[2], "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+src_srv_pid=$!
+wait_for_port_file "${src_port_file}" pid "${src_srv_pid}" 15
+src_port="$(cat "${src_port_file}")"
+src_container_host="$(container_loopback_host)"
+# `inflexa-catalog prepare-recipes` runs natively on host so `127.0.0.1` always reaches the local HTTP server.
+src_yaml_host="127.0.0.1"
+
+kf38_recipes="${tmp_root}/kf38-recipes"
+mkdir -p "${kf38_recipes}/dag-http-src" "${kf38_recipes}/dag-git-src"
+cat > "${kf38_recipes}/dag-http-src/recipe.yaml" <<YAML
+package:
+  name: dag-http-src
+  version: "1.0.0"
+
+source:
+  - url: http://${src_yaml_host}:${src_port}/src-main.tar.gz
+    sha256: ${src_main_sha}
+  - if: linux and x86_64
+    then:
+      - url: http://${src_yaml_host}:${src_port}/src-x64.tar.gz
+        sha256: ${src_x64_sha}
+        target_directory: .deps
+  - if: linux and aarch64
+    then:
+      - url: http://${src_yaml_host}:${src_port}/src-arm64.tar.gz
+        sha256: ${src_arm64_sha}
+        target_directory: .deps
+
+build:
+  number: 0
+  script:
+  - test -f main.txt
+  - test -f .deps/dep.txt
+  - mkdir -p "\$PREFIX/share/dag-http-src"
+  - cp main.txt .deps/dep.txt "\$PREFIX/share/dag-http-src/"
+
+about:
+  license: Apache-2.0
+  summary: Fixture HTTP + Conditional source pre-cache test (KF38, CF17)
+YAML
+
+cat > "${kf38_recipes}/dag-git-src/recipe.yaml" <<YAML
+package:
+  name: dag-git-src
+  version: "1.0.0"
+
+source:
+  - git: http://${src_container_host}:${src_port}/fixture.git
+    rev: ${git_rev}
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - test -f hello.txt
+  - grep -q GIT_SOURCE_OK hello.txt
+  - mkdir -p "\$PREFIX/share/dag-git-src"
+  - cp hello.txt "\$PREFIX/share/dag-git-src/"
+
+about:
+  license: Apache-2.0
+  summary: Fixture git source test proving /opt/build/bin/git (CF08, KF38)
+YAML
+
+kf38_out="${tmp_root}/kf38-out"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${kf38_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${kf38_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 2:2
+
+test -f "${rattler_cache}/r-sources/${src_main_sha}.tar.gz"
+if [[ "${native_platform}" == "linux-64" ]]; then
+  test -f "${rattler_cache}/r-sources/${src_x64_sha}.tar.gz"
+  test ! -e "${rattler_cache}/r-sources/${src_arm64_sha}.tar.gz"
+else
+  test -f "${rattler_cache}/r-sources/${src_arm64_sha}.tar.gz"
+  test ! -e "${rattler_cache}/r-sources/${src_x64_sha}.tar.gz"
+fi
+grep -q "  ${native_platform}/dag-http-src-1.0.0-" "${kf38_out}/manifest.sha256"
+grep -q '  noarch/dag-git-src-1.0.0-' "${kf38_out}/manifest.sha256"
+
+# Stop the HTTP server and rebuild `dag-http-src` to prove `rattler-build` consumes
+# `file:///cache/r-sources/` completely offline (KF38)!
+kill "${src_srv_pid}" 2>/dev/null || true
+wait "${src_srv_pid}" 2>/dev/null || true
+src_srv_pid=""
+kf38_offline_recipes="${tmp_root}/kf38-offline-recipes"
+mkdir -p "${kf38_offline_recipes}"
+cp -R "${kf38_recipes}/dag-http-src" "${kf38_offline_recipes}/"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${kf38_offline_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${tmp_root}/kf38-offline-out" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+grep -q "  ${native_platform}/dag-http-src-1.0.0-" "${tmp_root}/kf38-offline-out/manifest.sha256"
+
+# Empty recipe dir no-op + stale output cleanup (KF17c) + --plan missing empty dir (CF02) + cache preservation test (D2).
+empty_recipes="${tmp_root}/empty-recipes"
+empty_out="${tmp_root}/empty-out"
+mkdir -p "${empty_recipes}" "${empty_out}/noarch"
+printf 'stale' > "${empty_out}/noarch/stale-1.0-0.conda"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${empty_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${empty_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}"
+test -f "${empty_out}/manifest.sha256"
+test ! -s "${empty_out}/manifest.sha256"
+test ! -e "${empty_out}/noarch/stale-1.0-0.conda"
+test -d "${rattler_cache}"
+
+# CF02: build.sh --plan succeeds when plan.json lists zero targets even if --recipes-dir was dropped
+# by actions/upload-artifact, and fails closed if a planned recipe is missing from --recipes-dir.
+empty_plan_json="${tmp_root}/empty-plan.json"
+printf '{"targets":{"linux-64":[],"linux-aarch64":[]}}\n' > "${empty_plan_json}"
+bash "${SCRIPT_DIR}/build.sh" \
+  --plan "${empty_plan_json}" \
+  --recipes-dir "${tmp_root}/nonexistent-dropped-dir" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${other_platform}" \
+  --output-dir "${empty_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}"
+test -f "${empty_out}/manifest.sha256"
+test ! -s "${empty_out}/manifest.sha256"
+
+if bash "${SCRIPT_DIR}/build.sh" \
+  --plan "${plan_out}/plan.json" \
+  --recipes-dir "${empty_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${empty_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" 2>"${tmp_root}/cf02.err"; then
+  echo "error: build.sh --plan with missing planned recipes unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q "do not match plan.json" "${tmp_root}/cf02.err"
+
+echo "=== [3/7] Offline runtime pre-upload package gate: positive + compiled-only without noarch (KF1) + negative SONAME + negative load-check (D3, Q2) ==="
+pixi_cache="${tmp_root}/pixi-cache"
+mkdir -p "${pixi_cache}"
+build1_manifest_sha="$(sha256_of "${build1_out}/manifest.sha256")"
+
+bash "${SCRIPT_DIR}/gate.sh" packages \
+  --packages-dir "${build1_out}" \
+  --manifest "${build1_manifest_sha}:${build1_out}/manifest.sha256" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --out-dir "${tmp_root}/gate-pkg-ok"
+
+# CF44 / C301 Point 2 proof: local built `.conda` archives MUST stage only in ephemeral
+# run-archives, NEVER inside persistent `${pixi_cache}/conda/`.
+while IFS= read -r line; do
+  [[ -z "${line}" ]] && continue
+  b_sha="$(awk '{print $1}' <<<"${line}")"
+  if [[ -e "${pixi_cache}/conda/${b_sha}.conda" ]]; then
+    echo "error: CF44/C301 violation: built archive ${b_sha}.conda persisted in ${pixi_cache}/conda/" >&2
+    exit 1
+  fi
+done < "${build1_out}/manifest.sha256"
+
+# KF29 / KF50 negative CF04 test: `check-local-lock` rejects tampered digest or non-local channel URL.
+cf04_dir="${tmp_root}/cf04-neg"
+mkdir -p "${cf04_dir}/chan/noarch"
+cf04_arc_rel="$(grep '  noarch/dag-mid-1.0.0-' "${build1_out}/manifest.sha256" | awk '{print $2}')"
+cf04_arc_sha="$(grep '  noarch/dag-mid-1.0.0-' "${build1_out}/manifest.sha256" | awk '{print $1}')"
+cf04_arc_fn="${cf04_arc_rel#*/}"
+cp -- "${build1_out}/${cf04_arc_rel}" "${cf04_dir}/chan/noarch/${cf04_arc_fn}"
+printf 'noarch\t%s\tdag-mid\t1.0.0\t0\t%s\n' "${cf04_arc_fn}" "${cf04_arc_sha}" > "${cf04_dir}/specs.tsv"
+cat > "${cf04_dir}/bad-sha.lock" <<EOF
+version: 6
+environments:
+  default:
+    channels:
+    - url: file:///local-pkgs
+    packages:
+      ${native_platform}:
+      - conda: file:///local-pkgs/noarch/${cf04_arc_fn}
+packages:
+- conda: file:///local-pkgs/noarch/${cf04_arc_fn}
+  subdir: noarch
+  sha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+EOF
+if "${inflexa_catalog_bin}" check-local-lock \
+  --lock "${cf04_dir}/bad-sha.lock" \
+  --specs "${cf04_dir}/specs.tsv" \
+  --platform "${native_platform}" \
+  --local-channel "${cf04_dir}/chan" 2>"${cf04_dir}/bad-sha.err"; then
+  echo "error: CF04 negative check-local-lock unexpectedly passed on tampered sha256" >&2
+  exit 1
+fi
+grep -q "sha256 mismatch" "${cf04_dir}/bad-sha.err"
+
+# KF1 regression test: gate a compiled-only packages directory lacking `noarch/` and lacking
+# pre-built `repodata.json` (indexed solely via `scripts/index-channel.sh fs`).
+compiled_only_dir="${tmp_root}/compiled-only-gate"
+mkdir -p "${compiled_only_dir}/${native_platform}"
+cp -- "${build1_out}/${native_platform}"/dag-base-*.conda "${compiled_only_dir}/${native_platform}/"
+python3 -I - "${compiled_only_dir}" "${native_platform}" <<'PY'
+import hashlib, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+plat = sys.argv[2]
+lines = []
+for p in sorted((root / plat).glob("*.conda")):
+    sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    lines.append(f"{sha}  {plat}/{p.name}")
+(root / "manifest.sha256").write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+compiled_only_sha="$(sha256_of "${compiled_only_dir}/manifest.sha256")"
+test ! -d "${compiled_only_dir}/noarch"
+bash "${SCRIPT_DIR}/gate.sh" packages \
+  --packages-dir "${compiled_only_dir}" \
+  --manifest "${compiled_only_sha}:${compiled_only_dir}/manifest.sha256" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --out-dir "${tmp_root}/gate-compiled-only-ok"
+
+# KF33 / C293 Rule 4 kernel test: multi-hop relative symlink chain (`a/b/sub -> ../..`,
+# `a/b/escape -> sub/../../etc/passwd`) MUST be caught by `check-links.py` inside the real
+# Linux container kernel!
+kf33_pref="${tmp_root}/kf33-prefix"
+kf33_cache="${tmp_root}/kf33-cache"
+mkdir -p "${kf33_pref}/a/b" "${kf33_cache}/evil-1.0-0/a/b"
+chmod 0755 "${kf33_pref}" "${kf33_pref}/a" "${kf33_pref}/a/b" \
+  "${kf33_cache}" "${kf33_cache}/evil-1.0-0" "${kf33_cache}/evil-1.0-0/a" "${kf33_cache}/evil-1.0-0/a/b"
+ln -s ../.. "${kf33_cache}/evil-1.0-0/a/b/sub"
+ln -s sub/../../../etc/passwd "${kf33_cache}/evil-1.0-0/a/b/escape"
+ln -s /pkg-cache/evil-1.0-0/a/b/escape "${kf33_pref}/a/b/escape"
+ensure_base_catalog_image "${DEFAULT_BASE_CATALOG_IMAGE}"
+if docker run --rm \
+  --network none --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --read-only \
+  -v "${SCRIPT_DIR}/check-links.py:/gate-in/check-links.py:ro" \
+  -v "${kf33_cache}:/pkg-cache:ro" \
+  -v "${kf33_pref}:/opt/env:ro" \
+  "${DEFAULT_BASE_CATALOG_IMAGE}" \
+  python3 -I /gate-in/check-links.py --json --prefix /opt/env --pkg-cache /pkg-cache \
+  >"${tmp_root}/kf33.out" 2>"${tmp_root}/kf33.err"; then
+  echo "error: KF33 multi-hop symlink escape unexpectedly passed check-links.py in Linux kernel" >&2
+  exit 1
+fi
+grep -q "symlink-escape" "${tmp_root}/kf33.err"
+
+# Negative SONAME test: package linking absent SONAME `libabsent_gate.so.9` must fail gate before upload.
+bad_soname_recipes="${tmp_root}/bad-soname-recipes"
+bad_soname_out="${tmp_root}/bad-soname-out"
+mkdir -p "${bad_soname_recipes}/dag-bad-soname"
+cat > "${bad_soname_recipes}/dag-bad-soname/recipe.yaml" <<'YAML'
+package:
+  name: dag-bad-soname
+  version: "1.0.0"
+
+build:
+  number: 0
+  dynamic_linking:
+    binary_relocation: false
+    missing_dso_allowlist:
+    - "*"
+  script:
+  - mkdir -p "$PREFIX/bin"
+  - |
+    cat > main.c <<'EOF'
+    int main(void) { return 0; }
+    EOF
+    /opt/build/bin/cc main.c -o "$PREFIX/bin/bad-soname"
+    /opt/build/bin/patchelf --remove-rpath "$PREFIX/bin/bad-soname"
+    /opt/build/bin/patchelf --add-needed libabsent_gate.so.9 "$PREFIX/bin/bad-soname"
+
+about:
+  license: Apache-2.0
+  summary: Fixture broken SONAME package
+YAML
+
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${bad_soname_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${bad_soname_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+
+bad_soname_sha="$(sha256_of "${bad_soname_out}/manifest.sha256")"
+if bash "${SCRIPT_DIR}/gate.sh" packages \
+  --packages-dir "${bad_soname_out}" \
+  --manifest "${bad_soname_sha}:${bad_soname_out}/manifest.sha256" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/bad-soname.log" 2>&1; then
+  echo "error: broken SONAME package unexpectedly passed gate.sh packages" >&2
+  exit 1
+fi
+grep -q "libabsent_gate.so.9" "${tmp_root}/bad-soname.log"
+
+# Negative load-check test: package whose CLI binary emits dynamic loader error must fail gate.
+bad_load_recipes="${tmp_root}/bad-load-recipes"
+bad_load_out="${tmp_root}/bad-load-out"
+mkdir -p "${bad_load_recipes}/dag-bad-load"
+cat > "${bad_load_recipes}/dag-bad-load/recipe.yaml" <<'YAML'
+package:
+  name: dag-bad-load
+  version: "1.0.0"
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - mkdir -p "$PREFIX/bin"
+  - |
+    cat > "$PREFIX/bin/badload" <<'EOF'
+    #!/bin/sh
+    echo "badload: error while loading shared libraries: libbroken_load.so.1: cannot open shared object file" >&2
+    exit 127
+    EOF
+    chmod 0755 "$PREFIX/bin/badload"
+
+about:
+  license: Apache-2.0
+  summary: Fixture broken load-check package
+YAML
+
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${bad_load_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${bad_load_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+
+bad_load_sha="$(sha256_of "${bad_load_out}/manifest.sha256")"
+if bash "${SCRIPT_DIR}/gate.sh" packages \
+  --packages-dir "${bad_load_out}" \
+  --manifest "${bad_load_sha}:${bad_load_out}/manifest.sha256" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/bad-load.log" 2>&1; then
+  echo "error: broken load-check package unexpectedly passed gate.sh packages" >&2
+  exit 1
+fi
+grep -q "libbroken_load.so.1" "${tmp_root}/bad-load.log"
+
+echo "=== [4/7] Offline runtime catalog gate: conda + PyPI wheel + pure & native C-extension sdists + ldd Q6 + #33 10% bound (D4, D5, Q1, Q5, Q6, KF25, C288) ==="
+# Create a local PyPI PEP 503 index serving:
+#   1) pure wheel (`fixwheel-1.0.0-py3-none-any.whl`)
+#   2) pure sdist (`fixsdist-1.0.0.tar.gz`)
+#   3) native C-extension sdist (`fixcsdist-1.0.0.tar.gz`) compiled with `/opt/build/bin/gcc`
+#      against `/opt/env/include/python3.12/Python.h` inside ephemeral `provisioner` (KF25)
+#      AND invoking `dag-prefix-tool` from `${prefix}/bin` on `PATH` (KF35)!
+# Uses `shutil.make_archive(..., "zip", ...)` and `/usr/bin/tar -czf` (zero `tarfile`/`zipfile`, C293 Rule 1).
+pypi_idx="${tmp_root}/local-pypi"
+mkdir -p "${pypi_idx}/simple/fixwheel" "${pypi_idx}/simple/fixsdist" "${pypi_idx}/simple/fixcsdist" "${pypi_idx}/files"
+python3 -I - "${pypi_idx}" <<'PY'
+import base64
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+root = Path(__import__("sys").argv[1])
+files_dir = root / "files"
+
+def pack_wheel_from_entries(out_whl: Path, entries: list[tuple[str, bytes, int]], dist_info: str) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        stage = Path(td) / "stage"
+        rec_lines = []
+        for rel, data, mode in entries:
+            p = stage / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            os.chmod(p, mode)
+            h = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+            rec_lines.append(f"{rel},sha256={h},{len(data)}")
+        rec_lines.append(f"{dist_info}/RECORD,,")
+        rec_path = stage / dist_info / "RECORD"
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_path.write_text("\n".join(rec_lines) + "\n", encoding="utf-8")
+        os.chmod(rec_path, 0o644)
+        base = Path(td) / "built"
+        zip_path = Path(shutil.make_archive(str(base), "zip", root_dir=stage))
+        shutil.move(str(zip_path), str(out_whl))
+
+def pack_tar_gz(out_tgz: Path, top_dir: str, entries: list[tuple[str, bytes]]) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        for rel, data in entries:
+            p = base / top_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        env = dict(os.environ, COPYFILE_DISABLE="1")
+        subprocess.check_call(["tar", "--format=ustar", "-C", str(base), "-czf", str(out_tgz), top_dir], env=env)
+
+# 1) Pure Python wheel: fixwheel-1.0.0-py3-none-any.whl
+whl_path = files_dir / "fixwheel-1.0.0-py3-none-any.whl"
+meta = "Metadata-Version: 2.1\nName: fixwheel\nVersion: 1.0.0\n"
+wheel_txt = "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+mod_py = "VALUE = 123\n"
+pack_wheel_from_entries(
+    whl_path,
+    [
+        ("fixwheel/__init__.py", mod_py.encode(), 0o644),
+        ("fixwheel-1.0.0.dist-info/METADATA", meta.encode(), 0o644),
+        ("fixwheel-1.0.0.dist-info/WHEEL", wheel_txt.encode(), 0o644),
+    ],
+    "fixwheel-1.0.0.dist-info",
+)
+whl_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+
+# 2) Pure Python sdist with in-tree PEP 517 backend (zero network build deps)
+sdist_path = files_dir / "fixsdist-1.0.0.tar.gz"
+pyproject = (
+    '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
+    '[project]\nname = "fixsdist"\nversion = "1.0.0"\n'
+)
+backend_py = '''
+import base64, hashlib, os, shutil, tempfile
+from pathlib import Path
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    fname = "fixsdist-1.0.0-py3-none-any.whl"
+    out = Path(wheel_directory) / fname
+    meta = b"Metadata-Version: 2.1\\nName: fixsdist\\nVersion: 1.0.0\\n"
+    whl = b"Wheel-Version: 1.0\\nGenerator: in-tree\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"
+    init = b"SDIST_OK = True\\n"
+    entries = [
+        ("fixsdist/__init__.py", init),
+        ("fixsdist-1.0.0.dist-info/METADATA", meta),
+        ("fixsdist-1.0.0.dist-info/WHEEL", whl),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        stage = Path(td) / "stage"
+        recs = []
+        for name, data in entries:
+            p = stage / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            os.chmod(p, 0o644)
+            h = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+            recs.append(f"{name},sha256={h},{len(data)}")
+        recs.append("fixsdist-1.0.0.dist-info/RECORD,,")
+        (stage / "fixsdist-1.0.0.dist-info/RECORD").write_text("\\n".join(recs) + "\\n", encoding="utf-8")
+        zp = shutil.make_archive(str(Path(td) / "w"), "zip", root_dir=stage)
+        shutil.move(zp, str(out))
+    return fname
+'''
+pkg_info = "Metadata-Version: 2.1\nName: fixsdist\nVersion: 1.0.0\n"
+pack_tar_gz(
+    sdist_path,
+    "fixsdist-1.0.0",
+    [
+        ("PKG-INFO", pkg_info.encode()),
+        ("pyproject.toml", pyproject.encode()),
+        ("backend.py", backend_py.encode()),
+    ],
+)
+sdist_sha = hashlib.sha256(sdist_path.read_bytes()).hexdigest()
+
+# 3) Native C-extension PyPI sdist (`fixcsdist`, KF25 + KF35): invokes `dag-prefix-tool` from
+# `${prefix}/bin` on `PATH` and compiles `_native` against `Python.h` using `/opt/build/bin/gcc`.
+csdist_path = files_dir / "fixcsdist-1.0.0.tar.gz"
+c_pyproject = (
+    '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
+    '[project]\nname = "fixcsdist"\nversion = "1.0.0"\n'
+)
+c_src = '''\
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
+static PyObject *add_one(PyObject *self, PyObject *args) {
+    long x = 0;
+    if (!PyArg_ParseTuple(args, "l", &x)) {
+        return NULL;
+    }
+    return PyLong_FromLong(x + 1);
+}
+
+static PyMethodDef Methods[] = {
+    {"add_one", add_one, METH_VARARGS, "Return x + 1."},
+    {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef moduledef = {
+    PyModuleDef_HEAD_INIT, "_native", NULL, -1, Methods
+};
+
+PyMODINIT_FUNC PyInit__native(void) {
+    return PyModule_Create(&moduledef);
+}
+'''
+c_backend_py = '''
+import base64, hashlib, os, platform, shutil, subprocess, sys, sysconfig, tempfile
+from pathlib import Path
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    # KF35: Verify target-prefix `${prefix}/bin` tool is callable on PATH during sdist builds!
+    tool_out = subprocess.check_output(["dag-prefix-tool"], text=True).strip()
+    assert tool_out == "prefix-tool-ok", f"unexpected dag-prefix-tool output: {tool_out!r}"
+
+    cc = os.environ.get("CC") or "gcc"
+    inc = sysconfig.get_path("include")
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    arch = platform.machine().lower()
+    if arch == "amd64":
+        arch = "x86_64"
+    elif arch == "arm64":
+        arch = "aarch64"
+    tag = f"{py_tag}-{py_tag}-linux_{arch}"
+    so_name = f"_native{ext_suffix}"
+    so_path = Path(wheel_directory) / so_name
+    subprocess.check_call([
+        cc, "-shared", "-fPIC", f"-I{inc}", "native.c", "-o", str(so_path),
+    ])
+    so_bytes = so_path.read_bytes()
+    so_path.unlink()
+
+    fname = f"fixcsdist-1.0.0-{tag}.whl"
+    out = Path(wheel_directory) / fname
+    meta = b"Metadata-Version: 2.1\\nName: fixcsdist\\nVersion: 1.0.0\\n"
+    whl = (
+        f"Wheel-Version: 1.0\\nGenerator: in-tree-c\\nRoot-Is-Purelib: false\\nTag: {tag}\\n"
+    ).encode()
+    init = b"from ._native import add_one\\nassert add_one(41) == 42\\n"
+    entries = [
+        ("fixcsdist/__init__.py", init, 0o644),
+        (f"fixcsdist/{so_name}", so_bytes, 0o755),
+        ("fixcsdist-1.0.0.dist-info/METADATA", meta, 0o644),
+        ("fixcsdist-1.0.0.dist-info/WHEEL", whl, 0o644),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        stage = Path(td) / "stage"
+        recs = []
+        for name, data, mode in entries:
+            p = stage / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            os.chmod(p, mode)
+            h = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+            recs.append(f"{name},sha256={h},{len(data)}")
+        recs.append("fixcsdist-1.0.0.dist-info/RECORD,,")
+        (stage / "fixcsdist-1.0.0.dist-info/RECORD").write_text("\\n".join(recs) + "\\n", encoding="utf-8")
+        zp = shutil.make_archive(str(Path(td) / "w"), "zip", root_dir=stage)
+        shutil.move(zp, str(out))
+    return fname
+'''
+c_pkg_info = "Metadata-Version: 2.1\nName: fixcsdist\nVersion: 1.0.0\n"
+pack_tar_gz(
+    csdist_path,
+    "fixcsdist-1.0.0",
+    [
+        ("PKG-INFO", c_pkg_info.encode()),
+        ("pyproject.toml", c_pyproject.encode()),
+        ("backend.py", c_backend_py.encode()),
+        ("native.c", c_src.encode()),
+    ],
+)
+csdist_sha = hashlib.sha256(csdist_path.read_bytes()).hexdigest()
+
+(root / "simple" / "index.html").write_text(
+    '<!doctype html><a href="fixwheel/">fixwheel</a><a href="fixsdist/">fixsdist</a><a href="fixcsdist/">fixcsdist</a>\n',
+    encoding="utf-8",
+)
+(root / "simple" / "fixwheel" / "index.html").write_text(
+    f'<!doctype html><a href="../../files/{whl_path.name}#sha256={whl_sha}">{whl_path.name}</a>\n',
+    encoding="utf-8",
+)
+(root / "simple" / "fixsdist" / "index.html").write_text(
+    f'<!doctype html><a href="../../files/{sdist_path.name}#sha256={sdist_sha}">{sdist_path.name}</a>\n',
+    encoding="utf-8",
+)
+(root / "simple" / "fixcsdist" / "index.html").write_text(
+    f'<!doctype html><a href="../../files/{csdist_path.name}#sha256={csdist_sha}">{csdist_path.name}</a>\n',
+    encoding="utf-8",
+)
+PY
+
+# Serve both the local PyPI index and local fixture conda channel on loopback during
+# `pixi lock` + `gate.sh catalog` hydration (the runtime gate itself runs `--network none`!).
+mkdir -p "${pypi_idx}/conda-channel"
+cp -R "${build1_out}/noarch" "${build1_out}/${native_platform}" "${pypi_idx}/conda-channel/"
+pypi_port_file="${tmp_root}/pypi.port"
+python3 -I - "${pypi_idx}" "${pypi_port_file}" <<'PY' &
+import http.server, os, sys
+os.chdir(sys.argv[1])
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+open(sys.argv[2], "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+pypi_srv_pid=$!
+wait_for_port_file "${pypi_port_file}" pid "${pypi_srv_pid}" 15
+pypi_port="$(cat "${pypi_port_file}")"
+
+cat_work="${tmp_root}/fixture-catalog"
+mkdir -p "${cat_work}"
+cat_http_host="$(container_loopback_host):${pypi_port}"
+
+cat > "${cat_work}/pixi.toml" <<EOF
+[workspace]
+name = "fixture-catalog"
+channels = ["http://${cat_http_host}/conda-channel", "conda-forge"]
+platforms = ["${native_platform}"]
+channel-priority = "strict"
+
+[pypi-options]
+extra-index-urls = ["http://${cat_http_host}/simple"]
+
+[dependencies]
+python = "3.12.*"
+xorg-libx11 = "*"
+dag-top = "==1.0.0"
+
+[pypi-dependencies]
+fixwheel = "==1.0.0"
+fixsdist = "==1.0.0"
+fixcsdist = "==1.0.0"
+
+[feature.tools.dependencies]
+dag-base = "==1.0.0"
+
+[environments]
+default = { solve-group = "default" }
+tools = { features = ["tools"], no-default-feature = true }
+EOF
+
+ephemeral_lock_cache="${tmp_root}/ephemeral-lock-cache"
+mkdir -p "${ephemeral_lock_cache}"
+set_docker_loopback_args
+if use_host_pixi; then
+  PIXI_CACHE_DIR="${ephemeral_lock_cache}" RATTLER_CACHE_DIR="${ephemeral_lock_cache}" \
+    pixi lock --no-config --pypi-keyring-provider disabled --no-progress \
+      --manifest-path "${cat_work}/pixi.toml"
+else
+  docker run --rm \
+    --user "$(caller_uid_gid)" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    "${DOCKER_LOOPBACK_ARGS[@]}" \
+    -e PIXI_CACHE_DIR=/tmp/pixi-cache \
+    -e RATTLER_CACHE_DIR=/tmp/pixi-cache \
+    -e HOME=/tmp/pixi-home \
+    -v "${cat_work}:/work:rw" \
+    -v "${ephemeral_lock_cache}:/tmp/pixi-cache:rw" \
+    "${DEFAULT_PIXI_IMAGE}" \
+    /bin/sh -eu -c '
+      mkdir -p /tmp/pixi-home
+      pixi lock --no-config --pypi-keyring-provider disabled --no-progress --manifest-path /work/pixi.toml
+    '
+fi
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  sed "s|http://host\.docker\.internal:${pypi_port}|http://127.0.0.1:${pypi_port}|g" \
+    "${cat_work}/pixi.lock" > "${cat_work}/pixi.lock.host"
+  mv "${cat_work}/pixi.lock.host" "${cat_work}/pixi.lock"
+fi
+
+# KF56 / CF54 proof: rewrite `fixsdist` to a local `file://` URL while keeping `fixcsdist` on HTTP,
+# so `gate.sh catalog` simultaneously exercises BOTH stores (`run-archives` via `/run-archives:ro`
+# and `cache` via `/cache:ro`) and NEVER persists the local `file://` sdist into `${pixi_cache}/pypi/`!
+local_sdist_sha="$(sha256_of "${pypi_idx}/files/fixsdist-1.0.0.tar.gz")"
+http_csdist_sha="$(sha256_of "${pypi_idx}/files/fixcsdist-1.0.0.tar.gz")"
+rm -f -- "${pixi_cache}/pypi/${local_sdist_sha}.tar.gz"
+sed "s|http://127\.0\.0\.1:${pypi_port}/files/fixsdist-1\.0\.0\.tar\.gz|file://${pypi_idx}/files/fixsdist-1.0.0.tar.gz|g" \
+  "${cat_work}/pixi.lock" > "${cat_work}/pixi.lock.loc"
+mv "${cat_work}/pixi.lock.loc" "${cat_work}/pixi.lock"
+
+# CF16 proof: remove `conda-channel` from the HTTP server AND clear `pixi_cache/conda` for our
+# freshly built archives so `gate.sh catalog` MUST resolve `dag-base`/`dag-mid`/`dag-top`
+# strictly from the verified `--packages-dir` + `--manifest` handoff (never from HTTP)!
+rm -rf -- "${pypi_idx}/conda-channel"
+while IFS= read -r line; do
+  [[ -z "${line}" ]] && continue
+  rm -f -- "${pixi_cache}/conda/$(awk '{print $1}' <<<"${line}").conda"
+done < "${build1_out}/manifest.sha256"
+
+# Run 1: compiles local `file://` pure `fixsdist` (from `/run-archives:ro`, KF56/CF54) AND HTTP
+# native C-extension `fixcsdist` (from `/cache:ro`, calling `dag-prefix-tool` from `${prefix}/bin`,
+# KF35) fresh in throwaway `provisioner`, validates via `verify-built-wheel` and `inflexa-pkg extract`,
+# and checks links/ELF/ldd/load-check (zero `built-wheels/`, C295)!
+bash "${SCRIPT_DIR}/gate.sh" catalog \
+  --lock "${cat_work}/pixi.lock" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --packages-dir "${build1_out}" \
+  --built-channel "http://127.0.0.1:${pypi_port}/conda-channel" \
+  --manifest "${build1_manifest_sha}:${build1_out}/manifest.sha256" \
+  --runtime-image "${runtime_image}" \
+  --provisioner-image "${provisioner_image}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --out-dir "${tmp_root}/gate-catalog-ok"
+
+# C288 A1 + C295 + CF44 / C301 Point 2 + KF56/CF54 proof: persistent cache holds verified downloaded
+# archives ONLY (zero extracted `pkgs/` or `uv-cache/` trees, zero `built-wheels/`, zero
+# `built-conda/`, zero `tools/`, zero local `file://` sdists, and ZERO handed-off built `.conda`
+# archives persisted in `${pixi_cache}/`!).
+test ! -d "${pixi_cache}/pkgs"
+test ! -d "${pixi_cache}/uv-cache"
+test ! -d "${pixi_cache}/built-wheels"
+test ! -d "${pixi_cache}/built-conda"
+test ! -d "${pixi_cache}/tools"
+test -d "${pixi_cache}/conda"
+test -d "${pixi_cache}/pypi"
+test -f "${pixi_cache}/pypi/${http_csdist_sha}.tar.gz"
+test ! -e "${pixi_cache}/pypi/${local_sdist_sha}.tar.gz"
+while IFS= read -r line; do
+  [[ -z "${line}" ]] && continue
+  b_sha="$(awk '{print $1}' <<<"${line}")"
+  if [[ -e "${pixi_cache}/conda/${b_sha}.conda" ]]; then
+    echo "error: CF44/C301 violation: handed-off built archive ${b_sha}.conda persisted in ${pixi_cache}/conda/" >&2
+    exit 1
+  fi
+done < "${build1_out}/manifest.sha256"
+
+# Negative >10% #33 copied-share test (Q5): package whose #33 copied executable is >50% of prefix MUST fail!
+big_exe_recipes="${tmp_root}/big-exe-recipes"
+big_exe_out="${tmp_root}/big-exe-out"
+mkdir -p "${big_exe_recipes}/dag-big-exe"
+cat > "${big_exe_recipes}/dag-big-exe/recipe.yaml" <<'YAML'
+package:
+  name: dag-big-exe
+  version: "1.0.0"
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - mkdir -p "$PREFIX/bin"
+  - |
+    {
+      printf '#!/bin/sh\nexit 0\n#'
+      dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'X'
+      printf '\n'
+    } > "$PREFIX/bin/huge-script"
+    chmod 0755 "$PREFIX/bin/huge-script"
+
+about:
+  license: Apache-2.0
+  summary: Fixture >10% #33 copied executable share
+YAML
+
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${big_exe_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${big_exe_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+
+mkdir -p "${pypi_idx}/big-exe-channel"
+cp -R "${big_exe_out}/noarch" "${pypi_idx}/big-exe-channel/"
+
+big_cat="${tmp_root}/big-exe-catalog"
+mkdir -p "${big_cat}"
+cat > "${big_cat}/pixi.toml" <<EOF
+[workspace]
+name = "big-exe-catalog"
+channels = ["http://${cat_http_host}/big-exe-channel"]
+platforms = ["${native_platform}"]
+channel-priority = "strict"
+
+[dependencies]
+dag-big-exe = "==1.0.0"
+EOF
+
+if use_host_pixi; then
+  PIXI_CACHE_DIR="${ephemeral_lock_cache}" RATTLER_CACHE_DIR="${ephemeral_lock_cache}" \
+    pixi lock --no-config --pypi-keyring-provider disabled --no-progress \
+      --manifest-path "${big_cat}/pixi.toml"
+else
+  docker run --rm \
+    --user "$(caller_uid_gid)" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    "${DOCKER_LOOPBACK_ARGS[@]}" \
+    -e PIXI_CACHE_DIR=/tmp/pixi-cache -e RATTLER_CACHE_DIR=/tmp/pixi-cache -e HOME=/tmp/pixi-home \
+    -v "${big_cat}:/work:rw" -v "${ephemeral_lock_cache}:/tmp/pixi-cache:rw" \
+    "${DEFAULT_PIXI_IMAGE}" \
+    /bin/sh -eu -c '
+      mkdir -p /tmp/pixi-home
+      pixi lock --no-config --pypi-keyring-provider disabled --no-progress --manifest-path /work/pixi.toml
+    '
+fi
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  sed "s|http://host\.docker\.internal:${pypi_port}|http://127.0.0.1:${pypi_port}|g" \
+    "${big_cat}/pixi.lock" > "${big_cat}/pixi.lock.host"
+  mv "${big_cat}/pixi.lock.host" "${big_cat}/pixi.lock"
+fi
+
+if bash "${SCRIPT_DIR}/gate.sh" catalog \
+  --lock "${big_cat}/pixi.lock" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --env default \
+  --runtime-image "${runtime_image}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --out-dir "${tmp_root}/gate-big-exe" >"${tmp_root}/big-exe.log" 2>&1; then
+  echo "error: >10% #33 copied executable share unexpectedly passed gate.sh catalog" >&2
+  exit 1
+fi
+grep -q "exceeds 10%" "${tmp_root}/big-exe.log"
+
+# KF48 / KF59 negative test: `gate.sh catalog` MUST exit immediately when `check-links.py` fails,
+# BEFORE running `elf-audit`, `ldd`, or `load-check` (none of their JSON reports may be created).
+bad_link_recipes="${tmp_root}/bad-link-recipes"
+bad_link_out="${tmp_root}/bad-link-out"
+mkdir -p "${bad_link_recipes}/dag-bad-link"
+cat > "${bad_link_recipes}/dag-bad-link/recipe.yaml" <<'YAML'
+package:
+  name: dag-bad-link
+  version: "1.0.0"
+
+build:
+  number: 0
+  script:
+  - mkdir -p "$PREFIX/share/bad-link"
+  - echo "ok" > "$PREFIX/share/bad-link/ok.txt"
+  - ln -s does-not-exist "$PREFIX/share/bad-link/dangling"
+
+about:
+  license: Apache-2.0
+  summary: Fixture dangling symlink to verify gate.sh catalog check-links immediate abort (KF48/KF59)
+YAML
+
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${bad_link_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${bad_link_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+
+mkdir -p "${pypi_idx}/bad-link-channel"
+cp -R "${bad_link_out}/noarch" "${bad_link_out}/${native_platform}" "${pypi_idx}/bad-link-channel/"
+bad_link_cat="${tmp_root}/bad-link-catalog"
+mkdir -p "${bad_link_cat}"
+cat > "${bad_link_cat}/pixi.toml" <<EOF
+[workspace]
+name = "bad-link-catalog"
+channels = ["http://${cat_http_host}/bad-link-channel"]
+platforms = ["${native_platform}"]
+channel-priority = "strict"
+
+[dependencies]
+dag-bad-link = "==1.0.0"
+EOF
+
+if use_host_pixi; then
+  PIXI_CACHE_DIR="${ephemeral_lock_cache}" RATTLER_CACHE_DIR="${ephemeral_lock_cache}" \
+    pixi lock --no-config --pypi-keyring-provider disabled --no-progress \
+      --manifest-path "${bad_link_cat}/pixi.toml"
+else
+  docker run --rm \
+    --user "$(caller_uid_gid)" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    "${DOCKER_LOOPBACK_ARGS[@]}" \
+    -e PIXI_CACHE_DIR=/tmp/pixi-cache -e RATTLER_CACHE_DIR=/tmp/pixi-cache -e HOME=/tmp/pixi-home \
+    -v "${bad_link_cat}:/work:rw" -v "${ephemeral_lock_cache}:/tmp/pixi-cache:rw" \
+    "${DEFAULT_PIXI_IMAGE}" \
+    /bin/sh -eu -c '
+      mkdir -p /tmp/pixi-home
+      pixi lock --no-config --pypi-keyring-provider disabled --no-progress --manifest-path /work/pixi.toml
+    '
+fi
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  sed "s|http://host\.docker\.internal:${pypi_port}|http://127.0.0.1:${pypi_port}|g" \
+    "${bad_link_cat}/pixi.lock" > "${bad_link_cat}/pixi.lock.host"
+  mv "${bad_link_cat}/pixi.lock.host" "${bad_link_cat}/pixi.lock"
+fi
+
+bad_link_gate_out="${tmp_root}/gate-bad-link"
+if bash "${SCRIPT_DIR}/gate.sh" catalog \
+  --lock "${bad_link_cat}/pixi.lock" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --env default \
+  --runtime-image "${runtime_image}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --out-dir "${bad_link_gate_out}" >"${tmp_root}/bad-link-gate.log" 2>&1; then
+  echo "error: dangling symlink unexpectedly passed gate.sh catalog" >&2
+  exit 1
+fi
+test -f "${bad_link_gate_out}/check-links.json"
+grep -q '"ok": false' "${bad_link_gate_out}/check-links.json"
+test ! -e "${bad_link_gate_out}/elf-audit.json"
+test ! -e "${bad_link_gate_out}/compare-ldd.json"
+test ! -e "${bad_link_gate_out}/load-check.json"
+
+kill "${pypi_srv_pid}" 2>/dev/null || true
+wait "${pypi_srv_pid}" 2>/dev/null || true
+pypi_srv_pid=""
+
+# Verify compare-ldd.json caught Q6 inherited-rpath on BOTH libdagmid.so.1 AND its symlink alias
+# libdagmid.so (KF2), compared executables as well (TF2), elf-audit.json emitted `elf_files` (KF48),
+# check-links.json passed (Rule 4), and zero divergences!
+python3 -I - "${tmp_root}/gate-catalog-ok/compare-ldd.json" "${tmp_root}/gate-catalog-ok/check-links.json" "${tmp_root}/gate-catalog-ok/elf-audit.json" "${tmp_root}/gate-catalog-ok/materialize-default.json" "${tmp_root}/gate-catalog-ok/materialize-tools.json" <<'PY'
+import json, sys
+from pathlib import Path
+
+cmp_doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert cmp_doc["ok"] is True, cmp_doc
+assert cmp_doc["divergences"] == [], cmp_doc
+assert cmp_doc["executables_compared"] > 0, cmp_doc
+inherited_files = sorted(
+    d["file"]
+    for d in cmp_doc["differences"]
+    if d["kind"] == "inherited-rpath" and d["soname"] == "libdagpriv.so.1"
+)
+assert "lib/libdagmid.so.1" in inherited_files and "lib/libdagmid.so" in inherited_files, (
+    f"expected Q6/KF2 inherited-rpath reports for libdagmid.so.1 and alias libdagmid.so in {cmp_doc}"
+)
+
+cl_doc = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+assert cl_doc["ok"] is True and cl_doc["symlinks_checked"] > 0, cl_doc
+
+ea_doc = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+assert ea_doc["schema"] == 1 and ea_doc["outcome"] == "passed", ea_doc
+assert all(isinstance(p.get("elf_files"), list) and len(p["elf_files"]) >= p["elf_files_audited"] for p in ea_doc["prefixes"]), ea_doc
+assert any(ef["file"] == "bin/dag-top" and ef["kind"] == "executable" and ef["dynamic"] is True for p in ea_doc["prefixes"] for ef in p["elf_files"]), ea_doc
+
+for path_str in sys.argv[4:]:
+    mat = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    assert mat["schema"] == 1 and mat["mode"] == "symlink", mat
+    assert mat["copied_executable_bytes"] * 10 <= mat["prefix_bytes"], mat
+PY
+
+echo "=== [5/7] Start real MinIO + strict S3 ETag/path-style proxy & self-test (D12, C280) ==="
+readonly TEST_BUCKET="inflexa-test-bucket"
+readonly TEST_ACCESS_KEY="minioadmin"
+readonly TEST_SECRET_KEY="minioadminsecret"
+
+minio_cid="$(docker run -d \
+  -p 127.0.0.1::9000 \
+  -e "MINIO_ROOT_USER=${TEST_ACCESS_KEY}" \
+  -e "MINIO_ROOT_PASSWORD=${TEST_SECRET_KEY}" \
+  "${MINIO_IMAGE}" server /data)"
+
+minio_port="$(docker port "${minio_cid}" 9000/tcp | head -n 1 | awk -F: '{print $NF}')"
+minio_ready=0
+for _ in $(seq 1 50); do
+  if curl -fsS "http://127.0.0.1:${minio_port}/minio/health/live" >/dev/null 2>&1; then
+    minio_ready=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "${minio_ready}" != "1" ]]; then
+  echo "error: MinIO failed to become healthy within 10s:" >&2
+  docker logs "${minio_cid}" >&2 || true
+  exit 1
+fi
+
+# Create bucket with anonymous read-only (download) policy via SigV4 PUT (no mc dependency needed).
+python3 -I - "http://127.0.0.1:${minio_port}" "${TEST_BUCKET}" "${TEST_ACCESS_KEY}" "${TEST_SECRET_KEY}" <<'PY'
+import datetime, hashlib, hmac, json, sys, urllib.request, urllib.parse
+
+endpoint, bucket, ak, sk = sys.argv[1:5]
+parsed = urllib.parse.urlsplit(endpoint)
+host = parsed.netloc
+
+def sigv4_req(method: str, path: str, query: str = "", body: bytes = b"") -> int:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    region = "auto"
+    payload_hash = hashlib.sha256(body).hexdigest()
+    canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_req = f"{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    scope = f"{date_stamp}/{region}/s3/aws4_request"
+    string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canonical_req.encode()).hexdigest()}"
+    def sign(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+    k_date = sign(f"AWS4{sk}".encode(), date_stamp)
+    k_region = sign(k_date, region)
+    k_service = sign(k_region, "s3")
+    k_signing = sign(k_service, "aws4_request")
+    sig = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    auth = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+    url = f"{endpoint}{path}" + (f"?{query}" if query else "")
+    req = urllib.request.Request(url, data=body if method in ("PUT", "POST") else None, method=method)
+    req.add_header("x-amz-date", amz_date)
+    req.add_header("x-amz-content-sha256", payload_hash)
+    req.add_header("Authorization", auth)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status
+
+assert sigv4_req("PUT", f"/{bucket}") == 200
+policy = json.dumps({
+    "Version": "2012-10-17",
+    "Statement": [{
+        "Effect": "Allow",
+        "Principal": {"AWS": ["*"]},
+        "Action": ["s3:GetObject"],
+        "Resource": [f"arn:aws:s3:::{bucket}/*"],
+    }],
+}).encode()
+assert sigv4_req("PUT", f"/{bucket}", query="policy=", body=policy) in (200, 204)
+PY
+
+# Helper to run publish.sh against MinIO + strict_s3_proxy on Linux natively or inside Linux container on macOS.
+proxy_log="${tmp_root}/proxy.jsonl"
+proxy_port_file="${tmp_root}/proxy.port"
+touch "${proxy_log}"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  python3 -I "${SCRIPT_DIR}/strict_s3_proxy.py" \
+    --upstream "http://127.0.0.1:${minio_port}" \
+    --bucket "${TEST_BUCKET}" \
+    --log-file "${proxy_log}" \
+    --port-file "${proxy_port_file}" &
+  proxy_pid=$!
+  wait_for_port_file "${proxy_port_file}" pid "${proxy_pid}" 15
+  proxy_port="$(cat "${proxy_port_file}")"
+  proxy_url="http://127.0.0.1:${proxy_port}"
+
+  run_publish_s3_local() {
+    S3_ENDPOINT_URL="${proxy_url}" \
+    R2_BUCKET="${TEST_BUCKET}" \
+    S3_REGION="auto" \
+    S3_ACCESS_KEY_ID="${TEST_ACCESS_KEY}" \
+    S3_SECRET_ACCESS_KEY="${TEST_SECRET_KEY}" \
+      bash "${SCRIPT_DIR}/publish.sh" s3-local \
+        --inflexa-catalog "${inflexa_catalog_linux_bin}" \
+        --rattler-build "${rattler_build_bin}" \
+        --rattler-index "${rattler_index_bin}" \
+        "$@"
+  }
+else
+  # On macOS, run strict_s3_proxy.py inside a Linux container sharing MinIO's network namespace
+  # so 127.0.0.1 reaches both MinIO (9000) and the proxy cleanly, and run Linux publish tools natively there!
+  proxy_cid="$(docker run -d \
+    --network "container:${minio_cid}" \
+    -v "${SCRIPT_DIR}:/dag-ci:ro" \
+    -v "${tmp_root}:${tmp_root}:rw" \
+    "${PYTHON_SLIM_IMAGE}" \
+    python3 -I /dag-ci/strict_s3_proxy.py \
+      --upstream "http://127.0.0.1:9000" \
+      --bucket "${TEST_BUCKET}" \
+      --log-file "${proxy_log}" \
+      --port-file "${proxy_port_file}")"
+  wait_for_port_file "${proxy_port_file}" container "${proxy_cid}" 15
+  proxy_port="$(cat "${proxy_port_file}")"
+  proxy_url="http://127.0.0.1:${proxy_port}"
+
+  run_publish_s3_local() {
+    docker run --rm \
+      --network "container:${minio_cid}" \
+      -v "${SCRIPT_DIR}:/dag-ci:ro" \
+      -v "${inflexa_catalog_linux_bin}:/usr/local/bin/inflexa-catalog:ro" \
+      -v "${tmp_root}:${tmp_root}:rw" \
+      -e "S3_ENDPOINT_URL=${proxy_url}" \
+      -e "R2_BUCKET=${TEST_BUCKET}" \
+      -e "S3_REGION=auto" \
+      -e "S3_ACCESS_KEY_ID=${TEST_ACCESS_KEY}" \
+      -e "S3_SECRET_ACCESS_KEY=${TEST_SECRET_KEY}" \
+      "${PYTHON_SLIM_IMAGE}" \
+      bash /dag-ci/publish.sh s3-local \
+        --inflexa-catalog /usr/local/bin/inflexa-catalog \
+        --rattler-build "${rattler_build_bin}" \
+        --rattler-index "${rattler_index_bin}" \
+        "$@"
+  }
+fi
+
+# Proxy live HTTP self-test (D12, KF29, CF13): send real HTTP requests through the running
+# proxy and assert HTTP 400 on unconditional .conda PUT, unconditional repodata PUT, wildcard
+# `If-Match: *` repodata PUT (CF13), and virtual-host Host header!
+: > "${proxy_log}"
+proxy_http_check='
+import http.client, json, sys
+from pathlib import Path
+port, bucket, log_path = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+cases = [
+    ("PUT", f"/{bucket}/noarch/a-1-0.conda", {"Host": f"127.0.0.1:{port}"}, b"x"),
+    ("PUT", f"/{bucket}/noarch/repodata.json", {"Host": f"127.0.0.1:{port}"}, b"{}"),
+    ("PUT", f"/{bucket}/noarch/repodata.json", {"Host": f"127.0.0.1:{port}", "If-Match": "*"}, b"{}"),
+    ("PUT", f"/{bucket}/noarch/repodata.json", {"Host": f"127.0.0.1:{port}", "If-Match": "W/\"abc\""}, b"{}"),
+    ("PUT", f"/{bucket}/noarch/repodata.json", {"Host": f"127.0.0.1:{port}", "If-Match": "\"a\", \"b\""}, b"{}"),
+    ("GET", f"/{bucket}/noarch/repodata.json", {"Host": f"{bucket}.localhost:{port}"}, b""),
+]
+for method, path, headers, body in cases:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 400, f"expected HTTP 400 for {method} {path} {headers}, got {resp.status}"
+    finally:
+        conn.close()
+entries = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+assert len(entries) == 6 and all(e["status"] == 400 and e["rejected_reason"] for e in entries), entries
+'
+if [[ "$(uname -s)" == "Linux" ]]; then
+  python3 -I -c "${proxy_http_check}" "${proxy_port}" "${TEST_BUCKET}" "${proxy_log}"
+else
+  docker run --rm --network "container:${minio_cid}" -v "${tmp_root}:${tmp_root}:rw" \
+    "${PYTHON_SLIM_IMAGE}" python3 -I -c "${proxy_http_check}" "${proxy_port}" "${TEST_BUCKET}" "${proxy_log}"
+fi
+
+echo "=== [6/7] Two-phase publish.sh negative Phase 1 tests + positive publish + 412 duplicate + incremental publish (D8, C1, C2) ==="
+# Prepare clean upload staging dir containing ONLY build1's .conda files.
+pub1_pkgs="${tmp_root}/pub1-pkgs"
+mkdir -p "${pub1_pkgs}/noarch" "${pub1_pkgs}/${native_platform}"
+cp -- "${build1_out}"/noarch/*.conda "${pub1_pkgs}/noarch/"
+cp -- "${build1_out}/${native_platform}"/*.conda "${pub1_pkgs}/${native_platform}/"
+pub1_manifest="${tmp_root}/pub1-manifest.sha256"
+cp -- "${build1_out}/manifest.sha256" "${pub1_manifest}"
+pub1_manifest_sha="$(sha256_of "${pub1_manifest}")"
+
+: > "${proxy_log}"
+
+# Phase 1 negative 1: tampered archive -> zero PUTs.
+tampered_pkgs="${tmp_root}/pub1-tampered"
+cp -R "${pub1_pkgs}" "${tampered_pkgs}"
+printf 'BAD' >> "$(find "${tampered_pkgs}" -name '*.conda' | head -n 1)"
+if run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/run1 \
+  --packages-dir "${tampered_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>"${tmp_root}/p1.err"; then
+  echo "error: tampered archive must fail Phase 1" >&2; exit 1
+fi
+grep -q "archive sha256 mismatch" "${tmp_root}/p1.err"
+
+# Phase 1 negative 2 (Codex C1): simultaneous archive + manifest replacement against original expected manifest digest -> zero PUTs!
+sub_manifest="${tmp_root}/sub-manifest.sha256"
+python3 -I - "${tampered_pkgs}" "${sub_manifest}" <<'PY'
+import hashlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+lines = []
+for p in sorted(root.rglob("*.conda")):
+    rel = p.relative_to(root).as_posix()
+    lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {rel}")
+Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+if run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/run1 \
+  --packages-dir "${tampered_pkgs}" --manifest "${pub1_manifest_sha}:${sub_manifest}" 2>"${tmp_root}/p1-c1.err"; then
+  echo "error: simultaneous archive+manifest substitution must fail Phase 1 (C1)" >&2; exit 1
+fi
+grep -q "manifest file sha256 mismatch" "${tmp_root}/p1-c1.err"
+
+# Phase 1 negative 3: extra unmanifested .conda file -> zero PUTs.
+extra_pkgs="${tmp_root}/pub1-extra"
+cp -R "${pub1_pkgs}" "${extra_pkgs}"
+cp -- "$(find "${extra_pkgs}/noarch" -name '*.conda' | head -n 1)" "${extra_pkgs}/noarch/sneaky-1.0-0.conda"
+if run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/run1 \
+  --packages-dir "${extra_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>"${tmp_root}/p1-extra.err"; then
+  echo "error: extra unmanifested .conda must fail Phase 1" >&2; exit 1
+fi
+grep -q "mismatch against verified manifests" "${tmp_root}/p1-extra.err"
+
+# Phase 1 negative 4 & 5 (Codex C2): test-prefix without --prefix, production with --prefix, unsafe --prefix -> zero PUTs.
+if run_publish_s3_local --publish-mode test-prefix \
+  --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>"${tmp_root}/p1-c2a.err"; then
+  echo "error: test-prefix without --prefix must fail Phase 1 (C2)" >&2; exit 1
+fi
+grep -q -- "--prefix is required" "${tmp_root}/p1-c2a.err"
+
+if run_publish_s3_local --publish-mode production --prefix ci-smoke/run1 \
+  --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>"${tmp_root}/p1-c2b.err"; then
+  echo "error: production with --prefix must fail Phase 1 (C2)" >&2; exit 1
+fi
+grep -q -- "--prefix must be empty" "${tmp_root}/p1-c2b.err"
+
+for bad_pref in "../escape" "noarch/x" "linux-64" "ci//bad" "ci/trailing/" "ci/." "ci/./run1"; do
+  if run_publish_s3_local --publish-mode test-prefix --prefix "${bad_pref}" \
+    --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>/dev/null; then
+    echo "error: unsafe prefix ${bad_pref} must fail Phase 1" >&2; exit 1
+  fi
+done
+
+# Phase 1 negative 6 (CF12): `--plan` naming a planned locked archive whose digest differs
+# from the built manifest MUST fail Phase 1 with zero S3 writes!
+bad_cf12_plan="${tmp_root}/bad-cf12-plan.json"
+first_rel="$(head -n 1 "${pub1_manifest}" | awk '{print $2}')"
+first_sd="${first_rel%%/*}"
+first_fn="${first_rel#*/}"
+printf '{"planned_locked_archives":[{"subdir":"%s","filename":"%s","sha256":"%s"}]}\n' \
+  "${first_sd}" "${first_fn}" "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" > "${bad_cf12_plan}"
+if run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/run1 \
+  --plan "${bad_cf12_plan}" \
+  --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>"${tmp_root}/p1-cf12.err"; then
+  echo "error: CF12 planned_locked_archives mismatch must fail Phase 1" >&2; exit 1
+fi
+grep -q "planned locked archive" "${tmp_root}/p1-cf12.err"
+
+# Assert ZERO S3 requests were sent during all Phase 1 negative checks!
+if [[ -s "${proxy_log}" ]]; then
+  echo "error: Phase 1 failures leaked S3 requests:" >&2
+  cat "${proxy_log}" >&2
+  exit 1
+fi
+
+# KF19: Empty manifest exits 0 with zero S3 writes.
+empty_pub_dir="${tmp_root}/pub-empty-pkgs"
+mkdir -p "${empty_pub_dir}"
+empty_pub_manifest="${tmp_root}/pub-empty.sha256"
+: > "${empty_pub_manifest}"
+empty_pub_sha="$(sha256_of "${empty_pub_manifest}")"
+run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/empty \
+  --packages-dir "${empty_pub_dir}" \
+  --manifest "${empty_pub_sha}:${empty_pub_manifest}"
+if [[ -s "${proxy_log}" ]]; then
+  echo "error: empty-manifest publish leaked S3 requests:" >&2
+  cat "${proxy_log}" >&2
+  exit 1
+fi
+
+# KF19: Positive `--publish-mode production` (bucket root, no --prefix) against local MinIO + strict proxy.
+prod_pkgs="${tmp_root}/pub-prod-pkgs"
+mkdir -p "${prod_pkgs}/noarch"
+cp -- "${build1_out}"/noarch/*.conda "${prod_pkgs}/noarch/"
+prod_manifest="${tmp_root}/pub-prod.sha256"
+cp -- "${build1_out}/manifest-noarch.sha256" "${prod_manifest}"
+prod_manifest_sha="$(sha256_of "${prod_manifest}")"
+: > "${proxy_log}"
+run_publish_s3_local \
+  --publish-mode production \
+  --packages-dir "${prod_pkgs}" \
+  --manifest "${prod_manifest_sha}:${prod_manifest}"
+python3 -I - "${proxy_log}" "${TEST_BUCKET}" <<'PY'
+import json, sys
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+bucket = sys.argv[2]
+assert not [e for e in entries if e["rejected_reason"] is not None], entries
+root_puts = [e for e in entries if e["method"] == "PUT" and e["path"].startswith(f"/{bucket}/noarch/") and e["path"].endswith(".conda")]
+assert len(root_puts) == 1 and root_puts[0]["if_none_match"] == "*", root_puts
+PY
+: > "${proxy_log}"
+
+# Phase 2 positive publish #1 into `test-prefix` (`ci-smoke/run1`) with matching `--plan` (CF12).
+good_cf12_plan="${tmp_root}/good-cf12-plan.json"
+first_sha="$(head -n 1 "${pub1_manifest}" | awk '{print $1}')"
+printf '{"planned_locked_archives":[{"subdir":"%s","filename":"%s","sha256":"%s"}]}\n' \
+  "${first_sd}" "${first_fn}" "${first_sha}" > "${good_cf12_plan}"
+run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/run1 \
+  --plan "${good_cf12_plan}" \
+  --packages-dir "${pub1_pkgs}" \
+  --manifest "${pub1_manifest_sha}:${pub1_manifest}"
+
+# Assert proxy log recorded If-None-Match: * on every .conda PUT, ETag preconditions on every
+# repodata PUT, and zero rejected requests.
+python3 -I - "${proxy_log}" <<'PY'
+import json, sys
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+assert entries, "expected S3 requests in proxy log"
+rejected = [e for e in entries if e["rejected_reason"] is not None]
+assert not rejected, f"proxy rejected requests: {rejected}"
+conda_puts = [e for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda")]
+assert len(conda_puts) == 3, f"expected 3 .conda PUTs, got {len(conda_puts)}: {conda_puts}"
+for e in conda_puts:
+    assert e["if_none_match"] == "*", f".conda PUT missing If-None-Match: *: {e}"
+    assert e["status"] == 200, e
+repodata_puts = [e for e in entries if e["method"] == "PUT" and "repodata" in e["path"]]
+assert repodata_puts, "expected repodata PUTs"
+for e in repodata_puts:
+    assert e["if_none_match"] == "*" or e["if_match"], f"repodata PUT missing ETag precondition: {e}"
+PY
+
+# Write-once duplicate check: re-publishing identical archives without --force MUST fail with HTTP 412!
+: > "${proxy_log}"
+if run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/run1 \
+  --packages-dir "${pub1_pkgs}" \
+  --manifest "${pub1_manifest_sha}:${pub1_manifest}" >"${tmp_root}/dup.log" 2>&1; then
+  echo "error: duplicate write-once publish unexpectedly succeeded" >&2
+  exit 1
+fi
+python3 -I - "${proxy_log}" <<'PY'
+import json, sys
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+assert any(e["method"] == "PUT" and e["path"].endswith(".conda") and e["status"] == 412 for e in entries), entries
+PY
+
+# Incremental second publish: add a 4th package `dag-inc.pkg` (dotted name matching R packages like
+# `r-data.table`), run `inflexa-catalog dag-plan` against live MinIO channel, verify unchanged packages are skipped,
+# build, gate, & publish ONLY `dag-inc.pkg`, verify existing packages stay intact!
+mkdir -p "${recipes_src}/dag-inc.pkg"
+cat > "${recipes_src}/dag-inc.pkg/recipe.yaml" <<'YAML'
+package:
+  name: dag-inc.pkg
+  version: "1.0.0"
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - mkdir -p "$PREFIX/share/dag-inc.pkg"
+  - echo "incremental-ok" > "$PREFIX/share/dag-inc.pkg/marker.txt"
+
+requirements:
+  run:
+  - dag-mid ==1.0.0
+
+about:
+  license: Apache-2.0
+  summary: Fixture incremental second-publish package with dotted name
+YAML
+
+minio_chan_url="http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/run1"
+plan2_out="${tmp_root}/plan2-out"
+"${inflexa_catalog_bin}" dag-plan \
+  --recipes-dir "${recipes_src}" \
+  --channel "${minio_chan_url}" \
+  --out-dir "${plan2_out}"
+
+python3 -I - "${plan2_out}/plan.json" "${native_platform}" <<'PY'
+import json, sys
+from pathlib import Path
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+plat = sys.argv[2]
+assert doc["absent_noarch"] == ["dag-inc.pkg"], doc
+assert "dag-mid" in doc["skipped"]["noarch"], doc
+assert "dag-base" in doc["skipped"][plat] and "dag-top" in doc["skipped"][plat], doc
+PY
+
+inc_recipes="${tmp_root}/inc-recipes"
+mkdir -p "${inc_recipes}"
+cp -R "${recipes_src}/dag-inc.pkg" "${inc_recipes}/"
+inc_build_out="${tmp_root}/inc-build-out"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${inc_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${inc_build_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${build1_out}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+
+inc_manifest_sha="$(sha256_of "${inc_build_out}/manifest.sha256")"
+bash "${SCRIPT_DIR}/gate.sh" packages \
+  --packages-dir "${inc_build_out}" \
+  --manifest "${inc_manifest_sha}:${inc_build_out}/manifest.sha256" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --channel "file://${build1_out}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"}
+
+pub2_pkgs="${tmp_root}/pub2-pkgs"
+mkdir -p "${pub2_pkgs}/noarch"
+cp -- "${inc_build_out}"/noarch/*.conda "${pub2_pkgs}/noarch/"
+pub2_manifest="${tmp_root}/pub2-manifest.sha256"
+cp -- "${inc_build_out}/manifest.sha256" "${pub2_manifest}"
+pub2_manifest_sha="$(sha256_of "${pub2_manifest}")"
+
+: > "${proxy_log}"
+run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/run1 \
+  --packages-dir "${pub2_pkgs}" \
+  --manifest "${pub2_manifest_sha}:${pub2_manifest}"
+
+# Confirm incremental update preserved existing packages AND added dag-inc.pkg with If-Match on repodata.json!
+python3 -I - "${proxy_log}" "${minio_chan_url}" <<'PY'
+import json, sys, urllib.request
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+assert not [e for e in entries if e["rejected_reason"] is not None], entries
+assert any(e["method"] == "PUT" and e["path"].endswith("/noarch/repodata.json") and e["if_match"] for e in entries), entries
+
+repodata = json.loads(urllib.request.urlopen(f"{sys.argv[2]}/noarch/repodata.json", timeout=15).read().decode())
+names = {rec["name"] for rec in repodata["packages.conda"].values()}
+assert {"dag-mid", "dag-inc.pkg"}.issubset(names), f"existing package lost after incremental publish: {names}"
+PY
+
+# C295 end-to-end reproducibility test on the `.conda` path:
+# Rebuild already-published `dag-base` (`1.0.0`) with identical `(subdir, name, version, filename)`
+# but different archive bytes (`rebuilt_sha256 != published_sha256`).
+# 1) `build.sh` MUST report a reproducibility finding in `reproducibility-findings.json`,
+#    consume the PUBLISHED bytes (without `repro-drift.txt`) in downstream `dag-repro-child`,
+#    and omit `dag-base` from `manifest.sha256` (never overwriting it).
+# 2) `publish.sh --channel` given a drifted `dag-base` alongside a new `dag-repro-child` MUST
+#    report the reproducibility finding, send ZERO `PUT` for `dag-base`, publish ONLY `dag-repro-child`,
+#    and leave the original published `dag-base` bytes on MinIO untouched!
+orig_base_line="$(grep "  ${native_platform}/dag-base-1.0.0-" "${pub1_manifest}")"
+orig_base_sha="$(awk '{print $1}' <<<"${orig_base_line}")"
+orig_base_rel="$(awk '{print $2}' <<<"${orig_base_line}")"
+orig_base_fn="${orig_base_rel#*/}"
+orig_base_build="${orig_base_fn#dag-base-1.0.0-}"
+orig_base_build="${orig_base_build%.conda}"
+
+repro_recipes="${tmp_root}/repro-recipes"
+mkdir -p "${repro_recipes}/dag-base" "${repro_recipes}/dag-repro-child"
+cat > "${repro_recipes}/dag-base/recipe.yaml" <<YAML
+package:
+  name: dag-base
+  version: "1.0.0"
+
+build:
+  number: 0
+  string: "${orig_base_build}"
+  script:
+  - mkdir -p "\$PREFIX/share/dag-base"
+  - echo "NON_REPRODUCIBLE_DRIFT" > "\$PREFIX/share/dag-base/repro-drift.txt"
+
+about:
+  license: Apache-2.0
+  summary: Drifted rebuild of already-published dag-base for C295 test
+YAML
+
+cat > "${repro_recipes}/dag-repro-child/recipe.yaml" <<'YAML'
+package:
+  name: dag-repro-child
+  version: "1.0.0"
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - test ! -f "$PREFIX/share/dag-base/repro-drift.txt"
+  - test -f "$PREFIX/lib/libdagbase.so.1"
+  - mkdir -p "$PREFIX/share/dag-repro-child"
+  - echo "used-published-artifact" > "$PREFIX/share/dag-repro-child/ok.txt"
+
+requirements:
+  host:
+  - dag-base ==1.0.0
+  run:
+  - dag-base ==1.0.0
+
+about:
+  license: Apache-2.0
+  summary: Proves downstream wave uses published dag-base artifact under C295
+YAML
+
+# On macOS, container `rattler-build` reaches MinIO via `host.docker.internal`, while host
+# `inflexa-catalog` reaches MinIO via `127.0.0.1`; pass a local file mirror of the live channel
+# to `build.sh` AND pass MinIO HTTP URL to `publish.sh --channel` inside the Linux container!
+live_repro_chan="${tmp_root}/live-repro-chan"
+mkdir -p "${live_repro_chan}/noarch" "${live_repro_chan}/${native_platform}" "${live_repro_chan}/${other_platform}"
+cp -R "${build1_out}/noarch"/* "${live_repro_chan}/noarch/"
+cp -R "${build1_out}/${native_platform}"/* "${live_repro_chan}/${native_platform}/"
+run_index_channel_fs "${rattler_index_bin}" "${live_repro_chan}" "${runtime_image}"
+
+repro_build_out="${tmp_root}/repro-build-out"
+if ! bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${repro_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${repro_build_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${live_repro_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2 2>"${tmp_root}/c295-build.err"; then
+  cat "${tmp_root}/c295-build.err" >&2
+  exit 1
+fi
+
+grep -q '\[reproducibility-finding\]' "${tmp_root}/c295-build.err"
+# C301 Point 2 proof: C295 reconciliation in `build.sh` MUST stage reconciled archives in ephemeral
+# tmp_work, NEVER writing `.conda` outputs into persistent `${rattler_cache}/conda/`.
+test ! -d "${rattler_cache}/conda"
+if grep -q "  ${orig_base_rel}" "${repro_build_out}/manifest.sha256"; then
+  echo "error: C295 build.sh included already-published drifted archive in manifest.sha256" >&2
+  exit 1
+fi
+grep -q '  noarch/dag-repro-child-1.0.0-' "${repro_build_out}/manifest.sha256"
+# CF55 proof: reconciled `status=published` archive is emitted into `manifest-reconciled.sha256`.
+grep -q "^${orig_base_sha}  ${orig_base_rel}$" "${repro_build_out}/manifest-reconciled.sha256"
+python3 -I - "${repro_build_out}/reproducibility-findings.json" "${orig_base_fn}" "${orig_base_sha}" <<'PY'
+import json, sys
+from pathlib import Path
+findings = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert len(findings) == 1, findings
+f = findings[0]
+assert f["filename"] == sys.argv[2], f
+assert f["published_sha256"] == sys.argv[3], f
+assert f["rebuilt_sha256"] != sys.argv[3], f
+PY
+
+# Now build drifted `dag-base` cold (so it enters staging) and pass it + `dag-repro-child` to
+# `publish.sh --channel` against live MinIO: MUST report reproducibility finding, send ZERO PUT
+# for `dag-base`, publish ONLY `dag-repro-child`, and preserve original MinIO `dag-base` SHA-256!
+drift_only_recipes="${tmp_root}/drift-only-recipes"
+mkdir -p "${drift_only_recipes}"
+cp -R "${repro_recipes}/dag-base" "${drift_only_recipes}/"
+drift_only_out="${tmp_root}/drift-only-out"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "${drift_only_recipes}" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${drift_only_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${empty_chan}" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+
+pub3_pkgs="${tmp_root}/pub3-pkgs"
+mkdir -p "${pub3_pkgs}/noarch" "${pub3_pkgs}/${native_platform}"
+cp -- "${repro_build_out}"/noarch/dag-repro-child-*.conda "${pub3_pkgs}/noarch/"
+cp -- "${drift_only_out}/${orig_base_rel}" "${pub3_pkgs}/${orig_base_rel}"
+pub3_manifest="${tmp_root}/pub3-manifest.sha256"
+"${inflexa_catalog_bin}" write-manifest \
+  --packages-dir "${pub3_pkgs}" \
+  --out "${pub3_manifest}" \
+  --subdir noarch --subdir "${native_platform}" >/dev/null
+pub3_manifest_sha="$(sha256_of "${pub3_manifest}")"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  pub3_chan_url="${minio_chan_url}"
+else
+  pub3_chan_url="http://127.0.0.1:9000/${TEST_BUCKET}/ci-smoke/run1"
+fi
+: > "${proxy_log}"
+pub3_effective="${tmp_root}/pub3-effective.sha256"
+if ! run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/run1 \
+  --channel "${pub3_chan_url}" \
+  --reproducibility-out "${tmp_root}/pub3-repro.json" \
+  --effective-manifest-out "${pub3_effective}" \
+  --packages-dir "${pub3_pkgs}" \
+  --manifest "${pub3_manifest_sha}:${pub3_manifest}" 2>"${tmp_root}/c295-pub.err"; then
+  cat "${tmp_root}/c295-pub.err" >&2
+  exit 1
+fi
+
+grep -q '\[reproducibility-finding\]' "${tmp_root}/c295-pub.err"
+# KF45 / CF49 proof: reconciled effective manifest holds `orig_base_sha` (published bytes) + new `dag-repro-child`.
+grep -q "^${orig_base_sha}  ${orig_base_rel}$" "${pub3_effective}"
+grep -q '  noarch/dag-repro-child-1.0.0-' "${pub3_effective}"
+python3 -I - "${tmp_root}/pub3-repro.json" "${proxy_log}" "${minio_chan_url}/${orig_base_rel}" "${orig_base_fn}" "${orig_base_sha}" <<'PY'
+import hashlib, json, sys, urllib.request
+from pathlib import Path
+
+findings = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert len(findings) == 1 and findings[0]["filename"] == sys.argv[4], findings
+assert findings[0]["published_sha256"] == sys.argv[5] and findings[0]["rebuilt_sha256"] != sys.argv[5], findings
+
+entries = [json.loads(l) for l in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if l.strip()]
+conda_puts = [e for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda")]
+assert len(conda_puts) == 1 and "dag-repro-child" in conda_puts[0]["path"], conda_puts
+assert not any(sys.argv[4] in e["path"] for e in conda_puts), conda_puts
+
+live_bytes = urllib.request.urlopen(sys.argv[3], timeout=15).read()
+live_sha = hashlib.sha256(live_bytes).hexdigest()
+assert live_sha == sys.argv[5], f"published archive overwritten! expected {sys.argv[5]}, got {live_sha}"
+PY
+
+# CF55 end-to-end unlocked all-reconciled publish + smoke-install test:
+# Empty new-build manifest + `manifest-reconciled.sha256` from `build.sh` (NO `--plan`) ->
+# `publish.sh` confirms reconciled digest against live MinIO, sends ZERO PUTs, writes
+# `cf55-effective.sha256`, and `smoke-install.sh` installs the reconciled package anonymously!
+cf55_empty_pkgs="${tmp_root}/cf55-empty-pkgs"
+mkdir -p "${cf55_empty_pkgs}"
+cf55_rec_sha="$(sha256_of "${repro_build_out}/manifest-reconciled.sha256")"
+cf55_effective="${tmp_root}/cf55-effective.sha256"
+: > "${proxy_log}"
+run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/run1 \
+  --channel "${pub3_chan_url}" \
+  --effective-manifest-out "${cf55_effective}" \
+  --packages-dir "${cf55_empty_pkgs}" \
+  --manifest "${empty_pub_sha}:${empty_pub_manifest}" \
+  --reconciled-manifest "${cf55_rec_sha}:${repro_build_out}/manifest-reconciled.sha256"
+test ! -s "${proxy_log}"
+grep -q "^${orig_base_sha}  ${orig_base_rel}$" "${cf55_effective}"
+
+echo "=== [7/7] Anonymous pixi install smoke tests: HTTP, C295 effective manifest (KF45/CF49/CF55), --expect-archive, file://, empty fallback, PUT 200 fail, timeout fail, wrong-arch fail (D9, W3, KF15, CF07) ==="
+bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http \
+  --check-write-reject \
+  --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --manifest "${cf55_effective}" \
+  --retry-seconds 10
+
+bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http \
+  --check-write-reject \
+  --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --manifest "${pub3_effective}" \
+  --expect-archive "${orig_base_rel}" \
+  --retry-seconds 10
+
+# KF45 / CF49 negative contrast: pre-reconciliation manifest with drifted rebuilt sha256 MUST fail smoke!
+if bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http \
+  --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --manifest "${pub3_manifest}" \
+  --expect-archive "${orig_base_rel}" \
+  --retry-seconds 5 2>"${tmp_root}/cf49-pre.err"; then
+  echo "error: pre-reconciliation manifest with drifted sha256 unexpectedly passed smoke-install.sh" >&2
+  exit 1
+fi
+grep -q "sha256 mismatch" "${tmp_root}/cf49-pre.err"
+
+bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http \
+  --check-write-reject \
+  --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --manifest "${pub2_manifest}" \
+  --retry-seconds 10
+
+# KF15 + CF20: Explicit `--expect-archive` positive case (taking priority over earlier-sorted
+# manifest entries!) + empty-manifest fallback case.
+inc_rel="$(awk '{print $2}' "${pub2_manifest}")"
+bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http \
+  --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --manifest "${pub1_manifest}" \
+  --expect-archive "${inc_rel}" \
+  --retry-seconds 10 > "${tmp_root}/cf20-smoke.log"
+grep -q "verified ${inc_rel}" "${tmp_root}/cf20-smoke.log"
+
+bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http \
+  --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --manifest "${empty_pub_manifest}" \
+  --retry-seconds 5
+
+# KF15: `file://` mode indexed with SHA-256-locked `rattler-index fs`.
+file_chan_dir="${tmp_root}/smoke-file-chan"
+mkdir -p "${file_chan_dir}/noarch" "${file_chan_dir}/linux-64" "${file_chan_dir}/linux-aarch64"
+cp -- "${build1_out}"/noarch/*.conda "${inc_build_out}"/noarch/*.conda "${file_chan_dir}/noarch/"
+cp -- "${build1_out}/${native_platform}"/*.conda "${file_chan_dir}/${native_platform}/"
+run_index_channel_fs "${rattler_index_bin}" "${file_chan_dir}" "${runtime_image}"
+bash "${SCRIPT_DIR}/smoke-install.sh" "file://${file_chan_dir}" \
+  --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --expect-archive "${inc_rel}" \
+  --retry-seconds 5
+
+# KF15: Anonymous PUT returning HTTP 200 MUST fail `--check-write-reject`.
+put200_dir="${tmp_root}/put200-root"
+mkdir -p "${put200_dir}/chan"
+cp -R "${file_chan_dir}"/* "${put200_dir}/chan/"
+put200_port_file="${tmp_root}/put200.port"
+python3 -I - "${put200_dir}" "${put200_port_file}" <<'PY' &
+import http.server, os, sys
+os.chdir(sys.argv[1])
+class WritableHandler(http.server.SimpleHTTPRequestHandler):
+    def do_PUT(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, fmt, *args): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), WritableHandler)
+open(sys.argv[2], "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+put200_srv_pid=$!
+wait_for_port_file "${put200_port_file}" pid "${put200_srv_pid}" 15
+put200_port="$(cat "${put200_port_file}")"
+if bash "${SCRIPT_DIR}/smoke-install.sh" "http://127.0.0.1:${put200_port}/chan" \
+  --local-http --check-write-reject --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" --retry-seconds 2 2>"${tmp_root}/put200b.err"; then
+  echo "error: smoke-install.sh unexpectedly passed on HTTP 200 anonymous PUT" >&2
+  exit 1
+fi
+grep -q "returned HTTP 200" "${tmp_root}/put200b.err"
+kill "${put200_srv_pid}" 2>/dev/null || true
+wait "${put200_srv_pid}" 2>/dev/null || true
+put200_srv_pid=""
+
+# KF15: Missing expected archive convergence timeout MUST fail closed.
+if bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --expect-archive "noarch/does-not-exist-1.0.0-0.conda" \
+  --retry-seconds 1 2>"${tmp_root}/smoke-timeout.err"; then
+  echo "error: smoke-install.sh unexpectedly passed for missing expected archive" >&2
+  exit 1
+fi
+grep -q "did not converge" "${tmp_root}/smoke-timeout.err"
+
+# KF15 & CF07: Malformed --expect-archive and opposite-arch --expect-archive MUST fail closed.
+if bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --expect-archive "noarch/../escape-1.0.0-0.conda" 2>"${tmp_root}/smoke-badarch.err"; then
+  echo "error: smoke-install.sh accepted malformed --expect-archive" >&2
+  exit 1
+fi
+grep -q "invalid expected archive entry" "${tmp_root}/smoke-badarch.err"
+
+if bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
+  --local-http --platform "${native_platform}" \
+  --inflexa-catalog-bin "${inflexa_catalog_bin}" \
+  --expect-archive "${other_platform}/r-onlyother-1.0.0-0.conda" 2>"${tmp_root}/smoke-wrongplat.err"; then
+  echo "error: smoke-install.sh silently skipped opposite-arch --expect-archive (CF07)" >&2
+  exit 1
+fi
+grep -q "no archive compatible with --platform" "${tmp_root}/smoke-wrongplat.err"
+
+# Negative smoke-install URL checks (including KF27 double trailing slash, dot segments, reserved).
+for bad_url in \
+  "https://evil.example" \
+  "http://packages.inflexa.dev" \
+  "https://packages.inflexa.dev/../escape" \
+  "https://packages.inflexa.dev/ci//" \
+  "https://packages.inflexa.dev/ci/." \
+  "https://packages.inflexa.dev/ci/./run1" \
+  "https://packages.inflexa.dev/noarch/x"; do
+  if bash "${SCRIPT_DIR}/smoke-install.sh" "${bad_url}" \
+    --inflexa-catalog-bin "${inflexa_catalog_bin}" 2>/dev/null; then
+    echo "error: smoke-install.sh accepted disallowed URL ${bad_url}" >&2
+    exit 1
+  fi
+done
+
+echo "=== ALL scripts/dag-ci/test.sh CHECKS PASSED (${native_platform}) ==="

@@ -5,15 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "R source pin validation and the tools environment R-package ban in pixi.lock"
+description = "CI and repository tools for catalog validation, DAG planning, archive pre-caching, and manifest verification"
 
 [dependencies]
+clap.workspace = true
+hex.workspace = true
+inflexa-pkg = { path = "../inflexa-pkg" }
+rattler_conda_types.workspace = true
+rattler_digest.workspace = true
 rattler_lock.workspace = true
+regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
+url.workspace = true
+walkdir.workspace = true
+yaml_serde.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

@@ -1,5 +1,10 @@
+pub mod cache_prep;
+pub mod dag_common;
+pub mod dag_plan;
 pub mod lock;
+pub mod manifest;
 pub mod r_sources;
+pub mod repodata;
 
 use std::fmt;
 use std::fs::File;
@@ -16,6 +21,7 @@ pub enum CatalogError {
     Lock(String),
     Validation(Vec<String>),
     Usage(String),
+    Dag(String),
 }
 
 impl fmt::Display for CatalogError {
@@ -38,6 +44,10 @@ impl fmt::Display for CatalogError {
                 Ok(())
             }
             Self::Usage(msg) => write!(f, "{msg}"),
+            Self::Dag(msg) => {
+                write!(f, "error: ")?;
+                write_escaped_diagnostic(f, msg)
+            }
         }
     }
 }
@@ -46,12 +56,37 @@ impl std::error::Error for CatalogError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Toml(_) | Self::Lock(_) | Self::Validation(_) | Self::Usage(_) => None,
+            Self::Toml(_) | Self::Lock(_) | Self::Validation(_) | Self::Usage(_) | Self::Dag(_) => {
+                None
+            }
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
+
+impl From<inflexa_pkg::error::PkgError> for CatalogError {
+    fn from(err: inflexa_pkg::error::PkgError) -> Self {
+        use inflexa_pkg::error::PkgError;
+        match err {
+            PkgError::Io { path, source } => Self::Io { path, source },
+            PkgError::Usage(msg) => Self::Usage(msg),
+            other @ (PkgError::Config(_)
+            | PkgError::Project(_)
+            | PkgError::Lock(_)
+            | PkgError::Conflict(_)
+            | PkgError::Network { .. }
+            | PkgError::Solve(_)
+            | PkgError::Materialize(_)
+            | PkgError::Extract(_)
+            | PkgError::MissingLicense(_)
+            | PkgError::Sbom(_)
+            | PkgError::ElfAudit(_)
+            | PkgError::LoadCheck(_)
+            | PkgError::NotImplemented { .. }) => Self::Dag(other.to_string()),
+        }
+    }
+}
 
 fn write_escaped_diagnostic(f: &mut fmt::Formatter<'_>, msg: &str) -> fmt::Result {
     for ch in msg.chars() {
@@ -65,6 +100,14 @@ fn write_escaped_diagnostic(f: &mut fmt::Formatter<'_>, msg: &str) -> fmt::Resul
 }
 
 pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {
+    let bytes = read_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|err| CatalogError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })
+}
+
+pub(crate) fn read_bytes_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     let io_err = |source| CatalogError::Io {
         path: path.display().to_string(),
         source,
@@ -81,6 +124,5 @@ pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String>
             path.display()
         )]));
     }
-    String::from_utf8(buf)
-        .map_err(|err| io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))
+    Ok(buf)
 }
