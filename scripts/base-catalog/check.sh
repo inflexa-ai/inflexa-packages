@@ -51,7 +51,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   echo "must run as root: the check mounts the image with a loop device" >&2
   exit 2
 fi
-for tool in find bash realpath; do
+for tool in find bash realpath python3; do
   tool_path="$(command -v "${tool}")" || {
     echo "a tool of the check is not on the PATH: ${tool}" >&2
     exit 1
@@ -410,37 +410,44 @@ PY
 
 # Each symlink of a prefix resolves inside that prefix in the view of a
 # consumer, where the prefix is at its contract path: an absolute target is
-# below that path, and the link resolves below it and is there. A consumer
-# mounts `base-env/` alone, thus a link into `pkg-cache/` would not resolve.
+# below that path, `os.stat` succeeds, and `realpath(strict=True)` stays inside
+# that prefix. A consumer mounts `base-env/` alone, thus the prefix container
+# does not mount `pkg-cache/`. Each symlink of `pkg-cache/` resolves inside
+# `/opt/env`, `/opt/tools`, or `/pkg-cache` in a separate container that mounts
+# all three; dangling links (`ENOENT`) whose resolution stays inside those roots
+# are permitted. Both containers run `/usr/bin/python3 -I /catalog/check-links.py`
+# in `${builder}` as uid 1000:1000 (never `${runtime}`, whose python3 is in
+# `/opt/env/bin`).
 check_links() {
-  local name="each symlink of a prefix resolves inside its prefix" out rc=0
-  out="$(docker run --rm --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
+  local name="each symlink of a prefix resolves inside its prefix, and each symlink of pkg-cache resolves inside /opt/env, /opt/tools, or /pkg-cache"
+  local prefix_out="" cache_out="" out="" prefix_rc=0 cache_rc=0
+  prefix_out="$(docker run --rm --user 1000:1000 --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
     --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
     --mount "type=bind,source=${mountpoint}/base-tools,target=/opt/tools,readonly" \
-    "${runtime}" bash -ec '
-    for prefix in /opt/env /opt/tools; do
-      while IFS= read -r -d "" link; do
-        target="$(readlink "${link}")"
-        if [[ "${target}" == /* && "${target}" != "${prefix}" && "${target}" != "${prefix}"/* ]]; then
-          echo "${prefix}: ${link} -> ${target} is outside ${prefix}"
-          continue
-        fi
-        resolved="$(realpath -m "${link}")"
-        if [[ "${resolved}" != "${prefix}" && "${resolved}" != "${prefix}"/* ]]; then
-          echo "${prefix}: ${link} -> ${target} resolves outside the prefix"
-        elif [[ ! -e "${link}" ]]; then
-          echo "${prefix}: ${link} -> ${target} does not resolve in the prefix"
-        fi
-      done < <(find "${prefix}" -type l -print0)
-    done
-  ' 2>&1)" || rc=$?
-  if [[ "${rc}" -ne 0 ]]; then
-    fail "${name}" "the container exited ${rc}: $(tr '\n' ' ' <<<"${out}")"
-  elif [[ -z "${out}" ]]; then
+    --mount "type=bind,source=${here},target=/catalog,readonly" \
+    "${builder}" /usr/bin/python3 -I /catalog/check-links.py --scan /opt/env --scan /opt/tools 2>&1)" || prefix_rc=$?
+  cache_out="$(docker run --rm --user 1000:1000 --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
+    --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
+    --mount "type=bind,source=${mountpoint}/base-tools,target=/opt/tools,readonly" \
+    --mount "type=bind,source=${mountpoint}/pkg-cache,target=/pkg-cache,readonly" \
+    --mount "type=bind,source=${here},target=/catalog,readonly" \
+    "${builder}" /usr/bin/python3 -I /catalog/check-links.py --scan /pkg-cache --allow /opt/env --allow /opt/tools --allow /pkg-cache --allow-dangling 2>&1)" || cache_rc=$?
+  if [[ "${prefix_rc}" -eq 0 && "${cache_rc}" -eq 0 && -z "${prefix_out}" && -z "${cache_out}" ]]; then
     pass "${name}"
-  else
-    fail "${name}" "$(tr '\n' ';' <<<"${out}")"
+    return
   fi
+  if [[ "${prefix_rc}" -ne 0 && -z "${prefix_out}" ]]; then
+    prefix_out="prefix container exited ${prefix_rc}"
+  fi
+  if [[ "${cache_rc}" -ne 0 && -z "${cache_out}" ]]; then
+    cache_out="pkg-cache container exited ${cache_rc}"
+  fi
+  if [[ -n "${prefix_out}" && -n "${cache_out}" ]]; then
+    out="${prefix_out}"$'\n'"${cache_out}"
+  else
+    out="${prefix_out}${cache_out}"
+  fi
+  fail "${name}" "$(tr '\n' ';' <<<"${out}")"
 }
 
 # The image is root-owned on each node: no file gives a setuid or a setgid
@@ -502,7 +509,7 @@ fi
 # The daemon of docker resolves a bind source on the host: a link of the image
 # there would give a container a directory of the host. `[[ -L ]]` is lstat.
 sources_name="the bind sources of the check are directories of the image and not links"
-for source in "${mountpoint}" "${mountpoint}/base-env" "${mountpoint}/base-tools"; do
+for source in "${mountpoint}" "${mountpoint}/base-env" "${mountpoint}/base-tools" "${mountpoint}/pkg-cache"; do
   if [[ -L "${source}" ]]; then
     fail "${sources_name}" "${source#"${mountpoint}"/} is a link"
   elif [[ ! -d "${source}" ]]; then

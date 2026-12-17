@@ -48,7 +48,7 @@ made_opt_env=""
 # directories when no case left another file there.
 remove_opt_env() {
   if [[ -e /opt/env ]]; then
-    rm -f /opt/env/bin/env /opt/env/bin/find
+    rm -f /opt/env/bin/env /opt/env/bin/find /opt/env/bin/python3
     rmdir /opt/env/bin /opt/env 2>/dev/null ||
       echo "left on the host: /opt/env holds a file that no case made" >&2
   fi
@@ -60,6 +60,24 @@ cleanup() {
 }
 trap cleanup EXIT
 failures=0
+
+# run_check_once <image> / expect_out <name> <exit status> <text>: runs check.sh
+# once and asserts multiple independent failure lines from the same mutant image.
+check_rc=0 check_buf=""
+run_check_once() {
+  check_rc=0
+  check_buf="$(check "$1" 2>&1)" || check_rc=$?
+}
+expect_out() {
+  local name="$1" want_rc="$2" want_text="$3"
+  if [[ "${check_rc}" -eq "${want_rc}" ]] && grep -qF -- "${want_text}" <<<"${check_buf}"; then
+    echo "ok: ${name}"
+  else
+    echo "FAIL: ${name}: exit ${check_rc}, expected ${want_rc} and '${want_text}':" >&2
+    echo "${check_buf}" | tail -n 20 >&2
+    failures=$((failures + 1))
+  fi
+}
 
 # expect <name> <exit status> <text> <command...>: the command exits with the
 # status, and a line of its output contains the text.
@@ -253,6 +271,12 @@ expect "host-run.sh looks up no program of the host on the PATH of the image" 0 
 expect "check.sh refuses a PATH that resolves a tool of the check inside /opt/env" 1 "find resolves inside /opt/env" \
   env "PATH=/opt/env/bin:${PATH}" bash "${here}/check.sh" --image "$(image a)" --builder "${builder}" \
   --runtime "${runtime}" --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
+rm -f /opt/env/bin/find
+printf '#!/bin/sh\necho "a program of /opt/env/bin of the host ran" >&2\nexit 0\n' >/opt/env/bin/python3
+chmod 0755 /opt/env/bin/python3
+expect "check.sh refuses a PATH that resolves python3 inside /opt/env" 1 "python3 resolves inside /opt/env" \
+  env "PATH=/opt/env/bin:${PATH}" bash "${here}/check.sh" --image "$(image a)" --builder "${builder}" \
+  --runtime "${runtime}" --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
 remove_opt_env
 
 echo "== the usage of each script"
@@ -261,6 +285,223 @@ expect "check.sh without arguments prints its usage" 2 "usage:" "${here}/check.s
 expect "publish.sh without arguments prints its usage" 2 "usage:" "${here}/publish.sh"
 expect "sha256-file.sh without arguments prints its usage" 2 "usage:" "${here}/sha256-file.sh"
 expect "host-run.sh without a command prints its usage" 2 "usage:" "${here}/host-run.sh"
+expect "check-links.py without arguments prints its usage" 2 "usage:" python3 -I "${here}/check-links.py"
+
+echo "== check-links.py unit tests (plain temp tree, no docker)"
+expect "check-links.py unit tests pass on a plain temp tree" 0 "all check-links.py unit tests passed" \
+  python3 -I - "${here}/check-links.py" <<'UNIT'
+import os, pathlib, shutil, subprocess, sys, tempfile
+
+script_src = sys.argv[1]
+
+with tempfile.TemporaryDirectory() as tmp:
+    os.chmod(tmp, 0o755)
+    root = pathlib.Path(tmp)
+    script = str(root / "check-links.py")
+    shutil.copyfile(script_src, script)
+    os.chmod(script, 0o644)
+
+    def run(*args, as_uid1000=False):
+        kwargs = {"capture_output": True, "text": True}
+        if as_uid1000 and os.geteuid() == 0:
+            kwargs["user"] = 1000
+            kwargs["group"] = 1000
+        return subprocess.run([sys.executable, "-I", script, *args], **kwargs)
+    env = root / "env"
+    tools = root / "tools"
+    cache = root / "pkg-cache"
+    outside = root / "outside"
+    for d in (env, tools, cache, outside):
+        d.mkdir(mode=0o755)
+        os.chmod(d, 0o755)
+    (env / "file").write_text("ok")
+    (tools / "tool").write_text("ok")
+    (cache / "pkg").mkdir(mode=0o755)
+    os.chmod(cache / "pkg", 0o755)
+    (cache / "pkg" / "lib.so").write_text("ok")
+    (outside / "secret").write_text("secret")
+
+    # 1. Clean positive links (env, tools, cache, exact roots, redundant ./ and //, dangling in cache)
+    os.symlink("file", env / "ok-rel")
+    os.symlink(str(env / "file"), env / "ok-abs")
+    os.symlink(f"{env}/./file", env / "ok-dot")
+    os.symlink(f"{env}//file", env / "ok-slash")
+    os.symlink(str(env), env / "ok-root")
+    os.symlink(str(env / "file"), cache / "pkg" / "ok-env")
+    os.symlink(str(tools / "tool"), cache / "pkg" / "ok-tools")
+    os.symlink(str(cache), cache / "pkg" / "ok-root-cache")
+    os.symlink("lib.so", cache / "pkg" / "ok-cache")
+    os.symlink("dangling-inside", cache / "pkg" / "ok-dangling-rel")
+    os.symlink(str(env / "dangling-abs"), cache / "pkg" / "ok-dangling-abs")
+    r = run("--scan", str(env), "--scan", str(tools))
+    assert r.returncode == 0 and r.stdout == "", f"clean prefix failed: {r.returncode} {r.stdout} {r.stderr}"
+    r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling")
+    assert r.returncode == 0 and r.stdout == "", f"clean cache failed: {r.returncode} {r.stdout} {r.stderr}"
+
+    # 1b. --allow / accepts absolute links (T6 / K27)
+    r = run("--scan", str(cache), "--allow", "/", "--allow-dangling")
+    assert r.returncode == 0 and r.stdout == "", f"--allow / failed: {r.returncode} {r.stdout} {r.stderr}"
+
+    # 2. 41-link chain and direct cycle (ELOOP)
+    chain_dir = cache / "chain"
+    chain_dir.mkdir(mode=0o755)
+    os.chmod(chain_dir, 0o755)
+    (chain_dir / "t0").write_text("end")
+    for i in range(1, 42):
+        os.symlink(f"t{i - 1}", chain_dir / f"t{i}")
+    os.symlink("cyc-b", chain_dir / "cyc-a")
+    os.symlink("cyc-a", chain_dir / "cyc-b")
+    r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling")
+    assert r.returncode == 1 and "t41 -> t40 does not resolve (too many levels of symbolic links)" in r.stdout, (
+        f"41-link chain failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    assert "cyc-a -> cyc-b does not resolve (too many levels of symbolic links)" in r.stdout, (
+        f"cycle failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    for p in chain_dir.iterdir():
+        p.unlink()
+    chain_dir.rmdir()
+
+    # 3. link -> file/x (ENOTDIR) in prefix and under --allow-dangling
+    os.symlink("file/x", env / "bad-notdir")
+    r = run("--scan", str(env))
+    assert r.returncode == 1 and "bad-notdir -> file/x does not resolve (not a directory)" in r.stdout, (
+        f"ENOTDIR failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (env / "bad-notdir").unlink()
+
+    os.symlink("lib.so/x", cache / "pkg" / "bad-notdir-cache")
+    r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling")
+    assert r.returncode == 1 and "bad-notdir-cache -> lib.so/x does not resolve (not a directory)" in r.stdout, (
+        f"cache ENOTDIR failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (cache / "pkg" / "bad-notdir-cache").unlink()
+
+    # 4. Dangling link in prefix (ENOENT), dangling escape in cache, and >1000-hop ENOENT RecursionError (T8)
+    os.symlink("missing", env / "bad-dangling")
+    r = run("--scan", str(env))
+    assert r.returncode == 1 and "bad-dangling -> missing does not resolve in the prefix" in r.stdout, (
+        f"prefix dangling failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (env / "bad-dangling").unlink()
+
+    os.symlink("../../../nonexistent", cache / "pkg" / "bad-dangling-esc")
+    r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling")
+    assert r.returncode == 1 and "bad-dangling-esc -> ../../../nonexistent resolves outside" in r.stdout, (
+        f"cache dangling escape failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (cache / "pkg" / "bad-dangling-esc").unlink()
+
+    # 4b. Dangling cycle through a missing component terminates cleanly without hanging (T8)
+    os.symlink("missing/../dc1", cache / "pkg" / "dc0")
+    os.symlink("missing/../dc0", cache / "pkg" / "dc1")
+    r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling")
+    assert r.returncode == 0 and r.stdout == "", (
+        f"dangling cycle failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (cache / "pkg" / "dc0").unlink()
+    (cache / "pkg" / "dc1").unlink()
+
+    # 5. .. chain across a root and mid-path escape-and-reenter (52-9 / K23)
+    os.symlink("../../outside/secret", cache / "pkg" / "bad-dotdot")
+    os.symlink(f"{env}/../outside/../env/file", env / "bad-mid-abs")
+    os.symlink("../tools/../env/file", env / "bad-mid-sibling")
+    os.symlink("../../outside/../pkg-cache/pkg/lib.so", cache / "pkg" / "bad-mid-rel")
+    os.symlink(f"{cache}/../missing-outside/../pkg-cache/pkg/lib.so", cache / "pkg" / "bad-mid-dangling")
+    r = run("--scan", str(env), "--scan", str(tools))
+    assert r.returncode == 1 and f"bad-mid-abs -> {env}/../outside/../env/file resolves outside the prefix" in r.stdout, (
+        f"prefix mid-abs failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    assert "bad-mid-sibling -> ../tools/../env/file resolves outside the prefix" in r.stdout, (
+        f"prefix mid-sibling failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling")
+    assert r.returncode == 1 and "bad-dotdot -> ../../outside/secret resolves outside" in r.stdout, (
+        f"dotdot escape failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    assert "bad-mid-rel -> ../../outside/../pkg-cache/pkg/lib.so resolves outside" in r.stdout, (
+        f"cache mid-rel failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    assert f"bad-mid-dangling -> {cache}/../missing-outside/../pkg-cache/pkg/lib.so resolves outside" in r.stdout, (
+        f"cache mid-dangling failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (env / "bad-mid-abs").unlink()
+    (env / "bad-mid-sibling").unlink()
+    (cache / "pkg" / "bad-dotdot").unlink()
+    (cache / "pkg" / "bad-mid-rel").unlink()
+    (cache / "pkg" / "bad-mid-dangling").unlink()
+
+    # 6. Absolute target into another root, parent-of-root, and raw-outside-resolving-inside (K24 / K30)
+    os.symlink(str(tools / "tool"), env / "bad-other-root")
+    os.symlink(str(root), env / "bad-parent-root")
+    os.symlink(f"{outside}/../env/file", env / "bad-raw-abs")
+    r = run("--scan", str(env), "--scan", str(tools))
+    assert r.returncode == 1 and f"bad-other-root -> {tools / 'tool'} is outside {env}" in r.stdout, (
+        f"prefix other-root failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    assert f"bad-parent-root -> {root} is outside {env}" in r.stdout, (
+        f"prefix parent-root failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    assert f"bad-raw-abs -> {outside}/../env/file is outside {env}" in r.stdout, (
+        f"prefix raw-abs failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (env / "bad-other-root").unlink()
+    (env / "bad-parent-root").unlink()
+    (env / "bad-raw-abs").unlink()
+
+    os.symlink(str(outside / "secret"), cache / "pkg" / "bad-abs-outside")
+    os.symlink(f"{outside}/../env/file", cache / "pkg" / "bad-raw-abs-cache")
+    r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling")
+    assert r.returncode == 1 and f"bad-abs-outside -> {outside / 'secret'} is outside" in r.stdout, (
+        f"cache abs outside failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    assert f"bad-raw-abs-cache -> {outside}/../env/file is outside" in r.stdout, (
+        f"cache raw-abs failed: {r.returncode} {r.stdout} {r.stderr}"
+    )
+    (cache / "pkg" / "bad-abs-outside").unlink()
+    (cache / "pkg" / "bad-raw-abs-cache").unlink()
+
+    # 7. EACCES escape on os.stat reports target and continues scan (K26)
+    secret_dir = outside / "secret_dir"
+    secret_dir.mkdir(mode=0o755)
+    (secret_dir / "file").write_text("hidden")
+    os.chmod(secret_dir, 0o000)
+    os.symlink("../../outside/secret_dir/file", cache / "pkg" / "bad-eacces")
+    try:
+        r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling", as_uid1000=True)
+        assert r.returncode == 1 and "bad-eacces -> ../../outside/secret_dir/file resolves outside" in r.stdout, (
+            f"EACCES escape failed: {r.returncode} {r.stdout} {r.stderr}"
+        )
+    finally:
+        os.chmod(secret_dir, 0o755)
+        (secret_dir / "file").unlink()
+        secret_dir.rmdir()
+        (cache / "pkg" / "bad-eacces").unlink()
+
+    # 8. Unreadable directory fails closed on locked with exit 1 and preserves earlier streamed findings (T7 / K29 / K36 / 52-14)
+    a_dir = cache / "a_first"
+    a_dir.mkdir(mode=0o755)
+    os.chmod(a_dir, 0o755)
+    os.symlink("/etc/passwd", a_dir / "earlier-escape")
+    locked = cache / "z_locked"
+    locked.mkdir(mode=0o000)
+    os.chmod(locked, 0o000)
+    try:
+        r = run("--scan", str(cache), "--allow", str(env), "--allow", str(tools), "--allow", str(cache), "--allow-dangling", as_uid1000=True)
+        assert r.returncode == 1 and "PermissionError" in r.stderr and str(locked) in r.stderr, (
+            f"unreadable dir failed: {r.returncode} {r.stdout} {r.stderr}"
+        )
+        assert "earlier-escape -> /etc/passwd is outside" in r.stdout, (
+            f"earlier finding not streamed before PermissionError: {r.stdout} {r.stderr}"
+        )
+    finally:
+        os.chmod(locked, 0o755)
+        locked.rmdir()
+        (a_dir / "earlier-escape").unlink()
+        a_dir.rmdir()
+
+print("all check-links.py unit tests passed")
+UNIT
 
 echo "== determinism"
 build "${work}/a" "${fixture}"
@@ -389,6 +630,13 @@ expect "a container of the check that does not start gives a named failure" 1 \
   --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
 expect "a tool of the check that is not on the PATH stops the check" 1 "is not on the PATH: find" \
   env PATH=/nonexistent "$(command -v bash)" "${here}/check.sh" --image "$(image a)" --builder "${builder}" \
+  --runtime "${runtime}" --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
+mkdir -p "${work}/nopython"
+for tool in find bash realpath; do
+  ln -sfn "$(command -v "${tool}")" "${work}/nopython/${tool}"
+done
+expect "python3 not on the PATH stops the check" 1 "is not on the PATH: python3" \
+  env "PATH=${work}/nopython" "$(command -v bash)" "${here}/check.sh" --image "$(image a)" --builder "${builder}" \
   --runtime "${runtime}" --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
 mkdir -p "${work}/badmount" "${work}/othername"
 head -c 4096 /dev/urandom >"${work}/badmount/base-catalog-${version}-${arch}.sqfs"
@@ -576,6 +824,9 @@ stops_at() {
 repack 'rm -rf base-env && ln -s / base-env'
 expect "a prefix that is a link fails the check before its mounts" 0 "1 failed check(s)" \
   stops_at "$(image mutant)" "base-env is a link"
+repack 'rm -rf pkg-cache && ln -s / pkg-cache'
+expect "a pkg-cache that is a link fails the check before its mounts" 0 "1 failed check(s)" \
+  stops_at "$(image mutant)" "pkg-cache is a link"
 repack 'rm -f base.lock && mkfifo base.lock'
 expect "a FIFO in place of base.lock fails the check first and stops the check" 0 "1 failed check(s)" \
   stops_at "$(image mutant)" "device, FIFO, or socket: /base/base.lock"
@@ -590,14 +841,18 @@ expect "an absolute symlink with .. that resolves outside the prefix fails" 1 "r
   check "$(image mutant)"
 # The tools of the check come from the stage, never from the image under test.
 repack '
-  for tool in bash readlink realpath find; do
+  for tool in bash grep ls python3 readlink realpath find; do
     printf "#!/bin/sh\nexit 0\n" >"base-env/bin/${tool}"
     chmod 0755 "base-env/bin/${tool}"
   done
   ln -sfn /opt/env/../../etc/passwd base-env/bin/escape
+  sed -i "s#/opt/env#/other/env#g" base-env/bin/python3-config
 '
-expect "a program of the prefix with the name of a tool of the check does not hide a link that leaves the prefix" 1 \
-  "resolves outside the prefix" check "$(image mutant)"
+run_check_once "$(image mutant)"
+expect_out "a program of the prefix with the name of a tool of the check does not hide a link that leaves the prefix" 1 \
+  "resolves outside the prefix"
+expect_out "a program of the prefix with the name of a tool of the check does not hide a layout defect" 1 \
+  "names no /opt/env"
 repack 'ln -sfn /opt/env/lib/absent.so base-env/lib/other.so'
 expect "an absolute symlink to a path of the prefix that is absent fails" 1 "does not resolve" \
   check "$(image mutant)"
@@ -617,6 +872,52 @@ repack '
     ln -sfn "/opt/env/alias-dir/$(basename "${file}")" base-env/lib/alias-file
 '
 expect "an absolute symlink through an absolute symlink of the prefix passes each check" 0 \
+  "all base catalog checks passed" check "$(image mutant)"
+repack '
+  pkg="$(find pkg-cache -mindepth 1 -maxdepth 1 -type d -name "yaml-*" -print -quit)"
+  [[ -n "${pkg}" ]]
+  ln -sfn /etc "${pkg}/escape-etc"
+  ln -sfn /opt/env-other/file "${pkg}/escape-abs"
+  ln -sfn ../../../../etc/passwd "${pkg}/escape-rel"
+  ln -sfn /opt/env/bin/python3.12/x "${pkg}/bad-notdir-env"
+  ln -sfn /opt/tools/bin/jq/x "${pkg}/bad-notdir-tools"
+  mkdir -m 0005 "${pkg}/dir-0005"
+  ln -sfn /etc "${pkg}/dir-0005/escape-0005"
+'
+run_check_once "$(image mutant)"
+expect_out "a pkg-cache symlink to /etc fails" 1 "escape-etc -> /etc is outside /opt/env, /opt/tools, and /pkg-cache"
+expect_out "an absolute pkg-cache symlink outside the three roots fails" 1 "escape-abs -> /opt/env-other/file is outside /opt/env, /opt/tools, and /pkg-cache"
+expect_out "a relative pkg-cache symlink with .. that resolves outside fails" 1 "escape-rel -> ../../../../etc/passwd resolves outside /opt/env, /opt/tools, and /pkg-cache"
+expect_out "a pkg-cache symlink through a regular /opt/env file fails with ENOTDIR" 1 "bad-notdir-env -> /opt/env/bin/python3.12/x does not resolve (not a directory)"
+expect_out "a pkg-cache symlink through a regular /opt/tools file fails with ENOTDIR" 1 "bad-notdir-tools -> /opt/tools/bin/jq/x does not resolve (not a directory)"
+expect_out "a pkg-cache symlink inside a mode 0005 directory fails" 1 "escape-0005 -> /etc is outside /opt/env, /opt/tools, and /pkg-cache"
+expect "the prefix container in check_links does not mount pkg-cache" 0 "prefix container mounts no pkg-cache" \
+  bash -ec '
+    prefix_block="$(awk "/prefix_out=\"\\$\\(docker run/,/--scan \\/opt\\/env --scan \\/opt\\/tools/" "$1")"
+    [[ -n "${prefix_block}" && "${prefix_block}" != *pkg-cache* ]]
+    echo "prefix container mounts no pkg-cache"
+  ' bash "${here}/check.sh"
+repack '
+  pkg="$(find pkg-cache -mindepth 1 -maxdepth 1 -type d -name "yaml-*" -print -quit)"
+  [[ -n "${pkg}" ]]
+  ln -sfn /opt/env/bin/python "${pkg}/bounce"
+  ln -sfn "../../../pkg-cache/${pkg#pkg-cache/}/bounce" base-env/lib/bounce
+'
+run_check_once "$(image mutant)"
+expect_out "a prefix symlink that bounces through pkg-cache fails" 1 \
+  "/opt/env/lib/bounce -> ../../../pkg-cache/"
+expect_out "a prefix symlink that bounces through pkg-cache reports prefix escape" 1 \
+  "/bounce resolves outside the prefix"
+repack '
+  pkg="$(find pkg-cache -mindepth 1 -maxdepth 1 -type d -name "yaml-*" -print -quit)"
+  [[ -n "${pkg}" ]]
+  ln -sfn /opt/env/bin/python "${pkg}/ok-env"
+  ln -sfn /opt/tools/bin/jq "${pkg}/ok-tools"
+  ln -sfn "/pkg-cache/${pkg#pkg-cache/}/lib/libyaml-0.so.2" "${pkg}/ok-cache-abs"
+  ln -sfn "lib/libyaml-0.so.2" "${pkg}/ok-cache-rel"
+  ln -sfn "dangling-rel-ok" "${pkg}/ok-dangling-rel"
+'
+expect "pkg-cache symlinks inside /opt/env, /opt/tools, and /pkg-cache pass each check" 0 \
   "all base catalog checks passed" check "$(image mutant)"
 repack \
   'find base-env -type f -links +1 -print0 | while IFS= read -r -d "" f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done'
