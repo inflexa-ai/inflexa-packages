@@ -264,59 +264,8 @@ The repository SHALL provide `scripts/base-catalog/test.sh`, which SHALL need ro
 - **WHEN** `scripts/base-catalog/test.sh` runs defect cases in parallel over a shared read-only unpacked base tree via per-case `overlayfs` mounts
 - **THEN** an unmutated repacked image passes every check of `check.sh` (including hardlink preservation), each case retains its expected exit status and output assertion, no mutation alters the shared base tree, and all overlay and loop mounts and temporary files are removed on exit
 
-### Requirement: One-time publication to the artifact bucket
-The repository SHALL provide `scripts/base-catalog/publish.sh --bucket <name> --directory <dir> --version <version> --sha256 <arch>=<sha256>... <arch>...`, which SHALL need the AWS CLI and credentials for the bucket. It SHALL exit with code `2` when an architecture has no `--sha256`. For each architecture it SHALL take the two named files `base-catalog-<version>-<arch>.sqfs` and its `.sha256`, never another file of the directory. Before the first write, it SHALL make sure of each pair: the image is there, it is at most 5368709120 bytes (the limit of `put-object`), `sha256-file.sh` passes for it, and the sha256 of the image is the value that `--sha256` gives for that architecture (the value that `build` exported). For each file it SHALL read the SHA-256 that the bucket stores for `base-catalog/<file name>`, with the checksum mode of S3 enabled (`--checksum-mode ENABLED`): without it S3 gives no checksum. Each error of the bucket but a missing key SHALL stop the script, and a refused write SHALL stop the script. An absent object SHALL be written one time, with its SHA-256 as the stored checksum, and a write SHALL fail when the object is there. An object that is there SHALL have the SHA-256 of the file ("already published"): an object with other bytes or without a stored SHA-256 SHALL fail the script. The script SHALL print one table row for each object with its size and its state.
-
-#### Scenario: The first publication writes each object
-- **WHEN** `publish.sh` runs and the bucket holds no object of the version
-- **THEN** it writes the image and its SHA-256 file of each architecture and prints `published` for each
-
-#### Scenario: The second publication writes nothing
-- **WHEN** `publish.sh` runs again and each object has the SHA-256 of its file
-- **THEN** it writes nothing and prints `already published` for each
-
-#### Scenario: An object of a version with other bytes fails the publication
-- **WHEN** the bucket holds `base-catalog/<file name>` with a stored SHA-256 that differs from the file of the run
-- **THEN** `publish.sh` exits with a non-zero code, names the object, and writes nothing
-
-#### Scenario: An error of the bucket fails the publication before a write
-- **WHEN** the bucket refuses the read of an object
-- **THEN** `publish.sh` exits with a non-zero code, names the object and the error, and writes nothing
-
-#### Scenario: An object without a stored SHA-256 fails the publication
-- **WHEN** the bucket holds an object of the version without a stored checksum
-- **THEN** `publish.sh` exits with a non-zero code and names the object
-
-#### Scenario: An absent file fails the publication
-- **WHEN** the directory holds not the two files of an architecture
-- **THEN** `publish.sh` exits with a non-zero code and names the file
-
-#### Scenario: A pair that disagrees fails the publication before the first write
-- **WHEN** the SHA-256 file of an architecture names another file or is absent, and the pair of another architecture is correct
-- **THEN** `publish.sh` exits with a non-zero code, names the SHA-256 file, and writes nothing
-
-#### Scenario: An image over the limit of put-object fails the publication before the first write
-- **WHEN** an image of the directory is larger than 5368709120 bytes
-- **THEN** `publish.sh` exits with a non-zero code, names the limit, and writes nothing
-
-#### Scenario: A refused write stops the publication
-- **WHEN** the bucket refuses the write of an object
-- **THEN** `publish.sh` exits with a non-zero code, names the object and the error, and writes no other object
-
-#### Scenario: An image with other bytes than the sha256 that build exported fails the publication before the first write
-- **WHEN** `publish.sh` takes `--sha256 <arch>=<sha256>`, and the sha256 of the image of that architecture differs from it
-- **THEN** `publish.sh` exits with a non-zero code, names the image and the two sha256 values, and writes nothing
-
-#### Scenario: A publication without the sha256 of an architecture fails before the first write
-- **WHEN** `publish.sh` runs without `--sha256` for an architecture that it must publish
-- **THEN** `publish.sh` exits with code `2`, names the architecture, and writes nothing
-
-#### Scenario: The publication after a refused write completes the pair
-- **WHEN** the bucket holds the image of a version with its stored SHA-256 and not its SHA-256 file
-- **THEN** `publish.sh` writes the SHA-256 file only and prints `already published` for the image
-
 ### Requirement: The workflow
-`.github/workflows/base-catalog.yml` SHALL define three jobs. `test` SHALL run on each pull request and on each push to `main` that changes the workflow, `scripts/base-catalog/`, or `images/Dockerfile`, on GitHub-hosted `linux/amd64` and `linux/arm64` runners, with `contents: read` and no secret, and never on a self-hosted runner: it SHALL build the fixture image, run `check.sh` on it through `host-run.sh`, and run `test.sh` through `host-run.sh`. `build` SHALL run on a weekly `schedule` and on `workflow_dispatch` only, on the self-hosted builders, SHALL have `continue-on-error` on the schedule, SHALL stop before the build when the docker root or the workspace lacks the headroom, SHALL build the image of the commit two times with the commit SHA as the version, SHALL write the size and the SHA-256 of each build into the run summary before it compares the bytes, SHALL fail when the bytes differ, SHALL run `check.sh` through `host-run.sh` on one image, SHALL export the sha256 of that image as the job output `sha256_<arch>`, SHALL write the image size and the output of `check.sh` into the run summary, and SHALL upload the image and its SHA-256 file by name. `publish` SHALL need `build`, SHALL run only from a dispatch on `main` in the environment `base-catalog-publish` with `id-token: write` and `contents: read`, SHALL fail with a message that names the variable before it assumes a role when `BASE_CATALOG_ROLE_ARN`, `BASE_CATALOG_BUCKET`, or `BASE_CATALOG_REGION` is absent, SHALL assume the role through the GitHub OIDC token, and SHALL run `publish.sh` with `--sha256 <arch>=<sha256>` for each architecture, with the sha256 that `build` exported.
+`.github/workflows/base-catalog.yml` SHALL define three jobs. `test` SHALL run on each pull request and on each push to `main` that changes the workflow, `scripts/base-catalog/`, or `images/Dockerfile`, on GitHub-hosted `linux/amd64` and `linux/arm64` runners, with `contents: read` and no secret, and never on a self-hosted runner: it SHALL build the fixture image, run `check.sh` on it through `host-run.sh`, and run `test.sh` through `host-run.sh`. `build` SHALL run on a weekly `schedule` and on `workflow_dispatch` only, on the self-hosted builders, SHALL have `continue-on-error` on the schedule, SHALL stop before the build when the docker root or the workspace lacks the headroom, SHALL build the image of the commit two times with the commit SHA as the version, SHALL write the size and the SHA-256 of each build into the run summary before it compares the bytes, SHALL fail when the bytes differ, SHALL run `check.sh` through `host-run.sh` on one image, SHALL export the sha256 and the byte count of that image as the job outputs `sha256_<arch>` and `bytes_<arch>`, SHALL write the image size and the output of `check.sh` into the run summary, and SHALL upload the image and its SHA-256 file by name. `publish` SHALL need `build`, SHALL run only from a dispatch on `main` in the environment `base-catalog-publish` with `id-token: write` and `contents: read`, SHALL fail with a message that names the variable before it assumes a role when `BASE_CATALOG_ROLE_ARN`, `BASE_CATALOG_BUCKET`, or `BASE_CATALOG_REGION` is absent, SHALL stop before the download of the images when the workspace has less free bytes than the sum of the byte counts that `build` exported (`bytes_<arch>`), one part of 134217728 bytes, and 1073741824 bytes, SHALL assume the role through the GitHub OIDC token, and SHALL run `publish.sh` with `--sha256 <arch>=<sha256>` for each architecture, with the sha256 that `build` exported.
 
 #### Scenario: A pull request tests the fixture and publishes nothing
 - **WHEN** a pull request that changes the workflow, the scripts, or the Dockerfile targets `main`
@@ -341,6 +290,10 @@ The repository SHALL provide `scripts/base-catalog/publish.sh --bucket <name> --
 #### Scenario: A missing repository variable fails the publication before the role
 - **WHEN** one of the three repository variables is empty
 - **THEN** `publish` fails with an error that names the variable, before the step that assumes the role
+
+#### Scenario: A runner without the room for the images publishes nothing
+- **WHEN** the workspace of `publish` has less free bytes than the images that `build` exported, one part, and 1073741824 bytes
+- **THEN** `publish` fails with an error that names the free bytes and the needed bytes, before the download of the images
 
 ### Requirement: Symlink containment of pkg-cache
 The repository SHALL provide `scripts/base-catalog/check-links.py`, which SHALL collect symlinks under each `--scan` directory using `os.scandir` and `is_symlink()` without descending into symlinks, SHALL reject raw absolute targets outside the allowed roots via `os.path.commonpath` before calling `os.stat(link)`, SHALL call `os.stat(link)` and map `ELOOP`, `ENOTDIR`, `ENOENT`, `EACCES`, and `ENAMETOOLONG` to named findings (letting the kernel enforce symlink loop limits), and SHALL verify that both the final `os.path.realpath` and every intermediate target component stay inside the allowed roots via `os.path.commonpath` (preventing mid-path escapes through external or builder-only directories). With `--allow-dangling`, an `ENOENT` symlink SHALL be permitted when `os.path.realpath(link, strict=False)` and every intermediate target component stay inside the allowed roots (mapping `RecursionError` to `too many levels of symbolic links`). Findings SHALL be printed immediately, and any directory traversal or `readlink` error SHALL fail closed with a non-zero exit code.
@@ -385,3 +338,102 @@ The repository SHALL provide `scripts/base-catalog/check-links.py`, which SHALL 
 #### Scenario: The SBOM of the image is the offline SBOM of its pkg-cache
 - **WHEN** `inflexa-pkg sbom --pkg-cache` runs with no network on the `base.lock` and the `pkg-cache/` of a built image, for the platform of the image and the `default` and `tools` environments
 - **THEN** its output has the same bytes as `sbom.cdx.json` of the image
+
+### Requirement: One-time publication with multipart images
+The repository SHALL provide `scripts/base-catalog/publish.sh --bucket <name> --directory <dir> --version <version> --sha256 <arch>=<sha256>... <arch>...`, which SHALL need the AWS CLI and credentials for the bucket. It SHALL exit with code `2` when an architecture has no `--sha256`. For each architecture it SHALL take the two named files `base-catalog-<version>-<arch>.sqfs` and its `.sha256`, never another file of the directory. Before the first write, it SHALL make sure of each pair: the image is there, it is not empty, it has at most 10000 parts of 134217728 bytes, `sha256-file.sh` passes for it, and `--sha256` gives 64 hexadecimal digits for that architecture. In the first phase, one read of each image SHALL give its sha256, the SHA-256 of each part, and its composite value, and that sha256 SHALL be the value that `--sha256` gives (the value that `build` exported).
+
+The value of a SHA-256 file SHALL be its SHA-256 in base64. The value of an image SHALL be the composite SHA-256 of S3 for parts of 134217728 bytes: the base64 of the SHA-256 of the concatenated binary SHA-256 of each part, then `-` and the count of parts. For each file it SHALL read the SHA-256 that the bucket stores for `base-catalog/<file name>`, with the checksum mode of S3 enabled (`--checksum-mode ENABLED`): without it S3 gives no checksum. Each error of the bucket but a missing key SHALL stop the script. An object that is there SHALL have the value of its file ("already published"): an object with another value or without a stored SHA-256 SHALL fail the script before the first write.
+
+An absent image SHALL be written one time with a multipart upload: `create-multipart-upload` with `--checksum-algorithm SHA256 --checksum-type COMPOSITE`, one `upload-part` for each part with the SHA-256 of that part from the first phase (`--checksum-sha256`), and `complete-multipart-upload` with each part, the byte count of the image from the first phase (`--mpu-object-size`), and `--if-none-match '*'`. The script SHALL take each value of the AWS CLI from its standard output only. Each failure after the start of an upload, a refused `upload-part` or `complete-multipart-upload` included, SHALL abort the upload with `abort-multipart-upload` and stop the script. A failed abort SHALL name the open upload. An absent SHA-256 file SHALL be written one time with `put-object`, `--checksum-sha256`, and `--if-none-match '*'`, with the bytes that follow from the sha256 of the first phase and the image name (the bytes that `sha256-file.sh` passed on), not with a later read of the file. A refused write SHALL stop the script. After each write, the stored value SHALL be the value of the file. The script SHALL print one table row for each object with its size and its state.
+
+#### Scenario: The first publication writes each object
+- **WHEN** `publish.sh` runs and the bucket holds no object of the version
+- **THEN** it writes the image and its SHA-256 file of each architecture and prints `published` for each
+
+#### Scenario: The second publication writes nothing
+- **WHEN** `publish.sh` runs again and each object has the SHA-256 of its file
+- **THEN** it writes nothing and prints `already published` for each
+
+#### Scenario: An object of a version with other bytes fails the publication
+- **WHEN** the bucket holds `base-catalog/<file name>` with a stored SHA-256 that differs from the value of the file of the run
+- **THEN** `publish.sh` exits with a non-zero code, names the object, and writes nothing
+
+#### Scenario: An error of the bucket fails the publication before a write
+- **WHEN** the bucket refuses the read of an object
+- **THEN** `publish.sh` exits with a non-zero code, names the object and the error, and writes nothing
+
+#### Scenario: An object without a stored SHA-256 fails the publication
+- **WHEN** the bucket holds an object of the version without a stored checksum
+- **THEN** `publish.sh` exits with a non-zero code and names the object
+
+#### Scenario: An absent file fails the publication
+- **WHEN** the directory holds not the two files of an architecture
+- **THEN** `publish.sh` exits with a non-zero code and names the file
+
+#### Scenario: A pair that disagrees fails the publication before the first write
+- **WHEN** the SHA-256 file of an architecture names another file or is absent, and the pair of another architecture is correct
+- **THEN** `publish.sh` exits with a non-zero code, names the SHA-256 file, and writes nothing
+
+#### Scenario: A refused write stops the publication
+- **WHEN** the bucket refuses the write of an object
+- **THEN** `publish.sh` exits with a non-zero code, names the object and the error, and writes no other object
+
+#### Scenario: An image with other bytes than the sha256 that build exported fails the publication before the first write
+- **WHEN** `publish.sh` takes `--sha256 <arch>=<sha256>`, and the sha256 of the image of that architecture differs from it
+- **THEN** `publish.sh` exits with a non-zero code, names the image and the two sha256 values, and writes nothing
+
+#### Scenario: A publication without the sha256 of an architecture fails before the first write
+- **WHEN** `publish.sh` runs without `--sha256` for an architecture that it must publish
+- **THEN** `publish.sh` exits with code `2`, names the architecture, and writes nothing
+
+#### Scenario: The publication after a refused write completes the pair
+- **WHEN** the bucket holds the image of a version with its stored SHA-256 and not its SHA-256 file
+- **THEN** `publish.sh` writes the SHA-256 file only and prints `already published` for the image
+
+#### Scenario: An image of the part size goes up in one part
+- **WHEN** an image of 134217728 bytes is absent from the bucket
+- **THEN** `publish.sh` writes it with a multipart upload of one part, and the stored value is the composite value of one part, with `-1`
+
+#### Scenario: An image one byte over the part size goes up in two parts
+- **WHEN** an image of 134217729 bytes is absent from the bucket
+- **THEN** `publish.sh` writes it with a multipart upload of two parts, and the stored value is the composite value of two parts, with `-2`
+
+#### Scenario: An image that put-object stored fails the publication
+- **WHEN** the bucket holds the image of the version with its plain SHA-256 as the stored checksum
+- **THEN** `publish.sh` exits with a non-zero code, names the object, and writes nothing
+
+#### Scenario: An empty image fails the publication before the first write
+- **WHEN** an image of the directory has 0 bytes
+- **THEN** `publish.sh` exits with a non-zero code, names the image, and writes nothing
+
+#### Scenario: An image of more than 10000 parts fails the publication before the first write
+- **WHEN** an image of the directory is larger than 1342177280000 bytes
+- **THEN** `publish.sh` exits with a non-zero code, names the limit, and writes nothing
+
+#### Scenario: A key that appears between the two phases refuses the completion
+- **WHEN** another writer makes the key of an image after the first phase
+- **THEN** `complete-multipart-upload` fails, `publish.sh` aborts the upload, exits with a non-zero code, and no upload stays open
+
+#### Scenario: A refused part aborts the upload
+- **WHEN** the bucket refuses an `upload-part` of an image
+- **THEN** `publish.sh` aborts the upload, exits with a non-zero code, names the object and the error, writes no other object, and no upload stays open
+
+#### Scenario: A failed abort names the open upload
+- **WHEN** the bucket refuses a part of an image and then the abort of its upload
+- **THEN** `publish.sh` exits with a non-zero code and names the error of the part and the id of the open upload
+
+#### Scenario: An image that changes between the two phases fails its part
+- **WHEN** a byte of an image changes after the first phase
+- **THEN** the bucket refuses the part with `BadDigest`, `publish.sh` aborts the upload, exits with a non-zero code, and writes no object
+
+#### Scenario: A local failure after the start of an upload aborts it
+- **WHEN** the image is not there when the second phase copies a part
+- **THEN** `publish.sh` exits with a non-zero code, aborts the upload, and writes no object
+
+#### Scenario: A stored checksum that differs after the write fails the publication
+- **WHEN** the bucket stores another checksum than the value of the file after a write
+- **THEN** `publish.sh` exits with a non-zero code, names the object, and writes no other object
+
+#### Scenario: A SHA-256 file that changes between the two phases does not reach the bucket
+- **WHEN** the SHA-256 file of an image changes after the first phase
+- **THEN** `publish.sh` writes the SHA-256 file of the checked image, with the sha256 that `build` exported and the image name
