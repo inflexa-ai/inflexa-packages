@@ -116,7 +116,7 @@ The image SHALL hold `pkg-cache/<name>-<version>-<build>/` for each conda packag
 - **THEN** `check.sh` exits with code `1` and names the entry
 
 ### Requirement: Check of an image against the lockfile
-The repository SHALL provide `scripts/base-catalog/check.sh --image <sqfs> --builder <image> --runtime <image> --arch <amd64|arm64> --version <version> --lock <pixi.lock>`. The image SHALL have the contract name `base-catalog-<version>-<arch>.sqfs` with its SHA-256 file beside it, else `check.sh` SHALL exit with code `2`. The repository SHALL provide `scripts/base-catalog/sha256-file.sh <image>`, which SHALL pass only when the file `<image>.sha256` holds exactly one line with the sha256 of the image and the file name of the image. `check.sh` SHALL need root, SHALL read the SHA-256 file through `sha256-file.sh` first and stop when it does not match, SHALL stop before the mount with a non-zero code and name the tool when `find`, `bash`, or `realpath` is not on its PATH or resolves inside `/opt/env` on its host. Each container that `check.sh` runs SHALL have the PATH of the stage (`/usr/bin:/bin`), thus no program of the image under test runs as the checker. `check.sh` SHALL mount the image with `mount -t squashfs -o loop,ro`, and SHALL exit with code `1` and name each failed check when one of these fails: the mount; the layout; the read-only mount; `base.lock` equal to the lockfile; `manifest.json`, `sbom.cdx.json`, the package directories, the packages of the prefixes, and the hardlinks of the prefixes against the lockfile; the links of the prefixes; the setuid and setgid bits and the file types; the read of each regular file and each directory as uid 1000; and `inflexa-pkg load-check --prefix /opt/env --prefix /opt/tools` in the `runtime` image as uid 1000 with no network and no Linux capability. Each container of `check.sh` that only reads the image SHALL have no network, no Linux capability, and `no-new-privileges`, and SHALL run the `inflexa-pkg` of the `runtime` image, not a program of the prefix.
+The repository SHALL provide `scripts/base-catalog/check.sh --image <sqfs> --builder <image> --runtime <image> --arch <amd64|arm64> --version <version> --lock <pixi.lock>`. The image SHALL have the contract name `base-catalog-<version>-<arch>.sqfs` with its SHA-256 file beside it, else `check.sh` SHALL exit with code `2`. The repository SHALL provide `scripts/base-catalog/sha256-file.sh <image>`, which SHALL pass only when the file `<image>.sha256` holds exactly one line with the sha256 of the image and the file name of the image. `check.sh` SHALL need root, SHALL read the SHA-256 file through `sha256-file.sh` first and stop when it does not match, SHALL stop before the mount with a non-zero code and name the tool when `find`, `bash`, `realpath`, or `python3` is not on its PATH or resolves inside `/opt/env` on its host. Each container that `check.sh` runs SHALL have the PATH of the stage (`/usr/bin:/bin`), thus no program of the image under test runs as the checker. `check.sh` SHALL mount the image with `mount -t squashfs -o loop,ro`, and SHALL exit with code `1` and name each failed check when one of these fails: the mount; the layout; the read-only mount; `base.lock` equal to the lockfile; `manifest.json`, `sbom.cdx.json`, the package directories, the packages of the prefixes, and the hardlinks of the prefixes against the lockfile; the links of the prefixes and of `pkg-cache/`; the setuid and setgid bits and the file types; the read of each regular file and each directory as uid 1000; and `inflexa-pkg load-check --prefix /opt/env --prefix /opt/tools` in the `runtime` image as uid 1000 with no network and no Linux capability. Each container of `check.sh` that only reads the image SHALL have no network, no Linux capability, and `no-new-privileges`, and SHALL run the `inflexa-pkg` of the `runtime` image, not a program of the prefix.
 
 The repository SHALL provide `scripts/base-catalog/host-run.sh <command> [args...]`, which SHALL run a command of the repository as root in the mount namespace of the docker host from a `--privileged --pid=host` container of the builder image, for a runner whose user has docker and no sudo. The shell on the host SHALL have the PATH and the HOME of root on the host, not those of the image, and that environment SHALL start before `nsenter`, because the lookup of the next program after the change of the namespace uses the PATH of the caller.
 
@@ -133,7 +133,7 @@ The repository SHALL provide `scripts/base-catalog/host-run.sh <command> [args..
 - **THEN** it exits with code `0` and prints `all base catalog checks passed`
 
 #### Scenario: A tool of the check that resolves inside /opt/env stops the check
-- **WHEN** `check.sh` starts on a host where its PATH resolves `find`, `bash`, or `realpath` inside `/opt/env`
+- **WHEN** `check.sh` starts on a host where its PATH resolves `find`, `bash`, `realpath`, or `python3` inside `/opt/env`
 - **THEN** `check.sh` exits with a non-zero code, names the tool, and mounts nothing
 
 #### Scenario: A link of the image that names a file of the host fails the layout check
@@ -145,12 +145,12 @@ The repository SHALL provide `scripts/base-catalog/host-run.sh <command> [args..
 - **THEN** `check.sh` exits with code `1` and names the key
 
 #### Scenario: A tool of the check that is not on the PATH stops the check
-- **WHEN** `check.sh` starts on a host where its PATH does not hold `find`, `bash`, or `realpath`
+- **WHEN** `check.sh` starts on a host where its PATH does not hold `find`, `bash`, `realpath`, or `python3`
 - **THEN** `check.sh` exits with a non-zero code, names the tool, and mounts nothing
 
 #### Scenario: A program of the prefix with the name of a tool of the check does not hide a link that leaves the prefix
-- **WHEN** `base-env/bin/` of the image holds `bash`, `readlink`, `realpath`, and `find` that print nothing, and a symlink of the prefix resolves outside the prefix
-- **THEN** `check.sh` exits with code `1` and the check of the links reports the link
+- **WHEN** `base-env/bin/` of the image holds `bash`, `grep`, `ls`, `python3`, `readlink`, `realpath`, and `find` that print nothing, and the prefix holds a layout defect or a symlink that resolves outside the prefix
+- **THEN** `check.sh` exits with code `1` and reports the defect
 
 #### Scenario: A container of the check that does not start gives a named failure
 - **WHEN** a container of `check.sh` cannot start
@@ -215,7 +215,7 @@ The repository SHALL provide `scripts/base-catalog/host-run.sh <command> [args..
 3. manifest.json is compared to one literal at every level. The test iterates the cases: any one key missing or renamed, at any depth, fails.
 4. publish has two strict phases: read and verify every checksum (a failure writes nothing), then write all. Collect, then act; not a reordering of one loop.
 
-This is the order of `check.sh`. Before the mount: the SHA-256 file. After the mount: the bind sources (`lstat`: the mountpoint, `base-env`, and `base-tools` are directories and not links), then the special files (a failure stops the check), the layout, the read-only mount, `base.lock`, the manifest and the SBOM, the symlinks of the prefixes, the permissions for uid 1000, and `load-check`.
+This is the order of `check.sh`. Before the mount: the SHA-256 file. After the mount: the bind sources (`lstat`: the mountpoint, `base-env`, `base-tools`, and `pkg-cache` are directories and not links), then the special files (a failure stops the check), the layout, the read-only mount, `base.lock`, the manifest and the SBOM, the symlinks of the prefixes and `pkg-cache/`, the permissions for uid 1000, and `load-check`.
 
 #### Scenario: An entry at the path of the write probe fails the check and writes nothing on the host
 - **WHEN** the image holds a symlink, a file, or a directory at the path of the write probe
@@ -337,3 +337,40 @@ The repository SHALL provide `scripts/base-catalog/publish.sh --bucket <name> --
 #### Scenario: A missing repository variable fails the publication before the role
 - **WHEN** one of the three repository variables is empty
 - **THEN** `publish` fails with an error that names the variable, before the step that assumes the role
+
+### Requirement: Symlink containment of pkg-cache
+The repository SHALL provide `scripts/base-catalog/check-links.py`, which SHALL collect symlinks under each `--scan` directory using `os.scandir` and `is_symlink()` without descending into symlinks, SHALL reject raw absolute targets outside the allowed roots via `os.path.commonpath` before calling `os.stat(link)`, SHALL call `os.stat(link)` and map `ELOOP`, `ENOTDIR`, `ENOENT`, `EACCES`, and `ENAMETOOLONG` to named findings (letting the kernel enforce symlink loop limits), and SHALL verify that both the final `os.path.realpath` and every intermediate target component stay inside the allowed roots via `os.path.commonpath` (preventing mid-path escapes through external or builder-only directories). With `--allow-dangling`, an `ENOENT` symlink SHALL be permitted when `os.path.realpath(link, strict=False)` and every intermediate target component stay inside the allowed roots (mapping `RecursionError` to `too many levels of symbolic links`). Findings SHALL be printed immediately, and any directory traversal or `readlink` error SHALL fail closed with a non-zero exit code.
+
+`scripts/base-catalog/check.sh` SHALL run `/usr/bin/python3 -I /catalog/check-links.py` in `--builder` (never in `--runtime`) as uid `1000:1000` with the PATH of the stage (`/usr/bin:/bin`), no network, no Linux capability, `no-new-privileges`, and read-only mounts at the contract paths. The prefix container SHALL mount `/opt/env` and `/opt/tools` only (never `/pkg-cache`), and the `pkg-cache/` container SHALL mount `/opt/env`, `/opt/tools`, and `/pkg-cache` with `--allow-dangling`.
+
+#### Scenario: check-links.py unit tests pass on a plain temp tree
+- **WHEN** `check-links.py` runs on a plain temporary directory tree (without Docker) with roots as arguments
+- **THEN** it accepts valid links (including dangling links inside `/pkg-cache` with `--allow-dangling`), and fails with exit code `1` on a 41-link chain (`ELOOP`), `link -> file/x` (`ENOTDIR`), a dangling link in a prefix (`ENOENT`), a dangling escape in `pkg-cache`, a `..` chain across a root, an absolute target into another root, and an unreadable directory (`PermissionError`)
+
+#### Scenario: A pkg-cache symlink to /etc fails
+- **WHEN** a symlink inside `pkg-cache/` points to `/etc`
+- **THEN** `check.sh` exits with code `1` and the check of the links names the symlink and `/etc`
+
+#### Scenario: An absolute pkg-cache symlink outside the three roots fails
+- **WHEN** a symlink inside `pkg-cache/` has an absolute target outside `/opt/env`, `/opt/tools`, and `/pkg-cache` (such as `/opt/env-other/file`)
+- **THEN** `check.sh` exits with code `1` and the check of the links names the symlink and its target
+
+#### Scenario: A relative pkg-cache symlink with .. that resolves outside fails
+- **WHEN** a symlink inside `pkg-cache/` has a relative target with `..` that resolves outside `/opt/env`, `/opt/tools`, and `/pkg-cache`
+- **THEN** `check.sh` exits with code `1` and the check of the links names the symlink and its target
+
+#### Scenario: A pkg-cache symlink inside a mode 0005 directory fails
+- **WHEN** a root-owned directory with mode `0005` inside `pkg-cache/` holds a symlink to `/etc`
+- **THEN** `check.sh` runs `check-links.py` as uid `1000`, inspects the directory, exits with code `1`, and names the symlink and `/etc`
+
+#### Scenario: A prefix symlink that bounces through pkg-cache fails
+- **WHEN** `pkg-cache/` holds a legal symlink to `/opt/env/bin/python` and `base-env/lib/` holds a relative symlink (`../../../pkg-cache/...`) pointing through `pkg-cache/` to that symlink
+- **THEN** `check.sh` exits with code `1` and the check of the links names the `base-env/lib/` symlink
+
+#### Scenario: pkg-cache symlinks inside /opt/env, /opt/tools, and /pkg-cache pass
+- **WHEN** a package directory inside `pkg-cache/` holds symlinks resolving inside `/opt/env`, `/opt/tools`, and `/pkg-cache` (including a dangling relative symlink resolving inside `/pkg-cache`)
+- **THEN** `check.sh` exits with code `0` and prints `all base catalog checks passed`
+
+#### Scenario: A pkg-cache that is a symlink fails before mounts
+- **WHEN** `pkg-cache` of the image is a symlink
+- **THEN** `check.sh` exits with code `1`, names `pkg-cache`, and runs no container
