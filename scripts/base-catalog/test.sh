@@ -4,8 +4,9 @@
 # `squashfs-base-catalog`). Each scenario of the spec has one case, and each
 # check of check.sh has one case that shows the defect that the check reports.
 #   scripts/base-catalog/test.sh
-# Needs root (check.sh mounts the image) and docker, on Linux, and 1 GB in its
-# temporary directory. Without sudo, run it through
+# Needs root (check.sh mounts the image) and docker, on Linux with overlayfs
+# support on $TMPDIR (for example ext4 or tmpfs, not overlayfs), python3, and
+# 1.5 GB in its temporary directory. Without sudo, run it through
 # scripts/base-catalog/host-run.sh. It builds the `runtime` and `base-catalog`
 # images of images/Dockerfile.
 #
@@ -30,16 +31,6 @@ root="$(cd "${here}/../.." && pwd)"
 readonly here root fixture="${here}/smoke" version="test"
 readonly runtime="inflexa-runtime:base-catalog-test" builder="inflexa-base-catalog:base-catalog-test"
 
-case "$(docker info --format '{{.Architecture}}')" in
-  aarch64 | arm64) arch="arm64" other_arch="amd64" platform="linux-aarch64" ;;
-  x86_64 | amd64) arch="amd64" other_arch="arm64" platform="linux-64" ;;
-  *)
-    echo "unknown architecture of the docker daemon" >&2
-    exit 2
-    ;;
-esac
-readonly arch other_arch platform
-
 work="$(mktemp -d)"
 # The directory of the host that holds the programs of the window, when this
 # script made it.
@@ -54,29 +45,70 @@ remove_opt_env() {
   fi
   made_opt_env=""
 }
-cleanup() {
-  [[ -z "${made_opt_env}" ]] || remove_opt_env
-  rm -rf "${work}"
+runner_pid=""
+assert_no_mounts_under() {
+  python3 -B -I "${here}/run-defect-cases.py" --assert-no-mounts-under "$1"
 }
+
+cleanup() {
+  local exit_rc=$? mnt_rc=0 mnt_out="" leftover_cases=""
+  trap '' INT TERM
+  if [[ -n "${runner_pid}" ]]; then
+    kill -TERM "${runner_pid}" 2>/dev/null || true
+    wait "${runner_pid}" 2>/dev/null || true
+    runner_pid=""
+  fi
+  [[ -z "${made_opt_env}" ]] || remove_opt_env
+  if [[ -d "${work}" ]]; then
+    mnt_out="$(assert_no_mounts_under "${work}" 2>/dev/null)" || mnt_rc=$?
+    if [[ -d "${work}/cases" ]]; then
+      leftover_cases="$(find "${work}/cases" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || echo error)"
+    fi
+    if [[ "${mnt_rc}" -eq 0 && "${mnt_out}" == "no mounts" && -z "${leftover_cases}" ]]; then
+      rm -rf "${work}"
+    else
+      echo "FAIL: mount(s) or preserved cases remain under ${work} (rc=${mnt_rc}); skipping rm -rf" >&2
+      if [[ "${exit_rc}" -eq 0 ]]; then
+        exit 1
+      fi
+    fi
+  fi
+}
+on_signal() {
+  local code="$1"
+  trap '' INT TERM
+  if [[ -n "${runner_pid}" ]]; then
+    kill -TERM "${runner_pid}" 2>/dev/null || true
+    wait "${runner_pid}" 2>/dev/null || true
+    runner_pid=""
+  fi
+  exit "${code}"
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 trap cleanup EXIT
 failures=0
 
-# run_check_once <image> / expect_out <name> <exit status> <text>: runs check.sh
-# once and asserts multiple independent failure lines from the same mutant image.
-check_rc=0 check_buf=""
-run_check_once() {
-  check_rc=0
-  check_buf="$(check "$1" 2>&1)" || check_rc=$?
-}
-expect_out() {
-  local name="$1" want_rc="$2" want_text="$3"
-  if [[ "${check_rc}" -eq "${want_rc}" ]] && grep -qF -- "${want_text}" <<<"${check_buf}"; then
+_assert_output() {
+  local name="$1" rc="$2" buf="$3" want_rc="$4" want_text="$5"
+  if [[ "${rc}" -eq "${want_rc}" ]] && grep -qF -- "${want_text}" <<<"${buf}"; then
     echo "ok: ${name}"
   else
-    echo "FAIL: ${name}: exit ${check_rc}, expected ${want_rc} and '${want_text}':" >&2
-    echo "${check_buf}" | tail -n 20 >&2
+    echo "FAIL: ${name}: exit ${rc}, expected ${want_rc} and '${want_text}':" >&2
+    echo "${buf}" | tail -n 20 >&2
     failures=$((failures + 1))
   fi
+}
+
+# run_once <command...> / expect_out <name> <exit status> <text>: runs a
+# command once and asserts multiple independent output lines from that run.
+once_rc=0 once_buf=""
+run_once() {
+  once_rc=0
+  once_buf="$("$@" 2>&1)" || once_rc=$?
+}
+expect_out() {
+  _assert_output "$1" "${once_rc}" "${once_buf}" "$2" "$3"
 }
 
 # expect <name> <exit status> <text> <command...>: the command exits with the
@@ -85,13 +117,7 @@ expect() {
   local name="$1" want_rc="$2" want_text="$3" rc=0 out
   shift 3
   out="$("$@" 2>&1)" || rc=$?
-  if [[ "${rc}" -eq "${want_rc}" ]] && grep -qF -- "${want_text}" <<<"${out}"; then
-    echo "ok: ${name}"
-  else
-    echo "FAIL: ${name}: exit ${rc}, expected ${want_rc} and '${want_text}':" >&2
-    echo "${out}" | tail -n 20 >&2
-    failures=$((failures + 1))
-  fi
+  _assert_output "${name}" "${rc}" "${out}" "${want_rc}" "${want_text}"
 }
 
 # build <directory> <directory of the manifest and the lockfile> [version]
@@ -114,30 +140,51 @@ image() {
   echo "${work}/$1/base-catalog-${version}-${arch}.sqfs"
 }
 
-# repack <bash statements on the unpacked tree>: unpacks the image of the first
-# build into the builder, runs the statements as root as one mutation, and
-# packs the tree again with the flags of build.sh into <work>/mutant/ under
-# the contract name. A mutation replaces the earlier one, thus the test holds
-# one mutant image at a time.
-repack() {
+# unpack_base: unpacks the image of the first build once into ${work}/base-tree
+# so each defect case shares it read-only as an overlayfs lowerdir.
+# One processor: one run lost a hardlink of the extracted tree, and the probe
+# did not show it again. One processor takes the scheduling of the extraction
+# out of the fixture.
+unpack_base() {
   docker run --rm --network none --mount "type=bind,source=${work},target=/w" \
-    --env "VERSION=${version}" --env "ARCH=${arch}" "${builder}" \
-    bash -euo pipefail -c '
-      name="base-catalog-${VERSION}-${ARCH}.sqfs"
-      rm -rf /work
-      install -d -m 0755 /work /w/mutant
-      # One processor: one run lost a hardlink of the extracted tree,
-      # and the probe did not show it again. One processor takes the scheduling
-      # of the extraction out of the fixture.
-      unsquashfs -quiet -no-progress -no-xattrs -processors 1 -dest /work/x "/w/a/${name}" >/dev/null
-      cd /work/x
-      eval "$1"
-      cd /work
-      mksquashfs /work/x "/w/mutant/${name}" -noappend -no-recovery -no-progress -quiet -exit-on-error \
-        -comp zstd -all-root -mkfs-time 0 -all-time 0 -no-xattrs
-      cd /w/mutant
-      sha256sum "${name}" >"${name}.sha256"
-    ' bash "$1"
+    "${builder}" unsquashfs -quiet -no-progress -no-xattrs -processors 1 -dest /w/base-tree \
+    "/w/a/base-catalog-${version}-${arch}.sqfs" >/dev/null
+}
+
+base_tree_fingerprint() {
+  python3 -B -I "${here}/run-defect-cases.py" --fingerprint "${work}/base-tree"
+}
+
+run_defect_batch() {
+  local cases_file="$1" rc=0
+  python3 -B -I "${here}/run-defect-cases.py" \
+    --cases "${cases_file}" \
+    --work "${work}" \
+    --base-tree "${work}/base-tree" \
+    --helpers "${work}/helpers" \
+    --check-script "${here}/check.sh" \
+    --builder "${builder}" \
+    --runtime "${runtime}" \
+    --arch "${arch}" \
+    --version "${version}" \
+    --lock "${fixture}/pixi.lock" &
+  runner_pid=$!
+  wait "${runner_pid}" || rc=$?
+  runner_pid=""
+  if [[ "${rc}" -eq 130 || "${rc}" -eq 143 ]]; then
+    exit "${rc}"
+  fi
+  return "${rc}"
+}
+
+# stage_pair <dir> <version> <arch>: copies the good image into <dir> under
+# <version>/<arch> with a matching .sha256 file.
+stage_pair() {
+  local dir="$1" ver="$2" target_arch="$3"
+  mkdir -p "${dir}"
+  cp "$(image a)" "${dir}/base-catalog-${ver}-${target_arch}.sqfs"
+  printf '%s  base-catalog-%s-%s.sqfs\n' "$(cut -d ' ' -f 1 "$(image a).sha256")" "${ver}" "${target_arch}" \
+    >"${dir}/base-catalog-${ver}-${target_arch}.sqfs.sha256"
 }
 
 # The defect cases of publish.sh run against a fake of the AWS CLI that keeps
@@ -229,6 +276,16 @@ log_lines() {
   [[ "${count}" -eq "$2" ]]
 }
 
+case "$(docker info --format '{{.Architecture}}')" in
+  aarch64 | arm64) arch="arm64" other_arch="amd64" platform="linux-aarch64" ;;
+  x86_64 | amd64) arch="amd64" other_arch="arm64" platform="linux-64" ;;
+  *)
+    echo "unknown architecture of the docker daemon" >&2
+    exit 2
+    ;;
+esac
+readonly arch other_arch platform
+
 docker build --quiet --file "${root}/images/Dockerfile" --target runtime --tag "${runtime}" "${root}" >/dev/null
 docker build --quiet --file "${root}/images/Dockerfile" --target base-catalog --tag "${builder}" "${root}" >/dev/null
 
@@ -286,6 +343,7 @@ expect "publish.sh without arguments prints its usage" 2 "usage:" "${here}/publi
 expect "sha256-file.sh without arguments prints its usage" 2 "usage:" "${here}/sha256-file.sh"
 expect "host-run.sh without a command prints its usage" 2 "usage:" "${here}/host-run.sh"
 expect "check-links.py without arguments prints its usage" 2 "usage:" python3 -I "${here}/check-links.py"
+expect "run-defect-cases.py without arguments prints its usage" 2 "usage:" python3 -B -I "${here}/run-defect-cases.py"
 
 echo "== check-links.py unit tests (plain temp tree, no docker)"
 expect "check-links.py unit tests pass on a plain temp tree" 0 "all check-links.py unit tests passed" \
@@ -503,6 +561,939 @@ with tempfile.TemporaryDirectory() as tmp:
 print("all check-links.py unit tests passed")
 UNIT
 
+echo "== run-defect-cases.py unit tests (plain temp tree, no docker)"
+expect "run-defect-cases.py unit tests pass on a plain temp tree" 0 "all run-defect-cases.py unit tests passed" \
+  python3 -B -I - "${here}/run-defect-cases.py" "${here}/test.sh" <<'UNIT'
+import importlib.util, json, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+
+runner_path = pathlib.Path(sys.argv[1])
+test_sh_path = pathlib.Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("run_defect_cases", runner_path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["run_defect_cases"] = mod
+spec.loader.exec_module(mod)
+
+
+def make_env(tmp_path):
+    work = tmp_path / "work"
+    base = tmp_path / "base"
+    helpers = tmp_path / "helpers"
+    lock = tmp_path / "pixi.lock"
+    check = tmp_path / "check.sh"
+    for d in (work, base, helpers):
+        d.mkdir(parents=True, exist_ok=True)
+    lock.write_text("lock\n")
+    check.write_text("#!/bin/sh\nexit 0\n")
+    return work, base, helpers, check, lock
+
+
+def ok_cp(*_args):
+    return subprocess.CompletedProcess([], 0, "", "")
+
+
+def noop_rm(_name, _tracker=None):
+    return (True, "")
+
+
+def fake_repack_ok(*_args):
+    return [sys.executable, "-B", "-I", "-c", "pass"]
+
+
+def fake_check_cmd(code, stdout="", stderr=""):
+    script = f"import sys; sys.stdout.write({stdout!r}); sys.stderr.write({stderr!r}); sys.exit({code})"
+    return lambda *_args: [sys.executable, "-B", "-I", "-c", script]
+
+
+def pid_is_live(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # Distinguish zombies from live processes via ps.
+    ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    state = ps.stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+# 1. Failed overlay mount: case fails closed, repack/check do not run, case_dir cleaned up.
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+    repack_called = [False]
+
+    def fail_mount(*_a):
+        return subprocess.CompletedProcess([], 32, "", "mount: overlay failed")
+
+    def boom_repack(*_a):
+        repack_called[0] = True
+        return fake_repack_ok()
+
+    opts = mod.RunnerOpts(
+        mount_overlay=fail_mount, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=boom_repack, check_cmd=fake_check_cmd(0, "ok"), remove_container=noop_rm,
+    )
+    cases = [{"kind": "defect", "label": "mount-fail", "mutation": "true",
+              "checks": [{"name": "mount-fail", "want_rc": 1, "want_text": "x"}]}]
+    rc, out, err = mod.run_cases(
+        cases, work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=2, opts=opts, install_signals=False,
+    )
+    assert rc == 1 and not repack_called[0]
+    assert "FAIL: mount-fail: overlay mount failed" in err and "FAIL:" not in out
+    assert not list((work / "cases").iterdir())
+
+# 2. Failed umount (busy mount), repack-fail + busy umount (F28), and umount rc=0 while still mounted.
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+    mounted_paths = set()
+    umount_calls = [0]
+
+    def track_mount(_l, _u, _w, merged, _t=None):
+        mounted_paths.add(merged)
+        return ok_cp()
+
+    def busy_umount(_path, _t=None):
+        umount_calls[0] += 1
+        return subprocess.CompletedProcess([], 32, "", "umount: target is busy")
+
+    opts = mod.RunnerOpts(
+        mount_overlay=track_mount, is_mountpoint=lambda p, _t=None: p in mounted_paths, umount=busy_umount,
+        repack_cmd=fake_repack_ok, check_cmd=fake_check_cmd(1, "expected-err"), remove_container=noop_rm,
+    )
+    cases = [{"kind": "defect", "label": "busy-umount", "mutation": "true",
+              "checks": [{"name": "busy-umount", "want_rc": 1, "want_text": "expected-err"}]}]
+    rc, out, err = mod.run_cases(
+        cases, work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=2, opts=opts, install_signals=False,
+    )
+    assert rc == 1 and umount_calls[0] == 1, f"busy umount: rc={rc} calls={umount_calls[0]}"
+    assert "left mounted:" in err and "target is busy" in err
+    preserved = list((work / "cases").glob("batch-*/1/merged"))
+    assert len(preserved) == 1, f"mounted dir not preserved: {preserved}"
+
+    # Repack fails AND umount fails -> both diagnostics present (F28).
+    umount_calls[0] = 0
+    opts_rfail = mod.RunnerOpts(
+        mount_overlay=track_mount, is_mountpoint=lambda p, _t=None: p in mounted_paths, umount=busy_umount,
+        repack_cmd=fake_check_cmd(7, "", "repack-err"), check_cmd=fake_check_cmd(0, "ok"), remove_container=noop_rm,
+    )
+    rc2, _out2, err2 = mod.run_cases(
+        [{"kind": "defect", "label": "repack-busy", "mutation": "true",
+          "checks": [{"name": "repack-busy", "want_rc": 0, "want_text": "ok"}]}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_rfail, install_signals=False,
+    )
+    assert rc2 == 1 and "repack exited 7" in err2 and "left mounted:" in err2
+
+    # umount returns 0 while is_mountpoint stays True -> still fails closed.
+    opts_ghost = mod.RunnerOpts(
+        mount_overlay=track_mount, is_mountpoint=lambda p, _t=None: p in mounted_paths, umount=ok_cp,
+        repack_cmd=fake_repack_ok, check_cmd=fake_check_cmd(0, "ok"), remove_container=noop_rm,
+    )
+    rc3, _out3, err3 = mod.run_cases(
+        [{"kind": "defect", "label": "still-mounted", "mutation": "true",
+          "checks": [{"name": "still-mounted", "want_rc": 0, "want_text": "ok"}]}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_ghost, install_signals=False,
+    )
+    assert rc3 == 1 and "left mounted:" in err3
+
+# 3a. SIGTERM with 2 concurrent stubborn workers (shared deadline < 2*grace, F46), plus leader-exit
+# with DEVNULL stubborn descendant (F27), plus batch-unique container names (F48).
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+    ready_files = [pathlib.Path(tmp) / "ready-0", pathlib.Path(tmp) / "ready-1"]
+    child_files = [pathlib.Path(tmp) / "child-0.pid", pathlib.Path(tmp) / "child-1.pid"]
+    mounted_paths = set()
+    unmounted = []
+    removed_containers = []
+
+    def track_mount(_l, _u, _w, merged, _t=None):
+        mounted_paths.add(merged)
+        return ok_cp()
+
+    def track_umount(path, _t=None):
+        mounted_paths.discard(path)
+        unmounted.append(path)
+        return ok_cp()
+
+    def record_rm(name, _t=None):
+        removed_containers.append(name)
+        return (True, "")
+
+    def make_repack_stubborn(_h, _m, _o, mut, *_rest):
+        idx = int(mut)
+        rf = str(ready_files[idx])
+        cf = str(child_files[idx])
+        # Worker 0: leader exits on SIGTERM while DEVNULL descendant ignores SIGTERM (F27).
+        # Worker 1: both leader and descendant ignore SIGTERM.
+        leader_ign = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if idx == 1 else ""
+        child_code = (
+            f"import os, pathlib, signal, time; "
+            f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({cf!r}).write_text(str(os.getpid())); "
+            f"pathlib.Path({rf!r}).write_text('1'); "
+            f"time.sleep(60)"
+        )
+        script = (
+            f"import signal, subprocess, sys, time\n"
+            f"{leader_ign}"
+            f"subprocess.Popen([sys.executable, '-B', '-I', '-c', {child_code!r}], "
+            f"stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"time.sleep(60)\n"
+        )
+        return [sys.executable, "-B", "-I", "-c", script]
+
+    opts = mod.RunnerOpts(
+        mount_overlay=track_mount, is_mountpoint=lambda p, _t=None: p in mounted_paths, umount=track_umount,
+        repack_cmd=make_repack_stubborn, check_cmd=fake_check_cmd(0, "ok"),
+        remove_container=record_rm, grace_seconds=1.0,
+    )
+    cases = [
+        {"kind": "defect", "label": f"sig-{i}", "mutation": str(i),
+         "checks": [{"name": f"sig-{i}", "want_rc": 0, "want_text": "ok"}]}
+        for i in range(2)
+    ]
+
+    sig_sent_at = [0.0]
+
+    def send_sigterm():
+        for _ in range(200):
+            if all(rf.exists() for rf in ready_files):
+                sig_sent_at[0] = time.monotonic()
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            time.sleep(0.02)
+
+    t = threading.Thread(target=send_sigterm, daemon=True)
+    t.start()
+    rc, _out, _err = mod.run_cases(
+        cases, work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=2, opts=opts, install_signals=True,
+    )
+    elapsed_since_sig = time.monotonic() - sig_sent_at[0]
+    t.join(timeout=2)
+    assert sig_sent_at[0] > 0, "SIGTERM was never sent"
+    assert rc == 143, f"expected 143 on SIGTERM, got {rc}"
+    assert elapsed_since_sig < 1.8, f"shared deadline exceeded (< 2*grace=2.0s): {elapsed_since_sig:.2f}s"
+    for cf in child_files:
+        cpid = int(cf.read_text())
+        assert not pid_is_live(cpid), f"descendant {cpid} survived SIGKILL"
+    assert not mounted_paths and len(unmounted) == 2
+    assert len(removed_containers) == 2 and all("-batch-" in n for n in removed_containers), removed_containers
+
+# 3b. SIGINT returns 130.
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+    ready_file = pathlib.Path(tmp) / "int-ready"
+    script = f"import pathlib, time; pathlib.Path({str(ready_file)!r}).write_text('1'); time.sleep(60)"
+    opts = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=lambda *_a: [sys.executable, "-B", "-I", "-c", script],
+        check_cmd=fake_check_cmd(0, "ok"), remove_container=noop_rm, grace_seconds=0.3,
+    )
+
+    def send_sigint():
+        for _ in range(200):
+            if ready_file.exists():
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+            time.sleep(0.02)
+
+    t = threading.Thread(target=send_sigint, daemon=True)
+    t.start()
+    rc, _out, _err = mod.run_cases(
+        [{"kind": "defect", "label": "int-case", "mutation": "true",
+          "checks": [{"name": "int-case", "want_rc": 0, "want_text": "ok"}]}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts, install_signals=True,
+    )
+    t.join(timeout=2)
+    assert rc == 130, f"expected 130 on SIGINT, got {rc}"
+
+# 4. Timeout with SIGTERM-ignoring descendant (fast POSIX sh avoids interpreter startup race, 60-45)
+# + simulated case_dir/tmp/* loop mount cleanup.
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+    child_pid_file = pathlib.Path(tmp) / "to_child.pid"
+    tmp_mounts = set()
+    unmounted_tmp = []
+
+    def fake_timeout_check(_cs, mutant_path, *_rest):
+        # Simulate check.sh creating a loop mountpoint under case_dir/tmp/mnt1.
+        case_dir = mutant_path.parent.parent
+        loop_mnt = case_dir / "tmp" / "mnt1"
+        loop_mnt.mkdir(parents=True, exist_ok=True)
+        tmp_mounts.add(loop_mnt)
+        inner = (
+            'trap "" TERM; '
+            'printf "%d" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; '
+            'while true; do sleep 60; done'
+        )
+        outer = (
+            'trap "" TERM; '
+            'sh -c "$2" _ "$1" & '
+            'while true; do sleep 60; done'
+        )
+        return ["sh", "-c", outer, "_", str(child_pid_file), inner]
+
+    def umount_tmp(path, _t=None):
+        tmp_mounts.discard(path)
+        unmounted_tmp.append(path)
+        return ok_cp()
+
+    opts = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=lambda p, _t=None: p in tmp_mounts, umount=umount_tmp,
+        repack_cmd=fake_repack_ok, check_cmd=fake_timeout_check, remove_container=noop_rm,
+        grace_seconds=0.3,
+    )
+    cases = [{"kind": "defect", "label": "timeout-case", "mutation": "true", "timeout": 1.0,
+              "checks": [{"name": "timeout-case", "want_rc": 0, "want_text": "ok"}]}]
+    rc, _out, err = mod.run_cases(
+        cases, work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts, install_signals=False,
+    )
+    assert rc == 1 and "timed out" in err and "FAIL: timeout-case:" in err
+    assert child_pid_file.exists(), "timeout child never started"
+    assert not pid_is_live(int(child_pid_file.read_text())), "timeout descendant survived"
+    assert not tmp_mounts and len(unmounted_tmp) == 1
+    assert not list((work / "cases").iterdir())
+
+# 5. Worker crash (exception inside hook): fails closed with label on stderr, separates stdout/stderr.
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+
+    def crash_repack(*_a):
+        raise RuntimeError("boom-hook")
+
+    opts = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=crash_repack, check_cmd=fake_check_cmd(0, "ok"), remove_container=noop_rm,
+    )
+    cases = [{"kind": "defect", "label": "crash-case", "mutation": "true",
+              "checks": [{"name": "crash-case", "want_rc": 0, "want_text": "ok"}]}]
+    rc, out, err = mod.run_cases(
+        cases, work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=2, opts=opts, install_signals=False,
+    )
+    assert rc == 1 and "FAIL: crash-case: worker error: RuntimeError: boom-hook" in err and "FAIL:" not in out
+
+# 6. Concurrency cap (peak == 2 across full case lifecycle, F51; deterministic out-of-order check_cmd, F46) + timing env parsing.
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+    lock_obj = threading.Lock()
+    running_cases = set()
+    state = {"peak": 0}
+    case0_in_check = pathlib.Path(tmp) / "case0.in_check"
+    case1_done_file = pathlib.Path(tmp) / "case1.done"
+
+    def tracked_mount(_l, _u, _w, merged, _t=None):
+        with lock_obj:
+            running_cases.add(merged.parent)
+            state["peak"] = max(state["peak"], len(running_cases))
+        return ok_cp()
+
+    def tracked_is_mp(path, _t=None):
+        if path.name == "merged" and not path.exists():
+            with lock_obj:
+                running_cases.discard(path.parent)
+        return False
+
+    def ordered_check_cmd(_cs, mutant_path, *_rest):
+        case_num = mutant_path.parent.parent.name
+        if case_num == "1":
+            # Case 0 (idx 1) signals entry into check_cmd and waits for case 1 (idx 2) to finish.
+            script = (
+                f"import pathlib, sys, time; "
+                f"pathlib.Path({str(case0_in_check)!r}).write_text('1'); "
+                f"p = pathlib.Path({str(case1_done_file)!r}); "
+                f"deadline = time.monotonic() + 5.0\n"
+                f"while not p.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
+                f"if not p.exists(): sys.exit(99)\n"
+                f"sys.stdout.write('PASS')"
+            )
+            return [sys.executable, "-B", "-I", "-c", script]
+        if case_num == "2":
+            # Case 1 waits for case 0 to enter check_cmd, holds briefly so an uncapped pool overlaps case 2/3, then finishes first.
+            script = (
+                f"import pathlib, sys, time; "
+                f"c0 = pathlib.Path({str(case0_in_check)!r}); "
+                f"deadline = time.monotonic() + 5.0\n"
+                f"while not c0.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
+                f"if not c0.exists(): sys.exit(98)\n"
+                f"time.sleep(0.05)\n"
+                f"sys.stdout.write('PASS'); "
+                f"pathlib.Path({str(case1_done_file)!r}).write_text('done')"
+            )
+            return [sys.executable, "-B", "-I", "-c", script]
+        return [sys.executable, "-B", "-I", "-c", "import sys; sys.stdout.write('PASS')"]
+
+    cases = [
+        {"kind": "defect", "label": f"c-{i}", "mutation": str(i),
+         "checks": [{"name": f"c-{i}", "want_rc": 0, "want_text": "PASS"}]}
+        for i in range(4)
+    ]
+    assert not mod.timing_enabled({})
+    assert not mod.timing_enabled({"BASE_CATALOG_TEST_TIMING": "0"})
+    assert mod.timing_enabled({"BASE_CATALOG_TEST_TIMING": "1"})
+
+    opts_no_timing = mod.RunnerOpts(
+        mount_overlay=tracked_mount, is_mountpoint=tracked_is_mp, umount=ok_cp,
+        repack_cmd=fake_repack_ok, check_cmd=ordered_check_cmd,
+        remove_container=noop_rm, timing=mod.timing_enabled({"BASE_CATALOG_TEST_TIMING": "0"}),
+    )
+    rc, out, err = mod.run_cases(
+        cases, work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=2, opts=opts_no_timing, install_signals=False,
+    )
+    assert rc == 0 and err == "" and state["peak"] == 2 and not running_cases, (
+        f"cap failed: rc={rc} peak={state['peak']} running={running_cases}"
+    )
+    assert case1_done_file.exists(), "case 1 never finished check_cmd"
+    assert out.splitlines() == [f"ok: c-{i}" for i in range(4)], f"order wrong: {out}"
+    assert "# timing:" not in out
+
+    opts_timing = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=fake_repack_ok, check_cmd=fake_check_cmd(0, "PASS"),
+        remove_container=noop_rm, timing=mod.timing_enabled({"BASE_CATALOG_TEST_TIMING": "1"}),
+    )
+    rc2, out2, _ = mod.run_cases(
+        cases[:1], work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_timing, install_signals=False,
+    )
+    assert rc2 == 0 and "# timing: c-0 (" in out2
+
+# 7. fingerprint_tree detects directory symlink mutations AND broken hardlinks (with re-baseline, F30).
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp) / "tree"
+    (root / "pkg").mkdir(parents=True)
+    (root / "env").mkdir(parents=True)
+    f1 = root / "pkg" / "a"
+    f2 = root / "env" / "a"
+    f1.write_text("data")
+    os.link(f1, f2)
+    os.symlink("pkg", root / "dir-link")
+    fp0 = mod.fingerprint_tree(root)
+    assert fp0 == mod.fingerprint_tree(root)
+    # Directory symlink mutation.
+    (root / "dir-link").unlink()
+    os.symlink("env", root / "dir-link")
+    assert mod.fingerprint_tree(root) != fp0, "fingerprint missed directory symlink change"
+    # Restore and re-baseline BEFORE breaking the hardlink.
+    (root / "dir-link").unlink()
+    os.symlink("pkg", root / "dir-link")
+    fp_restored = mod.fingerprint_tree(root)
+    assert fp_restored == mod.fingerprint_tree(root)
+    copy_f = root / "env" / "a.copy"
+    shutil.copy2(f2, copy_f)
+    os.replace(copy_f, f2)
+    assert mod.fingerprint_tree(root) != fp_restored, "fingerprint missed broken hardlink"
+
+# 8. CLI fail-closed validation before shutil.which (F44, F45, 60-44, 60-27) + probe/stops_at failures.
+with tempfile.TemporaryDirectory() as tmp:
+    work, base, helpers, check, lock = make_env(pathlib.Path(tmp))
+    good_case = {"kind": "defect", "label": "ok-case", "mutation": "true",
+                 "checks": [{"name": "ok-case", "want_rc": 0, "want_text": "ok"}]}
+    good_jsonl = pathlib.Path(tmp) / "good.jsonl"
+    good_jsonl.write_text(json.dumps(good_case) + "\n")
+    no_path_env = dict(os.environ, PATH="/nonexistent")
+
+    def run_cli(cases_file, extra=()):
+        return subprocess.run(
+            [sys.executable, "-B", "-I", str(runner_path),
+             "--cases", str(cases_file), "--work", str(work), "--base-tree", str(base),
+             "--helpers", str(helpers), "--check-script", str(check),
+             "--builder", "b", "--runtime", "r", "--arch", "amd64", "--version", "t", "--lock", str(lock),
+             *extra],
+            capture_output=True, text=True, env=no_path_env,
+        )
+
+    # CLI bounds run BEFORE shutil.which (even with PATH=/nonexistent and valid JSONL).
+    r = run_cli(good_jsonl, ("--max-workers", "5"))
+    assert r.returncode == 2 and "invalid --max-workers: 5" in r.stderr, r.stderr
+    r = run_cli(good_jsonl, ("--max-workers", "0"))
+    assert r.returncode == 2 and "invalid --max-workers: 0" in r.stderr, r.stderr
+    for bad_grace in ("-1", "nan", "inf"):
+        r = run_cli(good_jsonl, ("--max-workers", "2", "--grace-seconds", bad_grace))
+        assert r.returncode == 2 and "invalid --grace-seconds" in r.stderr, (bad_grace, r.stderr)
+    # Valid CLI + JSONL proceeds to host tool check.
+    r = run_cli(good_jsonl, ("--max-workers", "2"))
+    assert r.returncode == 2 and "required host tool not found on PATH: mount" in r.stderr, r.stderr
+
+    # Invalid JSONL batches (all exit 2 with specific diagnostics before shutil.which).
+    invalid_batches = [
+        ("empty", "", "cases list is empty"),
+        ("malformed", "{bad-json\n", "invalid cases file:"),
+        ("empty-checks", json.dumps({"kind": "defect", "label": "e", "mutation": "true", "checks": []}) + "\n",
+         "empty checks list"),
+        ("dup-label", json.dumps(good_case) + "\n" + json.dumps(good_case) + "\n", "duplicate case label"),
+        ("bad-kind", json.dumps({"kind": "mystery", "label": "k", "mutation": "true"}) + "\n", "unknown kind"),
+        ("timeout-zero", json.dumps({**good_case, "timeout": 0}) + "\n", "out-of-range timeout"),
+        ("timeout-neg", json.dumps({**good_case, "timeout": -5}) + "\n", "out-of-range timeout"),
+        ("timeout-over", json.dumps({**good_case, "timeout": 301}) + "\n", "out-of-range timeout"),
+        ("timeout-bool", json.dumps({**good_case, "timeout": True}) + "\n", "non-numeric timeout"),
+        ("timeout-str", json.dumps({**good_case, "timeout": "10"}) + "\n", "non-numeric timeout"),
+        ("timeout-inf", '{"kind":"defect","label":"i","mutation":"true","timeout":Infinity,"checks":[{"name":"i","want_rc":0,"want_text":"ok"}]}\n',
+         "out-of-range timeout"),
+        ("timeout-nan", '{"kind":"defect","label":"n","mutation":"true","timeout":NaN,"checks":[{"name":"n","want_rc":0,"want_text":"ok"}]}\n',
+         "out-of-range timeout"),
+    ]
+    for tag, content, want_err in invalid_batches:
+        p = pathlib.Path(tmp) / f"{tag}.jsonl"
+        p.write_text(content)
+        r = run_cli(p, ("--max-workers", "2"))
+        assert r.returncode == 2 and want_err in r.stderr, f"{tag}: rc={r.returncode} stderr={r.stderr!r}"
+
+    r_missing = run_cli(pathlib.Path(tmp) / "missing.jsonl", ("--max-workers", "2"))
+    assert r_missing.returncode == 2 and "invalid cases file:" in r_missing.stderr
+
+    # run_cases validates directly as well.
+    try:
+        mod.run_cases(
+            [], work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+            builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+            max_workers=1, opts=mod.RunnerOpts(), install_signals=False,
+        )
+        raise AssertionError("run_cases accepted empty list")
+    except ValueError as exc:
+        assert "empty" in str(exc)
+
+    # probe failure MUST catch leaked probe_target even when check_cmd matches expected_re exactly (F44).
+    probe_target = pathlib.Path(tmp) / "probe-hit"
+    probe_target.write_text("leaked")
+    exact_probe_line = (
+        "FAIL: the loop mount is read-only: the probe exited 3: "
+        "the image holds an entry at the path of the write probe\n"
+    )
+    opts_probe = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=fake_repack_ok, check_cmd=fake_check_cmd(1, exact_probe_line),
+        remove_container=noop_rm,
+    )
+    rc_p, _op, err_p = mod.run_cases(
+        [{"kind": "probe", "label": "p-leaked", "mutation": "true", "probe_target": str(probe_target)}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_probe, install_signals=False,
+    )
+    assert rc_p == 1 and "FAIL: p-leaked:" in err_p and "probe_target_exists=True" in err_p, err_p
+
+    # stops_at failure when more than one ok: line appears.
+    opts_stops = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=fake_repack_ok, check_cmd=fake_check_cmd(1, "ok: a\nok: b\nFAIL: x\n"),
+        remove_container=noop_rm,
+    )
+    rc_s, _os, err_s = mod.run_cases(
+        [{"kind": "stops_at", "label": "s-fail", "mutation": "true", "want_text": "x"}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_stops, install_signals=False,
+    )
+    assert rc_s == 1 and "FAIL: s-fail:" in err_s and "ok=2" in err_s, err_s
+
+# 9. has_mounts_under: non-mountpoint dir, sibling prefix, symlinks, octal escapes, fail-closed (60-41, 60-26, F41).
+with tempfile.TemporaryDirectory() as tmp:
+    tp = pathlib.Path(tmp)
+    plain = tp / "work"
+    plain.mkdir()
+    link = tp / "work-link"
+    os.symlink(plain, link)
+    special = tp / r"work space\dir"
+    special.mkdir()
+    real_plain = os.path.realpath(str(plain))
+    real_special = os.path.realpath(str(special))
+    mi = tp / "mountinfo"
+
+    mi.write_text(
+        f"20 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        f"21 20 0:40 / {real_plain}-other/merged rw - overlay overlay rw\n"
+    )
+    assert not mod.has_mounts_under(plain, mountinfo_path=mi)
+    assert not mod.has_mounts_under(link, mountinfo_path=mi)
+
+    mi.write_text(
+        f"20 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        f"22 20 0:41 / {real_plain}/cases/batch-abc/1/merged rw - overlay overlay rw\n"
+    )
+    assert mod.has_mounts_under(plain, mountinfo_path=mi)
+    assert mod.has_mounts_under(link, mountinfo_path=mi)
+
+    escaped_special = real_special.replace("\\", r"\134").replace(" ", r"\040")
+    mi.write_text(
+        f"20 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        f"23 20 0:42 / {escaped_special}/mnt rw - overlay overlay rw\n"
+    )
+    assert mod.has_mounts_under(special, mountinfo_path=mi)
+    assert not mod.has_mounts_under(plain, mountinfo_path=mi)
+
+    # Missing, empty, and malformed mountinfo fail closed.
+    for bad_mi, exc_type in (
+        (tp / "no-such-mountinfo", OSError),
+        (tp / "empty-mi", ValueError),
+        (tp / "bad-mi", ValueError),
+    ):
+        if bad_mi.name == "empty-mi":
+            bad_mi.write_text("")
+        elif bad_mi.name == "bad-mi":
+            bad_mi.write_text("not a mountinfo line\n")
+        try:
+            mod.has_mounts_under(plain, mountinfo_path=bad_mi)
+            raise AssertionError(f"expected {exc_type} for {bad_mi.name}")
+        except exc_type:
+            pass
+
+    # CLI --assert-no-mounts-under prints "no mounts" and exits 0 only when confirmed clear (F50).
+    r_cli = subprocess.run(
+        [sys.executable, "-B", "-I", str(runner_path), "--assert-no-mounts-under", str(plain)],
+        capture_output=True, text=True,
+    )
+    if pathlib.Path("/proc/self/mountinfo").exists():
+        assert r_cli.returncode == 0 and r_cli.stdout.strip() == "no mounts", (
+            f"expected rc=0 'no mounts' for fresh temp dir, got {r_cli.returncode} {r_cli.stdout!r} {r_cli.stderr!r}"
+        )
+        r_root = subprocess.run(
+            [sys.executable, "-B", "-I", str(runner_path), "--assert-no-mounts-under", "/"],
+            capture_output=True, text=True,
+        )
+        assert r_root.returncode == 1 and r_root.stdout == "", (
+            f"expected rc=1 for /, got {r_root.returncode} {r_root.stdout!r} {r_root.stderr!r}"
+        )
+    else:
+        assert r_cli.returncode == 2 and "mount check failed:" in r_cli.stderr, r_cli.stderr
+
+    # test.sh cleanup() fails closed on helper crash (exit 1), remaining mounts, and non-empty cases/ (F50, 60-50).
+    src = test_sh_path.read_text()
+    cl_m = re.search(r"^cleanup\(\)\s*\{.*?^\}", src, re.MULTILINE | re.DOTALL)
+    assert cl_m, "cleanup() not found in test.sh"
+    for case_name, stub_body, create_leftover, want_rc, want_exists in (
+        ("crash-rc1", "exit 1", False, 1, True),
+        ("error-rc2", "exit 2", False, 1, True),
+        ("leftover-cases", 'echo "no mounts"; exit 0', True, 1, True),
+        ("clean", 'echo "no mounts"; exit 0', False, 0, False),
+    ):
+        w = tp / f"cl-{case_name}"
+        (w / "cases").mkdir(parents=True)
+        if create_leftover:
+            (w / "cases" / "batch-1" / "1").mkdir(parents=True)
+        script = (
+            f"set -euo pipefail\n"
+            f"work={shlex.quote(str(w))}\n"
+            f"runner_pid=''\n"
+            f"made_opt_env=''\n"
+            f"assert_no_mounts_under() {{ {stub_body}; }}\n"
+            f"{cl_m.group(0)}\n"
+            f"trap cleanup EXIT\n"
+        )
+        rc_cl = subprocess.run(["bash", "-c", script], capture_output=True, text=True).returncode
+        assert rc_cl == want_rc, f"cleanup {case_name}: expected rc={want_rc}, got {rc_cl}"
+        assert w.exists() is want_exists, f"cleanup {case_name}: work.exists()={w.exists()}, want {want_exists}"
+
+# 10. on_signal in test.sh: INT (130) kills background & child (SIGINT=SIG_IGN) and waits; TERM exits 143 (F42).
+with tempfile.TemporaryDirectory() as tmp:
+    src = test_sh_path.read_text()
+    fn_m = re.search(r"^on_signal\(\)\s*\{.*?^\}", src, re.MULTILINE | re.DOTALL)
+    int_m = re.search(r"^trap .* INT$", src, re.MULTILINE)
+    term_m = re.search(r"^trap .* TERM$", src, re.MULTILINE)
+    assert fn_m and int_m and term_m, "on_signal or traps not found in test.sh"
+
+    for sig_to_send, want_rc, install_term_handler in (
+        (signal.SIGINT, 130, False),
+        (signal.SIGINT, 130, True),
+        (signal.SIGTERM, 143, True),
+    ):
+        ready = pathlib.Path(tmp) / f"sig-{sig_to_send}-{install_term_handler}.ready"
+        marker = pathlib.Path(tmp) / f"sig-{sig_to_send}-{install_term_handler}.marker"
+        pid_f = pathlib.Path(tmp) / f"sig-{sig_to_send}-{install_term_handler}.pid"
+        if install_term_handler:
+            child_code = (
+                f"import os, pathlib, signal, sys, time\n"
+                f"def h(_s, _f):\n"
+                f"    pathlib.Path({str(marker)!r}).write_text('cleaned')\n"
+                f"    sys.exit(143)\n"
+                f"signal.signal(signal.SIGTERM, h)\n"
+                f"pathlib.Path({str(pid_f)!r}).write_text(str(os.getpid()))\n"
+                f"pathlib.Path({str(ready)!r}).write_text('1')\n"
+                f"time.sleep(60)\n"
+            )
+        else:
+            # Simulates startup before run_cases installs handlers: SIGINT is SIG_IGN from Bash &.
+            child_code = (
+                f"import os, pathlib, time\n"
+                f"pathlib.Path({str(pid_f)!r}).write_text(str(os.getpid()))\n"
+                f"pathlib.Path({str(ready)!r}).write_text('1')\n"
+                f"time.sleep(60)\n"
+            )
+        bash_script = (
+            f"set -euo pipefail\n"
+            f"runner_pid=''\n"
+            f"{fn_m.group(0)}\n"
+            f"{int_m.group(0)}\n"
+            f"{term_m.group(0)}\n"
+            f"{shlex.quote(sys.executable)} -B -I -c {shlex.quote(child_code)} &\n"
+            f"runner_pid=$!\n"
+            f"wait \"${{runner_pid}}\"\n"
+        )
+        proc = subprocess.Popen(
+            ["bash", "-c", bash_script],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        try:
+            for _ in range(150):
+                if ready.exists():
+                    break
+                time.sleep(0.02)
+            assert ready.exists(), f"on_signal test child never started (rc={proc.poll()}, err={proc.stderr.read() if proc.poll() is not None else ''})"
+            os.kill(proc.pid, sig_to_send)
+            rc = proc.wait(timeout=3.0)
+            assert rc == want_rc, f"sig={sig_to_send} handler={install_term_handler}: expected {want_rc}, got {rc}"
+            assert not pid_is_live(int(pid_f.read_text())), "background child survived on_signal"
+            if install_term_handler:
+                assert marker.exists(), "on_signal did not wait for child SIGTERM cleanup"
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+# 11. default_is_mountpoint (/proc/self/mountinfo + symlink guard, F52/60-46), unmount_tree probe exception,
+# _run_host_helper LC_ALL=C & timeout, and shared cancellation deadline for host helpers (60-42, F47).
+with tempfile.TemporaryDirectory() as tmp:
+    tp = pathlib.Path(tmp)
+    real_dir = tp / "realdir"
+    real_dir.mkdir()
+    other_dir = tp / "otherdir"
+    other_dir.mkdir()
+    link_dir = tp / "linkdir"
+    os.symlink(real_dir, link_dir)
+    real_resolved = os.path.realpath(str(real_dir))
+    mi = tp / "mountinfo"
+    mi.write_text(
+        f"20 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        f"24 20 0:45 / {real_resolved} rw - overlay overlay rw\n"
+    )
+    assert mod.default_is_mountpoint(real_dir, mountinfo_path=mi) is True
+    assert mod.default_is_mountpoint(other_dir, mountinfo_path=mi) is False
+    assert mod.default_is_mountpoint(link_dir, mountinfo_path=mi) is False
+    assert mod.default_is_mountpoint(tp / "missing", mountinfo_path=mi) is False
+    for bad_mi, exc_type in ((tp / "no-mi", OSError), (tp / "bad-mi", ValueError)):
+        if bad_mi.name == "bad-mi":
+            bad_mi.write_text("bad line\n")
+        try:
+            mod.default_is_mountpoint(real_dir, mountinfo_path=bad_mi)
+            raise AssertionError(f"expected {exc_type} for {bad_mi.name}")
+        except exc_type:
+            pass
+
+    # Verify _run_host_helper enforces LC_ALL=C regardless of ambient locale.
+    old_lc = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "fr_FR.UTF-8"
+    try:
+        r_lc = mod._run_host_helper(["sh", "-c", 'printf "%s" "$LC_ALL"'], timeout=5.0)
+        assert r_lc.returncode == 0 and r_lc.stdout == "C", (r_lc.returncode, r_lc.stdout)
+    finally:
+        if old_lc is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = old_lc
+
+    # unmount_tree when is_mountpoint raises -> fails closed and preserves case_dir.
+    work, base, helpers, check, lock = make_env(tp / "probe-exc")
+
+    def boom_mp(_p, _t=None):
+        raise RuntimeError("probe boom")
+
+    opts_pe = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=boom_mp, umount=ok_cp,
+        repack_cmd=fake_repack_ok, check_cmd=fake_check_cmd(0, "ok"), remove_container=noop_rm,
+    )
+    rc_pe, _ope, err_pe = mod.run_cases(
+        [{"kind": "defect", "label": "mp-boom", "mutation": "true",
+          "checks": [{"name": "mp-boom", "want_rc": 0, "want_text": "ok"}]}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_pe, install_signals=False,
+    )
+    assert rc_pe == 1 and "mountpoint probe failed: probe boom" in err_pe
+    assert list((work / "cases").glob("batch-*/1")), "case_dir deleted despite probe exception"
+
+    # _run_host_helper timeout kills stubborn descendant pgrp.
+    h_pid_file = tp / "helper_desc.pid"
+    inner = 'trap "" TERM; printf "%d" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; while true; do sleep 60; done'
+    outer = 'trap "" TERM; sh -c "$2" _ "$1" & while true; do sleep 60; done'
+    tr_to = mod.ProcessTracker(grace_seconds=0.3)
+    try:
+        try:
+            mod._run_host_helper(["sh", "-c", outer, "_", str(h_pid_file), inner], timeout=0.5, tracker=tr_to)
+            raise AssertionError("_run_host_helper did not time out")
+        except RuntimeError as exc:
+            assert "timed out" in str(exc)
+        assert h_pid_file.exists() and not pid_is_live(int(h_pid_file.read_text()))
+    finally:
+        tr_to.close()
+
+    # Shared cancellation deadline bounds hung cleanup helpers (both post-cancel and pre-cancel, 60-42).
+    tr_c1 = mod.ProcessTracker(grace_seconds=0.3)
+    try:
+        tr_c1.notify_signal_lockfree(signal.SIGTERM)
+        assert tr_c1.cancelled.wait(timeout=2.0)
+        t0 = time.monotonic()
+        try:
+            tr_c1.run_helper(["sh", "-c", "sleep 30"], timeout=30.0, allow_when_cancelled=True)
+            raise AssertionError("post-cancel cleanup helper did not obey shared deadline")
+        except RuntimeError as exc:
+            assert "timed out" in str(exc) or "deadline" in str(exc)
+        assert time.monotonic() - t0 < 2.0, "post-cancel helper waited past shared cleanup deadline"
+    finally:
+        tr_c1.close()
+
+    tr_c2 = mod.ProcessTracker(grace_seconds=0.3)
+    pre_pid = tp / "pre_cancel_helper.pid"
+    pre_errors = []
+
+    def run_hung_cleanup():
+        try:
+            tr_c2.run_helper(["sh", "-c", outer, "_", str(pre_pid), inner], timeout=30.0, allow_when_cancelled=True)
+        except RuntimeError as exc:
+            pre_errors.append(str(exc))
+
+    try:
+        th = threading.Thread(target=run_hung_cleanup, daemon=True)
+        th.start()
+        for _ in range(150):
+            if pre_pid.exists():
+                break
+            time.sleep(0.02)
+        assert pre_pid.exists(), "pre-cancel cleanup helper never started"
+        t0 = time.monotonic()
+        tr_c2.notify_signal_lockfree(signal.SIGTERM)
+        th.join(timeout=3.0)
+        assert not th.is_alive(), "pre-cancel cleanup helper waited past shared deadline"
+        assert time.monotonic() - t0 < 2.5
+        assert pre_errors and ("deadline" in pre_errors[0] or "timed out" in pre_errors[0]), pre_errors
+        assert not pid_is_live(int(pre_pid.read_text()))
+    finally:
+        tr_c2.close()
+
+# 12. remove_container failure/exception preserves case_dir without skipping unmount_tree,
+# default_remove_container checks exit status, and pre-start cancel skips remove_container (60-43, F43).
+with tempfile.TemporaryDirectory() as tmp:
+    tp = pathlib.Path(tmp)
+    # 12a & 12b: exception and (False, err) from remove_container still run unmount_tree and preserve case_dir.
+    for mode in ("exc", "false"):
+        work, base, helpers, check, lock = make_env(tp / f"rm-{mode}")
+        mounted = set()
+        unmounted = []
+
+        def t_mount(_l, _u, _w, merged, _t=None):
+            mounted.add(merged)
+            return ok_cp()
+
+        def t_umount(p, _t=None):
+            mounted.discard(p)
+            unmounted.append(p)
+            return ok_cp()
+
+        def bad_rm(_name, _t=None):
+            if mode == "exc":
+                raise OSError("docker missing")
+            return (False, "docker rm -f failed")
+
+        opts_rm = mod.RunnerOpts(
+            mount_overlay=t_mount, is_mountpoint=lambda p, _t=None: p in mounted, umount=t_umount,
+            repack_cmd=lambda *_a: ["sh", "-c", "sleep 10"], check_cmd=fake_check_cmd(0, "ok"),
+            remove_container=bad_rm, grace_seconds=0.2, default_timeout=0.3,
+        )
+        rc_rm, _o, err_rm = mod.run_cases(
+            [{"kind": "defect", "label": f"rm-{mode}", "mutation": "true",
+              "checks": [{"name": f"rm-{mode}", "want_rc": 0, "want_text": "ok"}]}],
+            work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+            builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+            max_workers=1, opts=opts_rm, install_signals=False,
+        )
+        assert rc_rm == 1 and not mounted and len(unmounted) == 1, f"{mode}: unmount_tree skipped"
+        expected_msg = "docker missing" if mode == "exc" else "docker rm -f failed"
+        assert expected_msg in err_rm, f"{mode}: missing diagnostic: {err_rm}"
+        assert list((work / "cases").glob("batch-*/1")), f"{mode}: case_dir was not preserved"
+
+    # 12c: default_remove_container verifies exit status and handles "No such container".
+    stub_dir = tp / "docker-bin"
+    stub_dir.mkdir()
+    dk_stub = stub_dir / "docker"
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = f"{stub_dir}:{old_path}"
+    try:
+        dk_stub.write_text("#!/bin/sh\nexit 0\n")
+        dk_stub.chmod(0o755)
+        assert mod.default_remove_container("c1") == (True, "")
+        dk_stub.write_text("#!/bin/sh\necho 'Error response from daemon: No such container: c1' >&2\nexit 1\n")
+        assert mod.default_remove_container("c1") == (True, "")
+        dk_stub.write_text("#!/bin/sh\necho 'daemon unreachable' >&2\nexit 1\n")
+        ok_rm, msg_rm = mod.default_remove_container("c1")
+        assert ok_rm is False and "daemon unreachable" in msg_rm
+    finally:
+        os.environ["PATH"] = old_path
+
+    # 12d: cancel before repack Popen launches does NOT call remove_container (F43).
+    work, base, helpers, check, lock = make_env(tp / "rm-prestart")
+    rm_calls = []
+
+    def cancel_during_mount(_l, _u, _w, _m, tracker=None):
+        tracker.cancelled.set()
+        return ok_cp()
+
+    def track_rm(name, _t=None):
+        rm_calls.append(name)
+        return (True, "")
+
+    opts_pre = mod.RunnerOpts(
+        mount_overlay=cancel_during_mount, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=fake_repack_ok, check_cmd=fake_check_cmd(0, "ok"), remove_container=track_rm,
+    )
+    rc_pre, _op, err_pre = mod.run_cases(
+        [{"kind": "defect", "label": "pre-cancel", "mutation": "true",
+          "checks": [{"name": "pre-cancel", "want_rc": 0, "want_text": "ok"}]}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_pre, install_signals=False,
+    )
+    assert rc_pre == 1 and "cancelled before start" in err_pre and not rm_calls, (rc_pre, err_pre, rm_calls)
+
+    # 12e: abnormal non-zero repack exit (e.g. killed docker client, -9) triggers remove_container (60-52).
+    work, base, helpers, check, lock = make_env(tp / "rm-abn")
+    abn_rm_calls = []
+
+    def track_abn_rm(name, _t=None):
+        abn_rm_calls.append(name)
+        return (True, "")
+
+    opts_abn = mod.RunnerOpts(
+        mount_overlay=ok_cp, is_mountpoint=lambda _p, _t=None: False, umount=ok_cp,
+        repack_cmd=lambda *_a: ["sh", "-c", "kill -9 $$"], check_cmd=fake_check_cmd(0, "ok"),
+        remove_container=track_abn_rm,
+    )
+    rc_abn, _oa, err_abn = mod.run_cases(
+        [{"kind": "defect", "label": "abn-repack", "mutation": "true",
+          "checks": [{"name": "abn-repack", "want_rc": 0, "want_text": "ok"}]}],
+        work_dir=work, base_tree=base, helpers_dir=helpers, check_script=check,
+        builder="b", runtime="r", arch="amd64", version="t", lock=lock,
+        max_workers=1, opts=opts_abn, install_signals=False,
+    )
+    assert rc_abn == 1 and "repack exited -9" in err_abn and len(abn_rm_calls) == 1, (rc_abn, err_abn, abn_rm_calls)
+
+print("all run-defect-cases.py unit tests passed")
+UNIT
+
 echo "== determinism"
 build "${work}/a" "${fixture}"
 build "${work}/b" "${fixture}"
@@ -567,12 +1558,10 @@ expect "a lockfile with a conda record that is not an archive fails the build be
 sed 's#six-1.17.0-py2.py3-none-any.whl#six-1.17.0.tar.gz#; s#bzip2-1.0.8-h4777abc_10.conda#bzip2-1.0.8-h4777abc_10.tar.gz#' \
   "${fixture}/pixi.lock" |
   awk '!done && /^  sha256: [0-9a-f][0-9a-f]*$/ { sub(/: [0-9a-f]/, ": z"); done = 1 } { print }' >"${work}/refusals/pixi.lock"
-expect "a lockfile with three refused records names the wheel" 1 "six-1.17.0.tar.gz" \
-  build "${work}/refused" "${work}/refusals"
-expect "a lockfile with three refused records names the conda record" 1 "bzip2-1.0.8-h4777abc_10.tar.gz" \
-  build "${work}/refused" "${work}/refusals"
-expect "a lockfile with three refused records names the record without a sha256" 1 "no sha256 for" \
-  build "${work}/refused" "${work}/refusals"
+run_once build "${work}/refused" "${work}/refusals"
+expect_out "a lockfile with three refused records names the wheel" 1 "six-1.17.0.tar.gz"
+expect_out "a lockfile with three refused records names the conda record" 1 "bzip2-1.0.8-h4777abc_10.tar.gz"
+expect_out "a lockfile with three refused records names the record without a sha256" 1 "no sha256 for"
 expect "a lockfile with three refused records names each in one run" 0 "holds 3 line(s)" \
   log_lines '^(the (file name|pypi record|conda record) |no sha256 for )' 3
 sed 's#bzip2-1.0.8-hda65f42_10.conda#foo-1.0.conda#' "${fixture}/pixi.lock" >"${work}/malformed/pixi.lock"
@@ -612,12 +1601,16 @@ expect "programs with the names of the tools of the stage in /opt/env/bin do not
   --arch "${arch}" --version "${version}" --out "${work}/shadow"
 
 echo "== the check"
+mkdir -p "${work}/helpers"
+unpack_base
+base_fp_before="$(base_tree_fingerprint)"
 expect "the image passes each check" 0 "all base catalog checks passed" check "$(image a)"
-repack true
-expect "an image that was unpacked and packed again passes each check" 0 "all base catalog checks passed" \
-  check "$(image mutant)"
-mkdir -p "${work}/copy"
-cp "$(image a)" "$(image a).sha256" "${work}/copy/"
+cat >"${work}/clean-repack.jsonl" <<'CLEAN'
+{"kind":"defect","label":"an image that was unpacked and packed again passes each check","mutation":"true","checks":[{"name":"an image that was unpacked and packed again passes each check","want_rc":0,"want_text":"all base catalog checks passed"}]}
+CLEAN
+run_defect_batch "${work}/clean-repack.jsonl" || failures=$((failures + 1))
+rm -f "${work}/clean-repack.jsonl"
+stage_pair "${work}/copy" "${version}" "${arch}"
 expect "a copy of the image under its name passes each check" 0 "all base catalog checks passed" \
   check "$(image copy)"
 # One byte of the copy changes: the next value.
@@ -663,30 +1656,10 @@ cp "$(image a).sha256" "${work}/othername/other-name.sqfs.sha256"
 expect "an image without its contract name fails before the mount" 2 "must be named" check "${work}/othername/other-name.sqfs"
 
 echo "== one defect per check"
-repack 'rm -f base-env/lib/libX11.so.6*'
-expect "a prefix without a library fails load-check" 1 "load-check exited 1" check "$(image mutant)"
-repack true
-printf '\0' >>"$(image mutant).sha256"
-expect "a SHA-256 file with a NUL byte fails before the mount" 1 "names another file or another sha256" \
-  check "$(image mutant)"
-repack 'rm -rf pkg-cache/yaml-*'
-expect "a pkg-cache directory that the lockfile names fails the check of the directories" 1 \
-  "has no directory for" check "$(image mutant)"
-repack 'mv pkg-cache/yaml-* pkg-cache/not-a-package-0-0'
-expect "a pkg-cache directory with a name that the lockfile does not name fails the check" 1 \
-  "does not name" check "$(image mutant)"
-repack 'touch pkg-cache/stray'
-expect "a file beside the package directories fails the check" 1 "a file beside the package directories" \
-  check "$(image mutant)"
-repack \
-  "sed -i 's/\"version\": \"${version}\"/\"version\": \"other\"/' manifest.json"
-expect "a manifest.json with another version fails the manifest check" 1 \
-  "manifest.json version is 'other', expected '${version}'" check "$(image mutant)"
-
 # mut-json.py <file> <statements on `value`>: the mutation of manifest.json or
 # of sbom.cdx.json. A changed sbom.cdx.json keeps its sha256 in manifest.json
 # right, so that the check reports the defect and not the digest.
-cat >"${work}/mut-json.py" <<'MUTATION'
+cat >"${work}/helpers/mut-json.py" <<'MUTATION'
 import hashlib, json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 value = json.loads(path.read_text())
@@ -698,21 +1671,9 @@ if path.name == "sbom.cdx.json":
     manifest["sbom"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True))
 MUTATION
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "value[\"built_at\"] = \"2026-01-01T00:00:00Z\""'
-expect "a manifest.json with a key that the build does not write fails the check" 1 \
-  "manifest.json built_at is a key that the build does not write" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "value[\"pkg_cache\"][\"built_at\"] = \"2026-01-01T00:00:00Z\""'
-expect "a manifest.json with a nested key that the build does not write fails the check" 1 \
-  "manifest.json pkg_cache.built_at is a key that the build does not write" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "del value[\"pkg_cache\"][\"wheels\"]"'
-expect "a manifest.json without a nested key that the build writes fails the check" 1 \
-  "manifest.json has no pkg_cache.wheels" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "del value[\"warm_cache\"]"'
-expect "a manifest.json without a key that the build writes fails the check" 1 "has no warm_cache" \
-  check "$(image mutant)"
 # The shape of manifest.json is one literal at each level. walk.py prints the
 # dotted path of each key of the manifest of the good image, at any depth.
-cat >"${work}/walk.py" <<'WALK'
+cat >"${work}/helpers/walk.py" <<'WALK'
 import json, sys
 
 def walk(node, prefix):
@@ -724,96 +1685,25 @@ def walk(node, prefix):
 walk(json.load(sys.stdin), "")
 WALK
 manifest_keys() {
-  docker run --rm --network none --mount "type=bind,source=${work},target=/w,readonly" "${builder}" \
-    bash -c 'unsquashfs -cat "$1" manifest.json | /usr/bin/python3 /w/walk.py' bash "/w/a/$(basename "$(image a)")"
-}
-# manifest_key <dotted path> <missing|renamed>: one key goes, or gets another
-# name, at any depth.
-manifest_key() {
-  local path="$1" how="$2" reach="value" part key program parts
-  IFS=. read -r -a parts <<<"${path}"
-  key="${parts[${#parts[@]} - 1]}"
-  for part in "${parts[@]:0:$(( ${#parts[@]} - 1 ))}"; do
-    reach="${reach}[\"${part}\"]"
-  done
-  case "${how}" in
-    missing) program="del ${reach}[\"${key}\"]" ;;
-    renamed) program="${reach}[\"${key}-renamed\"] = ${reach}.pop(\"${key}\")" ;;
-  esac
-  repack "/usr/bin/python3 /w/mut-json.py manifest.json $(printf '%q' "${program}")"
+  python3 -I "${work}/helpers/walk.py" <"${work}/base-tree/manifest.json"
 }
 # listed <exit status of the enumeration>: it exited 0 and wrote at least one
-# key. `for path in $(...)` drops the exit status of the enumeration, thus a
-# failed one runs no case of the shape and the suite stays green.
+# key.
 listed() {
   [[ "$1" -eq 0 && -s "${work}/manifest-keys" ]]
 }
 keys_rc=0
 manifest_keys >"${work}/manifest-keys" || keys_rc=$?
 expect "the keys of the manifest of the good image are listed" 0 "" listed "${keys_rc}"
-mapfile -t manifest_path_list <"${work}/manifest-keys"
-for path in "${manifest_path_list[@]}"; do
-  manifest_key "${path}" missing
-  expect "manifest.json without ${path} fails the check" 1 "manifest.json has no ${path}" check "$(image mutant)"
-  manifest_key "${path}" renamed
-  expect "manifest.json with ${path} renamed fails the check" 1 \
-    "${path}-renamed is a key that the build does not write" check "$(image mutant)"
-done
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "value[\"schema\"] = True"'
-expect "a manifest.json whose schema is a Boolean fails the check" 1 "manifest.json schema is True, expected 1" \
-  check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "value[\"warm_cache\"][\"note\"] = {\"built_at\": \"2026-01-01T00:00:00Z\"}"'
-expect "a manifest.json whose note is an object fails the check" 1 \
-  "manifest.json warm_cache.note is not a scalar" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "value[\"warm_cache\"][\"note\"] = \"other text\""'
-expect "a manifest.json whose note is another text fails the check" 1 \
-  "manifest.json warm_cache.note is 'other text'" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "value[\"environments\"][\"default\"] = \"text\""'
-expect "a manifest.json whose environment is not an object fails the check" 1 \
-  "manifest.json environments.default is not an object" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py manifest.json "value[\"pkg_cache\"][\"conda_packages\"] += 1"'
-expect "a manifest.json with a count that the image does not hold fails the check" 1 "the image holds" \
-  check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py sbom.cdx.json "value[\"components\"] = []"'
-expect "an sbom.cdx.json without the packages of the lockfile fails the check" 1 \
-  "has no component for" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py sbom.cdx.json "value[\"components\"].append({\"name\": \"other-package\", \"purl\": \"pkg:pypi/other-package@1.0\"})"'
-expect "an sbom.cdx.json with a component that the lockfile does not name fails the check" 1 \
-  "a component that the lockfile does not name" check "$(image mutant)"
-repack '/usr/bin/python3 /w/mut-json.py sbom.cdx.json "value[\"serialNumber\"] = \"urn:uuid:00000000-0000-0000-0000-000000000000\""'
-expect "an sbom.cdx.json with a serial number fails the check" 1 "serialNumber" check "$(image mutant)"
-repack 'rm base-env/conda-meta/tzdata-*.json && /usr/bin/python3 /w/mut-json.py manifest.json "value[\"environments\"][\"default\"][\"conda_packages\"] -= 1"'
-expect "a prefix without a package of its environment in the lockfile fails the check" 1 \
-  "has no package: conda tzdata" check "$(image mutant)"
-repack 'rm -rf warm-cache'
-expect "an image without warm-cache/ fails the layout check" 1 "missing: warm-cache/" \
-  check "$(image mutant)"
-repack "sed -i 's#/opt/env#/other/env#g' base-env/bin/python3-config"
-expect "a prefix placeholder that names another path fails the layout check" 1 "names no /opt/env" \
-  check "$(image mutant)"
-# A link of the image that names a file of the host: only a container that
-# mounts the image reads the image, and that container does not see the host.
-printf '/opt/env\n' >"${work}/host-file"
-repack "ln -sfn ${work}/host-file base-env/bin/python3-config"
-expect "a link of the image that names a file of the host fails the layout check" 1 \
-  "is not a file of the prefix" check "$(image mutant)"
-# The write probe of the read-only mount follows no link of the image to the
-# host: the probe runs in a container, and an entry of the image at the path
-# of the probe fails the check. probe_leaves_nothing <image>: the check names
-# the entry, and the host holds no file at the target of the link.
-probe_leaves_nothing() {
-  local rc=0 out
-  out="$(check "$1" 2>&1)" || rc=$?
-  echo "the check exited ${rc}: $(grep 'the loop mount is read-only' <<<"${out}" | tr '\n' ' ')"
-  [[ "${rc}" -eq 1 && ! -e "${work}/probe-target" ]] &&
-    grep -q '^FAIL: the loop mount is read-only: the probe exited 3: the image holds an entry at the path of the write probe' <<<"${out}"
-}
-repack "ln -sfn ${work}/probe-target .write-probe"
-expect "a link at the path of the write probe fails the check and leaves no file on the host" 0 \
-  "the image holds an entry at the path of the write probe" probe_leaves_nothing "$(image mutant)"
-repack 'touch .write-probe'
-expect "a file at the path of the write probe fails the check" 1 "an entry at the path of the write probe" \
-  check "$(image mutant)"
+
+# Synchronous setup and non-repack cases run before the parallel batch so active
+# concurrency never exceeds max_workers and output stays in script order.
+stage_pair "${work}/nul" "${version}" "${arch}"
+printf '\0' >>"$(image nul).sha256"
+expect "a SHA-256 file with a NUL byte fails before the mount" 1 "names another file or another sha256" \
+  check "$(image nul)"
+rm -rf "${work}/nul"
+
 # The probe passes only on the refusal of a read-only mount: without `touch`,
 # the probe fails in another way, and the check fails.
 printf 'FROM %s\nUSER root\nRUN rm /usr/bin/touch\nUSER 1000\n' "${runtime}" | docker build --quiet --tag "${runtime}-notouch" - >/dev/null
@@ -821,74 +1711,181 @@ expect "a runtime image without touch fails the read-only check" 1 \
   "FAIL: the loop mount is read-only: the probe exited 127" \
   "${here}/check.sh" --image "$(image a)" --builder "${builder}" --runtime "${runtime}-notouch" \
   --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
-# A prefix that is a link would give a container of the check a directory of
-# the host: the check refuses it before its first container. `timeout` bounds
-# a hang of the check, and is no measure of its duration. stops_at <image>
-# <text>: the check ends with one failure that holds the text and with the one
-# `ok:` line of the SHA-256 file, the only check before the mount, thus no
-# check after the failure ran. A FIFO in place of a file that a check opens
-# blocks that check without end otherwise.
-stops_at() {
-  local rc=0 out
-  out="$(timeout 120 "${here}/check.sh" --image "$1" --builder "${builder}" --runtime "${runtime}" \
-    --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock" 2>&1)" || rc=$?
-  echo "the check exited ${rc} with $(grep -c '^ok:' <<<"${out}" || true) passed and $(grep -c '^FAIL:' <<<"${out}" || true) failed check(s): $(grep '^FAIL:' <<<"${out}" | tr '\n' ' ')"
-  [[ "${rc}" -eq 1 && "$(grep -c '^FAIL:' <<<"${out}" || true)" -eq 1 && "$(grep -c '^ok:' <<<"${out}" || true)" -eq 1 ]] &&
-    grep -q "^FAIL: .*$2" <<<"${out}"
-}
-repack 'rm -rf base-env && ln -s / base-env'
-expect "a prefix that is a link fails the check before its mounts" 0 "1 failed check(s)" \
-  stops_at "$(image mutant)" "base-env is a link"
-repack 'rm -rf pkg-cache && ln -s / pkg-cache'
-expect "a pkg-cache that is a link fails the check before its mounts" 0 "1 failed check(s)" \
-  stops_at "$(image mutant)" "pkg-cache is a link"
-repack 'rm -f base.lock && mkfifo base.lock'
-expect "a FIFO in place of base.lock fails the check first and stops the check" 0 "1 failed check(s)" \
-  stops_at "$(image mutant)" "device, FIFO, or socket: /base/base.lock"
-repack 'printf "\\n" >>base.lock'
-expect "a base.lock that differs from the lockfile fails" 1 "base.lock is the lockfile" \
-  check "$(image mutant)"
-repack 'ln -sfn /nonexistent base-env/bin/python'
-expect "a symlink of a prefix to a path outside its prefix fails" 1 "is outside /opt/env" \
-  check "$(image mutant)"
-repack 'ln -sfn /opt/env/../../etc/passwd base-env/bin/escape'
-expect "an absolute symlink with .. that resolves outside the prefix fails" 1 "resolves outside the prefix" \
-  check "$(image mutant)"
-# The tools of the check come from the stage, never from the image under test.
-repack '
+
+expect "the prefix container in check_links does not mount pkg-cache" 0 "prefix container mounts no pkg-cache" \
+  bash -ec '
+    prefix_block="$(awk "/prefix_out=\"\\$\\(docker run/,/--scan \\/opt\\/env --scan \\/opt\\/tools/" "$1")"
+    [[ -n "${prefix_block}" && "${prefix_block}" != *pkg-cache* ]]
+    echo "prefix container mounts no pkg-cache"
+  ' bash "${here}/check.sh"
+
+# A link of the image that names a file of the host: only a container that
+# mounts the image reads the image, and that container does not see the host.
+printf '/opt/env\n' >"${work}/host-file"
+
+# Build the defect-case batch as JSONL and execute it through the stdlib Python
+# parallel runner (scripts/base-catalog/run-defect-cases.py).
+python3 -I - "${work}/manifest-keys" "${work}/defect-cases.jsonl" "${version}" "${work}" <<'CASES'
+import json, pathlib, shlex, sys
+
+manifest_keys_path, out_path, version, work = sys.argv[1:5]
+manifest_keys = [line.strip() for line in pathlib.Path(manifest_keys_path).read_text().splitlines() if line.strip()]
+
+cases = []
+
+
+def defect(name, mutation, want_rc, want_text):
+    cases.append({
+        "kind": "defect",
+        "label": name,
+        "mutation": mutation,
+        "checks": [{"name": name, "want_rc": want_rc, "want_text": want_text}],
+    })
+
+
+def multi(label, mutation, checks):
+    cases.append({
+        "kind": "defect",
+        "label": label,
+        "mutation": mutation,
+        "checks": [{"name": n, "want_rc": rc, "want_text": t} for n, rc, t in checks],
+    })
+
+
+def stops_at_case(name, mutation, want_text):
+    cases.append({
+        "kind": "stops_at",
+        "label": name,
+        "mutation": mutation,
+        "want_text": want_text,
+        "timeout": 120,
+    })
+
+
+def manifest_key_mutation(path, how):
+    parts = path.split(".")
+    reach = "value"
+    for part in parts[:-1]:
+        reach += f'["{part}"]'
+    key = parts[-1]
+    if how == "missing":
+        program = f'del {reach}["{key}"]'
+    else:
+        program = f'{reach}["{key}-renamed"] = {reach}.pop("{key}")'
+    return f"/usr/bin/python3 /w/mut-json.py manifest.json {shlex.quote(program)}"
+
+
+defect("a prefix without a library fails load-check",
+       "rm -f base-env/lib/libX11.so.6*", 1, "load-check exited 1")
+defect("a pkg-cache directory that the lockfile names fails the check of the directories",
+       "rm -rf pkg-cache/yaml-*", 1, "has no directory for")
+defect("a pkg-cache directory with a name that the lockfile does not name fails the check",
+       "mv pkg-cache/yaml-* pkg-cache/not-a-package-0-0", 1, "does not name")
+defect("a file beside the package directories fails the check",
+       "touch pkg-cache/stray", 1, "a file beside the package directories")
+defect("a manifest.json with another version fails the manifest check",
+       f'sed -i \'s/"version": "{version}"/"version": "other"/\' manifest.json',
+       1, f"manifest.json version is 'other', expected '{version}'")
+defect("a manifest.json with a key that the build does not write fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["built_at"] = "2026-01-01T00:00:00Z"\'',
+       1, "manifest.json built_at is a key that the build does not write")
+defect("a manifest.json with a nested key that the build does not write fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["pkg_cache"]["built_at"] = "2026-01-01T00:00:00Z"\'',
+       1, "manifest.json pkg_cache.built_at is a key that the build does not write")
+defect("a manifest.json without a nested key that the build writes fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'del value["pkg_cache"]["wheels"]\'',
+       1, "manifest.json has no pkg_cache.wheels")
+defect("a manifest.json without a key that the build writes fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'del value["warm_cache"]\'',
+       1, "has no warm_cache")
+
+for path in manifest_keys:
+    defect(f"manifest.json without {path} fails the check",
+           manifest_key_mutation(path, "missing"), 1, f"manifest.json has no {path}")
+    defect(f"manifest.json with {path} renamed fails the check",
+           manifest_key_mutation(path, "renamed"), 1, f"{path}-renamed is a key that the build does not write")
+
+defect("a manifest.json whose schema is a Boolean fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["schema"] = True\'',
+       1, "manifest.json schema is True, expected 1")
+defect("a manifest.json whose note is an object fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["note"] = {"built_at": "2026-01-01T00:00:00Z"}\'',
+       1, "manifest.json warm_cache.note is not a scalar")
+defect("a manifest.json whose note is another text fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["note"] = "other text"\'',
+       1, "manifest.json warm_cache.note is 'other text'")
+defect("a manifest.json whose environment is not an object fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["environments"]["default"] = "text"\'',
+       1, "manifest.json environments.default is not an object")
+defect("a manifest.json with a count that the image does not hold fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["pkg_cache"]["conda_packages"] += 1\'',
+       1, "the image holds")
+defect("an sbom.cdx.json without the packages of the lockfile fails the check",
+       '/usr/bin/python3 /w/mut-json.py sbom.cdx.json \'value["components"] = []\'',
+       1, "has no component for")
+defect("an sbom.cdx.json with a component that the lockfile does not name fails the check",
+       '/usr/bin/python3 /w/mut-json.py sbom.cdx.json \'value["components"].append({"name": "other-package", "purl": "pkg:pypi/other-package@1.0"})\'',
+       1, "a component that the lockfile does not name")
+defect("an sbom.cdx.json with a serial number fails the check",
+       '/usr/bin/python3 /w/mut-json.py sbom.cdx.json \'value["serialNumber"] = "urn:uuid:00000000-0000-0000-0000-000000000000"\'',
+       1, "serialNumber")
+defect("a prefix without a package of its environment in the lockfile fails the check",
+       'rm base-env/conda-meta/tzdata-*.json && /usr/bin/python3 /w/mut-json.py manifest.json \'value["environments"]["default"]["conda_packages"] -= 1\'',
+       1, "has no package: conda tzdata")
+defect("an image without warm-cache/ fails the layout check",
+       "rm -rf warm-cache", 1, "missing: warm-cache/")
+defect("a prefix placeholder that names another path fails the layout check",
+       "sed -i 's#/opt/env#/other/env#g' base-env/bin/python3-config", 1, "names no /opt/env")
+defect("a link of the image that names a file of the host fails the layout check",
+       f"ln -sfn {shlex.quote(work + '/host-file')} base-env/bin/python3-config", 1, "is not a file of the prefix")
+cases.append({
+    "kind": "probe",
+    "label": "a link at the path of the write probe fails the check and leaves no file on the host",
+    "mutation": f"ln -sfn {shlex.quote(work + '/probe-target')} .write-probe",
+    "probe_target": f"{work}/probe-target",
+})
+defect("a file at the path of the write probe fails the check",
+       "touch .write-probe", 1, "an entry at the path of the write probe")
+stops_at_case("a prefix that is a link fails the check before its mounts",
+              "rm -rf base-env && ln -s / base-env", "base-env is a link")
+stops_at_case("a pkg-cache that is a link fails the check before its mounts",
+              "rm -rf pkg-cache && ln -s / pkg-cache", "pkg-cache is a link")
+stops_at_case("a FIFO in place of base.lock fails the check first and stops the check",
+              "rm -f base.lock && mkfifo base.lock", "device, FIFO, or socket: /base/base.lock")
+defect("a base.lock that differs from the lockfile fails",
+       'printf "\\n" >>base.lock', 1, "base.lock is the lockfile")
+defect("a symlink of a prefix to a path outside its prefix fails",
+       "ln -sfn /nonexistent base-env/bin/python", 1, "is outside /opt/env")
+defect("an absolute symlink with .. that resolves outside the prefix fails",
+       "ln -sfn /opt/env/../../etc/passwd base-env/bin/escape", 1, "resolves outside the prefix")
+multi("shadow tools in prefix do not hide defects", """
   for tool in bash grep ls python3 readlink realpath find; do
-    printf "#!/bin/sh\nexit 0\n" >"base-env/bin/${tool}"
+    printf "#!/bin/sh\\nexit 0\\n" >"base-env/bin/${tool}"
     chmod 0755 "base-env/bin/${tool}"
   done
   ln -sfn /opt/env/../../etc/passwd base-env/bin/escape
   sed -i "s#/opt/env#/other/env#g" base-env/bin/python3-config
-'
-run_check_once "$(image mutant)"
-expect_out "a program of the prefix with the name of a tool of the check does not hide a link that leaves the prefix" 1 \
-  "resolves outside the prefix"
-expect_out "a program of the prefix with the name of a tool of the check does not hide a layout defect" 1 \
-  "names no /opt/env"
-repack 'ln -sfn /opt/env/lib/absent.so base-env/lib/other.so'
-expect "an absolute symlink to a path of the prefix that is absent fails" 1 "does not resolve" \
-  check "$(image mutant)"
-repack 'ln -sfn "../../pkg-cache/$(ls pkg-cache | grep "^yaml-")/lib/libyaml-0.so.2" base-env/lib/escape.so'
-expect "a relative symlink of a prefix that resolves outside the prefix fails" 1 "resolves outside the prefix" \
-  check "$(image mutant)"
-repack 'ln -sfn missing-file base-env/bin/python'
-expect "a dangling symlink of a prefix fails" 1 "does not resolve" \
-  check "$(image mutant)"
-repack 'file="$(find base-env/lib -mindepth 2 -maxdepth 2 -type f -print -quit)"; ln -sfn "/opt/env/${file#base-env/}" base-env/lib/alias-file'
-expect "an absolute symlink to a file of the prefix passes each check" 0 "all base catalog checks passed" \
-  check "$(image mutant)"
-repack '
+""", [
+    ("a program of the prefix with the name of a tool of the check does not hide a link that leaves the prefix", 1, "resolves outside the prefix"),
+    ("a program of the prefix with the name of a tool of the check does not hide a layout defect", 1, "names no /opt/env"),
+])
+defect("an absolute symlink to a path of the prefix that is absent fails",
+       "ln -sfn /opt/env/lib/absent.so base-env/lib/other.so", 1, "does not resolve")
+defect("a relative symlink of a prefix that resolves outside the prefix fails",
+       'ln -sfn "../../pkg-cache/$(ls pkg-cache | grep "^yaml-")/lib/libyaml-0.so.2" base-env/lib/escape.so',
+       1, "resolves outside the prefix")
+defect("a dangling symlink of a prefix fails",
+       "ln -sfn missing-file base-env/bin/python", 1, "does not resolve")
+defect("an absolute symlink to a file of the prefix passes each check",
+       'file="$(find base-env/lib -mindepth 2 -maxdepth 2 -type f -print -quit)"; ln -sfn "/opt/env/${file#base-env/}" base-env/lib/alias-file',
+       0, "all base catalog checks passed")
+defect("an absolute symlink through an absolute symlink of the prefix passes each check", """
   file="$(find base-env/lib -mindepth 2 -maxdepth 2 -type f -print -quit)"
   dir="$(dirname "${file#base-env/}")"
   ln -sfn "/opt/env/${dir}" base-env/alias-dir &&
     ln -sfn "/opt/env/alias-dir/$(basename "${file}")" base-env/lib/alias-file
-'
-expect "an absolute symlink through an absolute symlink of the prefix passes each check" 0 \
-  "all base catalog checks passed" check "$(image mutant)"
-repack '
+""", 0, "all base catalog checks passed")
+multi("pkg-cache symlink escapes", """
   pkg="$(find pkg-cache -mindepth 1 -maxdepth 1 -type d -name "yaml-*" -print -quit)"
   [[ -n "${pkg}" ]]
   ln -sfn /etc "${pkg}/escape-etc"
@@ -898,32 +1895,24 @@ repack '
   ln -sfn /opt/tools/bin/jq/x "${pkg}/bad-notdir-tools"
   mkdir -m 0005 "${pkg}/dir-0005"
   ln -sfn /etc "${pkg}/dir-0005/escape-0005"
-'
-run_check_once "$(image mutant)"
-expect_out "a pkg-cache symlink to /etc fails" 1 "escape-etc -> /etc is outside /opt/env, /opt/tools, and /pkg-cache"
-expect_out "an absolute pkg-cache symlink outside the three roots fails" 1 "escape-abs -> /opt/env-other/file is outside /opt/env, /opt/tools, and /pkg-cache"
-expect_out "a relative pkg-cache symlink with .. that resolves outside fails" 1 "escape-rel -> ../../../../etc/passwd resolves outside /opt/env, /opt/tools, and /pkg-cache"
-expect_out "a pkg-cache symlink through a regular /opt/env file fails with ENOTDIR" 1 "bad-notdir-env -> /opt/env/bin/python3.12/x does not resolve (not a directory)"
-expect_out "a pkg-cache symlink through a regular /opt/tools file fails with ENOTDIR" 1 "bad-notdir-tools -> /opt/tools/bin/jq/x does not resolve (not a directory)"
-expect_out "a pkg-cache symlink inside a mode 0005 directory fails" 1 "escape-0005 -> /etc is outside /opt/env, /opt/tools, and /pkg-cache"
-expect "the prefix container in check_links does not mount pkg-cache" 0 "prefix container mounts no pkg-cache" \
-  bash -ec '
-    prefix_block="$(awk "/prefix_out=\"\\$\\(docker run/,/--scan \\/opt\\/env --scan \\/opt\\/tools/" "$1")"
-    [[ -n "${prefix_block}" && "${prefix_block}" != *pkg-cache* ]]
-    echo "prefix container mounts no pkg-cache"
-  ' bash "${here}/check.sh"
-repack '
+""", [
+    ("a pkg-cache symlink to /etc fails", 1, "escape-etc -> /etc is outside /opt/env, /opt/tools, and /pkg-cache"),
+    ("an absolute pkg-cache symlink outside the three roots fails", 1, "escape-abs -> /opt/env-other/file is outside /opt/env, /opt/tools, and /pkg-cache"),
+    ("a relative pkg-cache symlink with .. that resolves outside fails", 1, "escape-rel -> ../../../../etc/passwd resolves outside /opt/env, /opt/tools, and /pkg-cache"),
+    ("a pkg-cache symlink through a regular /opt/env file fails with ENOTDIR", 1, "bad-notdir-env -> /opt/env/bin/python3.12/x does not resolve (not a directory)"),
+    ("a pkg-cache symlink through a regular /opt/tools file fails with ENOTDIR", 1, "bad-notdir-tools -> /opt/tools/bin/jq/x does not resolve (not a directory)"),
+    ("a pkg-cache symlink inside a mode 0005 directory fails", 1, "escape-0005 -> /etc is outside /opt/env, /opt/tools, and /pkg-cache"),
+])
+multi("prefix symlink bounce through pkg-cache", """
   pkg="$(find pkg-cache -mindepth 1 -maxdepth 1 -type d -name "yaml-*" -print -quit)"
   [[ -n "${pkg}" ]]
   ln -sfn /opt/env/bin/python "${pkg}/bounce"
   ln -sfn "../../../pkg-cache/${pkg#pkg-cache/}/bounce" base-env/lib/bounce
-'
-run_check_once "$(image mutant)"
-expect_out "a prefix symlink that bounces through pkg-cache fails" 1 \
-  "/opt/env/lib/bounce -> ../../../pkg-cache/"
-expect_out "a prefix symlink that bounces through pkg-cache reports prefix escape" 1 \
-  "/bounce resolves outside the prefix"
-repack '
+""", [
+    ("a prefix symlink that bounces through pkg-cache fails", 1, "/opt/env/lib/bounce -> ../../../pkg-cache/"),
+    ("a prefix symlink that bounces through pkg-cache reports prefix escape", 1, "/bounce resolves outside the prefix"),
+])
+defect("pkg-cache symlinks inside /opt/env, /opt/tools, and /pkg-cache pass each check", """
   pkg="$(find pkg-cache -mindepth 1 -maxdepth 1 -type d -name "yaml-*" -print -quit)"
   [[ -n "${pkg}" ]]
   ln -sfn /opt/env/bin/python "${pkg}/ok-env"
@@ -931,27 +1920,36 @@ repack '
   ln -sfn "/pkg-cache/${pkg#pkg-cache/}/lib/libyaml-0.so.2" "${pkg}/ok-cache-abs"
   ln -sfn "lib/libyaml-0.so.2" "${pkg}/ok-cache-rel"
   ln -sfn "dangling-rel-ok" "${pkg}/ok-dangling-rel"
-'
-expect "pkg-cache symlinks inside /opt/env, /opt/tools, and /pkg-cache pass each check" 0 \
-  "all base catalog checks passed" check "$(image mutant)"
-repack \
-  'find base-env -type f -links +1 -print0 | while IFS= read -r -d "" f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done'
-expect "a prefix whose packages are copies fails" 1 "not a hardlink into pkg-cache/" \
-  check "$(image mutant)"
-repack \
-  'find base-env/share/zoneinfo -type f -links +1 -print0 | while IFS= read -r -d "" f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done'
-expect "a prefix with one package as copies fails" 1 "share/zoneinfo/" \
-  check "$(image mutant)"
-repack 'rm base-env/share/zoneinfo/Africa/Abidjan'
-expect "a prefix without a file that a record lists fails the check" 1 "is absent" check "$(image mutant)"
-repack 'find base-env/share -type f -print -quit | xargs chmod 0600'
-expect "a file that uid 1000 cannot read fails" 1 "cannot read " \
-  check "$(image mutant)"
-repack 'chmod u+s base-env/bin/python3.12'
-expect "a setuid file of the image fails" 1 "setuid or setgid" \
-  check "$(image mutant)"
-repack 'mkfifo base-env/fifo'
-expect "a FIFO of the image fails" 1 "device, FIFO, or socket" check "$(image mutant)"
+""", 0, "all base catalog checks passed")
+defect("a prefix whose packages are copies fails",
+       'find base-env -type f -links +1 -print0 | while IFS= read -r -d "" f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done',
+       1, "not a hardlink into pkg-cache/")
+defect("a prefix with one package as copies fails",
+       'find base-env/share/zoneinfo -type f -links +1 -print0 | while IFS= read -r -d "" f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done',
+       1, "share/zoneinfo/")
+defect("a prefix without a file that a record lists fails the check",
+       "rm base-env/share/zoneinfo/Africa/Abidjan", 1, "is absent")
+defect("a file that uid 1000 cannot read fails",
+       "install -m 0600 /dev/null base-env/share/unreadable-probe", 1, "cannot read ")
+defect("a setuid file of the image fails",
+       "chmod u+s base-env/bin/python3.12", 1, "setuid or setgid")
+defect("a FIFO of the image fails",
+       "mkfifo base-env/fifo", 1, "device, FIFO, or socket")
+
+pathlib.Path(out_path).write_text("\n".join(json.dumps(c) for c in cases) + "\n")
+CASES
+run_defect_batch "${work}/defect-cases.jsonl" || failures=$((failures + 1))
+rm -f "${work}/defect-cases.jsonl"
+
+expect "the shared base tree is unchanged after all defect cases" 0 "${base_fp_before}" base_tree_fingerprint
+expect "no mount under the work directory remains after defect cases" 0 "no mounts" assert_no_mounts_under "${work}"
+expect "no case directory remains after defect cases" 0 "empty" \
+  bash -ec '[[ -z "$(ls -A "$1")" ]] && echo empty' bash "${work}/cases"
+mnt_rc=0
+mnt_out="$(assert_no_mounts_under "${work}" 2>/dev/null)" || mnt_rc=$?
+if [[ "${mnt_rc}" -eq 0 && "${mnt_out}" == "no mounts" ]]; then
+  rm -rf "${work}/base-tree"
+fi
 
 echo "== the snapshot assertion of the builder stage"
 mkdir -p "${work}/dockerfile"
@@ -967,9 +1965,8 @@ expect "a builder stage on an apt source that is not the snapshot stops at its a
     grep -E "^#[0-9]+ [0-9.]+ \\+ " | tail -n 1' bash "${work}/dockerfile/Dockerfile" "${root}"
 
 echo "== the publication"
-mkdir -p "${work}/bucket/base-catalog" "${work}/pairs" "${work}/large" "${work}/absentdir"
-cp "$(image a)" "${work}/pairs/base-catalog-${version}-${arch}.sqfs"
-cp "$(image a).sha256" "${work}/pairs/"
+mkdir -p "${work}/bucket/base-catalog" "${work}/pairs" "${work}/large"
+stage_pair "${work}/pairs" "${version}" "${arch}"
 cp "$(image a)" "${work}/pairs/base-catalog-${version}-${other_arch}.sqfs"
 printf '%s  other-name.sqfs\n' "$(cut -d ' ' -f 1 "$(image a).sha256")" \
   >"${work}/pairs/base-catalog-${version}-${other_arch}.sqfs.sha256"
@@ -1010,18 +2007,13 @@ expect "the refused publication writes nothing" 0 "the bucket got 2" writes 2
 printf 'other bytes' | tee "${object}" | openssl dgst -sha256 -binary | base64 >"${object}.stored"
 expect "an object of a version with other bytes fails the publication" 1 "other bytes" publish ok "${work}/a" "${version}" "${arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 2" writes 2
-cp "$(image a)" "${work}/absentdir/base-catalog-absent-${arch}.sqfs"
-printf '%s  base-catalog-absent-%s.sqfs\n' "$(cut -d ' ' -f 1 "$(image a).sha256")" "${arch}" \
-  >"${work}/absentdir/base-catalog-absent-${arch}.sqfs.sha256"
+stage_pair "${work}/absentdir" absent "${arch}"
 expect "a bucket that denies a write fails the publication" 1 "cannot write" \
   publish nowrite "${work}/absentdir" absent "${arch}"
 expect "the refused write stops the publication before the SHA-256 file" 0 "the bucket got 2" writes 2
 # A publication that stopped after the image leaves the pair incomplete: the
 # next publication completes it.
-mkdir -p "${work}/halfdir"
-cp "$(image a)" "${work}/halfdir/base-catalog-half-${arch}.sqfs"
-printf '%s  base-catalog-half-%s.sqfs\n' "$(cut -d ' ' -f 1 "$(image a).sha256")" "${arch}" \
-  >"${work}/halfdir/base-catalog-half-${arch}.sqfs.sha256"
+stage_pair "${work}/halfdir" half "${arch}"
 cp "${work}/halfdir/base-catalog-half-${arch}.sqfs" "${work}/bucket/base-catalog/"
 openssl dgst -sha256 -binary "$(image a)" | base64 >"${work}/bucket/base-catalog/base-catalog-half-${arch}.sqfs.stored"
 expect "the publication after a refused write of the SHA-256 file completes the pair" 0 "| published |" \
@@ -1030,11 +2022,8 @@ expect "the publication writes the SHA-256 file only" 0 "the bucket got 3" write
 # publish.sh reads and verifies each object of the version before the first
 # write: an object that fails after an absent one, in the order of the
 # architectures, stops the publication with nothing written.
-mkdir -p "${work}/phases"
 for other in "${arch}" "${other_arch}"; do
-  cp "$(image a)" "${work}/phases/base-catalog-phases-${other}.sqfs"
-  printf '%s  base-catalog-phases-%s.sqfs\n' "$(cut -d ' ' -f 1 "$(image a).sha256")" "${other}" \
-    >"${work}/phases/base-catalog-phases-${other}.sqfs.sha256"
+  stage_pair "${work}/phases" phases "${other}"
 done
 printf 'other bytes' | tee "${work}/bucket/base-catalog/base-catalog-phases-${other_arch}.sqfs" |
   openssl dgst -sha256 -binary | base64 >"${work}/bucket/base-catalog/base-catalog-phases-${other_arch}.sqfs.stored"
