@@ -3,24 +3,33 @@
 # directory to the artifact bucket (openspec spec `squashfs-base-catalog`).
 #   scripts/base-catalog/publish.sh --bucket <name> --directory <dir> --version <version> \
 #     --sha256 <arch>=<sha256>... <arch>...
-# Needs the AWS CLI and credentials that can write `base-catalog/` in the bucket.
+# Needs the AWS CLI, python3, and credentials that can write `base-catalog/` in
+# the bucket.
 #
 # A version is published one time. Each file goes to `base-catalog/<file name>`
-# with its SHA-256 as the stored checksum. The write fails when the object is
-# there. An object that is there has the SHA-256 of the file ("already
+# with its checksum as the stored checksum. The write fails when the object is
+# there. An object that is there has the checksum of the file ("already
 # published") or the script fails: the consumer that pinned the checksum keeps
 # a valid object.
 #
+# An image goes up with a multipart upload in parts of 134217728 bytes, because
+# put-object takes at most 5368709120 bytes. S3 stores no SHA-256 of the full
+# object for a multipart upload, only the composite SHA-256: the SHA-256 of
+# the concatenated SHA-256 of each part, then `-<count of parts>`. Thus the
+# part size is part of the stored checksum of each image, and never changes.
+# A SHA-256 file goes up with put-object and its plain SHA-256.
+#
 # The pair of each architecture is verified before the first write
 # (`sha256-file.sh`): the bucket is write-once, thus a pair that disagrees
-# blocks its version. A failed read or write stops the script. `put-object`
-# takes at most 5368709120 bytes: a larger image fails before the first
-# write. Each image must also have the sha256 that `build` exported
-# (`--sha256 <arch>=<sha256>`, one for each architecture): the sidecar binds
-# the image to itself, and that sha256 binds it to the build that checked it.
-# The script has two phases. Phase 1 reads and verifies the stored checksum
-# of each object of the version: a failure there writes nothing. Phase 2 writes
-# each absent object and reads its stored checksum.
+# blocks its version. A failed read or write stops the script, and aborts the
+# upload that is open. Each image must also have the sha256 that `build`
+# exported (`--sha256 <arch>=<sha256>`, one for each architecture): the
+# sidecar binds the image to itself, and that sha256 binds it to the build
+# that checked it.
+# The script has two phases. Phase 1 computes the checksum of each file, and
+# reads and verifies the stored checksum of each object of the version: a
+# failure there writes nothing. Phase 2 writes each absent object with the
+# checksums of phase 1, and reads its stored checksum.
 # The script prints one markdown table row for each object.
 set -euo pipefail
 export LC_ALL=C
@@ -58,40 +67,29 @@ for arch in "$@"; do
   fi
 done
 
-# exported_sha256 <arch> <image>: exits 0 when the sha256 of the image is the
-# one that `build` exported, else exits 1 with the message of the problem.
-exported_sha256() {
-  local exported digest
-  exported="$(expected_of "$1")"
-  digest="$(sha256sum "$2" | cut -d ' ' -f 1)"
-  if [[ ! "${exported}" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "the sha256 that build exported for $1 is not 64 hexadecimal digits: ${exported}"
-    return 1
-  elif [[ "${digest}" != "${exported}" ]]; then
-    echo "$2 is not the image that build checked: its sha256 is ${digest}, build exported ${exported}"
-    return 1
-  fi
-}
-
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly here limit=5368709120
+readonly here part_size=134217728 max_parts=10000
 
-# Each pair of an architecture: the image is there, it is under the limit of
-# put-object, and its SHA-256 file names it.
+# Each pair of an architecture: the image is there, it fits a multipart upload,
+# and its SHA-256 file names it. Phase 1 compares the image with the sha256
+# that build exported.
 problems=0
 for arch in "$@"; do
   file="${directory}/base-catalog-${version}-${arch}.sqfs"
   if [[ ! -f "${file}" ]]; then
     echo "::error::${file} is not there: build publishes nothing" >&2
     problems=$((problems + 1))
-  elif [[ "$(wc -c <"${file}")" -gt "${limit}" ]]; then
-    echo "::error::${file} is over the limit of put-object: ${limit} bytes" >&2
+  elif [[ "$(wc -c <"${file}")" -eq 0 ]]; then
+    echo "::error::${file} is empty: S3 has no multipart upload without a part" >&2
+    problems=$((problems + 1))
+  elif [[ "$(wc -c <"${file}")" -gt $((part_size * max_parts)) ]]; then
+    echo "::error::${file} is over the limit of a multipart upload: $((part_size * max_parts)) bytes (${max_parts} parts of ${part_size} bytes)" >&2
     problems=$((problems + 1))
   elif ! out="$("${here}/sha256-file.sh" "${file}" 2>&1)"; then
     echo "::error::${out}" >&2
     problems=$((problems + 1))
-  elif ! out="$(exported_sha256 "${arch}" "${file}")"; then
-    echo "::error::${out}" >&2
+  elif [[ ! "$(expected_of "${arch}")" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "::error::the sha256 that build exported for ${arch} is not 64 hexadecimal digits: $(expected_of "${arch}")" >&2
     problems=$((problems + 1))
   fi
 done
@@ -100,8 +98,97 @@ if [[ "${problems}" -ne 0 ]]; then
   exit 1
 fi
 
+work="$(mktemp -d)"
+# aws_out <arguments>: runs the AWS CLI with its standard error in a file, thus
+# a warning of a call that succeeds does not change the value that it prints.
+# aws_errors prints that file on one line.
+aws_out() {
+  aws "$@" 2>"${work}/stderr"
+}
+aws_errors() {
+  tr '\n' ' ' <"${work}/stderr"
+}
+
+# The key and the id of the multipart upload that is open: the EXIT trap
+# aborts it, because S3 keeps the parts of an open upload.
+open_key="" open_id=""
+abort_open_upload() {
+  local key="${open_key}" id="${open_id}"
+  open_key="" open_id=""
+  if ! aws_out s3api abort-multipart-upload --bucket "${bucket}" --key "${key}" --upload-id "${id}" >/dev/null; then
+    echo "::error::cannot abort the upload ${id} of s3://${bucket}/${key}: $(aws_errors)" >&2
+  fi
+}
+cleanup() {
+  [[ -z "${open_id}" ]] || abort_open_upload
+  rm -rf "${work}"
+}
+trap cleanup EXIT
+
+declare -A object_digest object_size object_state
+
 digest_of() {
   openssl dgst -sha256 -binary "$1" | base64 | tr -d '\n'
+}
+
+# composite_of <name> <image>: reads the image one time. It writes the SHA-256
+# of each part to <work>/<name>.parts, one base64 line for each part, and
+# prints the sha256 of the image, its byte count, and its composite SHA-256.
+# The values come from the same bytes, thus the parts that phase 2 sends are
+# the image that build checked.
+composite_of() {
+  python3 -I - "$2" "${part_size}" "${work}/$1.parts" <<'EOF'
+import base64, hashlib, sys
+image, part_size, parts = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+whole, digests, size = hashlib.sha256(), [], 0
+with open(image, "rb") as source:
+    while part := source.read(part_size):
+        size += len(part)
+        whole.update(part)
+        digests.append(hashlib.sha256(part).digest())
+with open(parts, "w") as out:
+    out.writelines(base64.b64encode(d).decode() + "\n" for d in digests)
+composite = base64.b64encode(hashlib.sha256(b"".join(digests)).digest()).decode()
+print(whole.hexdigest(), size, f"{composite}-{len(digests)}")
+EOF
+}
+
+# upload_image <key> <name> <image>: writes the image with a multipart upload,
+# with the part checksums of phase 1. A key that is there refuses the
+# completion (If-None-Match), and a size that differs refuses it too. A failure
+# stops the script, and the EXIT trap aborts the upload.
+upload_image() {
+  local key="$1" image="$3" id out part etag sums
+  mapfile -t sums <"${work}/$2.parts"
+  if ! id="$(aws_out s3api create-multipart-upload --bucket "${bucket}" --key "${key}" \
+    --checksum-algorithm SHA256 --checksum-type COMPOSITE --query UploadId --output text)"; then
+    echo "::error::cannot write s3://${bucket}/${key}: $(aws_errors)" >&2
+    exit 1
+  fi
+  open_key="${key}" open_id="${id}"
+  printf '{"Parts": [' >"${work}/complete.json"
+  for ((part = 1; part <= ${#sums[@]}; part++)); do
+    dd if="${image}" of="${work}/part" bs=1M skip=$(((part - 1) * part_size / 1048576)) \
+      count=$((part_size / 1048576)) iflag=fullblock status=none
+    if ! etag="$(aws_out s3api upload-part --bucket "${bucket}" --key "${key}" --upload-id "${id}" \
+      --part-number "${part}" --body "${work}/part" --checksum-sha256 "${sums[part - 1]}" \
+      --query ETag --output text)"; then
+      echo "::error::cannot write s3://${bucket}/${key}: part ${part}: $(aws_errors)" >&2
+      exit 1
+    fi
+    [[ "${part}" -eq 1 ]] || printf ', ' >>"${work}/complete.json"
+    # The ETag of S3 has its double quotes: JSON escapes them.
+    printf '{"PartNumber": %d, "ETag": "%s", "ChecksumSHA256": "%s"}' \
+      "${part}" "${etag//\"/\\\"}" "${sums[part - 1]}" >>"${work}/complete.json"
+  done
+  printf ']}\n' >>"${work}/complete.json"
+  if ! out="$(aws_out s3api complete-multipart-upload --bucket "${bucket}" --key "${key}" --upload-id "${id}" \
+    --multipart-upload "file://${work}/complete.json" --mpu-object-size "${object_size["$2"]}" \
+    --if-none-match '*' --output text)"; then
+    echo "::error::cannot write s3://${bucket}/${key}: $(aws_errors)" >&2
+    exit 1
+  fi
+  open_key="" open_id=""
 }
 
 # stored_sha256 <key>: the SHA-256 that the bucket stores, or nothing when the
@@ -110,27 +197,41 @@ digest_of() {
 stored_sha256() {
   local out
   # S3 gives a checksum only to a request with the checksum mode enabled.
-  if out="$(aws s3api head-object --bucket "${bucket}" --key "$1" --checksum-mode ENABLED \
-    --query ChecksumSHA256 --output text 2>&1)"; then
+  if out="$(aws_out s3api head-object --bucket "${bucket}" --key "$1" --checksum-mode ENABLED \
+    --query ChecksumSHA256 --output text)"; then
     printf '%s\n' "${out}"
-  elif grep -q -E '(\(404\)|NotFound|Not Found)' <<<"${out}"; then
+  elif grep -q -E '(\(404\)|NotFound|Not Found)' "${work}/stderr"; then
     return 0
   else
-    echo "::error::cannot read s3://${bucket}/$1: $(tr '\n' ' ' <<<"${out}")" >&2
+    echo "::error::cannot read s3://${bucket}/$1: $(aws_errors)" >&2
     return 1
   fi
 }
 
-# Phase 1: read and verify the stored checksum of each object of the version.
-# A failure stops the script here, and nothing is written.
-declare -A object_digest object_state
+# Phase 1: compute the checksum of each file, then read and verify the stored
+# checksum of each object of the version. A failure stops the script here, and
+# nothing is written.
 problems=0
 for arch in "$@"; do
   for suffix in "" .sha256; do
     name="base-catalog-${version}-${arch}.sqfs${suffix}"
     file="${directory}/${name}"
     key="base-catalog/${name}"
-    object_digest["${name}"]="$(digest_of "${file}")"
+    if [[ -z "${suffix}" ]]; then
+      out="$(composite_of "${name}" "${file}")"
+      read -r sha256 object_size["${name}"] object_digest["${name}"] <<<"${out}"
+      if [[ "${sha256}" != "$(expected_of "${arch}")" ]]; then
+        echo "::error::${file} is not the image that build checked: its sha256 is ${sha256}, build exported $(expected_of "${arch}")" >&2
+        problems=$((problems + 1))
+        continue 2
+      fi
+    else
+      # The bytes of the SHA-256 file follow from the image of this read:
+      # sha256-file.sh passed on them, and phase 2 writes them from here, not
+      # from a later read of the file.
+      printf '%s  %s\n' "$(expected_of "${arch}")" "${name%.sha256}" >"${work}/${name}"
+      object_digest["${name}"]="$(digest_of "${work}/${name}")"
+    fi
     stored="$(stored_sha256 "${key}")" || exit 1
     if [[ -z "${stored}" ]]; then
       object_state["${name}"]="to publish"
@@ -159,9 +260,11 @@ for arch in "$@"; do
     file="${directory}/${name}"
     key="base-catalog/${name}"
     if [[ "${object_state["${name}"]}" == "to publish" ]]; then
-      if ! out="$(aws s3api put-object --bucket "${bucket}" --key "${key}" --body "${file}" \
-        --checksum-algorithm SHA256 --if-none-match '*' --output text 2>&1)"; then
-        echo "::error::cannot write s3://${bucket}/${key}: $(tr '\n' ' ' <<<"${out}")" >&2
+      if [[ -z "${suffix}" ]]; then
+        upload_image "${key}" "${name}" "${file}"
+      elif ! aws_out s3api put-object --bucket "${bucket}" --key "${key}" --body "${work}/${name}" \
+        --checksum-sha256 "${object_digest["${name}"]}" --if-none-match '*' --output text >/dev/null; then
+        echo "::error::cannot write s3://${bucket}/${key}: $(aws_errors)" >&2
         exit 1
       fi
       stored="$(stored_sha256 "${key}")" || exit 1
