@@ -1,9 +1,29 @@
+use std::collections::BTreeSet;
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::Parser;
+use inflexa_catalog::cache_prep::{
+    check_build_complete, check_gate_json, check_local_lock, check_smoke_lock, collect_wave,
+    fetch_locked_archives, find_built_conda, prepare_recipes_with_r_source_cache,
+    verify_built_conda, verify_built_wheel, write_s3_auth_from_env,
+};
+use inflexa_catalog::dag_common::{
+    build_http_client, normalize_channel_url, sanitize_branch_slug, set_mode_0644,
+    validate_smoke_channel_url, validate_test_prefix,
+};
+use inflexa_catalog::dag_plan::{check_plan_dir, compute_plan, write_plan_outputs};
 use inflexa_catalog::lock::verify_lock_file;
+use inflexa_catalog::manifest::{
+    format_specs_for_platform, select_smoke_target, verify_manifests, write_manifest,
+};
 use inflexa_catalog::r_sources::validate_r_sources_file;
+use inflexa_catalog::repodata::{
+    PROBE_TIMEOUT_SECS, REPODATA_TIMEOUT_SECS, check_expected_archives_in_repodata,
+    fetch_channel_index, probe_channel, validate_repodata_file,
+};
 use inflexa_catalog::{CatalogError, Result};
 
 fn main() -> ExitCode {
@@ -14,6 +34,358 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| CatalogError::Dag(format!("failed starting tokio runtime: {err}")))?;
+    rt.block_on(fut)
+}
+
+fn parse_sub_args<T: Parser>(cmd: &str, rest: Vec<String>) -> Result<Option<T>> {
+    let argv = std::iter::once(format!("inflexa-catalog {cmd}")).chain(rest);
+    match T::try_parse_from(argv) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                print!("{err}");
+                Ok(None)
+            } else {
+                Err(CatalogError::Usage(err.to_string()))
+            }
+        }
+    }
+}
+
+#[derive(Parser)]
+struct ValidatePrefixArgs {
+    prefix: String,
+}
+
+#[derive(Parser)]
+struct BranchSlugArgs {
+    git_ref: String,
+}
+
+#[derive(Parser)]
+struct ValidateSmokeUrlArgs {
+    #[arg(long)]
+    local_http: bool,
+    #[arg(long)]
+    no_check_exists: bool,
+    url: String,
+}
+
+#[derive(Parser)]
+struct ProbeChannelArgs {
+    #[arg(long)]
+    channel: String,
+    #[arg(long)]
+    platform: String,
+}
+
+#[derive(Parser)]
+struct DagPlanArgs {
+    #[arg(long)]
+    recipes_dir: PathBuf,
+    #[arg(long)]
+    channel: String,
+    #[arg(long)]
+    out_dir: PathBuf,
+    #[arg(long)]
+    lock: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct CheckPlanDirArgs {
+    #[arg(long)]
+    plan: PathBuf,
+    #[arg(long)]
+    target_platform: String,
+    #[arg(long)]
+    recipes_dir: PathBuf,
+}
+
+#[derive(Parser)]
+struct PrepareRecipesArgs {
+    #[arg(long)]
+    recipes_dir: PathBuf,
+    #[arg(long)]
+    cache_dir: PathBuf,
+    #[arg(long)]
+    out_recipes: PathBuf,
+    #[arg(long)]
+    plan_out: PathBuf,
+    #[arg(long)]
+    waves_tsv_out: Option<PathBuf>,
+    #[arg(long)]
+    target_platform: String,
+    #[arg(long)]
+    noarch_build_platform: String,
+}
+
+#[derive(Parser)]
+struct FindBuiltCondaArgs {
+    #[arg(long)]
+    recipe_out: PathBuf,
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    version: String,
+    #[arg(long)]
+    subdir: String,
+}
+
+#[derive(Parser)]
+struct VerifyBuiltCondaArgs {
+    #[arg(long)]
+    archive: PathBuf,
+    #[arg(long)]
+    extracted_dir: PathBuf,
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    version: String,
+    #[arg(long)]
+    subdir: String,
+    #[arg(long)]
+    noarch: String,
+    #[arg(long)]
+    channel: Option<String>,
+    #[arg(long)]
+    reconcile_dir: Option<PathBuf>,
+    #[arg(long)]
+    result_out: PathBuf,
+}
+
+#[derive(Parser)]
+struct CollectWaveArgs {
+    #[arg(long)]
+    plan: PathBuf,
+    #[arg(long)]
+    wave: usize,
+    #[arg(long)]
+    results_dir: PathBuf,
+    #[arg(long)]
+    output_dir: PathBuf,
+    #[arg(long)]
+    intra_channel: PathBuf,
+    #[arg(long)]
+    reproducibility_out: PathBuf,
+}
+
+#[derive(Parser)]
+struct CheckBuildCompleteArgs {
+    #[arg(long)]
+    plan: PathBuf,
+    #[arg(long)]
+    results_dir: PathBuf,
+    #[arg(long)]
+    reconciled_manifest_out: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct VerifyManifestArgs {
+    #[arg(long)]
+    packages_dir: PathBuf,
+    #[arg(long = "manifest", required = true)]
+    manifests: Vec<String>,
+    #[arg(long = "reconciled-manifest")]
+    reconciled_manifests: Vec<String>,
+    #[arg(long = "allowed-subdir")]
+    allowed_subdirs: Vec<String>,
+    #[arg(long)]
+    check_noarch_repodata: bool,
+    #[arg(long)]
+    plan: Option<PathBuf>,
+    #[arg(long)]
+    channel: Option<String>,
+    #[arg(long)]
+    reproducibility_out: Option<PathBuf>,
+    #[arg(long)]
+    effective_manifest_out: Option<PathBuf>,
+    #[arg(long)]
+    write_paths: Option<PathBuf>,
+    #[arg(long)]
+    write_specs: Option<PathBuf>,
+    #[arg(long)]
+    platform: Option<String>,
+}
+
+#[derive(Parser)]
+struct WriteManifestArgs {
+    #[arg(long)]
+    packages_dir: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long = "subdir", required = true)]
+    subdirs: Vec<String>,
+}
+
+#[derive(Parser)]
+struct FetchCacheArgs {
+    #[arg(long)]
+    lock: PathBuf,
+    #[arg(long)]
+    cache_dir: PathBuf,
+    #[arg(long)]
+    run_archives_dir: PathBuf,
+    #[arg(long)]
+    platform: String,
+    #[arg(long = "env", required = true)]
+    envs: Vec<String>,
+    #[arg(long = "local-channel-map")]
+    local_channel_maps: Vec<String>,
+    #[arg(long = "built-packages-dir")]
+    built_packages_dirs: Vec<PathBuf>,
+    #[arg(long = "built-channel")]
+    built_channels: Vec<String>,
+    #[arg(long)]
+    sdist_plan_out: Option<PathBuf>,
+    #[arg(long)]
+    sdist_rows_out: Option<PathBuf>,
+    #[arg(long)]
+    conda_lock_dir: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct VerifyBuiltWheelArgs {
+    #[arg(long)]
+    out_dir: PathBuf,
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    version: String,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    python_version: Option<String>,
+    #[arg(long, default_value = "2.28")]
+    glibc: String,
+}
+
+#[derive(Parser)]
+struct CheckLocalLockArgs {
+    #[arg(long)]
+    lock: PathBuf,
+    #[arg(long)]
+    specs: PathBuf,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    local_channel: PathBuf,
+}
+
+#[derive(Parser)]
+struct CheckSmokeLockArgs {
+    #[arg(long)]
+    lock: PathBuf,
+    #[arg(long)]
+    mode: String,
+    #[arg(long)]
+    channel: String,
+    #[arg(long)]
+    local_dir: Option<PathBuf>,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    rel: Option<String>,
+    #[arg(long)]
+    expected_sha256: Option<String>,
+}
+
+#[derive(Parser)]
+struct SelectSmokeTargetArgs {
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    expected_out: PathBuf,
+    #[arg(long)]
+    target_out: PathBuf,
+    #[arg(long = "manifest")]
+    manifests: Vec<PathBuf>,
+    #[arg(long = "expect-archive")]
+    expect_archives: Vec<String>,
+}
+
+#[derive(Parser)]
+struct CheckRepodataArgs {
+    #[arg(long)]
+    subdir: Option<String>,
+    #[arg(long)]
+    path: Option<PathBuf>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    #[arg(long)]
+    expected: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct CheckGateJsonArgs {
+    #[arg(long)]
+    kind: String,
+    #[arg(long)]
+    path: PathBuf,
+    #[arg(long)]
+    enforce_share: bool,
+}
+
+#[derive(Parser)]
+struct WriteS3AuthArgs {
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn parse_map_arg(raw: &str) -> Result<(String, PathBuf)> {
+    let Some((c_pref, h_dir)) = raw.split_once('=') else {
+        return Err(CatalogError::Usage(format!(
+            "expected <container-prefix>=<host-dir>, got {raw:?}"
+        )));
+    };
+    if c_pref.is_empty() || h_dir.is_empty() {
+        return Err(CatalogError::Usage(format!(
+            "expected <container-prefix>=<host-dir>, got {raw:?}"
+        )));
+    }
+    let resolved = fs::canonicalize(h_dir).unwrap_or_else(|_| PathBuf::from(h_dir));
+    Ok((c_pref.to_string(), resolved))
+}
+
+fn parse_pair_u8(raw: &str) -> Result<(u8, u8)> {
+    let Some((a, b)) = raw.split_once('.') else {
+        return Err(CatalogError::Usage(format!(
+            "expected <major>.<minor>, got {raw:?}"
+        )));
+    };
+    let maj = a
+        .parse::<u8>()
+        .map_err(|_| CatalogError::Usage(format!("invalid major version in {raw:?}")))?;
+    let min = b
+        .parse::<u8>()
+        .map_err(|_| CatalogError::Usage(format!("invalid minor version in {raw:?}")))?;
+    Ok((maj, min))
+}
+
+fn parse_pair_u16(raw: &str) -> Result<(u16, u16)> {
+    let Some((a, b)) = raw.split_once('.') else {
+        return Err(CatalogError::Usage(format!(
+            "expected <major>.<minor>, got {raw:?}"
+        )));
+    };
+    let maj = a
+        .parse::<u16>()
+        .map_err(|_| CatalogError::Usage(format!("invalid major version in {raw:?}")))?;
+    let min = b
+        .parse::<u16>()
+        .map_err(|_| CatalogError::Usage(format!("invalid minor version in {raw:?}")))?;
+    Ok((maj, min))
 }
 
 fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
@@ -39,6 +411,366 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             verify_lock_file(&path)?;
             println!("lockfile valid: {path:?}");
             Ok(())
+        }
+        "validate-prefix" => {
+            let Some(a) = parse_sub_args::<ValidatePrefixArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let ok = validate_test_prefix(&a.prefix)?;
+            println!("{ok}");
+            Ok(())
+        }
+        "branch-slug" => {
+            let Some(a) = parse_sub_args::<BranchSlugArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            println!("{}", sanitize_branch_slug(&a.git_ref));
+            Ok(())
+        }
+        "validate-smoke-url" => {
+            let Some(a) = parse_sub_args::<ValidateSmokeUrlArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let info = validate_smoke_channel_url(
+                &a.url,
+                a.local_http,
+                !a.no_check_exists,
+                cfg!(target_os = "linux"),
+            )?;
+            println!("{}", info.mode);
+            println!("{}", info.channel_url);
+            println!("{}", info.origin_url);
+            println!("{}", info.local_dir);
+            println!("{}", info.docker_url);
+            Ok(())
+        }
+        "probe-channel" => {
+            let Some(a) = parse_sub_args::<ProbeChannelArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            run_async(async move {
+                let client = build_http_client(PROBE_TIMEOUT_SECS)?;
+                let state = probe_channel(&client, &a.channel, &a.platform).await?;
+                println!("{state}");
+                Ok(())
+            })
+        }
+        "dag-plan" => {
+            let Some(a) = parse_sub_args::<DagPlanArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            run_async(async move {
+                let (plan, recipes) =
+                    compute_plan(&a.recipes_dir, &a.channel, a.lock.as_deref()).await?;
+                write_plan_outputs(&a.out_dir, &plan, &recipes)?;
+                println!(
+                    "planned {} linux-64 ({} noarch) and {} linux-aarch64 recipes (arm64_needs_noarch={})",
+                    plan.counts.linux_64,
+                    plan.counts.noarch,
+                    plan.counts.linux_aarch64,
+                    plan.arm64_needs_noarch
+                );
+                Ok(())
+            })
+        }
+        "check-plan-dir" => {
+            let Some(a) = parse_sub_args::<CheckPlanDirArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let n = check_plan_dir(&a.plan, &a.target_platform, &a.recipes_dir)?;
+            println!("{n}");
+            Ok(())
+        }
+        "prepare-recipes" => {
+            let Some(a) = parse_sub_args::<PrepareRecipesArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            run_async(async move {
+                let n = prepare_recipes_with_r_source_cache(
+                    &a.recipes_dir,
+                    &a.cache_dir,
+                    &a.out_recipes,
+                    &a.plan_out,
+                    a.waves_tsv_out.as_deref(),
+                    &a.target_platform,
+                    &a.noarch_build_platform,
+                )
+                .await?;
+                println!(
+                    "staged recipes at {} ({n} verified source tarball(s) cached)",
+                    a.out_recipes.display()
+                );
+                Ok(())
+            })
+        }
+        "find-built-conda" => {
+            let Some(a) = parse_sub_args::<FindBuiltCondaArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let (archive, fname) = find_built_conda(&a.recipe_out, &a.name, &a.version, &a.subdir)?;
+            println!("{}\t{fname}", archive.display());
+            Ok(())
+        }
+        "verify-built-conda" => {
+            let Some(a) = parse_sub_args::<VerifyBuiltCondaArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let is_noarch = match a.noarch.as_str() {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(CatalogError::Usage(format!(
+                        "--noarch must be 'true' or 'false', got {other:?}"
+                    )));
+                }
+            };
+            run_async(async move {
+                let res = verify_built_conda(
+                    &a.archive,
+                    &a.extracted_dir,
+                    &a.name,
+                    &a.version,
+                    &a.subdir,
+                    is_noarch,
+                    a.channel.as_deref(),
+                    a.reconcile_dir.as_deref(),
+                )
+                .await?;
+                if let Some(parent) = a.result_out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    inflexa_pkg::error::create_dir_all_with_mode(parent, 0o755)?;
+                }
+                let json = serde_json::to_string_pretty(&res)
+                    .map_err(|err| CatalogError::Dag(format!("serialize result: {err}")))?;
+                fs::write(&a.result_out, format!("{json}\n")).map_err(|source| {
+                    CatalogError::Io {
+                        path: a.result_out.display().to_string(),
+                        source,
+                    }
+                })?;
+                set_mode_0644(&a.result_out)?;
+                println!("{}\t{}", res.status, res.archive_path);
+                Ok(())
+            })
+        }
+        "collect-wave" => {
+            let Some(a) = parse_sub_args::<CollectWaveArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            collect_wave(
+                &a.plan,
+                a.wave,
+                &a.results_dir,
+                &a.output_dir,
+                &a.intra_channel,
+                &a.reproducibility_out,
+            )
+        }
+        "check-build-complete" => {
+            let Some(a) = parse_sub_args::<CheckBuildCompleteArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            check_build_complete(
+                &a.plan,
+                &a.results_dir,
+                a.reconciled_manifest_out.as_deref(),
+            )
+        }
+        "verify-manifest" => {
+            let Some(a) = parse_sub_args::<VerifyManifestArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            run_async(async move {
+                let allowed: Option<BTreeSet<String>> = if a.allowed_subdirs.is_empty() {
+                    None
+                } else {
+                    Some(a.allowed_subdirs.into_iter().collect())
+                };
+                let live_channel = if let Some(raw_ch) = a.channel.as_deref() {
+                    let norm = normalize_channel_url(raw_ch)?;
+                    let client = build_http_client(REPODATA_TIMEOUT_SECS)?;
+                    Some(fetch_channel_index(&client, &norm).await?)
+                } else {
+                    None
+                };
+                let verified = verify_manifests(
+                    &a.packages_dir,
+                    &a.manifests,
+                    &a.reconciled_manifests,
+                    allowed.as_ref(),
+                    a.check_noarch_repodata,
+                    a.plan.as_deref(),
+                    live_channel.as_ref(),
+                )?;
+                if let Some(repro_path) = a.reproducibility_out {
+                    let json = serde_json::to_string_pretty(&verified.reproducibility_findings)
+                        .map_err(|err| CatalogError::Dag(format!("serialize findings: {err}")))?;
+                    fs::write(&repro_path, format!("{json}\n")).map_err(|source| {
+                        CatalogError::Io {
+                            path: repro_path.display().to_string(),
+                            source,
+                        }
+                    })?;
+                    set_mode_0644(&repro_path)?;
+                }
+                if let Some(eff_out) = a.effective_manifest_out {
+                    let mut body = String::new();
+                    for (rel, sha) in &verified.effective {
+                        body.push_str(&format!("{sha}  {rel}\n"));
+                    }
+                    fs::write(&eff_out, body).map_err(|source| CatalogError::Io {
+                        path: eff_out.display().to_string(),
+                        source,
+                    })?;
+                    set_mode_0644(&eff_out)?;
+                }
+                if let Some(paths_out) = a.write_paths {
+                    let resolved_dir =
+                        fs::canonicalize(&a.packages_dir).map_err(|source| CatalogError::Io {
+                            path: a.packages_dir.display().to_string(),
+                            source,
+                        })?;
+                    let mut body = String::new();
+                    for rel in verified.to_upload.keys() {
+                        body.push_str(&format!("{}\n", resolved_dir.join(rel).display()));
+                    }
+                    fs::write(&paths_out, body).map_err(|source| CatalogError::Io {
+                        path: paths_out.display().to_string(),
+                        source,
+                    })?;
+                }
+                if let Some(specs_out) = a.write_specs {
+                    let plat = a.platform.as_deref().ok_or_else(|| {
+                        CatalogError::Usage("--platform is required with --write-specs".to_string())
+                    })?;
+                    let lines = format_specs_for_platform(&verified.all_verified, plat)?;
+                    fs::write(&specs_out, lines.join("")).map_err(|source| CatalogError::Io {
+                        path: specs_out.display().to_string(),
+                        source,
+                    })?;
+                }
+                Ok(())
+            })
+        }
+        "write-manifest" => {
+            let Some(a) = parse_sub_args::<WriteManifestArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let n = write_manifest(&a.packages_dir, &a.out, &a.subdirs)?;
+            println!("{n}");
+            Ok(())
+        }
+        "fetch-cache" => {
+            let Some(a) = parse_sub_args::<FetchCacheArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let mut maps = Vec::with_capacity(a.local_channel_maps.len());
+            for raw in &a.local_channel_maps {
+                maps.push(parse_map_arg(raw)?);
+            }
+            run_async(async move {
+                let (c_n, p_n, sdists) = fetch_locked_archives(
+                    &a.lock,
+                    &a.cache_dir,
+                    &a.run_archives_dir,
+                    &a.envs,
+                    &a.platform,
+                    &maps,
+                    &a.built_packages_dirs,
+                    &a.built_channels,
+                    a.sdist_plan_out.as_deref(),
+                    a.sdist_rows_out.as_deref(),
+                    a.conda_lock_dir.as_deref(),
+                )
+                .await?;
+                println!(
+                    "fetched/verified {c_n} conda, {p_n} pypi archives into {} ({} sdist build(s) queued, {})",
+                    a.cache_dir.display(),
+                    sdists.len(),
+                    a.platform
+                );
+                Ok(())
+            })
+        }
+        "verify-built-wheel" => {
+            let Some(a) = parse_sub_args::<VerifyBuiltWheelArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let py_ver = match a.python_version.as_deref() {
+                Some(s) if !s.is_empty() => Some(parse_pair_u8(s)?),
+                _ => None,
+            };
+            let glibc = parse_pair_u16(&a.glibc)?;
+            let whl_path =
+                verify_built_wheel(&a.out_dir, &a.name, &a.version, &a.platform, py_ver, glibc)?;
+            println!("{}", whl_path.display());
+            Ok(())
+        }
+        "check-local-lock" => {
+            let Some(a) = parse_sub_args::<CheckLocalLockArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            check_local_lock(&a.lock, &a.specs, &a.platform, &a.local_channel)
+        }
+        "check-smoke-lock" => {
+            let Some(a) = parse_sub_args::<CheckSmokeLockArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            check_smoke_lock(
+                &a.lock,
+                &a.mode,
+                &a.channel,
+                a.local_dir.as_deref(),
+                &a.platform,
+                a.rel.as_deref().filter(|s| !s.is_empty()),
+                a.expected_sha256.as_deref().filter(|s| !s.is_empty()),
+            )
+        }
+        "select-smoke-target" => {
+            let Some(a) = parse_sub_args::<SelectSmokeTargetArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            select_smoke_target(
+                &a.platform,
+                &a.manifests,
+                &a.expect_archives,
+                &a.expected_out,
+                &a.target_out,
+            )
+        }
+        "check-repodata" => {
+            let Some(a) = parse_sub_args::<CheckRepodataArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            if let (Some(sd), Some(path)) = (a.subdir.as_deref(), a.path.as_deref()) {
+                let label = a.label.unwrap_or_else(|| path.display().to_string());
+                let _ = validate_repodata_file(sd, path, &label)?;
+                return Ok(());
+            }
+            if let (Some(dir), Some(expected)) = (a.dir.as_deref(), a.expected.as_deref()) {
+                let missing = check_expected_archives_in_repodata(dir, expected)?;
+                if !missing.is_empty() {
+                    return Err(CatalogError::Dag(format!(
+                        "waiting for repodata archives: {}",
+                        missing.join(", ")
+                    )));
+                }
+                return Ok(());
+            }
+            Err(CatalogError::Usage(
+                "check-repodata requires (--subdir & --path) or (--dir & --expected)".to_string(),
+            ))
+        }
+        "check-gate-json" => {
+            let Some(a) = parse_sub_args::<CheckGateJsonArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            check_gate_json(&a.kind, &a.path, a.enforce_share)
+        }
+        "write-s3-auth" => {
+            let Some(a) = parse_sub_args::<WriteS3AuthArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            write_s3_auth_from_env(&a.out)
         }
         "--help" | "-h" => {
             println!("{}", usage());
@@ -80,6 +812,27 @@ fn usage() -> String {
     "\
 Usage:
   inflexa-catalog check-r-sources [--path r-sources.toml]
-  inflexa-catalog check-lock [--path pixi.lock]"
+  inflexa-catalog check-lock [--path pixi.lock]
+  inflexa-catalog validate-prefix <prefix>
+  inflexa-catalog branch-slug <ref>
+  inflexa-catalog validate-smoke-url [--local-http] [--no-check-exists] <url>
+  inflexa-catalog probe-channel --channel <url> --platform <linux-64|linux-aarch64>
+  inflexa-catalog dag-plan --recipes-dir <dir> --channel <url> --out-dir <dir> [--lock <path>]
+  inflexa-catalog check-plan-dir --plan <plan.json> --target-platform <plat> --recipes-dir <dir>
+  inflexa-catalog prepare-recipes --recipes-dir <dir> --cache-dir <dir> --out-recipes <dir> --plan-out <path> [--waves-tsv-out <path>] --target-platform <plat> --noarch-build-platform <plat>
+  inflexa-catalog find-built-conda --recipe-out <dir> --name <n> --version <v> --subdir <sd>
+  inflexa-catalog verify-built-conda --archive <path> --extracted-dir <dir> --name <n> --version <v> --subdir <sd> --noarch <true|false> [--channel <url> --reconcile-dir <dir>] --result-out <path>
+  inflexa-catalog collect-wave --plan <path> --wave <n> --results-dir <dir> --output-dir <dir> --intra-channel <dir> --reproducibility-out <path>
+  inflexa-catalog check-build-complete --plan <path> --results-dir <dir>
+  inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-paths <path>] [--write-specs <path> --platform <plat>]
+  inflexa-catalog write-manifest --packages-dir <dir> --out <path> --subdir <sd>...
+  inflexa-catalog fetch-cache --lock <path> --cache-dir <dir> --run-archives-dir <dir> --platform <plat> --env <name>... [--local-channel-map <c=h>...] [--built-packages-dir <dir>... --built-channel <url>...] [--sdist-plan-out <path>] [--sdist-rows-out <path>] [--conda-lock-dir <dir>]
+  inflexa-catalog verify-built-wheel --out-dir <dir> --name <n> --version <v> --platform <plat> [--python-version <maj.min>] [--glibc <maj.min>]
+  inflexa-catalog check-local-lock --lock <path> --specs <path> --platform <plat> --local-channel <dir>
+  inflexa-catalog check-smoke-lock --lock <path> --mode <mode> --channel <url> [--local-dir <dir>] --platform <plat> [--rel <sd/fn>] [--expected-sha256 <sha>]
+  inflexa-catalog select-smoke-target --platform <plat> --expected-out <path> --target-out <path> [--manifest <path>...] [--expect-archive <sd/fn>...]
+  inflexa-catalog check-repodata (--subdir <sd> --path <path> [--label <l>] | --dir <dir> --expected <path>)
+  inflexa-catalog check-gate-json --kind <extract|materialize|elf-audit|load-check> --path <path> [--enforce-share]
+  inflexa-catalog write-s3-auth --out <path>"
         .to_string()
 }

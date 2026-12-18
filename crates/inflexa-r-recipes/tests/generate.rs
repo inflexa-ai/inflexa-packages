@@ -607,8 +607,50 @@ async fn a_malformed_description_in_an_archive_writes_no_recipe() {
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
     let text = err.to_string();
     assert!(
-        text.contains("invalid https://cran.r-project.org/src/contrib/beta_2.0.tar.gz/DESCRIPTION: record \"beta\": missing field: Version"),
+        text.contains("invalid https://cran.r-project.org/src/contrib/beta_2.0.tar.gz/DESCRIPTION: record \"beta\": missing Version"),
         "{text}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&out).expect("out dir").count(),
+        0,
+        "no recipe is written"
+    );
+}
+
+/// Spec: "A license form without an SPDX mapping fails the run": the run
+/// names the package and the form, and writes no recipe.
+#[tokio::test]
+async fn a_license_form_without_a_spdx_mapping_writes_no_recipe() {
+    let mut fake = FakeFetch::empty();
+    let beta = common::tarball_gz(
+        "beta",
+        "Package: beta\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: EUPL\n",
+        &[],
+    );
+    let beta_md5 = common::md5_hex(&beta);
+    fake.documents.insert(
+        "https://cran.r-project.org/src/contrib/beta_2.0.tar.gz".to_string(),
+        beta,
+    );
+    fake.documents.insert(
+        INDEX_URLS[0].to_string(),
+        common::packages_text(&[("beta", "2.0", false, beta_md5.as_str())]),
+    );
+    let out = out_dir();
+    let err = run(
+        &GenerateRequest {
+            cran_roots: vec!["beta".to_string()],
+            out_dir: out.clone(),
+            ..request()
+        },
+        &fake,
+    )
+    .await
+    .expect_err("EUPL has no SPDX mapping");
+    assert_eq!(err.exit_code(), usage(EXIT_USAGE));
+    assert_eq!(
+        err.to_string(),
+        "beta: License \"EUPL\": \"EUPL\" has no SPDX mapping"
     );
     assert_eq!(
         std::fs::read_dir(&out).expect("out dir").count(),

@@ -170,7 +170,9 @@ fn home(facts: &PackageFacts<'_>) -> String {
     if let Some(urls) = facts.url
         && let Some(first) = urls
             .split(|c: char| c == ',' || c.is_whitespace())
-            .find(|url| !url.is_empty())
+            .find(|url| {
+                url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            })
     {
         return first.to_string();
     }
@@ -195,93 +197,163 @@ fn is_plain_file_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Map an R `License` field to a license expression and the license files to
+/// The R license forms that `map_license` knows: the form, its SPDX
+/// expression, and the license texts that `r-base` ships for it in
+/// `lib/R/share/licenses/`. The SPDX id is the one of R
+/// `share/licenses/license.db`, except where a row says otherwise.
+const R_LICENSE_FORMS: &[(&str, &str, &[&str])] = &[
+    ("GPL-2", "GPL-2.0-only", &["GPL-2"]),
+    ("GPL-3", "GPL-3.0-only", &["GPL-3"]),
+    ("GPL (>= 2)", "GPL-2.0-or-later", &["GPL-2"]),
+    ("GPL (>= 2.0)", "GPL-2.0-or-later", &["GPL-2"]),
+    ("GPL (>= 3)", "GPL-3.0-or-later", &["GPL-3"]),
+    ("GPL (>= 3.0)", "GPL-3.0-or-later", &["GPL-3"]),
+    ("GPL (== 2)", "GPL-2.0-only", &["GPL-2"]),
+    ("GPL (== 3)", "GPL-3.0-only", &["GPL-3"]),
+    ("GPL (> 2)", "GPL-3.0-or-later", &["GPL-3"]),
+    ("GPL (== 3.0)", "GPL-3.0-only", &["GPL-3"]),
+    ("GPL version 2", "GPL-2.0-only", &["GPL-2"]),
+    (
+        "GNU General Public License (>= 3)",
+        "GPL-3.0-or-later",
+        &["GPL-3"],
+    ),
+    (
+        "GNU General Public License version 3",
+        "GPL-3.0-only",
+        &["GPL-3"],
+    ),
+    (
+        "GNU General Public License v3.0.",
+        "GPL-3.0-only",
+        &["GPL-3"],
+    ),
+    // With no version number, each GNU license text lets the user select each
+    // version that the FSF published: the GPL starts at version 1, the LGPL at
+    // version 2.0. `r-base` ships no GPL 1 text.
+    ("GPL", "GPL-1.0-or-later", &["GPL-2", "GPL-3"]),
+    (
+        "GNU General Public License",
+        "GPL-1.0-or-later",
+        &["GPL-2", "GPL-3"],
+    ),
+    (
+        "LGPL",
+        "LGPL-2.0-or-later",
+        &["LGPL-2", "LGPL-2.1", "LGPL-3"],
+    ),
+    ("LGPL-2", "LGPL-2.0-only", &["LGPL-2"]),
+    ("LGPL-2.1", "LGPL-2.1-only", &["LGPL-2.1"]),
+    ("LGPL-3", "LGPL-3.0-only", &["LGPL-3"]),
+    ("LGPL (>= 2)", "LGPL-2.0-or-later", &["LGPL-2"]),
+    ("LGPL (>= 2.0)", "LGPL-2.0-or-later", &["LGPL-2"]),
+    ("LGPL (>= 2.1)", "LGPL-2.1-or-later", &["LGPL-2.1"]),
+    ("LGPL (>= 3)", "LGPL-3.0-or-later", &["LGPL-3"]),
+    ("AGPL-3", "AGPL-3.0-only", &["AGPL-3"]),
+    ("AGPL (>= 3)", "AGPL-3.0-or-later", &["AGPL-3"]),
+    ("AGPL-3.0-only", "AGPL-3.0-only", &["AGPL-3"]),
+    ("MIT", "MIT", &["MIT"]),
+    ("MIT License", "MIT", &["MIT"]),
+    ("Apache License (>= 2.0)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License (>= 2)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License (== 2.0)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License (== 2)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License 2.0", "Apache-2.0", &["Apache-2.0"]),
+    ("BSD_2_clause", "BSD-2-Clause", &["BSD_2_clause"]),
+    ("BSD 2-clause License", "BSD-2-Clause", &["BSD_2_clause"]),
+    ("BSD_3_clause", "BSD-3-Clause", &["BSD_3_clause"]),
+    ("Artistic-2.0", "Artistic-2.0", &["Artistic-2.0"]),
+    ("Artistic License 2.0", "Artistic-2.0", &["Artistic-2.0"]),
+    ("CC0", "CC0-1.0", &["CC0-1.0"]),
+    // `r-base` ships no copy of the Mozilla Public License: the package
+    // `LICENSE` file holds it, as the `r-data.table` feedstock does.
+    ("MPL-2.0", "MPL-2.0", &[]),
+    ("MPL (>= 2)", "MPL-2.0", &[]),
+    ("Mozilla Public License 2.0", "MPL-2.0", &[]),
+    // `r-base` ships no copy of these licenses. SPDX deprecates the
+    // `license.db` id `BSD-2-Clause-FreeBSD` for `BSD-2-Clause-Views`, and
+    // `rattler-build` refuses the deprecated id.
+    ("BSL", "BSL-1.0", &[]),
+    ("BSL-1.0", "BSL-1.0", &[]),
+    ("CeCILL-2", "CECILL-2.0", &[]),
+    ("Common Public License Version 1.0", "CPL-1.0", &[]),
+    ("Lucent Public License", "LPL-1.02", &[]),
+    ("FreeBSD", "BSD-2-Clause-Views", &[]),
+    // R defines `Unlimited`, and SPDX has no id for it.
+    ("Unlimited", "LicenseRef-Unlimited", &[]),
+];
+
+/// Map an R `License` field to an SPDX expression and the license files to
 /// ship, as conda-forge does: a standard license takes the copy that `r-base`
-/// ships in `lib/R/share/licenses/`, and `+ file X` adds `X` from the package.
-/// A field that names a file alone (`file LICENSE`) gives the SPDX reference
-/// `LicenseRef-<Package>`: the file holds the terms.
+/// ships in `lib/R/share/licenses/`, and `file X` adds `X` from the package.
+///
+/// Writing R Extensions: `|` separates alternatives, and `+ file X` after a
+/// license adds the terms of `X`. A template license (MIT, BSD) takes the
+/// year and the holder from `X`, thus it stays as it is. Any other license
+/// gets `AND LicenseRef-<Package>`, because `X` restricts it. An alternative
+/// that names a file alone adds no term, and a field with no term gives
+/// `LicenseRef-<Package>`. A form matches without regard to white space, as R
+/// reads `GPL (>=2)` as `GPL (>= 2)`. A form that the table does not know
+/// fails the run, because `rattler-build` refuses a license that is not SPDX.
 pub fn map_license(license: &str, package: &str) -> Result<(String, Vec<String>)> {
-    const KNOWN: &[(&str, &str, Option<&str>)] = &[
-        ("GPL-2", "GPL-2.0-only", Some("GPL-2")),
-        ("GPL-3", "GPL-3.0-only", Some("GPL-3")),
-        ("GPL (>= 2)", "GPL-2.0-or-later", Some("GPL-2")),
-        ("GPL (>= 2.0)", "GPL-2.0-or-later", Some("GPL-2")),
-        ("GPL (>= 3)", "GPL-3.0-or-later", Some("GPL-3")),
-        ("GPL (>= 3.0)", "GPL-3.0-or-later", Some("GPL-3")),
-        ("GPL (== 2)", "GPL-2.0-only", Some("GPL-2")),
-        ("GPL (== 3)", "GPL-3.0-only", Some("GPL-3")),
-        ("LGPL-2", "LGPL-2.0-only", Some("LGPL-2")),
-        ("LGPL-2.1", "LGPL-2.1-only", Some("LGPL-2.1")),
-        ("LGPL-3", "LGPL-3.0-only", Some("LGPL-3")),
-        ("LGPL (>= 2)", "LGPL-2.0-or-later", Some("LGPL-2")),
-        ("LGPL (>= 2.1)", "LGPL-2.1-or-later", Some("LGPL-2.1")),
-        ("LGPL (>= 3)", "LGPL-3.0-or-later", Some("LGPL-3")),
-        ("AGPL-3", "AGPL-3.0-only", Some("AGPL-3")),
-        ("AGPL (>= 3)", "AGPL-3.0-or-later", Some("AGPL-3")),
-        ("MIT", "MIT", Some("MIT")),
-        ("MIT License", "MIT", Some("MIT")),
-        ("Apache License (>= 2.0)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License (>= 2)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License (== 2.0)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License (== 2)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License 2.0", "Apache-2.0", Some("Apache-2.0")),
-        ("BSD_2_clause", "BSD-2-Clause", Some("BSD_2_clause")),
-        ("BSD 2-clause License", "BSD-2-Clause", Some("BSD_2_clause")),
-        ("BSD_3_clause", "BSD-3-Clause", Some("BSD_3_clause")),
-        ("Artistic-2.0", "Artistic-2.0", Some("Artistic-2.0")),
-        ("Artistic License 2.0", "Artistic-2.0", Some("Artistic-2.0")),
-        ("GPL (> 2)", "GPL-3.0-or-later", Some("GPL-3")),
-        ("GPL (== 3.0)", "GPL-3.0-only", Some("GPL-3")),
-        (
-            "GNU General Public License (>= 3)",
-            "GPL-3.0-or-later",
-            Some("GPL-3"),
-        ),
-        (
-            "GNU General Public License version 3",
-            "GPL-3.0-only",
-            Some("GPL-3"),
-        ),
-        ("LGPL (>= 2.0)", "LGPL-2.0-or-later", Some("LGPL-2")),
-        // `r-base` ships no copy of the Mozilla Public License: the package
-        // `LICENSE` file holds it, as the `r-data.table` feedstock does.
-        ("MPL-2.0", "MPL-2.0", None),
-        ("MPL (>= 2)", "MPL-2.0", None),
-        ("Mozilla Public License 2.0", "MPL-2.0", None),
-        ("CC0", "CC0-1.0", Some("CC0-1.0")),
-    ];
-    let mut parts: Vec<String> = Vec::new();
+    fn ship(files: &mut Vec<String>, file: String) {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    let same_form = |form: &str, part: &str| {
+        form.chars()
+            .filter(|c| !c.is_whitespace())
+            .eq(part.chars().filter(|c| !c.is_whitespace()))
+    };
+    let no_mapping = |part: &str| {
+        RecipeError::source(format!(
+            "{package}: License {license:?}: {part:?} has no SPDX mapping"
+        ))
+    };
+    let mut terms: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
-    for part in license.split(['|', '+']).map(str::trim) {
-        if part.is_empty() {
-            continue;
-        }
-        if part.to_ascii_lowercase().contains("file") {
-            let file = part.split_whitespace().last().unwrap_or("");
-            if !is_plain_file_name(file) {
-                return Err(RecipeError::source(format!(
-                    "{package}: License {license:?}: {file:?} is not a plain file name"
-                )));
+    for alternative in license.split('|').map(str::trim) {
+        let mut base: Option<&str> = None;
+        let mut has_file = false;
+        for part in alternative.split('+').map(str::trim) {
+            if part.is_empty() {
+                continue;
             }
-            files.push(file.to_string());
-            continue;
-        }
-        match KNOWN.iter().find(|(raw, _, _)| *raw == part) {
-            Some((_, spdx, Some(bundled))) => {
-                let path = format!("{R_LICENSE_DIR}{bundled}");
-                if !files.contains(&path) {
-                    files.push(path);
+            if part.to_ascii_lowercase().contains("file") {
+                let file = part.split_whitespace().last().unwrap_or("");
+                if !is_plain_file_name(file) {
+                    return Err(RecipeError::source(format!(
+                        "{package}: License {license:?}: {file:?} is not a plain file name"
+                    )));
                 }
-                parts.push((*spdx).to_string());
+                ship(&mut files, file.to_string());
+                has_file = true;
+                continue;
             }
-            Some((_, spdx, None)) => parts.push((*spdx).to_string()),
-            None => parts.push(part.to_string()),
+            let (_, spdx, texts) = R_LICENSE_FORMS
+                .iter()
+                .find(|(form, _, _)| same_form(form, part))
+                .ok_or_else(|| no_mapping(part))?;
+            if base.replace(spdx).is_some() {
+                return Err(no_mapping(alternative));
+            }
+            for text in *texts {
+                ship(&mut files, format!("{R_LICENSE_DIR}{text}"));
+            }
+        }
+        match base {
+            Some(spdx) if has_file && !matches!(spdx, "MIT" | "BSD-2-Clause" | "BSD-3-Clause") => {
+                terms.push(format!("{spdx} AND LicenseRef-{package}"));
+            }
+            Some(spdx) => terms.push(spdx.to_string()),
+            None => {}
         }
     }
-    if parts.is_empty() {
-        parts.push(format!("LicenseRef-{package}"));
+    if terms.is_empty() {
+        terms.push(format!("LicenseRef-{package}"));
     }
-    Ok((parts.join(" OR "), files))
+    Ok((terms.join(" OR "), files))
 }
 
 fn dependency_specs(package: &Package, include_linking_to: bool) -> Vec<String> {
@@ -439,6 +511,37 @@ mod tests {
         assert_eq!(recipe.about.homepage, "https://glue.tidyverse.org/");
         assert_eq!(recipe.tests.len(), 1);
         assert_eq!(recipe.tests[0].script, ["R -e \"library('glue')\""]);
+    }
+
+    /// `rattler-build` refuses a recipe whose `homepage` is not an absolute
+    /// URL. BayesSpace 1.24.0 writes `URL: edward130603.github.io/BayesSpace`.
+    #[test]
+    fn the_homepage_is_the_first_http_url_of_the_url_field() {
+        let package = package("BayesSpace", "1.24.0", Origin::Bioc(BiocRepo::Software));
+        for (url, homepage) in [
+            (
+                "edward130603.github.io/BayesSpace",
+                "https://bioconductor.org/packages/bioc/BayesSpace",
+            ),
+            (
+                "edward130603.github.io/BayesSpace, ftp://x.org/y, http://x.org/BayesSpace",
+                "http://x.org/BayesSpace",
+            ),
+        ] {
+            let facts = PackageFacts {
+                package: &package,
+                sha256: Some("sha"),
+                has_src: false,
+                needs_compilation: Some(false),
+                mapped: &Mapped::default(),
+                license: "MIT + file LICENSE",
+                title: "T",
+                description: "D.",
+                url: Some(url),
+            };
+            let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+            assert_eq!(recipe.about.homepage, homepage, "URL: {url}");
+        }
     }
 
     #[test]
@@ -709,7 +812,7 @@ mod tests {
         );
         assert_eq!(
             mapped("Unlimited", "pkg"),
-            ("Unlimited".to_string(), vec![])
+            ("LicenseRef-Unlimited".to_string(), vec![])
         );
         assert_eq!(
             mapped("GPL (>= 2) | BSD_3_clause + file LICENSE", "pkg").0,
@@ -775,6 +878,177 @@ mod tests {
             "MIT",
             "a leading separator leaves no empty part"
         );
+    }
+
+    /// The forms of the R catalog that the table did not know. Each SPDX id is
+    /// the `SPDX` field of R `share/licenses/license.db`, except where noted.
+    #[test]
+    fn each_r_form_of_the_catalog_maps_to_spdx() {
+        for (license, spdx) in [
+            ("GPL (>=2)", "GPL-2.0-or-later"),
+            ("GPL (>=3)", "GPL-3.0-or-later"),
+            ("LGPL (>=2)", "LGPL-2.0-or-later"),
+            ("GPL version 2", "GPL-2.0-only"),
+            ("GNU General Public License v3.0.", "GPL-3.0-only"),
+            ("BSL", "BSL-1.0"),
+            ("BSL-1.0", "BSL-1.0"),
+            ("AGPL-3.0-only", "AGPL-3.0-only"),
+            ("CeCILL-2", "CECILL-2.0"),
+            ("Common Public License Version 1.0", "CPL-1.0"),
+            ("Lucent Public License", "LPL-1.02"),
+            // license.db gives `BSD-2-Clause-FreeBSD`, which SPDX deprecates
+            // for `BSD-2-Clause-Views` and rattler-build 0.81.0 refuses.
+            (
+                "FreeBSD | GPL-2 | file LICENSE",
+                "BSD-2-Clause-Views OR GPL-2.0-only",
+            ),
+            // R defines `Unlimited`, and SPDX has no id for it.
+            (
+                "MIT + file LICENSE | Unlimited",
+                "MIT OR LicenseRef-Unlimited",
+            ),
+            // With no version number, each GNU license text lets the user
+            // select each version that the FSF published: the GPL starts at
+            // version 1, the LGPL at version 2.0.
+            ("GPL", "GPL-1.0-or-later"),
+            ("GNU General Public License", "GPL-1.0-or-later"),
+            ("LGPL", "LGPL-2.0-or-later"),
+        ] {
+            assert_eq!(mapped(license, "pkg").0, spdx, "License: {license}");
+        }
+        assert_eq!(
+            mapped("BSL", "pkg").1,
+            Vec::<String>::new(),
+            "r-base ships no Boost license file"
+        );
+        assert_eq!(
+            mapped("GPL (>=2)", "pkg").1,
+            [format!("{R_LICENSE_DIR}GPL-2")]
+        );
+        assert_eq!(
+            mapped("AGPL-3.0-only", "cytolib").1,
+            [format!("{R_LICENSE_DIR}AGPL-3")]
+        );
+        assert_eq!(
+            mapped("GPL", "pkg").1,
+            [
+                format!("{R_LICENSE_DIR}GPL-2"),
+                format!("{R_LICENSE_DIR}GPL-3")
+            ],
+            "r-base ships no GPL 1 text"
+        );
+        assert_eq!(
+            mapped("LGPL", "pkg").1,
+            [
+                format!("{R_LICENSE_DIR}LGPL-2"),
+                format!("{R_LICENSE_DIR}LGPL-2.1"),
+                format!("{R_LICENSE_DIR}LGPL-3"),
+            ]
+        );
+    }
+
+    /// Writing R Extensions: `+ file LICENSE` completes a template license
+    /// (MIT, BSD), and after another license the file holds terms that
+    /// restrict it. `| file LICENSE` is an alternative that adds no term.
+    #[test]
+    fn a_license_file_completes_a_template_and_restricts_another_license() {
+        for (license, package, expression, files) in [
+            (
+                "GPL-3 + file LICENSE",
+                "ergm",
+                "GPL-3.0-only AND LicenseRef-ergm",
+                vec![format!("{R_LICENSE_DIR}GPL-3"), "LICENSE".to_string()],
+            ),
+            (
+                "Artistic-2.0 + file LICENSE",
+                "pkg",
+                "Artistic-2.0 AND LicenseRef-pkg",
+                vec![
+                    format!("{R_LICENSE_DIR}Artistic-2.0"),
+                    "LICENSE".to_string(),
+                ],
+            ),
+            (
+                "file LICENSE + GPL (>= 2)",
+                "pkg",
+                "GPL-2.0-or-later AND LicenseRef-pkg",
+                vec!["LICENSE".to_string(), format!("{R_LICENSE_DIR}GPL-2")],
+            ),
+            (
+                "MIT + file LICENCE",
+                "pkg",
+                "MIT",
+                vec![format!("{R_LICENSE_DIR}MIT"), "LICENCE".to_string()],
+            ),
+            (
+                "BSD 2-clause License + file LICENSE",
+                "pkg",
+                "BSD-2-Clause",
+                vec![
+                    format!("{R_LICENSE_DIR}BSD_2_clause"),
+                    "LICENSE".to_string(),
+                ],
+            ),
+            (
+                "GPL-3 | file LICENSE",
+                "pkg",
+                "GPL-3.0-only",
+                vec![format!("{R_LICENSE_DIR}GPL-3"), "LICENSE".to_string()],
+            ),
+            (
+                "GPL-2 + file LICENSE | BSD_3_clause + file LICENSE",
+                "pkg",
+                "GPL-2.0-only AND LicenseRef-pkg OR BSD-3-Clause",
+                vec![
+                    format!("{R_LICENSE_DIR}GPL-2"),
+                    "LICENSE".to_string(),
+                    format!("{R_LICENSE_DIR}BSD_3_clause"),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                mapped(license, package),
+                (expression.to_string(), files),
+                "License: {license}"
+            );
+        }
+    }
+
+    /// rattler-build 0.81.0 parses `about.license` with the `spdx` crate in
+    /// strict mode, which refuses a deprecated id such as `BSD-2-Clause-FreeBSD`.
+    #[test]
+    fn each_spdx_value_of_the_table_parses_in_strict_mode() {
+        for (form, spdx, _) in R_LICENSE_FORMS {
+            for expression in [
+                (*spdx).to_string(),
+                format!("{spdx} AND LicenseRef-data.table OR MIT"),
+            ] {
+                if let Err(err) = spdx::Expression::parse(&expression) {
+                    panic!("{form:?} gives {expression:?}, which strict SPDX refuses: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_license_form_without_a_spdx_mapping_is_refused() {
+        for (license, part) in [
+            ("EUPL", "EUPL"),
+            ("EUPL | file LICENSE", "EUPL"),
+            ("EUPL + file LICENSE", "EUPL"),
+            (
+                "MIT + file LICENSE | Free for academic use",
+                "Free for academic use",
+            ),
+            ("GPL-2 + GPL-3", "GPL-2 + GPL-3"),
+        ] {
+            let err = map_license(license, "knitr").expect_err("no SPDX mapping");
+            assert!(matches!(err, RecipeError::Source(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!("knitr: License {license:?}: {part:?} has no SPDX mapping")
+            );
+        }
     }
 
     #[test]

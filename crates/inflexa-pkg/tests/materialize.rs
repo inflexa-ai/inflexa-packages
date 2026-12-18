@@ -6771,3 +6771,346 @@ fn scenario_url_wheel_dir_name_takes_precedence_for_non_normalized_wheels() {
         stderr_of(&bad)
     );
 }
+
+#[test]
+fn scenario_materialize_reports_copied_executable_bytes_and_prefix_bytes_under_schema_1() {
+    const INTERP: Option<&str> = Some("/lib64/ld-linux-x86-64.so.2");
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let source_cache = work.path().join("source-cache");
+    let lock_path = work.path().join("project.lock");
+
+    let prog_bytes = x86_64_elf_with_interp(header::ET_EXEC, &["libc.so.6"], &[], INTERP);
+    let script_bytes = b"#!/bin/sh\necho ok\n".to_vec();
+    let mut big_lib = x86_64_elf_with_interp(header::ET_DYN, &["libc.so.6"], &[], None);
+    big_lib.resize(256 * 1024, 0);
+    // Large prefix-placeholder file (>10% of prefix) must be excluded from `copied_executable_bytes`.
+    let mut placeholder_content = b"PREFIX=/opt/placeholder-root\n".to_vec();
+    placeholder_content.resize(128 * 1024, b'P');
+
+    let pkg = cached_conda_package(
+        &archives_dir,
+        &source_cache,
+        &conda_spec(
+            "sharepkg",
+            "1.0",
+            "0",
+            subdir.as_str(),
+            NoArchType::none(),
+            vec![
+                FixtureFileSpec::Regular {
+                    rel_path: "bin/prog".to_string(),
+                    content: prog_bytes.clone(),
+                    executable: true,
+                    placeholder: None,
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "bin/helper".to_string(),
+                    content: script_bytes.clone(),
+                    executable: true,
+                    placeholder: None,
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "lib/libbig.so.1".to_string(),
+                    content: big_lib.clone(),
+                    executable: true,
+                    placeholder: None,
+                },
+                FixtureFileSpec::SoftLink {
+                    rel_path: "lib/libbig.so".to_string(),
+                    target: "libbig.so.1".to_string(),
+                },
+                FixtureFileSpec::Regular {
+                    rel_path: "share/placeholder.cfg".to_string(),
+                    content: placeholder_content.clone(),
+                    executable: false,
+                    placeholder: Some(("/opt/placeholder-root".to_string(), FileMode::Text)),
+                },
+            ],
+            Vec::new(),
+        ),
+    );
+    lock_with(&lock_path, subdir, vec![pkg], Vec::new());
+
+    // 1) Symlink mode: `copied_executable_bytes` equals strictly the `#33` copied files
+    // (`bin/prog` + `bin/helper`), excluding the 128 KiB placeholder file and 256 KiB symlinked lib.
+    let xfs_cache = CrossFsReadOnlyCache::from_populated_dir(&source_cache, work.path());
+    let sym_prefix = work.path().join("prefix-symlink");
+    let sym_run = json::run_json(
+        "materialize",
+        [
+            "--lock".as_ref(),
+            lock_path.as_os_str(),
+            "--pkg-cache".as_ref(),
+            xfs_cache.path().as_os_str(),
+            "--env".as_ref(),
+            "default".as_ref(),
+            "--prefix".as_ref(),
+            sym_prefix.as_os_str(),
+        ],
+    );
+    assert_eq!(
+        sym_run.code,
+        i32::from(EXIT_OK),
+        "stderr: {}",
+        sym_run.stderr
+    );
+    assert_eq!(sym_run.doc["outcome"], "materialized", "{}", sym_run.doc);
+    assert_eq!(sym_run.doc["mode"], "symlink", "{}", sym_run.doc);
+
+    let expected_copied = u64::try_from(prog_bytes.len() + script_bytes.len()).expect("u64");
+    let copied = sym_run.doc["copied_executable_bytes"]
+        .as_u64()
+        .expect("copied_executable_bytes u64");
+    let prefix_bytes = sym_run.doc["prefix_bytes"]
+        .as_u64()
+        .expect("prefix_bytes u64");
+    assert_eq!(
+        copied, expected_copied,
+        "copied_executable_bytes must count only #33 executable/script copies: {}",
+        sym_run.doc
+    );
+    let min_expected_prefix = expected_copied
+        + u64::try_from(big_lib.len()).expect("u64")
+        + u64::try_from(placeholder_content.len()).expect("u64");
+    // Alias symlink `lib/libbig.so -> libbig.so.1` must NOT double-count the 256 KiB library.
+    let double_counted_floor = min_expected_prefix + u64::try_from(big_lib.len()).expect("u64");
+    assert!(
+        prefix_bytes >= min_expected_prefix && prefix_bytes < double_counted_floor,
+        "prefix_bytes={prefix_bytes} expected in [{min_expected_prefix}, {double_counted_floor})"
+    );
+    assert!(
+        copied * 10 <= prefix_bytes,
+        "placeholder copy >10% must not push #33 share over 10%: copied={copied} prefix={prefix_bytes}"
+    );
+
+    // 2) Same-filesystem mode: `copied_executable_bytes` is 0 while `prefix_bytes` stays exact.
+    let same_prefix = work.path().join("prefix-same-fs");
+    let same_run = json::run_json(
+        "materialize",
+        [
+            "--lock".as_ref(),
+            lock_path.as_os_str(),
+            "--pkg-cache".as_ref(),
+            source_cache.as_os_str(),
+            "--env".as_ref(),
+            "default".as_ref(),
+            "--prefix".as_ref(),
+            same_prefix.as_os_str(),
+        ],
+    );
+    assert_eq!(
+        same_run.code,
+        i32::from(EXIT_OK),
+        "stderr: {}",
+        same_run.stderr
+    );
+    assert_eq!(
+        same_run.doc["copied_executable_bytes"].as_u64(),
+        Some(0),
+        "same-fs mode must report copied_executable_bytes == 0: {}",
+        same_run.doc
+    );
+    let same_prefix_bytes = same_run.doc["prefix_bytes"]
+        .as_u64()
+        .expect("same-fs prefix_bytes u64");
+    assert!(
+        same_prefix_bytes >= min_expected_prefix && same_prefix_bytes < double_counted_floor,
+        "same-fs prefix_bytes={same_prefix_bytes} expected in [{min_expected_prefix}, {double_counted_floor})"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_materialize_counts_pypi_wheel_33_copies_in_writable_and_readonly_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const INTERP: Option<&str> = Some("/lib64/ld-linux-x86-64.so.2");
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let source_cache = work.path().join("source-cache");
+    let lock_path = work.path().join("project.lock");
+
+    // Conda `python` package with one `#33`-copied shebang script `bin/python3.12`.
+    let py_spec = python_spec(subdir);
+    let py_script_len = b"#!/bin/sh\n".len();
+    let py_rec = cached_conda_package(&archives_dir, &source_cache, &py_spec);
+
+    let writable_elf = x86_64_elf_with_interp(header::ET_EXEC, &["libc.so.6"], &[], INTERP);
+    let writable_script = b"#!/bin/sh\necho writable-wheel-tool\n".to_vec();
+    let mut writable_so = x86_64_elf_with_interp(header::ET_DYN, &["libc.so.6"], &[], None);
+    writable_so.resize(64 * 1024, 0);
+    let writable_py = b"def main(): return 0\n".to_vec();
+
+    let ro_elf = x86_64_elf_with_interp(header::ET_EXEC, &["libc.so.6"], &[], INTERP);
+    let ro_script = b"#!/bin/sh\necho readonly-wheel-tool\n".to_vec();
+    let mut ro_so = x86_64_elf_with_interp(header::ET_DYN, &["libc.so.6"], &[], None);
+    ro_so.resize(64 * 1024, 0);
+    let ro_py = b"def main(): return 0\n".to_vec();
+
+    // Wheel 1 (writable metadata): exercises `copy_linked_wheel_programs` in symlink mode.
+    let w_spec = wheel_spec(
+        "wshare",
+        "1.0.0",
+        wheel_files(&[
+            ("wshare/__init__.py", &writable_py),
+            ("wshare/native_exe", &writable_elf),
+            ("wshare/libwshare.so", &writable_so),
+            ("wshare-1.0.0.data/scripts/wtool", &writable_script),
+        ]),
+        vec![("wshare-ep".to_string(), "wshare:main".to_string())],
+    );
+    let w_name = cached_wheel(&archives_dir, &source_cache, &w_spec);
+    let w_stem = w_name.strip_suffix(".whl").expect(".whl");
+    let w_dir = source_cache.join(w_stem);
+    fs::set_permissions(
+        w_dir.join("wshare/native_exe"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod wshare native_exe");
+    fs::set_permissions(
+        w_dir.join("wshare/libwshare.so"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod wshare lib");
+    fs::set_permissions(
+        w_dir.join("wshare-1.0.0.data/scripts/wtool"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod wshare script");
+
+    // Wheel 2 (read-only RECORD): exercises `install_readonly_cached_wheel` (`link_wheel_payload_tree`).
+    // Payload executables/scripts (`ro_exe`, `ro_script.sh`) go through `place_cache_file` under `#33`,
+    // while `.data/scripts/` is copied by read-only metadata staging in all modes (excluded from `#33`).
+    let ro_spec = wheel_spec(
+        "roshare",
+        "2.0.0",
+        wheel_files(&[
+            ("roshare/__init__.py", &ro_py),
+            ("roshare/ro_exe", &ro_elf),
+            ("roshare/ro_script.sh", &ro_script),
+            ("roshare/libroshare.so", &ro_so),
+            ("roshare-2.0.0.data/data/share/ro_note.txt", b"ro-data\n"),
+        ]),
+        vec![("roshare-ep".to_string(), "roshare:main".to_string())],
+    );
+    let ro_name = cached_wheel(&archives_dir, &source_cache, &ro_spec);
+    let ro_dir = source_cache.join(ro_name.strip_suffix(".whl").expect(".whl"));
+    fs::set_permissions(
+        ro_dir.join("roshare/ro_exe"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod roshare exe");
+    fs::set_permissions(
+        ro_dir.join("roshare/ro_script.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod roshare script");
+    fs::set_permissions(
+        ro_dir.join("roshare/libroshare.so"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod roshare lib");
+    fs::set_permissions(
+        ro_dir.join("roshare-2.0.0.dist-info/RECORD"),
+        fs::Permissions::from_mode(0o444),
+    )
+    .expect("chmod roshare RECORD 0444");
+
+    lock_with(
+        &lock_path,
+        subdir,
+        vec![py_rec],
+        vec![
+            pypi_lock_entry("wshare", "1.0.0", &w_name),
+            pypi_lock_entry("roshare", "2.0.0", &ro_name),
+        ],
+    );
+
+    // 1) Symlink mode: `copied_executable_bytes` equals strictly the `#33` copies across conda,
+    // writable cached wheel, and read-only cached wheel, excluding symlinked `.py`/`.so` files
+    // and freshly generated `console_scripts` entry points.
+    let xfs_cache =
+        CrossFsReadOnlyCache::from_populated_dir_excluding(&source_cache, work.path(), &[w_stem]);
+    let sym_prefix = work.path().join("prefix-pypi-symlink");
+    let sym_run = json::run_json(
+        "materialize",
+        [
+            "--lock".as_ref(),
+            lock_path.as_os_str(),
+            "--pkg-cache".as_ref(),
+            xfs_cache.path().as_os_str(),
+            "--env".as_ref(),
+            "default".as_ref(),
+            "--prefix".as_ref(),
+            sym_prefix.as_os_str(),
+        ],
+    );
+    assert_eq!(
+        sym_run.code,
+        i32::from(EXIT_OK),
+        "stderr: {}",
+        sym_run.stderr
+    );
+    assert_eq!(sym_run.doc["mode"], "symlink", "{}", sym_run.doc);
+
+    let expected_copied = u64::try_from(
+        py_script_len + writable_elf.len() + writable_script.len() + ro_elf.len() + ro_script.len(),
+    )
+    .expect("u64");
+    let copied = sym_run.doc["copied_executable_bytes"]
+        .as_u64()
+        .expect("copied_executable_bytes u64");
+    let prefix_bytes = sym_run.doc["prefix_bytes"]
+        .as_u64()
+        .expect("prefix_bytes u64");
+    assert_eq!(
+        copied, expected_copied,
+        "symlink mode must count exact #33 copies from conda + writable wheel + readonly wheel (excluding .py, .so, and entry points): {}",
+        sym_run.doc
+    );
+    let min_prefix = expected_copied
+        + u64::try_from(writable_so.len() + ro_so.len() + writable_py.len() + ro_py.len())
+            .expect("u64");
+    assert!(
+        prefix_bytes >= min_prefix,
+        "prefix_bytes={prefix_bytes} must include copied files and symlinked wheel libraries (>={min_prefix})"
+    );
+
+    // 2) Same-filesystem mode: `copied_executable_bytes` is 0 while `prefix_bytes` includes all files.
+    let same_prefix = work.path().join("prefix-pypi-same-fs");
+    let same_run = json::run_json(
+        "materialize",
+        [
+            "--lock".as_ref(),
+            lock_path.as_os_str(),
+            "--pkg-cache".as_ref(),
+            source_cache.as_os_str(),
+            "--env".as_ref(),
+            "default".as_ref(),
+            "--prefix".as_ref(),
+            same_prefix.as_os_str(),
+        ],
+    );
+    assert_eq!(
+        same_run.code,
+        i32::from(EXIT_OK),
+        "stderr: {}",
+        same_run.stderr
+    );
+    assert_eq!(
+        same_run.doc["copied_executable_bytes"].as_u64(),
+        Some(0),
+        "same-fs mode must report copied_executable_bytes == 0 for PyPI wheels: {}",
+        same_run.doc
+    );
+    let same_prefix_bytes = same_run.doc["prefix_bytes"]
+        .as_u64()
+        .expect("same-fs prefix_bytes u64");
+    assert!(
+        same_prefix_bytes >= min_prefix,
+        "same-fs prefix_bytes={same_prefix_bytes} expected >= {min_prefix}"
+    );
+}

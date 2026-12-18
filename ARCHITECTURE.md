@@ -94,6 +94,19 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 - `clippy::cast_sign_loss = "deny"`: blocks silent conversion of negative signed integers into large unsigned values.
 - `clippy::cast_possible_wrap = "deny"`: blocks silent wrap of large unsigned integers into negative signed values.
 
+## Language and crate boundaries
+
+- **Rust** owns all code that parses, validates, plans, transforms, or unpacks package-system formats (`pixi.lock`, `project.toml`, `r-sources.toml`, `recipe.yaml`, `repodata.json`, `.conda`, `.tar.bz2`, `.whl`, `conda-meta/`, `*.dist-info/`, ELF, and SBOM) on pinned `rattler*`, `uv-*`, `zip`, and `goblin` crates.
+- **`inflexa-pkg`** (the shipped runtime binary) owns the environment lifecycle (`solve`, `materialize`, `load-check`, `elf-audit`, `sbom`) and the shared cache unpack (`inflexa-pkg extract`).
+- **`inflexa-catalog`** (CI and repository tools, never shipped) owns catalog validation (`check-r-sources`, `check-lock`), DAG planning (`dag-plan`), R2 repodata diff and channel probes, archive pre-caching (`prepare-recipes`, `fetch-cache`), and publish-manifest validation (`verify-manifest`).
+- **Python** uses the standard library only: no PyYAML (`yaml`) and no `ctypes`. Python is permitted only for standalone ops, CI, or test tools against external APIs or OS and tool output (`compare-ldd.py`, `strict_s3_proxy.py`, `r2_cost_guard.py`, `layer-sizes.py`, `check-links.py`, and `scripts/check-python-imports.py`). CI rejects `yaml` and `ctypes` imports across `.py` files, with `scripts/base-catalog/lock-packages.py` as the sole temporary exception.
+- **Bash** is thin process glue only: no format parsing and no graph algorithms.
+
+### Builder cache and reproducibility invariants
+
+- **Builder caches (Rule 3):** A builder cache holds only SHA-256-verified downloaded archives (`conda/`, `pypi/`, `r-sources/`) and the builder image. It never holds extracted trees and never holds build outputs (`built-wheels/` or `built-conda/`). Each branch uses its own cache directory.
+- **Published channel as the only output cache:** A rebuild that produces a different `sha256` for an already-published `(name, version, file name)` never overwrites the published object. The run reports a reproducibility finding and uses the published artifact.
+
 ## Catalog and lockfile workflow
 
 - `pixi.toml` is the direct human-edited manifest for `conda-forge` packages, isolated `bioconda` command-line tools, and PyPI packages. Contributors run `pixi add`, `pixi update`, and `pixi lock` directly.
@@ -101,7 +114,11 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 - Every `[[github]]` entry in `r-sources.toml` carries a 40-character lowercase `commit` SHA. An optional `tag` label lets `inflexa-r-recipes` make sure that `refs/tags/<tag>` resolves to that `commit`. Every `[[git]]` entry uses an allowlisted HTTPS git host (`git.bioconductor.org`) and carries a 40-character lowercase `commit` SHA. `inflexa-r-recipes` enforces resolved-IP and redirect controls at fetch time.
 - Pull requests update `pixi.toml`, `r-sources.toml`, and `pixi.lock` together before merge. CI runs `inflexa-catalog check-r-sources`, `pixi lock --check`, and `inflexa-catalog check-lock` with no post-publish bot commits.
 - **Lockfile threat model:** `pixi` generates `pixi.lock`, `pixi lock --check` keeps it aligned with `pixi.toml`, and a maintainer approves each pull request. `pixi.toml` isolates `default` to `conda-forge`. `inflexa-catalog check-lock` reads `pixi.lock` with `rattler_lock` to ban `r`, `r-*`, `_r-*`, and `bioconductor-*` packages from `tools` across all platforms.
-- **Bounded `pixi.lock` URL host allowlist:** `inflexa-catalog check-lock` also inspects the parsed package URLs in `rattler_lock`. Each conda URL must use `https` with `conda.anaconda.org/conda-forge` in `default` and `tools`, or `conda.anaconda.org/bioconda` in `tools` only. Each PyPI URL must use `https://files.pythonhosted.org/`. The constant `https://packages.inflexa.dev` stays inactive in `check-lock` until #7 publishes R packages on R2.
+- **Bounded `pixi.lock` URL host allowlist:** `inflexa-catalog check-lock` also inspects the parsed package URLs in `rattler_lock`. Each conda URL must use `https` with `conda.anaconda.org/conda-forge` in `default`, `build`, and `tools`, `packages.inflexa.dev/{noarch,linux-64,linux-aarch64}/<file>.conda` in `default` only, or `conda.anaconda.org/bioconda` in `tools` only. Each PyPI URL must use `https://files.pythonhosted.org/`.
+- **Incremental DAG CI and R2 publication:** `inflexa-catalog dag-plan` compares generated recipes against live R2 repodata only. It plans `noarch` on `linux-64` only, finds cycles, and compares locked R2 records in `pixi.lock`.
+  - `scripts/dag-ci/build.sh` builds absent recipes in topological waves inside one ephemeral `provisioner` container per recipe. Each container gets a private `/out` and a read-only archive cache. The host indexes intra-DAG outputs through `scripts/index-channel.sh fs` and validates outputs through `inflexa-pkg extract` and `inflexa-catalog`. It reconciles already-published archives without overwrite. `build-arm64` waits for `build-amd64` and does a SHA-256 check of each `noarch` handoff archive before it builds `linux-aarch64`.
+  - `scripts/dag-ci/gate.sh` fetches verified archives through `inflexa-catalog fetch-cache` and builds PyPI sdists fresh in throwaway `provisioner` containers. It unpacks per-run caches solely through `inflexa-pkg extract`. Then it runs symlink-mode `materialize`, JSON `<= 10%` `#33` copy share, `check-links.py`, `elf-audit`, `compare-ldd.py`, and `load-check` inside offline `runtime`.
+  - `scripts/dag-ci/publish.sh` runs in `environment: r2-publish` on a fresh hosted runner. It does a check of independent manifest digests through `inflexa-catalog verify-manifest` with zero writes. Then it runs write-once `rattler-build publish` and ETag-locked `rattler-index s3`.
 - R `.conda` records join `pixi.toml` and `pixi.lock` once `https://packages.inflexa.dev` publishes them.
 
 ## Critical traps and invariants
@@ -131,6 +148,10 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 ### Test fakes
 
 - **A fake must be stricter than the service, never looser.** The fake of the AWS CLI in `scripts/base-catalog/test.sh` gave the stored checksum of an object without `--checksum-mode ENABLED`, where S3 gives none. The first publication on the real bucket would have stopped after the image upload, and that version would have been blocked. When a fake stands in for a service, read the contract of the service, and make the fake refuse what the service refuses.
+
+### Existing format readers
+
+- **Find the reader by its verb and call it.** Before you write a reader for a format that this repository already reads (`pixi.lock`, `.conda` or `.whl` archive, ELF, or package path), find the reader by its verb and call it. Extend it where it lives, with its tests. Never copy it.
 
 ### Checks of a built image
 

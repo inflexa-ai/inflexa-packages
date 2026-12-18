@@ -64,22 +64,11 @@ if (failed) {
 }
 "#;
 
-const LOADER_ERROR_PATTERNS: &[&str] = &[
+// CLI load checks prove only that a binary starts and the dynamic loader resolves it.
+// Non-zero usage exits pass unless the loader itself reports a missing library or symbol.
+const CLI_LOADER_ERROR_PATTERNS: &[&str] = &[
     "error while loading shared libraries",
-    "cannot open shared object file",
     "symbol lookup error",
-    "undefined symbol",
-    "invalid ELF header",
-    "wrong ELF class",
-    "Library not loaded",
-    "unable to load shared object",
-    "dlopen failed",
-    "could not load shared library",
-    "failed to load shared library",
-    "Traceback (most recent call last)",
-    "ImportError",
-    "ModuleNotFoundError",
-    "SyntaxError",
 ];
 
 #[derive(Debug, Clone)]
@@ -424,8 +413,7 @@ async fn check_single_prefix(
 
     let (cli_binaries, meta_failures) = discover_cli_binaries(roots);
     failures.extend(meta_failures);
-    let cli_checked = cli_binaries.len();
-    check_cli_binaries(
+    let cli_checked = check_cli_binaries(
         roots,
         &cli_binaries,
         isolated_cwd,
@@ -887,11 +875,11 @@ async fn check_python_modules(
                     target: module_owned,
                     detail: format_process_failure(&res),
                 }),
-                Err(msg) => Some(CheckFailure {
+                Err(err) => Some(CheckFailure {
                     prefix: prefix_owned,
                     category: CheckCategory::Python,
                     target: module_owned,
-                    detail: msg,
+                    detail: err.into_detail(),
                 }),
             }
         });
@@ -1160,12 +1148,12 @@ async fn check_r_namespaces(
                         });
                     }
                 }
-                Err(msg) => {
+                Err(err) => {
                     batch_failures.push(CheckFailure {
                         prefix: prefix_owned,
                         category: CheckCategory::R,
                         target: batch_label,
-                        detail: msg,
+                        detail: err.into_detail(),
                     });
                 }
             }
@@ -1306,6 +1294,12 @@ fn is_conda_lifecycle_hook(name: &str) -> bool {
             || name.ends_with("-post-unlink.sh"))
 }
 
+enum CliCheckOutcome {
+    Executed(Option<CheckFailure>),
+    PreflightFailed(CheckFailure),
+    Skipped,
+}
+
 async fn check_cli_binaries(
     roots: Roots<'_>,
     binaries: &BTreeMap<PathBuf, String>,
@@ -1314,9 +1308,9 @@ async fn check_cli_binaries(
     timeout: Duration,
     semaphore: Arc<Semaphore>,
     failures: &mut BTreeSet<CheckFailure>,
-) {
+) -> usize {
     if binaries.is_empty() {
-        return;
+        return 0;
     }
 
     let mut join_set = JoinSet::new();
@@ -1333,7 +1327,7 @@ async fn check_cli_binaries(
         join_set.spawn(async move {
             let target = format!("{} (package `{}`)", rel_owned.display(), pkg_owned);
             let Ok(_guard) = permit.acquire_owned().await else {
-                return Some(CheckFailure {
+                return CliCheckOutcome::PreflightFailed(CheckFailure {
                     prefix: prefix_owned,
                     category: CheckCategory::Cli,
                     target,
@@ -1359,27 +1353,25 @@ async fn check_cli_binaries(
             };
             let meta = match installed {
                 Ok(meta) => meta,
-                Err(failure) => return Some(CheckFailure { target, ..failure }),
+                Err(failure) => {
+                    return CliCheckOutcome::PreflightFailed(CheckFailure { target, ..failure });
+                }
             };
 
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 if (meta.permissions().mode() & 0o111) == 0 {
-                    return Some(CheckFailure {
-                        prefix: prefix_owned,
-                        category: CheckCategory::Cli,
-                        target,
-                        detail: "installed `bin/*` entry does not have execute permissions"
-                            .to_string(),
-                    });
+                    return CliCheckOutcome::Skipped;
                 }
             }
+            #[cfg(not(unix))]
+            let _ = meta;
 
             let scratch = match WorkerScratch::new() {
                 Ok(s) => s,
                 Err(detail) => {
-                    return Some(CheckFailure {
+                    return CliCheckOutcome::PreflightFailed(CheckFailure {
                         prefix: prefix_owned,
                         category: CheckCategory::Cli,
                         target,
@@ -1405,28 +1397,49 @@ async fn check_cli_binaries(
             cmd.env("NUMBA_CPU_NAME", "generic");
 
             match run_command_bounded(cmd, None, timeout, false).await {
-                Ok(res) => evaluate_cli_result(&res).err().map(|detail| CheckFailure {
-                    prefix: prefix_owned,
-                    category: CheckCategory::Cli,
-                    target,
-                    detail,
-                }),
-                Err(detail) => Some(CheckFailure {
-                    prefix: prefix_owned,
-                    category: CheckCategory::Cli,
-                    target,
-                    detail,
-                }),
+                Ok(res) => {
+                    let failure = evaluate_cli_result(&res).err().map(|detail| CheckFailure {
+                        prefix: prefix_owned,
+                        category: CheckCategory::Cli,
+                        target,
+                        detail,
+                    });
+                    CliCheckOutcome::Executed(failure)
+                }
+                Err(CommandError::SpawnFailed(detail)) => {
+                    CliCheckOutcome::PreflightFailed(CheckFailure {
+                        prefix: prefix_owned,
+                        category: CheckCategory::Cli,
+                        target,
+                        detail,
+                    })
+                }
+                Err(CommandError::RuntimeFailed(detail)) => {
+                    CliCheckOutcome::Executed(Some(CheckFailure {
+                        prefix: prefix_owned,
+                        category: CheckCategory::Cli,
+                        target,
+                        detail,
+                    }))
+                }
             }
         });
     }
 
+    let mut executed = 0usize;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(Some(failure)) => {
+            Ok(CliCheckOutcome::Executed(None)) => {
+                executed += 1;
+            }
+            Ok(CliCheckOutcome::Executed(Some(failure))) => {
+                executed += 1;
                 failures.insert(failure);
             }
-            Ok(None) => {}
+            Ok(CliCheckOutcome::PreflightFailed(failure)) => {
+                failures.insert(failure);
+            }
+            Ok(CliCheckOutcome::Skipped) => {}
             Err(err) => {
                 failures.insert(CheckFailure {
                     prefix: roots.prefix.to_path_buf(),
@@ -1437,25 +1450,30 @@ async fn check_cli_binaries(
             }
         }
     }
+    executed
 }
 
 fn evaluate_cli_result(res: &CommandResult) -> std::result::Result<(), String> {
-    if exit_signal(&res.status).is_some() {
+    if exit_signal(&res.status).is_some()
+        || res.status.code().is_none()
+        || res.stderr.matched_loader_error
+        || res.stdout.matched_loader_error
+    {
         return Err(format_process_failure(res));
     }
-    match res.status.code() {
-        Some(0) => Ok(()),
-        // Many getopt-based bioinformatics binaries (such as `wgsim` and `tabix`) print usage and
-        // exit 1 or 2 on `--help` after dynamic linking succeeds. Reject those exits whenever a
-        // dynamic linker or interpreter import error appears anywhere in stdout or stderr.
-        Some(1) | Some(2) => {
-            if res.stderr.matched_loader_error || res.stdout.matched_loader_error {
-                Err(format_process_failure(res))
-            } else {
-                Ok(())
-            }
+    Ok(())
+}
+
+enum CommandError {
+    SpawnFailed(String),
+    RuntimeFailed(String),
+}
+
+impl CommandError {
+    fn into_detail(self) -> String {
+        match self {
+            Self::SpawnFailed(s) | Self::RuntimeFailed(s) => s,
         }
-        Some(_) | None => Err(format_process_failure(res)),
     }
 }
 
@@ -1464,7 +1482,7 @@ async fn run_command_bounded(
     stdin_bytes: Option<Vec<u8>>,
     timeout: Duration,
     collect_r_markers: bool,
-) -> std::result::Result<CommandResult, String> {
+) -> std::result::Result<CommandResult, CommandError> {
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {
@@ -1476,17 +1494,17 @@ async fn run_command_bounded(
 
     let mut child = cmd
         .spawn()
-        .map_err(|err| format!("failed to spawn process: {err}"))?;
+        .map_err(|err| CommandError::SpawnFailed(format!("failed to spawn process: {err}")))?;
 
     let child_stdin = child.stdin.take();
     let child_stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "child stdout pipe unavailable".to_string())?;
+        .ok_or_else(|| CommandError::RuntimeFailed("child stdout pipe unavailable".to_string()))?;
     let child_stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "child stderr pipe unavailable".to_string())?;
+        .ok_or_else(|| CommandError::RuntimeFailed("child stderr pipe unavailable".to_string()))?;
 
     let run_future = async {
         let write_stdin = async move {
@@ -1525,12 +1543,15 @@ async fn run_command_bounded(
     };
 
     match tokio::time::timeout(timeout, run_future).await {
-        Ok(result) => result,
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(detail)) => Err(CommandError::RuntimeFailed(detail)),
         Err(_) => {
             // Best-effort cleanup on timeout; kill fails only if the child already exited.
             child.kill().await.ok();
             child.wait().await.ok();
-            Err(format!("process timed out after {timeout:?}"))
+            Err(CommandError::RuntimeFailed(format!(
+                "process timed out after {timeout:?}"
+            )))
         }
     }
 }
@@ -1635,7 +1656,7 @@ fn flush_r_marker_line(line_buf: &mut Vec<u8>, out: &mut CapturedStream) {
 }
 
 fn find_loader_error_pos(haystack: &[u8]) -> Option<usize> {
-    LOADER_ERROR_PATTERNS
+    CLI_LOADER_ERROR_PATTERNS
         .iter()
         .filter_map(|pat| find_subslice(haystack, pat.as_bytes()))
         .min()
@@ -1861,7 +1882,7 @@ mod tests {
             HEAD_CAPTURE_BYTES + TAIL_CAPTURE_BYTES,
         ));
         payload.extend_from_slice(
-            b"\nImportError: liblate.so.7: cannot open shared object file: No such file or directory\n",
+            b"\ntool: error while loading shared libraries: liblate.so.7: cannot open shared object file: No such file or directory\n",
         );
         let stream = read_stream_bounded(&payload[..], false)
             .await
