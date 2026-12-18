@@ -2563,6 +2563,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "spdx",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
