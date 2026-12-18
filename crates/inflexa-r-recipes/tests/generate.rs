@@ -607,7 +607,7 @@ async fn a_malformed_description_in_an_archive_writes_no_recipe() {
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
     let text = err.to_string();
     assert!(
-        text.contains("invalid https://cran.r-project.org/src/contrib/beta_2.0.tar.gz/DESCRIPTION: record \"beta\": missing field: Version"),
+        text.contains("invalid https://cran.r-project.org/src/contrib/beta_2.0.tar.gz/DESCRIPTION: record \"beta\": missing Version"),
         "{text}"
     );
     assert_eq!(

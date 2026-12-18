@@ -1,6 +1,6 @@
-use deb822_fast::{Deb822, FromDeb822Paragraph, Paragraph};
+use deb822_fast::{Deb822, Paragraph};
+use r_description::Version;
 use r_description::lossy::{Relation, Relations};
-use r_description::{RDescription, Version};
 use serde::Serialize;
 
 use crate::error::{RecipeError, Result};
@@ -100,6 +100,13 @@ fn raw_r_version(paragraph: &Paragraph, file: &str, package: &str) -> Result<Str
         .parse::<Version>()
         .map_err(|_| parse_error(file, package, "not an R version"))?;
     Ok(trimmed.to_string())
+}
+
+fn required_field(paragraph: &Paragraph, field: &str, file: &str, package: &str) -> Result<String> {
+    paragraph
+        .get(field)
+        .map(|value| value.trim().to_string())
+        .ok_or_else(|| parse_error(file, package, format!("missing {field}")))
 }
 
 fn md5sum(raw: &str, file: &str, package: &str) -> Result<String> {
@@ -281,18 +288,8 @@ impl Description {
             .iter()
             .next()
             .ok_or_else(|| parse_error(file, "<file>", "no record"))?;
-        let parsed: RDescription = RDescription::from_paragraph(paragraph).map_err(|err| {
-            parse_error(file, paragraph.get("Package").unwrap_or("<record>"), err)
-        })?;
         let name = package_name(paragraph, file)?;
         refuse_template(paragraph, file, &name)?;
-        if parsed.name != name {
-            return Err(parse_error(
-                file,
-                &name,
-                "Package field disagrees with the parsed name",
-            ));
-        }
         let r_version = raw_r_version(paragraph, file, &name)?;
         Ok(Self {
             version: conda_version(&r_version)?,
@@ -303,13 +300,13 @@ impl Description {
             remotes: parse_remotes(paragraph.get("Remotes").unwrap_or("")),
             needs_compilation: needs_compilation(paragraph),
             url: paragraph.get("URL").map(|value| value.trim().to_string()),
-            system_requirements: parsed
-                .system_requirements
+            system_requirements: paragraph
+                .get("SystemRequirements")
                 .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|value| !value.is_empty()),
-            title: parsed.title.trim().to_string(),
-            description: parsed.description.trim().to_string(),
-            license: parsed.license.trim().to_string(),
+            title: required_field(paragraph, "Title", file, &name)?,
+            description: required_field(paragraph, "Description", file, &name)?,
+            license: required_field(paragraph, "License", file, &name)?,
             name,
         })
     }
@@ -530,6 +527,58 @@ NeedsCompilation: no
                 ("i/ok", None)
             ]
         );
+    }
+
+    /// BayesSpace 1.24.0 of Bioconductor 3.24 writes its `URL` without a
+    /// scheme. The generator reads `URL` as text for the homepage, and reads no
+    /// `BugReports`, `Suggests`, or `Additional_repositories`, thus their form
+    /// cannot refuse a package.
+    #[test]
+    fn fields_that_the_generator_does_not_read_do_not_refuse_a_package() {
+        let description = Description::parse(
+            "Package: BayesSpace\nType: Package\nVersion: 1.24.0\n\
+             Title: Clustering and Resolution Enhancement of Spatial Transcriptomes\n\
+             Description: Tools for clustering and enhancing the resolution of\n    spatial gene expression experiments.\n\
+             License: MIT + file LICENSE\nSuggests: testthat (\n\
+             Additional_repositories: not a url\n\
+             BugReports: https://github.com/edward130603/BayesSpace/issues\n\
+             URL: edward130603.github.io/BayesSpace\n",
+            "BayesSpace/DESCRIPTION",
+        )
+        .expect("a DESCRIPTION parses whatever the form of the fields that the generator does not read");
+        assert_eq!(description.name, "BayesSpace");
+        assert_eq!(description.version, "1.24.0");
+        assert_eq!(
+            description.title,
+            "Clustering and Resolution Enhancement of Spatial Transcriptomes"
+        );
+        assert_eq!(description.license, "MIT + file LICENSE");
+        assert_eq!(
+            description.url.as_deref(),
+            Some("edward130603.github.io/BayesSpace")
+        );
+    }
+
+    #[test]
+    fn a_description_without_a_field_of_the_recipe_is_refused() {
+        for field in ["Title", "Description", "License"] {
+            let text = [
+                "Package: foo",
+                "Version: 1.0",
+                "Title: T",
+                "Description: D.",
+                "License: MIT",
+            ]
+            .into_iter()
+            .filter(|line| !line.starts_with(&format!("{field}:")))
+            .collect::<Vec<_>>()
+            .join("\n");
+            let err = Description::parse(&text, "foo/DESCRIPTION").expect_err("a missing field");
+            assert_eq!(
+                err.to_string(),
+                format!("invalid foo/DESCRIPTION: record \"foo\": missing {field}")
+            );
+        }
     }
 
     #[test]

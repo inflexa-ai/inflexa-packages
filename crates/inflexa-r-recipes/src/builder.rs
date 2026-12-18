@@ -170,7 +170,9 @@ fn home(facts: &PackageFacts<'_>) -> String {
     if let Some(urls) = facts.url
         && let Some(first) = urls
             .split(|c: char| c == ',' || c.is_whitespace())
-            .find(|url| !url.is_empty())
+            .find(|url| {
+                url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            })
     {
         return first.to_string();
     }
@@ -439,6 +441,37 @@ mod tests {
         assert_eq!(recipe.about.homepage, "https://glue.tidyverse.org/");
         assert_eq!(recipe.tests.len(), 1);
         assert_eq!(recipe.tests[0].script, ["R -e \"library('glue')\""]);
+    }
+
+    /// `rattler-build` refuses a recipe whose `homepage` is not an absolute
+    /// URL. BayesSpace 1.24.0 writes `URL: edward130603.github.io/BayesSpace`.
+    #[test]
+    fn the_homepage_is_the_first_http_url_of_the_url_field() {
+        let package = package("BayesSpace", "1.24.0", Origin::Bioc(BiocRepo::Software));
+        for (url, homepage) in [
+            (
+                "edward130603.github.io/BayesSpace",
+                "https://bioconductor.org/packages/bioc/BayesSpace",
+            ),
+            (
+                "edward130603.github.io/BayesSpace, ftp://x.org/y, http://x.org/BayesSpace",
+                "http://x.org/BayesSpace",
+            ),
+        ] {
+            let facts = PackageFacts {
+                package: &package,
+                sha256: Some("sha"),
+                has_src: false,
+                needs_compilation: Some(false),
+                mapped: &Mapped::default(),
+                license: "MIT + file LICENSE",
+                title: "T",
+                description: "D.",
+                url: Some(url),
+            };
+            let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+            assert_eq!(recipe.about.homepage, homepage, "URL: {url}");
+        }
     }
 
     #[test]
