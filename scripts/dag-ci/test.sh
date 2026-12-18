@@ -771,6 +771,20 @@ chmod 0755 "${kf33_pref}" "${kf33_pref}/a" "${kf33_pref}/a/b" \
 ln -s ../.. "${kf33_cache}/evil-1.0-0/a/b/sub"
 ln -s sub/../../../etc/passwd "${kf33_cache}/evil-1.0-0/a/b/escape"
 ln -s /pkg-cache/evil-1.0-0/a/b/escape "${kf33_pref}/a/b/escape"
+
+# The self-hosted builders leave the predefined TARGETARCH empty at a FROM interpolation.
+# A `docker` that blanks it must still build the base-catalog stage.
+blank_arch_dir="${tmp_root}/blank-targetarch"
+mkdir -p "${blank_arch_dir}"
+cat > "${blank_arch_dir}/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == build ]]; then shift; exec "$(command -v docker)" build --build-arg TARGETARCH= "\$@"; fi
+exec "$(command -v docker)" "\$@"
+EOF
+chmod 0755 "${blank_arch_dir}/docker"
+PATH="${blank_arch_dir}:${PATH}" ensure_base_catalog_image "inflexa-base-catalog:blank-targetarch"
+docker image rm inflexa-base-catalog:blank-targetarch >/dev/null
+
 ensure_base_catalog_image "${DEFAULT_BASE_CATALOG_IMAGE}"
 if docker run --rm \
   --network none --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --read-only \

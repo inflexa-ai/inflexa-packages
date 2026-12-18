@@ -348,12 +348,6 @@ jobs:
           name: inflexa-pkg-linux-64
           path: ${{ runner.temp }}/bin
 
-      - name: Build base-catalog stage image for offline check-links.py
-        run: |
-          set -euo pipefail
-          docker build --quiet --file images/Dockerfile --target base-catalog \
-            --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
-
       - name: Build noarch + linux-64 DAG and run offline runtime package gate
         id: build
         env:
@@ -479,12 +473,6 @@ jobs:
         with:
           name: inflexa-pkg-linux-aarch64
           path: ${{ runner.temp }}/bin
-
-      - name: Build base-catalog stage image for offline check-links.py
-        run: |
-          set -euo pipefail
-          docker build --quiet --file images/Dockerfile --target base-catalog \
-            --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
 
       - name: Verify noarch handoff, build linux-aarch64 DAG, and run offline runtime gate
         id: build
@@ -623,12 +611,6 @@ jobs:
         with:
           name: packages-${{ matrix.platform }}
           path: ${{ runner.temp }}/built/arch-art
-
-      - name: Build base-catalog stage image for offline check-links.py
-        run: |
-          set -euo pipefail
-          docker build --quiet --file images/Dockerfile --target base-catalog \
-            --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
 
       - name: Run offline real-catalog gate (materialize, <=10% share, check-links, elf-audit, ldd, load-check)
         env:

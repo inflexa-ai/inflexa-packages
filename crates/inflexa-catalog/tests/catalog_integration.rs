@@ -2230,14 +2230,32 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             "builder job `{builder_job}` must verify hosted inflexa-pkg & inflexa-catalog artifact digests without building rust locally"
         );
         assert!(
-            body.contains("--target base-catalog"),
-            "builder job `{builder_job}` must build the snapshot-pinned base-catalog image for offline check-links.py (Rule 4)"
+            body.contains("bash scripts/dag-ci/gate.sh ")
+                && !body.contains("--target base-catalog"),
+            "builder job `{builder_job}` must get the base-catalog image for offline check-links.py through gate.sh, not build it itself (Rule 4)"
         );
         assert!(
             body.contains("branch-slug") && body.contains("--branch-slug"),
             "builder job `{builder_job}` must use branch-scoped builder cache directories (C293 Rule 3 / TF13)"
         );
     }
+    // `ensure_base_catalog_image` is the one builder of the base-catalog image. The self-hosted
+    // builders leave the predefined TARGETARCH empty at a FROM interpolation.
+    let common_sh = fs::read_to_string(root.join("scripts/dag-ci/common.sh")).expect("common.sh");
+    let gate_sh = fs::read_to_string(root.join("scripts/dag-ci/gate.sh")).expect("gate.sh");
+    assert!(
+        common_sh.contains("--target base-catalog")
+            && common_sh.contains(
+                r#"--build-arg "TARGETARCH=$(docker version --format '{{.Server.Arch}}')""#
+            ),
+        "ensure_base_catalog_image must build the base-catalog stage with the arch of the docker server"
+    );
+    assert!(
+        gate_sh.contains(
+            "  ensure_base_catalog_image \"${DEFAULT_BASE_CATALOG_IMAGE}\"\n  docker run --rm \\\n"
+        ),
+        "run_check_links must build the base-catalog image before it runs check-links.py"
+    );
     // Check that build-amd64 and build-arm64 do not pass removed dead --lock flag (KF52).
     for bjob in ["build-amd64", "build-arm64"] {
         let body = jobs.get(bjob).expect("build job");

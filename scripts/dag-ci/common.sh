@@ -97,15 +97,21 @@ ensure_docker_image() {
 }
 
 # Build the snapshot-pinned `base-catalog` stage (`FROM runtime` + `python3`) for `check-links.py` (Rule 4).
+# It builds once in each run (a process and its children), never from a tag alone: the daemon
+# of a self-hosted builder keeps the tag of an older commit. The builders leave the predefined
+# TARGETARCH empty at a FROM interpolation, thus the build passes the arch of the docker server.
 ensure_base_catalog_image() {
   local img="${1:-${DEFAULT_BASE_CATALOG_IMAGE}}"
-  if ! docker image inspect "${img}" >/dev/null 2>&1; then
-    docker build --quiet \
-      --file "${DAG_CI_REPO_ROOT}/images/Dockerfile" \
-      --target base-catalog \
-      --tag "${img}" \
-      "${DAG_CI_REPO_ROOT}" >/dev/null
+  if [[ "${DAG_CI_BASE_CATALOG_BUILT:-}" == "${img}" ]]; then
+    return 0
   fi
+  docker build --quiet \
+    --file "${DAG_CI_REPO_ROOT}/images/Dockerfile" \
+    --target base-catalog \
+    --build-arg "TARGETARCH=$(docker version --format '{{.Server.Arch}}')" \
+    --tag "${img}" \
+    "${DAG_CI_REPO_ROOT}" >/dev/null
+  export DAG_CI_BASE_CATALOG_BUILT="${img}"
 }
 
 # Ensure a SHA-256-locked `rattler-index` binary exists in an EPHEMERAL work directory
