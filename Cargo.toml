@@ -55,7 +55,7 @@ url = "2"
 walkdir = "2.5"
 # Exact-pinned internal uv resolver crates: upgrade all uv-* crates together in one PR.
 uv-cache = "=0.0.107"
-uv-client = "=0.0.107"
+uv-client = "=0.0.108"
 uv-configuration = "=0.0.107"
 uv-distribution = "=0.0.107"
 uv-distribution-filename = "=0.0.107"
