@@ -13,7 +13,7 @@ use inflexa_r_recipes::resolve::Origin;
 /// An empty output directory that outlives the run, so that a test can count
 /// what the run wrote.
 /// The build requirements of each compiled package, as a recipe writes them.
-const FIXED_BUILD: &str = "  build:\n  - ${{ compiler('c') }}\n  - ${{ compiler('cxx') }}\n  - ${{ compiler('fortran') }}\n  - make\n";
+const FIXED_BUILD: &str = "  build:\n  - ${{ compiler('c') }}\n  - ${{ compiler('cxx') }}\n  - ${{ compiler('fortran') }}\n  - make\n  - pkg-config\n";
 
 fn out_dir() -> PathBuf {
     tempfile::tempdir().expect("tempdir").keep()
@@ -215,7 +215,7 @@ async fn the_seedmatchr_case_builds_v8_from_the_static_archive() {
     );
     assert!(v8.contains(FIXED_BUILD), "{v8}");
     assert!(
-        v8.contains("  host:\n  - r-base ==4.6.2\n  - r-rcpp >=0.12.12\n  - r-jsonlite >=1.0\n  - r-curl >=1.0\n  run:\n  - r-base ==4.6.2\n  - r-rcpp >=0.12.12\n  - r-jsonlite >=1.0\n  - r-curl >=1.0\n"),
+        v8.contains("  host:\n  - r-base ==4.6.2\n  - r-rcpp >=0.12.12\n  - r-jsonlite >=1.0\n  - r-curl >=1.0\n  - zlib\n  run:\n  - r-base ==4.6.2\n  - r-rcpp >=0.12.12\n  - r-jsonlite >=1.0\n  - r-curl >=1.0\n"),
         "{v8}"
     );
     assert!(
@@ -248,7 +248,8 @@ async fn the_seedmatchr_case_builds_v8_from_the_static_archive() {
 
     let rcpp = read(&report, "r-rcpp");
     assert!(
-        rcpp.contains(FIXED_BUILD) && rcpp.contains("  host:\n  - r-base ==4.6.2\n  run:\n"),
+        rcpp.contains(FIXED_BUILD)
+            && rcpp.contains("  host:\n  - r-base ==4.6.2\n  - zlib\n  run:\n"),
         "{rcpp}"
     );
 
@@ -380,7 +381,7 @@ async fn a_github_source_with_src_gets_the_fixed_build_set() {
     let compiled = read(&report, "r-compiled");
     assert!(
         compiled.contains(FIXED_BUILD)
-            && compiled.contains("  host:\n  - r-base ==4.6.2\n  run:\n"),
+            && compiled.contains("  host:\n  - r-base ==4.6.2\n  - zlib\n  run:\n"),
         "{compiled}"
     );
     let pure = read(&report, "r-pure");
@@ -1357,7 +1358,7 @@ async fn an_unmapped_rule_is_reported_and_a_noarch_recipe_has_no_compiler() {
         "the rule adds cmake after the fixed set: {beta}"
     );
     assert!(
-        beta.contains("  host:\n  - r-base ==4.6.2\n  - r-alpha\n  - libxml2\n"),
+        beta.contains("  host:\n  - r-base ==4.6.2\n  - r-alpha\n  - libxml2\n  - zlib\n"),
         "{beta}"
     );
     assert!(
@@ -2356,7 +2357,7 @@ async fn a_package_that_links_blas_gets_no_blas_requirement() {
     let recipe = read(&report, "r-alpha");
     assert!(recipe.contains(FIXED_BUILD), "{recipe}");
     assert!(
-        recipe.contains("  host:\n  - r-base ==4.6.2\n  run:\n  - r-base ==4.6.2\n"),
+        recipe.contains("  host:\n  - r-base ==4.6.2\n  - zlib\n  run:\n  - r-base ==4.6.2\n"),
         "{recipe}"
     );
 }

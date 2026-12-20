@@ -13,16 +13,22 @@ const BUILD_SCRIPT: &str = "R CMD INSTALL --build .";
 const R_LICENSE_DIR: &str = "${{ PREFIX }}/lib/R/share/licenses/";
 
 /// The build requirements of each compiled package. The generator does not
-/// predict the languages or the BLAS link of a package from its files,
-/// because `configure` writes files at build time (`src/Makevars`).
-/// `r-base` brings `libblas` and `liblapack` into the host and run
-/// environments, so they are no requirement of their own.
-const COMPILED_BUILD: [&str; 4] = [
+/// predict the languages, the BLAS link, or the libraries of a package from
+/// its files, because `configure` writes files at build time
+/// (`src/Makevars`). `r-base` brings `libblas` and `liblapack` into the host
+/// and run environments, so they are no requirement of their own.
+const COMPILED_BUILD: [&str; 5] = [
     "${{ compiler('c') }}",
     "${{ compiler('cxx') }}",
     "${{ compiler('fortran') }}",
     "make",
+    "pkg-config",
 ];
+
+/// The host requirements of each compiled package. `r-base` brings only the
+/// runtime `libzlib`, and packages include `zlib.h` or link `-lz` with no
+/// `SystemRequirements` entry.
+const COMPILED_HOST: [&str; 1] = ["zlib"];
 
 /// What the generator knows about one package of the closure when it writes
 /// the recipe.
@@ -386,6 +392,9 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
     if let Some(override_) = &override_ {
         host.extend(override_.host.iter().cloned());
     }
+    if compiled {
+        host.extend(COMPILED_HOST.map(String::from));
+    }
     let host = dedup(host);
 
     let mut run = vec![R_BASE_SPEC.to_string()];
@@ -566,7 +575,16 @@ mod tests {
         let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
         let yaml = recipe.to_string();
         assert!(!yaml.contains("noarch"), "{yaml}");
-        assert_eq!(recipe.requirements.build, COMPILED_BUILD);
+        assert_eq!(
+            recipe.requirements.build,
+            [
+                "${{ compiler('c') }}",
+                "${{ compiler('cxx') }}",
+                "${{ compiler('fortran') }}",
+                "make",
+                "pkg-config",
+            ]
+        );
         assert_eq!(
             recipe.requirements.host,
             [
@@ -574,8 +592,9 @@ mod tests {
                 "r-summarizedexperiment",
                 "r-rcpp >=0.11.0",
                 "r-rcpparmadillo",
+                "zlib",
             ],
-            "r-base brings libblas and liblapack"
+            "r-base brings libblas and liblapack, and only the runtime libzlib"
         );
         assert_eq!(
             recipe.requirements.run,
@@ -648,11 +667,15 @@ mod tests {
                 "${{ compiler('cxx') }}",
                 "${{ compiler('fortran') }}",
                 "make",
+                "pkg-config",
                 "cmake",
             ],
             "make of the fixed set is listed once"
         );
-        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "nlopt"]);
+        assert_eq!(
+            recipe.requirements.host,
+            ["r-base ==4.6.2", "nlopt", "zlib"]
+        );
         assert_eq!(
             recipe.requirements.run,
             ["r-base ==4.6.2", "nlopt", "pandoc"]
@@ -743,7 +766,10 @@ mod tests {
         };
         let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
         assert!(recipe.build.noarch.is_none());
-        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "r-rcppeigen"]);
+        assert_eq!(
+            recipe.requirements.host,
+            ["r-base ==4.6.2", "r-rcppeigen", "zlib"]
+        );
         assert_eq!(recipe.requirements.run, ["r-base ==4.6.2"]);
     }
 
@@ -768,7 +794,7 @@ mod tests {
         let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
         assert_eq!(
             recipe.requirements.host,
-            ["r-base ==4.6.2", "r-rcpp >=0.12.12", "r-bh"]
+            ["r-base ==4.6.2", "r-rcpp >=0.12.12", "r-bh", "zlib"]
         );
         assert_eq!(
             recipe.requirements.run,
