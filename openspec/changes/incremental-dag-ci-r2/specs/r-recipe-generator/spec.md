@@ -77,3 +77,12 @@ The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-sys
 #### Scenario: A rule without a conda-forge counterpart is reported
 - **WHEN** a package has `SystemRequirements` that matches only rules with no `conda-forge` counterpart, such as `perl`
 - **THEN** the recipe is written without a package for that rule, and the report names the package and the rule
+
+## ADDED Requirements
+
+### Requirement: r-hdf5r gets patch in build
+For the R package `hdf5r`, the generator SHALL add `patch` to `requirements.build`. For HDF5 2.x, the `configure` script of `hdf5r` names a patch file, and `src/Makevars` applies it with `patch`. The `provisioner` image has no `patch`. No other package of the catalog runs `patch` in its build.
+
+#### Scenario: hdf5r gets patch in build
+- **WHEN** the closure has `hdf5r` with `SystemRequirements: HDF5 (>= 1.8.13)`
+- **THEN** its recipe has the fixed build set and `patch` in `build`, and `hdf5` and `zlib` in `host`

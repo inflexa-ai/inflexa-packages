@@ -204,6 +204,7 @@ pub struct Override {
     /// The environment variables of the build, as `(name, value)`.
     pub script_env: Vec<(&'static str, &'static str)>,
     pub host: Vec<String>,
+    pub build: Vec<String>,
     pub sources: Vec<Source>,
     /// The rules of `rstudio/r-system-requirements` that the override
     /// resolves, so that they are not reported as unmapped.
@@ -232,6 +233,7 @@ fn v8_override() -> Override {
             ("V8_PKG_LIBS", "-L$PWD/.deps/lib -lv8_monolith"),
         ],
         host: Vec::new(),
+        build: Vec::new(),
         covers: &["v8"],
         sources: vec![
             Source::Conditional(crate::recipe::Conditional {
@@ -258,6 +260,7 @@ fn arrow_override() -> Override {
     Override {
         script_env: vec![("ARROW_HOME", "$PREFIX"), ("LIBARROW_BUILD", "false")],
         host: vec!["libarrow".to_string()],
+        build: Vec::new(),
         sources: Vec::new(),
         covers: &[],
     }
@@ -269,6 +272,19 @@ fn systemfonts_override() -> Override {
     Override {
         script_env: vec![("PKG_CXXFLAGS", "-I${PREFIX}/include/freetype2")],
         host: Vec::new(),
+        build: Vec::new(),
+        sources: Vec::new(),
+        covers: &[],
+    }
+}
+
+/// For HDF5 2.x, `configure` of `hdf5r` names a patch that `src/Makevars`
+/// applies with `patch`. The `provisioner` image has no `patch`.
+fn hdf5r_override() -> Override {
+    Override {
+        script_env: Vec::new(),
+        host: Vec::new(),
+        build: vec!["patch".to_string()],
         sources: Vec::new(),
         covers: &[],
     }
@@ -280,6 +296,7 @@ pub fn override_for(r_package: &str) -> Option<Override> {
         "v8" => Some(v8_override()),
         "arrow" => Some(arrow_override()),
         "systemfonts" => Some(systemfonts_override()),
+        "hdf5r" => Some(hdf5r_override()),
         _ => None,
     }
 }

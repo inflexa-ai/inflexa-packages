@@ -412,6 +412,9 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
         });
     }
     build.extend(mapped.build.iter().cloned());
+    if let Some(override_) = &override_ {
+        build.extend(override_.build.iter().cloned());
+    }
     let build = dedup(build);
 
     let (license, license_file) = map_license(facts.license, &package.name)?;
@@ -680,6 +683,35 @@ mod tests {
             recipe.requirements.run,
             ["r-base ==4.6.2", "nlopt", "pandoc"]
         );
+    }
+
+    #[test]
+    fn a_package_whose_build_runs_patch_gets_patch_in_build() {
+        let package = package("hdf5r", "1.3.16", Origin::Cran);
+        let facts = PackageFacts {
+            package: &package,
+            sha256: None,
+            has_src: true,
+            needs_compilation: Some(true),
+            mapped: &map_system_requirements("HDF5 (>= 1.8.13)"),
+            license: "MIT + file LICENSE",
+            title: "t",
+            description: "d",
+            url: None,
+        };
+        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        assert_eq!(
+            recipe.requirements.build,
+            [
+                "${{ compiler('c') }}",
+                "${{ compiler('cxx') }}",
+                "${{ compiler('fortran') }}",
+                "make",
+                "pkg-config",
+                "patch",
+            ]
+        );
+        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "hdf5", "zlib"]);
     }
 
     #[test]
