@@ -187,7 +187,7 @@ scripts/dag-ci/test.sh \
 - `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes. Then it runs write-once `rattler-build publish` and ETag-locked `rattler-index s3`.
 - `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of sharded repodata and anonymous write rejection, and runs anonymous `pixi install` for the exact new build.
 
-`.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `build-amd64`, `build-arm64`, `catalog-gate`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), and `smoke-live`.
+`.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `build-amd64`, `build-arm64`, `catalog-gate`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), and `smoke-live`. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary.
 
 ## Contribute
 

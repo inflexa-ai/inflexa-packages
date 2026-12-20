@@ -370,6 +370,7 @@ test -s "${build1_out}/manifest-noarch.sha256"
 grep -q '  noarch/dag-mid-1.0.0-' "${build1_out}/manifest-noarch.sha256"
 grep -q "  ${native_platform}/dag-base-1.0.0-" "${build1_out}/manifest.sha256"
 grep -q "  ${native_platform}/dag-top-1.0.0-" "${build1_out}/manifest.sha256"
+grep -qx '\[\]' "${build1_out}/build-failures.json"
 # C288 A1 + C295 proof: persistent cache holds verified downloaded archives ONLY
 # (zero extracted `pkgs/`, zero `tools/`, zero `built-conda/`, zero `built-wheels/`!).
 test ! -d "${rattler_cache}/pkgs"
@@ -475,6 +476,144 @@ if bash "${SCRIPT_DIR}/build.sh" \
   exit 1
 fi
 grep -q "must emit exactly 1 .conda archive" "${tmp_root}/tf12.log"
+
+# Keep-going build (dry run): a failed recipe skips only the recipes that need it, each wave runs,
+# and the build fails at the end with `build-failures.json`.
+# kg_recipe <dir> <name> <noarch|arch> <ok|fail> [dependency...]
+kg_recipe() {
+  local dir="$1" name="$2" kind="$3" outcome="$4"
+  shift 4
+  mkdir -p "${dir}/${name}"
+  {
+    printf 'package:\n  name: %s\n  version: "1.0.0"\n\nbuild:\n  number: 0\n' "${name}"
+    if [[ "${kind}" == "noarch" ]]; then
+      printf '  noarch: generic\n'
+    fi
+    printf '  script:\n  - mkdir -p "$PREFIX/share/%s"\n' "${name}"
+    if [[ "${outcome}" == "fail" ]]; then
+      printf '  - exit 1\n'
+    else
+      printf '  - echo ok > "$PREFIX/share/%s/marker.txt"\n' "${name}"
+    fi
+    if [[ $# -gt 0 ]]; then
+      printf '\nrequirements:\n  host:\n'
+      printf '  - %s ==1.0.0\n' "$@"
+      printf '  run:\n'
+      printf '  - %s ==1.0.0\n' "$@"
+    fi
+    printf '\nabout:\n  license: Apache-2.0\n  summary: Fixture of the keep-going build\n'
+  } > "${dir}/${name}/recipe.yaml"
+}
+
+# Wave 1: kg-base, kg-fail. Wave 2: kg-after-fail, kg-indep. Wave 3: kg-after-after, kg-late.
+kg_recipes="${tmp_root}/kg-recipes"
+kg_recipe "${kg_recipes}" kg-base noarch ok
+kg_recipe "${kg_recipes}" kg-fail noarch fail
+kg_recipe "${kg_recipes}" kg-after-fail noarch ok kg-fail
+kg_recipe "${kg_recipes}" kg-after-after noarch ok kg-after-fail
+kg_recipe "${kg_recipes}" kg-indep noarch ok kg-base
+kg_recipe "${kg_recipes}" kg-late noarch ok kg-indep
+
+kg_build() {
+  local recipes="$1" out="$2" log="$3"
+  shift 3
+  bash "${SCRIPT_DIR}/build.sh" \
+    --recipes-dir "${recipes}" \
+    --target-platform "${native_platform}" \
+    --output-dir "${out}" \
+    --cache-dir "${rattler_cache}" \
+    --channel "file://${empty_chan}" \
+    --provisioner-image "${provisioner_image}" \
+    --runtime-image "${runtime_image}" \
+    --rattler-index "${rattler_index_bin}" \
+    ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+    --parallel-builds 2:2 \
+    "$@" >"${log}" 2>&1
+}
+
+# Without --keep-going, the first wave with a failed recipe stops the build.
+if kg_build "${kg_recipes}" "${tmp_root}/kg-stop-out" "${tmp_root}/kg-stop.log" \
+  --noarch-build-platform "${native_platform}"; then
+  echo "error: a failed recipe without --keep-going unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q "rattler-build failed for 'kg-fail'" "${tmp_root}/kg-stop.log"
+if grep -q 'build.sh: wave 2/3' "${tmp_root}/kg-stop.log"; then
+  echo "error: the build without --keep-going started wave 2 after a failed recipe" >&2
+  exit 1
+fi
+
+# With --keep-going, each wave runs, the dependents of kg-fail are skipped, and the build fails at the end.
+kg1_out="${tmp_root}/kg1-out"
+if kg_build "${kg_recipes}" "${kg1_out}" "${tmp_root}/kg1.log" \
+  --noarch-build-platform "${native_platform}" --keep-going; then
+  echo "error: a failed recipe with --keep-going unexpectedly succeeded" >&2
+  cat "${tmp_root}/kg1.log" >&2
+  exit 1
+fi
+grep -q 'build.sh: wave 3/3' "${tmp_root}/kg1.log" || { cat "${tmp_root}/kg1.log" >&2; exit 1; }
+grep -q "rattler-build failed for 'kg-fail'" "${tmp_root}/kg1.log"
+if grep -q "rattler-build failed for 'kg-after" "${tmp_root}/kg1.log"; then
+  echo "error: --keep-going started a recipe that depends on a failed recipe" >&2
+  exit 1
+fi
+python3 -I - "${kg1_out}" <<'PY2'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+failures = json.loads((out / "build-failures.json").read_text(encoding="utf-8"))
+assert failures == [
+    {"name": "kg-after-after", "subdir": "noarch", "status": "skipped", "because": ["kg-after-fail"]},
+    {"name": "kg-after-fail", "subdir": "noarch", "status": "skipped", "because": ["kg-fail"]},
+    {"name": "kg-fail", "subdir": "noarch", "status": "failed", "because": []},
+], failures
+built = sorted(line.split("  ", 1)[1].split("-1.0.0-")[0] for line in (out / "manifest-noarch.sha256").read_text(encoding="utf-8").splitlines())
+assert built == ["noarch/kg-base", "noarch/kg-indep", "noarch/kg-late"], built
+PY2
+kg_summary="${tmp_root}/kg-summary.md"
+if GITHUB_STEP_SUMMARY="${kg_summary}" bash "${SCRIPT_DIR}/report-failures.sh" "${native_platform}" \
+  "${kg1_out}/build-failures.json" >"${tmp_root}/kg-report.log" 2>&1; then
+  echo "error: report-failures.sh must fail the job" >&2
+  exit 1
+fi
+grep -qx '| kg-fail | noarch | failed |  |' "${kg_summary}"
+grep -qx '| kg-after-fail | noarch | skipped | kg-fail |' "${kg_summary}"
+grep -q '^::error::3 recipe(s) failed or were skipped' "${tmp_root}/kg-report.log"
+
+# The second builder skips each recipe that needs a failed or skipped noarch recipe of the first builder.
+kg_arch_recipes="${tmp_root}/kg-arch-recipes"
+kg_recipe "${kg_arch_recipes}" kg-arch-ok arch ok kg-base
+kg_recipe "${kg_arch_recipes}" kg-arch-skip arch ok kg-after-fail
+kg_handoff="${tmp_root}/kg-handoff"
+mkdir -p "${kg_handoff}/noarch"
+cp -- "${kg1_out}"/noarch/*.conda "${kg1_out}/noarch/repodata.json" "${kg_handoff}/noarch/"
+cp -- "${kg1_out}/manifest-noarch.sha256" "${kg_handoff}/manifest-noarch.sha256"
+kg2_out="${tmp_root}/kg2-out"
+if kg_build "${kg_arch_recipes}" "${kg2_out}" "${tmp_root}/kg2.log" \
+  --noarch-build-platform "${other_platform}" \
+  --noarch-channel "${kg_handoff}" \
+  --noarch-manifest "$(sha256_of "${kg_handoff}/manifest-noarch.sha256"):${kg_handoff}/manifest-noarch.sha256" \
+  --upstream-failures "${kg1_out}/build-failures.json" \
+  --keep-going; then
+  echo "error: a recipe that needs a failed noarch recipe unexpectedly built" >&2
+  cat "${tmp_root}/kg2.log" >&2
+  exit 1
+fi
+if grep -q "rattler-build failed for 'kg-arch-skip'" "${tmp_root}/kg2.log"; then
+  echo "error: --keep-going started a recipe that needs a failed noarch recipe" >&2
+  exit 1
+fi
+python3 -I - "${kg2_out}" "${native_platform}" <<'PY2'
+import json, sys
+from pathlib import Path
+out, platform = Path(sys.argv[1]), sys.argv[2]
+failures = json.loads((out / "build-failures.json").read_text(encoding="utf-8"))
+assert failures == [
+    {"name": "kg-arch-skip", "subdir": platform, "status": "skipped", "because": ["kg-after-fail"]},
+], failures
+built = sorted(line.split("  ", 1)[1].split("-1.0.0-")[0] for line in (out / "manifest.sha256").read_text(encoding="utf-8").splitlines())
+assert built == [f"{platform}/kg-arch-ok"], built
+PY2
 
 # KF38 + CF17 + CF08 end-to-end test: HTTP `source.url` + `Conditional` (`if`/`then` V8-shaped)
 # pre-cached into `<cache>/r-sources/` AND real `source: { git: ..., rev: ... }` built via `/opt/build/bin/git`!
@@ -638,6 +777,7 @@ bash "${SCRIPT_DIR}/build.sh" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}"
 test -f "${empty_out}/manifest.sha256"
 test ! -s "${empty_out}/manifest.sha256"
+grep -qx '\[\]' "${empty_out}/build-failures.json"
 test ! -e "${empty_out}/noarch/stale-1.0-0.conda"
 test -d "${rattler_cache}"
 
@@ -657,6 +797,7 @@ bash "${SCRIPT_DIR}/build.sh" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}"
 test -f "${empty_out}/manifest.sha256"
 test ! -s "${empty_out}/manifest.sha256"
+grep -qx '\[\]' "${empty_out}/build-failures.json"
 
 if bash "${SCRIPT_DIR}/build.sh" \
   --plan "${plan_out}/plan.json" \

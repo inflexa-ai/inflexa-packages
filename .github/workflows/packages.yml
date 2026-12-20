@@ -15,6 +15,11 @@ name: Packages DAG CI & R2 Publish
 #   in `environment: r2-publish` on `refs/heads/main` only when `publish_mode`
 #   is `test-prefix` or `production`, verifying independent manifest SHA-256 job
 #   outputs before writing any byte to R2.
+# - In `dry-run` mode, each builder builds each recipe that does not need a
+#   failed recipe (`build.sh --keep-going`), skips its package gate when a
+#   recipe failed, and fails at the end with the list in the job summary.
+#   `build-arm64` runs after recipe failures of `build-amd64` and skips the
+#   recipes that need a failed noarch recipe.
 on:
   pull_request:
     branches: [main]
@@ -352,6 +357,7 @@ jobs:
         id: build
         env:
           CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          PUBLISH_MODE: ${{ inputs.publish_mode }}
           INFLEXA_PKG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.sha256 }}
           INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
         run: |
@@ -367,7 +373,13 @@ jobs:
           cache_root="${INFLEXA_BUILDER_CACHE:-/var/cache/inflexa-builder}/${branch_slug}/archives"
           mkdir -p "${out_dir}" "${cache_root}"
 
-          bash scripts/dag-ci/build.sh \
+          keep_going=()
+          if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then
+            keep_going=(--keep-going)
+          fi
+          # With --keep-going, build.sh writes a non-empty build-failures.json only after each wave and each manifest.
+          recipes_failed="false"
+          if ! bash scripts/dag-ci/build.sh \
             --plan "${RUNNER_TEMP}/plan/plan.json" \
             --branch-slug "${branch_slug}" \
             --recipes-dir "${RUNNER_TEMP}/plan/recipes-linux-64" \
@@ -378,7 +390,13 @@ jobs:
             --channel "${CHANNEL_URL}" \
             --inflexa-pkg-bin "${pkg_bin}" \
             --inflexa-catalog-bin "${catalog_bin}" \
-            --parallel-builds 4:4
+            --parallel-builds 4:4 \
+            "${keep_going[@]}"; then
+            if [[ "${#keep_going[@]}" -eq 0 || "$(jq 'length' "${out_dir}/build-failures.json" 2>/dev/null || echo 0)" -eq 0 ]]; then
+              exit 1
+            fi
+            recipes_failed="true"
+          fi
 
           if [[ -f "${out_dir}/reproducibility-findings.json" ]] && [[ "$(jq 'length' "${out_dir}/reproducibility-findings.json")" -gt 0 ]]; then
             {
@@ -394,17 +412,20 @@ jobs:
           x64_manifest_sha="$(sha256sum "${out_dir}/manifest-linux-64.sha256" | awk '{print $1}')"
           reconciled_manifest_sha="$(sha256sum "${out_dir}/manifest-reconciled.sha256" | awk '{print $1}')"
 
-          bash scripts/dag-ci/gate.sh packages \
-            --packages-dir "${out_dir}" \
-            --manifest "${full_manifest_sha}:${out_dir}/manifest.sha256" \
-            --platform linux-64 \
-            --cache-dir "${cache_root}" \
-            --branch-slug "${branch_slug}" \
-            --channel "${CHANNEL_URL}" \
-            --inflexa-pkg-bin "${pkg_bin}" \
-            --inflexa-catalog-bin "${catalog_bin}"
+          if [[ "${recipes_failed}" == "false" ]]; then
+            bash scripts/dag-ci/gate.sh packages \
+              --packages-dir "${out_dir}" \
+              --manifest "${full_manifest_sha}:${out_dir}/manifest.sha256" \
+              --platform linux-64 \
+              --cache-dir "${cache_root}" \
+              --branch-slug "${branch_slug}" \
+              --channel "${CHANNEL_URL}" \
+              --inflexa-pkg-bin "${pkg_bin}" \
+              --inflexa-catalog-bin "${catalog_bin}"
+          fi
 
-          mkdir -p "${RUNNER_TEMP}/art-noarch" "${RUNNER_TEMP}/art-linux-64"
+          mkdir -p "${RUNNER_TEMP}/art-noarch" "${RUNNER_TEMP}/art-linux-64" "${RUNNER_TEMP}/art-failures-linux-64"
+          cp "${out_dir}/build-failures.json" "${RUNNER_TEMP}/art-failures-linux-64/build-failures-linux-64.json"
           cp "${out_dir}/manifest-noarch.sha256" "${RUNNER_TEMP}/art-noarch/manifest-noarch.sha256"
           cp "${out_dir}/manifest-linux-64.sha256" "${RUNNER_TEMP}/art-linux-64/manifest-linux-64.sha256"
           cp "${out_dir}/manifest-reconciled.sha256" "${RUNNER_TEMP}/art-linux-64/manifest-reconciled-amd64.sha256"
@@ -424,6 +445,7 @@ jobs:
             echo "linux_64_manifest_sha256=${x64_manifest_sha}"
             echo "reconciled_manifest_sha256=${reconciled_manifest_sha}"
             echo "has_noarch=${has_noarch}"
+            echo "recipes_failed=${recipes_failed}"
           } >> "${GITHUB_OUTPUT}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -442,10 +464,22 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-failures-linux-64
+          path: ${{ runner.temp }}/art-failures-linux-64/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Fail on failed or skipped recipes
+        if: steps.build.outputs.recipes_failed == 'true'
+        run: bash scripts/dag-ci/report-failures.sh linux-64 "${RUNNER_TEMP}/build-amd64/build-failures.json"
+
   build-arm64:
     name: Build & gate linux-aarch64 packages
     needs: [plan, build-amd64, build-inflexa-pkg-arm64]
-    if: github.event_name == 'workflow_dispatch'
+    # `has_noarch` is set only when the build step of build-amd64 completed, also after recipe failures in a dry run.
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.build-amd64.outputs.has_noarch != '' }}
     runs-on: ["self-hosted", "inflexa-builder-arm64"]
     timeout-minutes: 360
     concurrency:
@@ -471,6 +505,11 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: build-failures-linux-64
+          path: ${{ runner.temp }}/amd64-failures
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: inflexa-pkg-linux-aarch64
           path: ${{ runner.temp }}/bin
 
@@ -478,6 +517,7 @@ jobs:
         id: build
         env:
           CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          PUBLISH_MODE: ${{ inputs.publish_mode }}
           HAS_NOARCH: ${{ needs.build-amd64.outputs.has_noarch }}
           NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
           INFLEXA_PKG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.sha256 }}
@@ -503,7 +543,12 @@ jobs:
             )
           fi
 
-          bash scripts/dag-ci/build.sh \
+          keep_going=()
+          if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then
+            keep_going=(--keep-going)
+          fi
+          recipes_failed="false"
+          if ! bash scripts/dag-ci/build.sh \
             --plan "${RUNNER_TEMP}/plan/plan.json" \
             --branch-slug "${branch_slug}" \
             --recipes-dir "${RUNNER_TEMP}/plan/recipes-linux-aarch64" \
@@ -515,7 +560,14 @@ jobs:
             --inflexa-pkg-bin "${pkg_bin}" \
             --inflexa-catalog-bin "${catalog_bin}" \
             --parallel-builds 4:4 \
-            "${noarch_args[@]}"
+            --upstream-failures "${RUNNER_TEMP}/amd64-failures/build-failures-linux-64.json" \
+            "${noarch_args[@]}" \
+            "${keep_going[@]}"; then
+            if [[ "${#keep_going[@]}" -eq 0 || "$(jq 'length' "${out_dir}/build-failures.json" 2>/dev/null || echo 0)" -eq 0 ]]; then
+              exit 1
+            fi
+            recipes_failed="true"
+          fi
 
           if [[ -f "${out_dir}/reproducibility-findings.json" ]] && [[ "$(jq 'length' "${out_dir}/reproducibility-findings.json")" -gt 0 ]]; then
             {
@@ -542,15 +594,17 @@ jobs:
             gate_manifests+=(--manifest "${NOARCH_MANIFEST_SHA256}:${RUNNER_TEMP}/noarch-handoff/manifest-noarch.sha256")
           fi
 
-          bash scripts/dag-ci/gate.sh packages \
-            --packages-dir "${gate_dir}" \
-            "${gate_manifests[@]}" \
-            --platform linux-aarch64 \
-            --cache-dir "${cache_root}" \
-            --branch-slug "${branch_slug}" \
-            --channel "${CHANNEL_URL}" \
-            --inflexa-pkg-bin "${pkg_bin}" \
-            --inflexa-catalog-bin "${catalog_bin}"
+          if [[ "${recipes_failed}" == "false" ]]; then
+            bash scripts/dag-ci/gate.sh packages \
+              --packages-dir "${gate_dir}" \
+              "${gate_manifests[@]}" \
+              --platform linux-aarch64 \
+              --cache-dir "${cache_root}" \
+              --branch-slug "${branch_slug}" \
+              --channel "${CHANNEL_URL}" \
+              --inflexa-pkg-bin "${pkg_bin}" \
+              --inflexa-catalog-bin "${catalog_bin}"
+          fi
 
           mkdir -p "${RUNNER_TEMP}/art-linux-aarch64"
           cp "${out_dir}/manifest.sha256" "${RUNNER_TEMP}/art-linux-aarch64/manifest-linux-aarch64.sha256"
@@ -563,6 +617,7 @@ jobs:
           {
             echo "linux_aarch64_manifest_sha256=${arm64_manifest_sha}"
             echo "reconciled_manifest_sha256=${arm64_reconciled_sha}"
+            echo "recipes_failed=${recipes_failed}"
           } >> "${GITHUB_OUTPUT}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -572,6 +627,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+      - name: Fail on failed or skipped recipes
+        if: steps.build.outputs.recipes_failed == 'true'
+        run: bash scripts/dag-ci/report-failures.sh linux-aarch64 "${RUNNER_TEMP}/build-arm64/build-failures.json"
 
   catalog-gate:
     name: Real-catalog runtime gate (${{ matrix.platform }})

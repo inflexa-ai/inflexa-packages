@@ -3,9 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use inflexa_catalog::cache_prep::{
-    BuiltCondaResult, check_build_complete, check_gate_json, check_local_lock, check_smoke_lock,
-    collect_wave, eval_recipe_condition, fetch_locked_archives, find_built_conda,
-    prepare_recipes_with_r_source_cache, verify_built_conda, verify_built_wheel,
+    BuiltCondaResult, FailureStatus, RecipeFailure, check_build_complete, check_gate_json,
+    check_local_lock, check_smoke_lock, collect_wave, eval_recipe_condition, fetch_locked_archives,
+    find_built_conda, prepare_recipes_with_r_source_cache, skipped_recipes, verify_built_conda,
+    verify_built_wheel,
 };
 use inflexa_catalog::dag_common::{
     build_http_client, is_safe_filename, is_valid_conda_pkg_name, normalize_channel_url,
@@ -856,7 +857,8 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
         "downstream waves must consume verified published bytes"
     );
     let rec_mf = tmp.path().join("reconciled-from-check.sha256");
-    check_build_complete(&bplan, &results_dir, Some(&rec_mf)).expect("check_build_complete");
+    check_build_complete(&bplan, &results_dir, Some(&rec_mf), None, None)
+        .expect("check_build_complete");
     assert_eq!(
         fs::read_to_string(&rec_mf).expect("read rec_mf"),
         format!("{published_sha}  linux-64/r-v8-8.3.0-h0_0.conda\n"),
@@ -1864,7 +1866,7 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
     .expect("write bplan");
     let empty_res = tmp.path().join("res-empty");
     fs::create_dir_all(&empty_res).expect("mkdir");
-    let err_cbc_miss = check_build_complete(&bplan_p, &empty_res, None)
+    let err_cbc_miss = check_build_complete(&bplan_p, &empty_res, None, None, None)
         .expect_err("CF15: missing planned recipe must fail");
     assert!(
         err_cbc_miss.to_string().contains("CF15"),
@@ -1888,7 +1890,7 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
         serde_json::to_string(&bad_ver).expect("ser"),
     )
     .expect("write");
-    let err_cbc_ver = check_build_complete(&bplan_p, &bad_ver_res, None)
+    let err_cbc_ver = check_build_complete(&bplan_p, &bad_ver_res, None, None, None)
         .expect_err("KF52: wrong version in result must fail check_build_complete");
     assert!(
         err_cbc_ver.to_string().contains("CF15"),
@@ -1918,7 +1920,7 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
         serde_json::to_string(&bad_st).expect("ser"),
     )
     .expect("write");
-    let err_cbc_st = check_build_complete(&bplan_p, &bad_status_res, None)
+    let err_cbc_st = check_build_complete(&bplan_p, &bad_status_res, None, None, None)
         .expect_err("KF52: unknown status must fail check_build_complete");
     assert!(
         err_cbc_st
@@ -1944,7 +1946,7 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
         serde_json::to_string(&extra_st).expect("ser"),
     )
     .expect("write extra");
-    let err_cbc_ext = check_build_complete(&bplan_p, &extra_res, None)
+    let err_cbc_ext = check_build_complete(&bplan_p, &extra_res, None, None, None)
         .expect_err("CF15: extra unplanned recipe must fail check_build_complete");
     assert!(
         err_cbc_ext.to_string().contains("CF15"),
@@ -2580,7 +2582,7 @@ async fn c314_failing_first_regression_probes() {
             r#"{{"name":"r-foo","version":"1.0.0","subdir":"noarch","filename":"r-foo-1.0.0-h0_0.conda","sha256":"{good_sha}","status":"published","reproducibility_finding":null,"archive_path":"/tmp/r-foo-1.0.0-h0_0.conda"}}"#
         ),
     );
-    check_build_complete(&kf66_plan, &res_good, Some(&kf66_out_mf))
+    check_build_complete(&kf66_plan, &res_good, Some(&kf66_out_mf), None, None)
         .expect("KF66 positive control: valid reconciled result passes");
 
     let res_bad_fn = write_res_dir(
@@ -2589,7 +2591,7 @@ async fn c314_failing_first_regression_probes() {
             r#"{{"name":"r-foo","version":"1.0.0","subdir":"noarch","filename":"r-other-1.0.0-h0_0.conda","sha256":"{good_sha}","status":"published","reproducibility_finding":null,"archive_path":"/tmp/r-other-1.0.0-h0_0.conda"}}"#
         ),
     );
-    let err_bad_fn = check_build_complete(&kf66_plan, &res_bad_fn, Some(&kf66_out_mf))
+    let err_bad_fn = check_build_complete(&kf66_plan, &res_bad_fn, Some(&kf66_out_mf), None, None)
         .expect_err("KF66: reconciled filename identity mismatch must fail");
     assert!(
         err_bad_fn
@@ -2602,8 +2604,9 @@ async fn c314_failing_first_regression_probes() {
         "bad-sha",
         r#"{"name":"r-foo","version":"1.0.0","subdir":"noarch","filename":"r-foo-1.0.0-h0_0.conda","sha256":"not-hex","status":"published","reproducibility_finding":null,"archive_path":"/tmp/r-foo-1.0.0-h0_0.conda"}"#,
     );
-    let err_bad_sha = check_build_complete(&kf66_plan, &res_bad_sha, Some(&kf66_out_mf))
-        .expect_err("TF23: reconciled invalid sha256 must fail");
+    let err_bad_sha =
+        check_build_complete(&kf66_plan, &res_bad_sha, Some(&kf66_out_mf), None, None)
+            .expect_err("TF23: reconciled invalid sha256 must fail");
     assert!(
         err_bad_sha
             .to_string()
@@ -2623,8 +2626,14 @@ async fn c314_failing_first_regression_probes() {
             r#"{{"name":"r-foo","version":"1.0.0","subdir":"win-64","filename":"r-foo-1.0.0-h0_0.conda","sha256":"{good_sha}","status":"published","reproducibility_finding":null,"archive_path":"/tmp/r-foo-1.0.0-h0_0.conda"}}"#
         ),
     );
-    let err_bad_sd = check_build_complete(&kf66_bad_sd_plan, &res_bad_sd, Some(&kf66_out_mf))
-        .expect_err("TF23: reconciled invalid subdir must fail");
+    let err_bad_sd = check_build_complete(
+        &kf66_bad_sd_plan,
+        &res_bad_sd,
+        Some(&kf66_out_mf),
+        None,
+        None,
+    )
+    .expect_err("TF23: reconciled invalid subdir must fail");
     assert!(
         err_bad_sd
             .to_string()
@@ -2656,8 +2665,9 @@ async fn c314_failing_first_regression_probes() {
         ),
     )
     .expect("write R-a");
-    let err_dup_rel = check_build_complete(&kf66_dup_plan, &res_dup, Some(&kf66_out_mf))
-        .expect_err("KF66: duplicate reconciled rel key must fail closed");
+    let err_dup_rel =
+        check_build_complete(&kf66_dup_plan, &res_dup, Some(&kf66_out_mf), None, None)
+            .expect_err("KF66: duplicate reconciled rel key must fail closed");
     assert!(
         err_dup_rel
             .to_string()
@@ -2812,5 +2822,264 @@ async fn c314_failing_first_regression_probes() {
     assert!(
         err_no_sha.to_string().contains("missing valid sha256"),
         "TF23 missing sha err: {err_no_sha}"
+    );
+}
+
+/// `build-plan.json` of `prepare-recipes`: each recipe as `(name, wave, noarch, deps)`.
+fn write_build_plan(path: &Path, platform: &str, recipes: &[(&str, usize, bool, &[&str])]) {
+    let waves_len = recipes
+        .iter()
+        .map(|(_, wave, _, _)| *wave)
+        .max()
+        .unwrap_or(0);
+    let mut waves = vec![Vec::new(); waves_len];
+    let mut metas = serde_json::Map::new();
+    for (name, wave, noarch, deps) in recipes {
+        waves[wave - 1].push(name.to_string());
+        metas.insert(
+            name.to_string(),
+            serde_json::json!({
+                "name": name,
+                "version": "1.0.0",
+                "noarch": noarch,
+                "expected_subdir": if *noarch { "noarch" } else { platform },
+                "rel_dir": name,
+                "deps": deps,
+                "source_sha256s": [],
+            }),
+        );
+    }
+    let plan = serde_json::json!({
+        "target_platform": platform,
+        "noarch_build_platform": "linux-64",
+        "waves": waves,
+        "recipes": metas,
+    });
+    fs::write(path, plan.to_string()).expect("write build plan");
+}
+
+/// A `built` result of the worker, as `verify-built-conda` writes it.
+fn write_built_result(results_dir: &Path, name: &str, subdir: &str, archive: &Path) {
+    fs::create_dir_all(results_dir).expect("mkdir results");
+    let result = BuiltCondaResult {
+        status: "built".to_string(),
+        reproducibility_finding: None,
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        subdir: subdir.to_string(),
+        filename: format!("{name}-1.0.0-h0_0.conda"),
+        sha256: "0".repeat(64),
+        archive_path: archive.display().to_string(),
+    };
+    fs::write(
+        results_dir.join(format!("{name}.json")),
+        serde_json::to_string(&result).expect("serialize result"),
+    )
+    .expect("write result");
+}
+
+fn failure(name: &str, subdir: &str, status: FailureStatus, because: &[&str]) -> RecipeFailure {
+    RecipeFailure {
+        name: name.to_string(),
+        subdir: subdir.to_string(),
+        status,
+        because: because.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn skipped_names(failures: &[RecipeFailure]) -> Vec<(&str, Vec<&str>)> {
+    failures
+        .iter()
+        .map(|f| {
+            (
+                f.name.as_str(),
+                f.because.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn keep_going_skips_each_recipe_that_needs_a_failed_or_skipped_recipe() {
+    let tmp = TempDir::new().expect("tempdir");
+    let plan = tmp.path().join("build-plan.json");
+    // Wave 1: a, b. Wave 2: c (a), d (b). Wave 3: e (d), f (c).
+    write_build_plan(
+        &plan,
+        "linux-64",
+        &[
+            ("a", 1, true, &[]),
+            ("b", 1, true, &[]),
+            ("c", 2, true, &["a"]),
+            ("d", 2, false, &["b", "r-base"]),
+            ("e", 3, false, &["d"]),
+            ("f", 3, true, &["c"]),
+        ],
+    );
+    let results = tmp.path().join("results");
+    let archive = tmp.path().join("x.conda");
+    fs::write(&archive, b"x").expect("write archive");
+    write_built_result(&results, "a", "noarch", &archive);
+
+    assert!(
+        skipped_recipes(&plan, 1, &results, None)
+            .expect("wave 1")
+            .is_empty()
+    );
+    // b ran and left no result: d is skipped, c is not.
+    let wave2 = skipped_recipes(&plan, 2, &results, None).expect("wave 2");
+    assert_eq!(skipped_names(&wave2), [("d", vec!["b"])]);
+    assert_eq!(wave2[0].subdir, "linux-64");
+    // c built. d was skipped, thus e is skipped too.
+    write_built_result(&results, "c", "noarch", &archive);
+    let wave3 = skipped_recipes(&plan, 3, &results, None).expect("wave 3");
+    assert_eq!(skipped_names(&wave3), [("e", vec!["d"])]);
+    write_built_result(&results, "f", "noarch", &archive);
+
+    let failures_out = tmp.path().join("build-failures.json");
+    let reconciled = tmp.path().join("manifest-reconciled.sha256");
+    let err = check_build_complete(
+        &plan,
+        &results,
+        Some(&reconciled),
+        None,
+        Some(&failures_out),
+    )
+    .expect_err("a failed recipe fails the build");
+    let message = err.to_string();
+    assert!(
+        message.contains("3 of 6 planned recipe(s) did not complete (CF15)"),
+        "{message}"
+    );
+    assert!(message.contains("failed  noarch/b"), "{message}");
+    assert!(
+        message.contains("skipped linux-64/d (needs b)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("skipped linux-64/e (needs d)"),
+        "{message}"
+    );
+    let written: Vec<RecipeFailure> =
+        serde_json::from_str(&fs::read_to_string(&failures_out).expect("read failures"))
+            .expect("parse failures");
+    assert_eq!(
+        written,
+        [
+            failure("b", "noarch", FailureStatus::Failed, &[]),
+            failure("d", "linux-64", FailureStatus::Skipped, &["b"]),
+            failure("e", "linux-64", FailureStatus::Skipped, &["d"]),
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(&reconciled).expect("the reconciled manifest is written"),
+        ""
+    );
+
+    // The same results with each recipe built: an empty list, and success.
+    for (name, subdir) in [("b", "noarch"), ("d", "linux-64"), ("e", "linux-64")] {
+        write_built_result(&results, name, subdir, &archive);
+    }
+    check_build_complete(&plan, &results, None, None, Some(&failures_out))
+        .expect("each planned recipe completed");
+    assert_eq!(
+        fs::read_to_string(&failures_out).expect("read failures"),
+        "[]\n"
+    );
+}
+
+#[test]
+fn keep_going_skips_each_recipe_that_needs_a_failed_noarch_recipe_of_the_noarch_owner() {
+    let tmp = TempDir::new().expect("tempdir");
+    let plan = tmp.path().join("build-plan.json");
+    write_build_plan(
+        &plan,
+        "linux-aarch64",
+        &[
+            ("x", 1, false, &["n-noarch"]),
+            ("y", 1, false, &["k-arch"]),
+            ("z", 2, false, &["x"]),
+        ],
+    );
+    let upstream = tmp.path().join("upstream.json");
+    fs::write(
+        &upstream,
+        serde_json::to_string(&[
+            failure("k-arch", "linux-64", FailureStatus::Failed, &[]),
+            failure("n-noarch", "noarch", FailureStatus::Skipped, &["k-arch"]),
+        ])
+        .expect("serialize upstream"),
+    )
+    .expect("write upstream");
+    let results = tmp.path().join("results");
+    fs::create_dir_all(&results).expect("mkdir results");
+
+    // The linux-64 build of k-arch blocks nothing here: y builds its own linux-aarch64 k-arch.
+    let wave1 = skipped_recipes(&plan, 1, &results, Some(&upstream)).expect("wave 1");
+    assert_eq!(skipped_names(&wave1), [("x", vec!["n-noarch"])]);
+    let archive = tmp.path().join("y.conda");
+    fs::write(&archive, b"y").expect("write archive");
+    write_built_result(&results, "y", "linux-aarch64", &archive);
+    let wave2 = skipped_recipes(&plan, 2, &results, Some(&upstream)).expect("wave 2");
+    assert_eq!(skipped_names(&wave2), [("z", vec!["x"])]);
+
+    let failures_out = tmp.path().join("build-failures.json");
+    let err = check_build_complete(&plan, &results, None, Some(&upstream), Some(&failures_out))
+        .expect_err("a skipped recipe fails the build");
+    assert!(
+        err.to_string()
+            .contains("skipped linux-aarch64/x (needs n-noarch)"),
+        "{err}"
+    );
+
+    fs::write(
+        &upstream,
+        r#"[{"name":"n","subdir":"noarch","status":"failed","because":[],"x":1}]"#,
+    )
+    .expect("write upstream");
+    let err = skipped_recipes(&plan, 1, &results, Some(&upstream))
+        .expect_err("an unknown field is refused");
+    assert!(
+        err.to_string().contains("invalid upstream build failures"),
+        "{err}"
+    );
+    let err = skipped_recipes(&plan, 3, &results, None).expect_err("wave out of range");
+    assert!(
+        err.to_string().contains("wave index 3 out of range"),
+        "{err}"
+    );
+}
+
+#[test]
+fn collect_wave_collects_each_recipe_that_has_a_build_result() {
+    let tmp = TempDir::new().expect("tempdir");
+    let plan = tmp.path().join("build-plan.json");
+    write_build_plan(
+        &plan,
+        "linux-64",
+        &[("a", 1, false, &[]), ("b", 1, false, &[])],
+    );
+    let results = tmp.path().join("results");
+    let archive = tmp.path().join("a-1.0.0-h0_0.conda");
+    fs::write(&archive, b"a").expect("write archive");
+    write_built_result(&results, "a", "linux-64", &archive);
+    let out = tmp.path().join("out");
+    let intra = tmp.path().join("intra");
+    collect_wave(
+        &plan,
+        1,
+        &results,
+        &out,
+        &intra,
+        &tmp.path().join("repro.json"),
+    )
+    .expect("a recipe without a build result is not collected");
+    assert!(out.join("linux-64/a-1.0.0-h0_0.conda").is_file());
+    assert!(intra.join("linux-64/a-1.0.0-h0_0.conda").is_file());
+    assert_eq!(
+        fs::read_dir(out.join("linux-64"))
+            .expect("read out")
+            .count(),
+        1
     );
 }

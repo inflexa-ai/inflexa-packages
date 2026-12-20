@@ -2216,9 +2216,14 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
     // concurrency groups, and verify SHA-256 of hosted static musl `inflexa-pkg` artifacts (KF8).
     for builder_job in ["build-amd64", "build-arm64", "catalog-gate"] {
         let body = jobs.get(builder_job).expect("builder job");
+        // build-arm64 also runs after recipe failures of a dry run on build-amd64 (`--keep-going`).
+        let dispatch_only = if builder_job == "build-arm64" {
+            "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.build-amd64.outputs.has_noarch != '' }}"
+        } else {
+            "    if: github.event_name == 'workflow_dispatch'"
+        };
         assert!(
-            body.lines()
-                .any(|l| l == "    if: github.event_name == 'workflow_dispatch'"),
+            body.lines().any(|l| l == dispatch_only),
             "builder job `{builder_job}` must be gated strictly on workflow_dispatch"
         );
         assert!(

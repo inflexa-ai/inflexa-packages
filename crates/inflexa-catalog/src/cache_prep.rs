@@ -1238,8 +1238,156 @@ pub async fn verify_built_conda(
     })
 }
 
+fn read_build_plan(plan_path: &Path) -> Result<BuildWavesPlan> {
+    serde_json::from_str(&read_file_bounded(plan_path, MAX_JSON_BYTES)?)
+        .map_err(|err| CatalogError::Dag(format!("invalid build-plan.json: {err}")))
+}
+
+fn check_wave_index(plan: &BuildWavesPlan, wave_idx: usize) -> Result<()> {
+    if wave_idx == 0 || wave_idx > plan.waves.len() {
+        return Err(CatalogError::Dag(format!(
+            "wave index {wave_idx} out of range (1..={})",
+            plan.waves.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The worker of a recipe writes `results/<name>.json` as its last step, so the file
+/// exists only when the build and each check of the recipe passed.
+fn has_build_result(results_dir: &Path, name: &str) -> Result<bool> {
+    let path = results_dir.join(format!("{name}.json"));
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(CatalogError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FailureStatus {
+    /// The build ran and left no build result.
+    Failed,
+    /// A dependency failed or was skipped, so the build did not run.
+    Skipped,
+}
+
+/// One entry of `build-failures.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeFailure {
+    pub name: String,
+    pub subdir: String,
+    pub status: FailureStatus,
+    /// The failed or skipped dependencies of a skipped recipe.
+    pub because: Vec<String>,
+}
+
+/// The noarch recipes that failed or were skipped in the build of the noarch owner. The
+/// arch recipes of that build are not the recipes of this build, so they block nothing.
+fn read_upstream_failures(path: Option<&Path>) -> Result<BTreeSet<String>> {
+    let Some(path) = path else {
+        return Ok(BTreeSet::new());
+    };
+    let failures: Vec<RecipeFailure> =
+        serde_json::from_str(&read_file_bounded(path, MAX_JSON_BYTES)?).map_err(|err| {
+            CatalogError::Dag(format!(
+                "invalid upstream build failures {}: {err}",
+                path.display()
+            ))
+        })?;
+    Ok(failures
+        .into_iter()
+        .filter(|failure| failure.subdir == "noarch")
+        .map(|failure| failure.name)
+        .collect())
+}
+
+fn blocking_deps(
+    meta: &StagedRecipeMeta,
+    failures: &BTreeMap<String, RecipeFailure>,
+    upstream: &BTreeSet<String>,
+) -> Vec<String> {
+    let blocking: BTreeSet<&String> = meta
+        .deps
+        .iter()
+        .filter(|dep| failures.contains_key(*dep) || upstream.contains(*dep))
+        .collect();
+    blocking.into_iter().cloned().collect()
+}
+
+/// The failed and skipped recipes of the first `waves` waves of `plan`.
+fn classify_waves(
+    plan: &BuildWavesPlan,
+    results_dir: &Path,
+    upstream: &BTreeSet<String>,
+    waves: usize,
+) -> Result<BTreeMap<String, RecipeFailure>> {
+    let mut failures = BTreeMap::new();
+    for wave in &plan.waves[..waves] {
+        for name in wave {
+            let meta = plan.recipes.get(name).ok_or_else(|| {
+                CatalogError::Dag(format!("missing recipe {name:?} in build-plan.json"))
+            })?;
+            let because = blocking_deps(meta, &failures, upstream);
+            let status = if !because.is_empty() {
+                FailureStatus::Skipped
+            } else if !has_build_result(results_dir, name)? {
+                FailureStatus::Failed
+            } else {
+                continue;
+            };
+            failures.insert(
+                name.clone(),
+                RecipeFailure {
+                    name: name.clone(),
+                    subdir: meta.expected_subdir.clone(),
+                    status,
+                    because,
+                },
+            );
+        }
+    }
+    Ok(failures)
+}
+
+/// The recipes of wave `wave_idx` that must not build: a dependency failed or was skipped in
+/// an earlier wave, or is a failed or skipped noarch recipe of `upstream_failures`.
+pub fn skipped_recipes(
+    plan_path: &Path,
+    wave_idx: usize,
+    results_dir: &Path,
+    upstream_failures: Option<&Path>,
+) -> Result<Vec<RecipeFailure>> {
+    let plan = read_build_plan(plan_path)?;
+    check_wave_index(&plan, wave_idx)?;
+    let upstream = read_upstream_failures(upstream_failures)?;
+    let failures = classify_waves(&plan, results_dir, &upstream, wave_idx - 1)?;
+    let mut skipped = Vec::new();
+    for name in &plan.waves[wave_idx - 1] {
+        let meta = plan.recipes.get(name).ok_or_else(|| {
+            CatalogError::Dag(format!("missing recipe {name:?} in build-plan.json"))
+        })?;
+        let because = blocking_deps(meta, &failures, &upstream);
+        if !because.is_empty() {
+            skipped.push(RecipeFailure {
+                name: name.clone(),
+                subdir: meta.expected_subdir.clone(),
+                status: FailureStatus::Skipped,
+                because,
+            });
+        }
+    }
+    Ok(skipped)
+}
+
 /// Collect one completed wave's verified results into `output_dir` (new only) and `intra_chan`
-/// (new + reconciled published), and record any `C295` reproducibility findings.
+/// (new + reconciled published), and record any `C295` reproducibility findings. A recipe
+/// without a build result failed or was skipped: `check_build_complete` reports it.
 pub fn collect_wave(
     plan_path: &Path,
     wave_idx: usize,
@@ -1248,14 +1396,8 @@ pub fn collect_wave(
     intra_chan: &Path,
     repro_out: &Path,
 ) -> Result<()> {
-    let plan: BuildWavesPlan = serde_json::from_str(&read_file_bounded(plan_path, MAX_JSON_BYTES)?)
-        .map_err(|err| CatalogError::Dag(format!("invalid build-plan.json: {err}")))?;
-    if wave_idx == 0 || wave_idx > plan.waves.len() {
-        return Err(CatalogError::Dag(format!(
-            "wave index {wave_idx} out of range (1..={})",
-            plan.waves.len()
-        )));
-    }
+    let plan = read_build_plan(plan_path)?;
+    check_wave_index(&plan, wave_idx)?;
     let mut findings: Vec<ReproducibilityFinding> = if repro_out.is_file() {
         serde_json::from_str(&read_file_bounded(repro_out, MAX_JSON_BYTES)?).map_err(|err| {
             CatalogError::Dag(format!("invalid reproducibility-findings.json: {err}"))
@@ -1268,6 +1410,9 @@ pub fn collect_wave(
         let meta = plan.recipes.get(pkg_name).ok_or_else(|| {
             CatalogError::Dag(format!("missing recipe {pkg_name:?} in build-plan.json"))
         })?;
+        if !has_build_result(results_dir, pkg_name)? {
+            continue;
+        }
         let res_path = results_dir.join(format!("{pkg_name}.json"));
         let res: BuiltCondaResult =
             serde_json::from_str(&read_file_bounded(&res_path, MAX_JSON_BYTES)?).map_err(
@@ -1331,13 +1476,16 @@ pub fn collect_wave(
 /// Assert every planned `(name, normalized version, expected_subdir)` completed with valid status
 /// (`CF15`, `KF52`), and optionally emit `manifest-reconciled.sha256` covering `status == "published"`
 /// entries so unlocked C295-reconciled runs hand published digests cleanly to `publish.sh` (`CF55`).
+/// `failures_out` gets each failed and skipped recipe, or `[]` when each planned recipe completed.
 pub fn check_build_complete(
     plan_path: &Path,
     results_dir: &Path,
     reconciled_manifest_out: Option<&Path>,
+    upstream_failures: Option<&Path>,
+    failures_out: Option<&Path>,
 ) -> Result<()> {
-    let plan: BuildWavesPlan = serde_json::from_str(&read_file_bounded(plan_path, MAX_JSON_BYTES)?)
-        .map_err(|err| CatalogError::Dag(format!("invalid build-plan.json: {err}")))?;
+    let plan = read_build_plan(plan_path)?;
+    let upstream = read_upstream_failures(upstream_failures)?;
     let mut planned_set: BTreeSet<(String, Version, String)> = BTreeSet::new();
     for m in plan.recipes.values() {
         planned_set.insert((
@@ -1411,9 +1559,9 @@ pub fn check_build_complete(
             }
         }
     }
-    if completed_set != planned_set {
-        let missing: Vec<_> = planned_set.difference(&completed_set).collect();
-        let extra: Vec<_> = completed_set.difference(&planned_set).collect();
+    let missing: Vec<_> = planned_set.difference(&completed_set).collect();
+    let extra: Vec<_> = completed_set.difference(&planned_set).collect();
+    if !extra.is_empty() {
         return Err(CatalogError::Dag(format!(
             "built package set does not equal planned recipe set (missing={missing:?}, extra={extra:?}, CF15)"
         )));
@@ -1429,7 +1577,46 @@ pub fn check_build_complete(
         })?;
         set_mode_0644(out_path)?;
     }
-    Ok(())
+    let failures = classify_waves(&plan, results_dir, &upstream, plan.waves.len())?;
+    let missing_names: BTreeSet<&String> = missing.iter().map(|(name, _, _)| name).collect();
+    if !failures.keys().eq(missing_names.iter().copied()) {
+        return Err(CatalogError::Dag(format!(
+            "built package set does not equal planned recipe set (missing={missing:?}, extra={extra:?}, CF15)"
+        )));
+    }
+    if let Some(out_path) = failures_out {
+        let list: Vec<&RecipeFailure> = failures.values().collect();
+        let json = serde_json::to_string_pretty(&list).map_err(|err| {
+            CatalogError::Dag(format!("failed serializing build failures: {err}"))
+        })?;
+        fs::write(out_path, format!("{json}\n")).map_err(|source| CatalogError::Io {
+            path: out_path.display().to_string(),
+            source,
+        })?;
+        set_mode_0644(out_path)?;
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let mut report = String::new();
+    for failure in failures.values() {
+        match failure.status {
+            FailureStatus::Failed => {
+                report.push_str(&format!("\n  failed  {}/{}", failure.subdir, failure.name));
+            }
+            FailureStatus::Skipped => report.push_str(&format!(
+                "\n  skipped {}/{} (needs {})",
+                failure.subdir,
+                failure.name,
+                failure.because.join(", ")
+            )),
+        }
+    }
+    Err(CatalogError::Dag(format!(
+        "{} of {} planned recipe(s) did not complete (CF15):{report}",
+        failures.len(),
+        planned_set.len()
+    )))
 }
 
 // ---------------------------------------------------------------------------

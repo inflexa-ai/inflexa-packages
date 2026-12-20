@@ -25,7 +25,7 @@ if [[ "${1:-}" == "_build-one" ]]; then
   recipe_out="${DAG_TMP_WORK}/recipe-out/${pkg_name}"
   recipe_cache="${DAG_TMP_WORK}/recipe-cache/${pkg_name}"
   log_file="${DAG_TMP_WORK}/logs/${pkg_name}.log"
-  mkdir -p -- "${recipe_out}" "${recipe_cache}" "${DAG_TMP_WORK}/logs" "${DAG_TMP_WORK}/results"
+  mkdir -p -- "${recipe_out}" "${recipe_cache}" "${DAG_TMP_WORK}/logs" "${DAG_TMP_WORK}/pending" "${DAG_TMP_WORK}/results"
   chmod 0755 "${recipe_out}" "${recipe_cache}"
 
   if [[ "${rel_dir}" == "." ]]; then
@@ -120,7 +120,7 @@ if [[ "${1:-}" == "_build-one" ]]; then
     --subdir "${exp_sd}" \
     --noarch "${is_noarch}" \
     ${reconcile_args[@]+"${reconcile_args[@]}"} \
-    --result-out "${DAG_TMP_WORK}/results/${pkg_name}.json")"
+    --result-out "${DAG_TMP_WORK}/pending/${pkg_name}.json")"
   rm -rf -- "${verify_dir}"
 
   # C295 + Rule 1: when reconciled to an already-published artifact, verify the downloaded
@@ -143,6 +143,8 @@ if [[ "${1:-}" == "_build-one" ]]; then
     "${DAG_CATALOG_BIN}" check-gate-json --kind extract --path "${DAG_TMP_WORK}/verify-pub/${pkg_name}.extract.json"
     rm -rf -- "${pub_stage_dir}" "${pub_verify_dir}"
   fi
+  # The result is the only record of a successful recipe (`skipped-recipes`, `check-build-complete`).
+  mv -- "${DAG_TMP_WORK}/pending/${pkg_name}.json" "${DAG_TMP_WORK}/results/${pkg_name}.json"
   exit 0
 fi
 
@@ -163,7 +165,9 @@ usage: build.sh \
   [--rattler-index <abs-path>] \
   [--noarch-build-platform <linux-64|linux-aarch64>] \
   [--noarch-channel <dir> --noarch-manifest <sha256>:<path>] \
-  [--parallel-builds <BUILDS[:JOBS]>]
+  [--parallel-builds <BUILDS[:JOBS]>] \
+  [--keep-going] \
+  [--upstream-failures <build-failures.json>]
 EOF
   exit 2
 }
@@ -184,6 +188,8 @@ noarch_build_platform="linux-64"
 noarch_channel=""
 noarch_manifest_spec=""
 parallel_builds="4:4"
+keep_going="false"
+upstream_failures=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -203,6 +209,8 @@ while [[ $# -gt 0 ]]; do
     --noarch-channel) noarch_channel="${2:-}"; shift 2 ;;
     --noarch-manifest) noarch_manifest_spec="${2:-}"; shift 2 ;;
     --parallel-builds) parallel_builds="${2:-}"; shift 2 ;;
+    --keep-going) keep_going="true"; shift ;;
+    --upstream-failures) upstream_failures="${2:-}"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "error: unknown flag: $1" >&2; usage ;;
   esac
@@ -230,6 +238,11 @@ fi
 if [[ -n "${noarch_channel}" && -z "${noarch_manifest_spec}" ]] || [[ -z "${noarch_channel}" && -n "${noarch_manifest_spec}" ]]; then
   echo "error: --noarch-channel and --noarch-manifest <sha256>:<path> must be passed together" >&2
   exit 2
+fi
+
+if [[ -n "${upstream_failures}" && ! -f "${upstream_failures}" ]]; then
+  echo "error: --upstream-failures file does not exist: ${upstream_failures}" >&2
+  exit 1
 fi
 
 if [[ -n "${inflexa_pkg_bin}" ]]; then
@@ -262,7 +275,8 @@ rm -rf -- "${output_abs}/noarch" "${output_abs}/linux-64" "${output_abs}/linux-a
   "${output_abs}/manifest.sha256" "${output_abs}/manifest-noarch.sha256" \
   "${output_abs}/manifest-linux-64.sha256" "${output_abs}/manifest-linux-aarch64.sha256" \
   "${output_abs}/manifest-reconciled.sha256" \
-  "${output_abs}/reproducibility-findings.json"
+  "${output_abs}/reproducibility-findings.json" \
+  "${output_abs}/build-failures.json"
 
 # Verify the noarch handoff artifact 1-to-1 against its independent SHA-256 job output (Q4, KF16).
 noarch_abs=""
@@ -301,6 +315,7 @@ if [[ "${recipe_count}" -eq 0 ]]; then
   : > "${output_abs}/manifest.sha256"
   : > "${output_abs}/manifest-reconciled.sha256"
   printf '[]\n' > "${output_abs}/reproducibility-findings.json"
+  printf '[]\n' > "${output_abs}/build-failures.json"
   if [[ "${target_platform}" == "${noarch_build_platform}" ]]; then
     : > "${output_abs}/manifest-noarch.sha256"
     : > "${output_abs}/manifest-${target_platform}.sha256"
@@ -377,11 +392,23 @@ export DAG_LOCAL_CHAN_ABS="${local_chan_abs}"
 export DAG_JOBS_PER_BUILD="${jobs_per_build}"
 export DAG_UID_GID="${uid_gid}"
 
+upstream_args=()
+if [[ -n "${upstream_failures}" ]]; then
+  upstream_args=(--upstream-failures "${upstream_failures}")
+fi
+
 total_waves="$(awk -F'\t' 'NF { if ($1+0 > m) m = $1+0 } END { print m+0 }' "${waves_tsv}")"
 wave_idx=1
 while [[ "${wave_idx}" -le "${total_waves}" ]]; do
   wave_file="${tmp_work}/wave-${wave_idx}.tsv"
-  awk -F'\t' -v w="${wave_idx}" '$1 == w { print }' "${waves_tsv}" > "${wave_file}"
+  skip_file="${tmp_work}/skip-${wave_idx}.txt"
+  "${catalog_bin}" skipped-recipes \
+    --plan "${build_plan}" \
+    --wave "${wave_idx}" \
+    --results-dir "${tmp_work}/results" \
+    ${upstream_args[@]+"${upstream_args[@]}"} > "${skip_file}"
+  awk -F'\t' -v w="${wave_idx}" 'FILENAME == ARGV[1] { skip[$0] = 1; next } $1 == w && !($2 in skip)' \
+    "${skip_file}" "${waves_tsv}" > "${wave_file}"
   wave_names="$(awk -F'\t' '{ printf "%s%s", (NR>1?", ":""), $2 }' "${wave_file}")"
   wave_len="$(wc -l < "${wave_file}" | tr -d ' ')"
   echo "build.sh: wave ${wave_idx}/${total_waves} (${wave_len} recipe(s)): ${wave_names}"
@@ -389,7 +416,12 @@ while [[ "${wave_idx}" -le "${total_waves}" ]]; do
   # Fixed-width parallel worker pool over one ephemeral container per recipe (Rule 2, TF12).
   # Use NUL-delimited `xargs -0 -n 1` so tab-separated fields stay intact on both BSD and GNU xargs.
   if [[ -s "${wave_file}" ]]; then
-    tr '\n' '\0' < "${wave_file}" | xargs -0 -P "${max_builds}" -n 1 bash "${SCRIPT_DIR}/build.sh" _build-one
+    if [[ "${keep_going}" == "true" ]]; then
+      tr '\n' '\0' < "${wave_file}" | xargs -0 -P "${max_builds}" -n 1 bash "${SCRIPT_DIR}/build.sh" _build-one \
+        || echo "build.sh: wave ${wave_idx}/${total_waves}: a recipe failed; --keep-going continues"
+    else
+      tr '\n' '\0' < "${wave_file}" | xargs -0 -P "${max_builds}" -n 1 bash "${SCRIPT_DIR}/build.sh" _build-one
+    fi
   fi
 
   "${catalog_bin}" collect-wave \
@@ -409,10 +441,21 @@ done
 
 # C293 Rule 2 & CF15 & CF55: Completed (built or reconciled-published) set MUST equal planned set;
 # emit `manifest-reconciled.sha256` covering `status=published` entries for unlocked publish handoff.
-"${catalog_bin}" check-build-complete \
+# With `--keep-going`, a failed or skipped recipe fails the build only after the manifests of the
+# built recipes, so that the noarch handoff and `build-failures.json` reach the next builder.
+failures_tmp="${tmp_work}/build-failures.json"
+build_complete="true"
+if ! "${catalog_bin}" check-build-complete \
   --plan "${build_plan}" \
   --results-dir "${tmp_work}/results" \
-  --reconciled-manifest-out "${output_abs}/manifest-reconciled.sha256"
+  --reconciled-manifest-out "${output_abs}/manifest-reconciled.sha256" \
+  ${upstream_args[@]+"${upstream_args[@]}"} \
+  --failures-out "${failures_tmp}"; then
+  if [[ "${keep_going}" != "true" || ! -s "${failures_tmp}" ]]; then
+    exit 1
+  fi
+  build_complete="false"
+fi
 
 if [[ "${target_platform}" != "${noarch_build_platform}" ]]; then
   if [[ -d "${output_abs}/noarch" && -n "$(find "${output_abs}/noarch" -maxdepth 1 -type f -name '*.conda' -print -quit)" ]]; then
@@ -440,4 +483,9 @@ if [[ "${target_platform}" == "${noarch_build_platform}" ]]; then
     --subdir "${target_platform}" >/dev/null
 fi
 
+mv -- "${failures_tmp}" "${output_abs}/build-failures.json"
+if [[ "${build_complete}" != "true" ]]; then
+  echo "error: build.sh: built ${built_count} new .conda archive(s) for ${target_platform}, and a recipe failed or was skipped (${output_abs}/build-failures.json)" >&2
+  exit 1
+fi
 echo "build.sh: built ${built_count} new .conda archive(s) for ${target_platform} (branch=${branch_slug})"

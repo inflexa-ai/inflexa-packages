@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use inflexa_catalog::cache_prep::{
     check_build_complete, check_gate_json, check_local_lock, check_smoke_lock, collect_wave,
-    fetch_locked_archives, find_built_conda, prepare_recipes_with_r_source_cache,
+    fetch_locked_archives, find_built_conda, prepare_recipes_with_r_source_cache, skipped_recipes,
     verify_built_conda, verify_built_wheel, write_s3_auth_from_env,
 };
 use inflexa_catalog::dag_common::{
@@ -180,6 +180,18 @@ struct CollectWaveArgs {
 }
 
 #[derive(Parser)]
+struct SkippedRecipesArgs {
+    #[arg(long)]
+    plan: PathBuf,
+    #[arg(long)]
+    wave: usize,
+    #[arg(long)]
+    results_dir: PathBuf,
+    #[arg(long)]
+    upstream_failures: Option<PathBuf>,
+}
+
+#[derive(Parser)]
 struct CheckBuildCompleteArgs {
     #[arg(long)]
     plan: PathBuf,
@@ -187,6 +199,10 @@ struct CheckBuildCompleteArgs {
     results_dir: PathBuf,
     #[arg(long)]
     reconciled_manifest_out: Option<PathBuf>,
+    #[arg(long)]
+    upstream_failures: Option<PathBuf>,
+    #[arg(long)]
+    failures_out: Option<PathBuf>,
 }
 
 #[derive(Parser)]
@@ -573,7 +589,30 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                 &a.plan,
                 &a.results_dir,
                 a.reconciled_manifest_out.as_deref(),
+                a.upstream_failures.as_deref(),
+                a.failures_out.as_deref(),
             )
+        }
+        "skipped-recipes" => {
+            let Some(a) = parse_sub_args::<SkippedRecipesArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let skipped = skipped_recipes(
+                &a.plan,
+                a.wave,
+                &a.results_dir,
+                a.upstream_failures.as_deref(),
+            )?;
+            for failure in skipped {
+                eprintln!(
+                    "skip {}/{}: needs {}",
+                    failure.subdir,
+                    failure.name,
+                    failure.because.join(", ")
+                );
+                println!("{}", failure.name);
+            }
+            Ok(())
         }
         "verify-manifest" => {
             let Some(a) = parse_sub_args::<VerifyManifestArgs>(&cmd, args.collect())? else {
@@ -823,7 +862,8 @@ Usage:
   inflexa-catalog find-built-conda --recipe-out <dir> --name <n> --version <v> --subdir <sd>
   inflexa-catalog verify-built-conda --archive <path> --extracted-dir <dir> --name <n> --version <v> --subdir <sd> --noarch <true|false> [--channel <url> --reconcile-dir <dir>] --result-out <path>
   inflexa-catalog collect-wave --plan <path> --wave <n> --results-dir <dir> --output-dir <dir> --intra-channel <dir> --reproducibility-out <path>
-  inflexa-catalog check-build-complete --plan <path> --results-dir <dir>
+  inflexa-catalog skipped-recipes --plan <path> --wave <n> --results-dir <dir> [--upstream-failures <path>]
+  inflexa-catalog check-build-complete --plan <path> --results-dir <dir> [--reconciled-manifest-out <path>] [--upstream-failures <path>] [--failures-out <path>]
   inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-paths <path>] [--write-specs <path> --platform <plat>]
   inflexa-catalog write-manifest --packages-dir <dir> --out <path> --subdir <sd>...
   inflexa-catalog fetch-cache --lock <path> --cache-dir <dir> --run-archives-dir <dir> --platform <plat> --env <name>... [--local-channel-map <c=h>...] [--built-packages-dir <dir>... --built-channel <url>...] [--sdist-plan-out <path>] [--sdist-rows-out <path>] [--conda-lock-dir <dir>]
