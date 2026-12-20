@@ -29,6 +29,10 @@ struct Counterpart {
     host: &'static [&'static str],
     run: &'static [&'static str],
     build: &'static [&'static str],
+    /// The `host` packages pin themselves in `run` through their
+    /// `run_exports`. A test checks each build of `conda-forge` for it.
+    #[cfg(test)]
+    exports_run: bool,
 }
 
 const fn lib(host: &'static [&'static str]) -> Counterpart {
@@ -36,6 +40,19 @@ const fn lib(host: &'static [&'static str]) -> Counterpart {
         host,
         run: &[],
         build: &[],
+        #[cfg(test)]
+        exports_run: true,
+    }
+}
+
+/// A header library: the package compiles it in, thus nothing goes in `run`.
+const fn headers(host: &'static [&'static str]) -> Counterpart {
+    Counterpart {
+        host,
+        run: &[],
+        build: &[],
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
@@ -45,6 +62,8 @@ const fn runtime_tool(run: &'static [&'static str]) -> Counterpart {
         host: &[],
         run,
         build: &[],
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
@@ -53,6 +72,8 @@ const fn tool(build: &'static [&'static str]) -> Counterpart {
         host: &[],
         run: &[],
         build,
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
@@ -61,6 +82,8 @@ const fn host_and_run(names: &'static [&'static str]) -> Counterpart {
         host: names,
         run: names,
         build: &[],
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
@@ -103,8 +126,8 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("pango", lib(&["pango"])),
     ("libtiff", lib(&["libtiff"])),
     ("fftw3", lib(&["fftw"])),
-    ("eigen", lib(&["eigen"])),
-    ("boost", lib(&["boost"])),
+    ("eigen", headers(&["eigen"])),
+    ("boost", lib(&["libboost-devel"])),
     ("libarchive", lib(&["libarchive"])),
     ("sqlite3", lib(&["sqlite"])),
     ("libgit2", lib(&["libgit2"])),
@@ -264,6 +287,159 @@ pub fn override_for(r_package: &str) -> Option<Override> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::COMPILED_HOST;
+    use crate::fetch::{Fetch, HttpFetch};
+    use rattler_conda_types::Version;
+    use serde::Serialize;
+    use std::str::FromStr;
+
+    /// The `conda-forge` subdirs that the recipes build for.
+    const SUBDIRS: [&str; 2] = ["linux-64", "linux-aarch64"];
+
+    /// The record of `run_exports` for the latest version of each library
+    /// that `host` alone lists, by subdir and package. The live test
+    /// `the_record_of_run_exports_matches_conda_forge` writes it.
+    const RECORD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/sysreqs/run_exports.json");
+    static RECORD_JSON: &str = include_str!("sysreqs/run_exports.json");
+
+    type Record = BTreeMap<String, BTreeMap<String, Latest>>;
+
+    #[derive(Debug, Deserialize, Serialize, PartialEq)]
+    struct Latest {
+        version: String,
+        builds: usize,
+        without_run_exports: Vec<String>,
+    }
+
+    /// The libraries that trust their `run_exports` for `run`: the rules
+    /// built with `lib()` and the fixed host set of a compiled recipe.
+    fn libraries_in_host_alone() -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = COUNTERPARTS
+            .iter()
+            .filter(|(_, counterpart)| counterpart.exports_run)
+            .flat_map(|(_, counterpart)| counterpart.host.iter().copied())
+            .chain(COMPILED_HOST)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// A build without `run_exports` leaves its library out of `run`, and the
+    /// package then fails to load (`r-magick` in the fourth dry run). The
+    /// record holds the latest version of each library, which a solve takes
+    /// unless a pin of another package holds it back.
+    #[test]
+    fn each_library_in_host_alone_has_run_exports_in_each_build() {
+        let record: Record = serde_json::from_str(RECORD_JSON).expect("the record is JSON");
+        for subdir in SUBDIRS {
+            for name in libraries_in_host_alone() {
+                let latest = record.get(subdir).and_then(|packages| packages.get(name));
+                let Some(latest) = latest else {
+                    panic!(
+                        "{subdir}/{name} is not in src/sysreqs/run_exports.json: run `cargo test -p inflexa-r-recipes --lib the_record_of_run_exports_matches_conda_forge -- --ignored`"
+                    );
+                };
+                assert!(
+                    latest.without_run_exports.is_empty(),
+                    "{subdir}/{name} {}: the builds {:?} have no run_exports, thus the rule must use host_and_run",
+                    latest.version,
+                    latest.without_run_exports
+                );
+            }
+        }
+    }
+
+    /// The `run_exports.json` index of `conda-forge` (CEP 12), by file name.
+    #[derive(Deserialize)]
+    struct Index {
+        #[serde(default)]
+        packages: BTreeMap<String, IndexEntry>,
+        #[serde(default, rename = "packages.conda")]
+        packages_conda: BTreeMap<String, IndexEntry>,
+    }
+
+    #[derive(Deserialize)]
+    struct IndexEntry {
+        #[serde(default)]
+        run_exports: BTreeMap<String, Vec<String>>,
+    }
+
+    fn latest(index: &Index, name: &str) -> Option<Latest> {
+        let mut builds: BTreeMap<(Version, String), bool> = BTreeMap::new();
+        for (file, entry) in index.packages.iter().chain(&index.packages_conda) {
+            let stem = file
+                .strip_suffix(".conda")
+                .or_else(|| file.strip_suffix(".tar.bz2"))
+                .unwrap_or(file);
+            let mut parts = stem.rsplitn(3, '-');
+            let (Some(build), Some(version), Some(package)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if package != name {
+                continue;
+            }
+            let Ok(version) = Version::from_str(version) else {
+                continue;
+            };
+            let exports = ["weak", "strong"].iter().any(|kind| {
+                entry
+                    .run_exports
+                    .get(*kind)
+                    .is_some_and(|pins| !pins.is_empty())
+            });
+            let has = builds.entry((version, build.to_string())).or_insert(true);
+            *has &= exports;
+        }
+        let top = builds.keys().map(|(version, _)| version).max()?.clone();
+        let of_top: Vec<(&String, &bool)> = builds
+            .iter()
+            .filter(|((version, _), _)| *version == top)
+            .map(|((_, build), has)| (build, has))
+            .collect();
+        Some(Latest {
+            version: top.to_string(),
+            builds: of_top.len(),
+            without_run_exports: of_top
+                .iter()
+                .filter(|(_, has)| !**has)
+                .map(|(build, _)| (*build).clone())
+                .collect(),
+        })
+    }
+
+    /// Writes the record from the live index and fails when it changed, so
+    /// that the diff of `src/sysreqs/run_exports.json` is reviewed.
+    #[tokio::test]
+    #[ignore = "reaches conda-forge"]
+    async fn the_record_of_run_exports_matches_conda_forge() {
+        let fetch = HttpFetch::new().expect("the HTTP client builds");
+        let mut record = Record::new();
+        for subdir in SUBDIRS {
+            let url = url::Url::parse(&format!(
+                "https://conda.anaconda.org/conda-forge/{subdir}/run_exports.json"
+            ))
+            .expect("a valid URL");
+            let bytes = fetch
+                .get(&url, 512 << 20)
+                .await
+                .expect("the index downloads");
+            let index: Index = serde_json::from_slice(&bytes).expect("the index is JSON");
+            let packages = record.entry(subdir.to_string()).or_default();
+            for name in libraries_in_host_alone() {
+                if let Some(latest) = latest(&index, name) {
+                    packages.insert(name.to_string(), latest);
+                }
+            }
+        }
+        let json = serde_json::to_string_pretty(&record).expect("the record serializes") + "\n";
+        if json != RECORD_JSON {
+            std::fs::write(RECORD_PATH, &json).expect("the record is written");
+            panic!("src/sysreqs/run_exports.json changed: review its diff");
+        }
+    }
 
     #[test]
     fn every_vendored_rule_compiles() {

@@ -28,7 +28,7 @@ const COMPILED_BUILD: [&str; 5] = [
 /// The host requirements of each compiled package. `r-base` brings only the
 /// runtime `libzlib`, and packages include `zlib.h` or link `-lz` with no
 /// `SystemRequirements` entry.
-const COMPILED_HOST: [&str; 1] = ["zlib"];
+pub(crate) const COMPILED_HOST: [&str; 1] = ["zlib"];
 
 /// What the generator knows about one package of the closure when it writes
 /// the recipe.

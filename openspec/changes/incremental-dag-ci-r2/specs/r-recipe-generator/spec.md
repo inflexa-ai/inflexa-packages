@@ -56,7 +56,7 @@ The generator SHALL write `recipe.yaml` through serde types and a YAML serialize
 - **THEN** the generator fails with exit code `2`, names the package and that text, and writes no recipe
 
 ### Requirement: SystemRequirements map to conda-forge host libraries through the rules
-The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-system-requirements` case-insensitively against `SystemRequirements`, add the mapped `conda-forge` packages of each matched rule to `requirements.host` (and to `build` for the build tools), and list each matched rule that has no counterpart in its report. A library counterpart SHALL be the `conda-forge` package that holds its headers and its configuration program, such as `libxml2-devel` for `libxml2`. A library that `conda-forge` publishes in some builds without `run_exports` SHALL be listed in `run` too, such as `imagemagick`, `libglu`, and `udunits2`.
+The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-system-requirements` case-insensitively against `SystemRequirements`, add the mapped `conda-forge` packages of each matched rule to `requirements.host` (and to `build` for the build tools), and list each matched rule that has no counterpart in its report. A library counterpart SHALL be the `conda-forge` package that holds its headers and its configuration program, such as `libxml2-devel` for `libxml2`. A library that `conda-forge` publishes in some builds without `run_exports` SHALL be listed in `run` too, such as `imagemagick`, `libglu`, and `udunits2`. A header library, such as `eigen`, SHALL be in `host` alone, and the rule `boost` SHALL map to `libboost-devel`. A test SHALL read a recorded copy of the `conda-forge` `run_exports.json` index (CEP 12) for `linux-64` and `linux-aarch64`, and SHALL fail when a library that a rule or the fixed host set lists in `host` alone is absent from the record or has a build of its latest version without `run_exports`. A live test with `#[ignore]` SHALL write the record from the index and fail when the record changed.
 
 #### Scenario: A matched rule adds its libraries to host
 - **WHEN** a package has `SystemRequirements: libxml2 (>= 2.6.3), GNU make`
@@ -65,6 +65,10 @@ The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-sys
 #### Scenario: A library without run_exports is listed in run
 - **WHEN** a package has `SystemRequirements: ImageMagick++: ImageMagick-c++-devel`
 - **THEN** its recipe has `imagemagick` in `host` and in `run`
+
+#### Scenario: A library in host alone has run_exports in each build
+- **WHEN** a rule maps to a library in `host` alone, and the record shows a build of the latest version of that library without `run_exports`, as for `imagemagick` 7.1.2_31
+- **THEN** the test fails, names the subdir, the library, the version, and the builds, and says that the rule must list the library in `run` too
 
 #### Scenario: The patterns match without regard to case
 - **WHEN** a package has `SystemRequirements: JAGS (>= 5.0.0)` or `CMake (>= 3.5)`
