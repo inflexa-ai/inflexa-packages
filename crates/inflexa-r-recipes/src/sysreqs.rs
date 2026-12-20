@@ -66,7 +66,7 @@ const fn host_and_run(names: &'static [&'static str]) -> Counterpart {
 
 static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("zlib", lib(&["zlib"])),
-    ("libxml2", lib(&["libxml2"])),
+    ("libxml2", lib(&["libxml2-devel"])),
     ("libcurl", lib(&["libcurl"])),
     ("openssl", lib(&["openssl"])),
     ("hdf5", lib(&["hdf5"])),
@@ -280,6 +280,18 @@ mod tests {
         assert_eq!(mapped.run, ["jags"]);
         assert_eq!(mapped.build, ["cmake"]);
         assert!(mapped.unmapped.is_empty(), "{mapped:?}");
+    }
+
+    /// conda-forge `libxml2` 2.14 and later keeps `xml2-config`, the headers,
+    /// and `libxml-2.0.pc` in the output `libxml2-devel`.
+    #[test]
+    fn the_libxml2_rule_maps_to_its_development_files() {
+        let mapped = map_system_requirements("libxml2 (>= 2.6.3)");
+        assert_eq!(mapped.host, ["libxml2-devel"]);
+        assert!(
+            mapped.run.is_empty() && mapped.build.is_empty(),
+            "{mapped:?}"
+        );
     }
 
     #[test]

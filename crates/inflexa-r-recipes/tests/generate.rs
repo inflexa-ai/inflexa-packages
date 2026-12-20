@@ -1358,7 +1358,7 @@ async fn an_unmapped_rule_is_reported_and_a_noarch_recipe_has_no_compiler() {
         "the rule adds cmake after the fixed set: {beta}"
     );
     assert!(
-        beta.contains("  host:\n  - r-base ==4.6.2\n  - r-alpha\n  - libxml2\n  - zlib\n"),
+        beta.contains("  host:\n  - r-base ==4.6.2\n  - r-alpha\n  - libxml2-devel\n  - zlib\n"),
         "{beta}"
     );
     assert!(

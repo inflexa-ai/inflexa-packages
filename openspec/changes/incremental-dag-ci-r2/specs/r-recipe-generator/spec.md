@@ -55,3 +55,17 @@ The generator SHALL write `recipe.yaml` through serde types and a YAML serialize
 - **WHEN** a `DESCRIPTION` has a `License` part that the table does not know, such as `License: Free for academic use`, or an alternative with two licenses, such as `License: GPL-2 + GPL-3`
 - **THEN** the generator fails with exit code `2`, names the package and that text, and writes no recipe
 
+### Requirement: SystemRequirements map to conda-forge host libraries through the rules
+The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-system-requirements` case-insensitively against `SystemRequirements`, add the mapped `conda-forge` packages of each matched rule to `requirements.host` (and to `build` for the build tools), and list each matched rule that has no counterpart in its report. A library counterpart SHALL be the `conda-forge` package that holds its headers and its configuration program, such as `libxml2-devel` for `libxml2`.
+
+#### Scenario: A matched rule adds its libraries to host
+- **WHEN** a package has `SystemRequirements: libxml2 (>= 2.6.3), GNU make`
+- **THEN** its recipe has `libxml2-devel` in `host` and `make` in `build`
+
+#### Scenario: The patterns match without regard to case
+- **WHEN** a package has `SystemRequirements: JAGS (>= 5.0.0)` or `CMake (>= 3.5)`
+- **THEN** the rules `jags` and `cmake` match, and the recipe has `jags` in `host` and `run`, or `cmake` in `build`
+
+#### Scenario: A rule without a conda-forge counterpart is reported
+- **WHEN** a package has `SystemRequirements` that matches only rules with no `conda-forge` counterpart, such as `perl`
+- **THEN** the recipe is written without a package for that rule, and the report names the package and the rule
