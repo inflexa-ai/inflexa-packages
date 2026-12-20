@@ -78,7 +78,7 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("fontconfig", lib(&["fontconfig"])),
     ("harfbuzz", lib(&["harfbuzz"])),
     ("fribidi", lib(&["fribidi"])),
-    ("imagemagick", lib(&["imagemagick"])),
+    ("imagemagick", host_and_run(&["imagemagick"])),
     ("glpk", lib(&["glpk"])),
     ("gsl", lib(&["gsl"])),
     ("gmp", lib(&["gmp"])),
@@ -92,7 +92,7 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("liblzma", lib(&["xz"])),
     ("libzstd", lib(&["zstd"])),
     ("opengl", lib(&["libgl-devel"])),
-    ("glu", lib(&["libglu"])),
+    ("glu", host_and_run(&["libglu"])),
     ("x11", lib(&["xorg-libx11"])),
     ("pandoc", runtime_tool(&["pandoc"])),
     ("python", runtime_tool(&["python"])),
@@ -109,7 +109,7 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("sqlite3", lib(&["sqlite"])),
     ("libgit2", lib(&["libgit2"])),
     ("coin-or-clp", lib(&["coin-or-clp"])),
-    ("udunits2", lib(&["udunits2"])),
+    ("udunits2", host_and_run(&["udunits2"])),
     ("gnumake", tool(&["make"])),
     ("cmake", tool(&["cmake"])),
     ("pkg-config", tool(&["pkg-config"])),
@@ -292,6 +292,22 @@ mod tests {
             mapped.run.is_empty() && mapped.build.is_empty(),
             "{mapped:?}"
         );
+    }
+
+    /// conda-forge publishes builds of these libraries with no `run_exports`,
+    /// thus the recipe lists each in `run` too: `r-magick` did not load
+    /// without `imagemagick` in its test environment.
+    #[test]
+    fn a_library_without_run_exports_is_listed_in_run() {
+        for (text, package) in [
+            ("ImageMagick++: ImageMagick-c++-devel", "imagemagick"),
+            ("GLU", "libglu"),
+            ("udunits-2", "udunits2"),
+        ] {
+            let mapped = map_system_requirements(text);
+            assert_eq!(mapped.host, [package], "{text}");
+            assert_eq!(mapped.run, [package], "{text}");
+        }
     }
 
     #[test]

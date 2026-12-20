@@ -56,11 +56,15 @@ The generator SHALL write `recipe.yaml` through serde types and a YAML serialize
 - **THEN** the generator fails with exit code `2`, names the package and that text, and writes no recipe
 
 ### Requirement: SystemRequirements map to conda-forge host libraries through the rules
-The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-system-requirements` case-insensitively against `SystemRequirements`, add the mapped `conda-forge` packages of each matched rule to `requirements.host` (and to `build` for the build tools), and list each matched rule that has no counterpart in its report. A library counterpart SHALL be the `conda-forge` package that holds its headers and its configuration program, such as `libxml2-devel` for `libxml2`.
+The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-system-requirements` case-insensitively against `SystemRequirements`, add the mapped `conda-forge` packages of each matched rule to `requirements.host` (and to `build` for the build tools), and list each matched rule that has no counterpart in its report. A library counterpart SHALL be the `conda-forge` package that holds its headers and its configuration program, such as `libxml2-devel` for `libxml2`. A library that `conda-forge` publishes in some builds without `run_exports` SHALL be listed in `run` too, such as `imagemagick`, `libglu`, and `udunits2`.
 
 #### Scenario: A matched rule adds its libraries to host
 - **WHEN** a package has `SystemRequirements: libxml2 (>= 2.6.3), GNU make`
 - **THEN** its recipe has `libxml2-devel` in `host` and `make` in `build`
+
+#### Scenario: A library without run_exports is listed in run
+- **WHEN** a package has `SystemRequirements: ImageMagick++: ImageMagick-c++-devel`
+- **THEN** its recipe has `imagemagick` in `host` and in `run`
 
 #### Scenario: The patterns match without regard to case
 - **WHEN** a package has `SystemRequirements: JAGS (>= 5.0.0)` or `CMake (>= 3.5)`
