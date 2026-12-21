@@ -192,6 +192,17 @@ fi
 echo "=== [2/7] Fixture arch -> noarch -> arch DAG build & verified handoff (D1, D2, Q4) ==="
 recipes_src="${tmp_root}/fixture-recipes"
 empty_chan="${tmp_root}/empty-channel"
+
+# stage_recipes <recipes-dir> [target]: run `dag-plan` on the directory, and print the staged
+# directory of the target. The staged `linux-64` directory holds each recipe.
+stage_recipes() {
+  "${inflexa_catalog_bin}" dag-plan \
+    --recipes-dir "$1" \
+    --channel "file://${empty_chan}" \
+    --out-dir "$1-plan" >/dev/null
+  printf '%s' "$1-plan/recipes-${2:-linux-64}"
+}
+
 plan_out="${tmp_root}/plan-out"
 rattler_cache="${tmp_root}/rattler-cache"
 mkdir -p "${recipes_src}/dag-base" "${recipes_src}/dag-mid" "${recipes_src}/dag-top" \
@@ -276,7 +287,8 @@ about:
   summary: Fixture noarch middle node for arch->noarch->arch DAG
 YAML
 
-# dag-top (compiled): depends on noarch `dag-mid` (noarch -> arch edge), ships
+# dag-top (compiled): depends only on noarch `dag-mid`, thus the second builder has no direct edge
+# to `dag-base`. Ships
 # `lib/private/libdagpriv.so.1` + `lib/libdagmid.so.1` (no RPATH, resolved ONLY via
 # `bin/dag-top`'s inherited DT_RPATH `$ORIGIN/../lib:$ORIGIN/../lib/private` for Q6!).
 cat > "${recipes_src}/dag-top/recipe.yaml" <<'YAML'
@@ -325,10 +337,8 @@ build:
 requirements:
   host:
   - dag-mid ==1.0.0
-  - dag-base ==1.0.0
   run:
   - dag-mid ==1.0.0
-  - dag-base ==1.0.0
 
 about:
   license: Apache-2.0
@@ -347,7 +357,80 @@ doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert doc["absent_noarch"] == ["dag-mid"], doc
 assert doc["targets"]["linux-64"] == ["dag-base", "dag-mid", "dag-top"], doc
 assert doc["targets"]["linux-aarch64"] == ["dag-base", "dag-top"], doc
-assert doc["arm64_needs_noarch"] is True, doc
+PY
+
+# Pre-check on both arches with the real `rattler-build`: a correct plan has no failure, and one run
+# reports each failure of a wrong plan.
+# run_precheck <plan-dir> <failures-out> <log>
+run_precheck() {
+  bash "${SCRIPT_DIR}/precheck.sh" \
+    --plan-dir "$1" \
+    --lock "${REPO_ROOT}/pixi.lock" \
+    --channel "file://${empty_chan}" \
+    --inflexa-catalog-bin "${inflexa_catalog_linux_bin}" \
+    --provisioner-image "${provisioner_image}" \
+    --failures-out "$2" >"$3" 2>&1
+}
+if ! run_precheck "${plan_out}" "${tmp_root}/precheck-ok.json" "${tmp_root}/precheck-ok.log"; then
+  cat "${tmp_root}/precheck-ok.log" >&2
+  exit 1
+fi
+grep -qx '\[\]' "${tmp_root}/precheck-ok.json"
+
+# pc_recipe <name> <host-spec|-> <run-spec|->
+pc_recipe() {
+  mkdir -p "${pc_recipes}/$1"
+  {
+    printf 'package:\n  name: %s\n  version: "1.0.0"\n\nbuild:\n  number: 0\n  noarch: generic\n  script:\n  - "true"\n' "$1"
+    printf '\nrequirements:\n  host:\n'
+    if [[ "$2" != "-" ]]; then printf '  - %s\n' "$2"; fi
+    printf '  run:\n'
+    if [[ "$3" != "-" ]]; then printf '  - %s\n' "$3"; fi
+    printf '\nabout:\n  license: Apache-2.0\n  summary: Fixture of the pre-check\n'
+  } > "${pc_recipes}/$1/recipe.yaml"
+}
+pc_recipes="${tmp_root}/pc-recipes"
+# The runtime holds openssl 3. rattler-build takes openssl 4 from conda-forge for a direct requirement.
+pc_recipe pc-host-conflict "openssl >=4" "-"
+pc_recipe pc-run-conflict "-" "openssl >=4"
+pc_recipe pc-missing "pc-no-such-package" "\${{ pin_compatible('openssl', upper_bound='x.x') }}"
+pc_recipe pc-pin "openssl" "\${{ pin_compatible('openssl', upper_bound='x.x') }}"
+pc_recipe pc-after-missing "pc-missing ==1.0.0" "pc-missing ==1.0.0"
+# `r-abind` exists on conda-forge. In one wave with the recipe that needs it, the build takes that one.
+pc_recipe r-abind "-" "-"
+pc_recipe pc-wrong-order "r-abind" "r-abind"
+stage_recipes "${pc_recipes}" >/dev/null
+python3 -I - "${pc_recipes}-plan/recipes-linux-64/build-order.json" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+order = json.loads(path.read_text(encoding="utf-8"))
+assert order["needs"]["pc-wrong-order"] == ["r-abind"], order
+order["waves"][1].remove("pc-wrong-order")
+order["waves"][0].append("pc-wrong-order")
+path.write_text(json.dumps(order), encoding="utf-8")
+PY
+if run_precheck "${pc_recipes}-plan" "${tmp_root}/precheck-bad.json" "${tmp_root}/precheck-bad.log"; then
+  echo "error: the pre-check passed a wrong plan" >&2
+  exit 1
+fi
+python3 -I - "${tmp_root}/precheck-bad.json" "${tmp_root}/precheck-bad.log" <<'PY'
+import json, sys
+from pathlib import Path
+failures = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+got = {(f["platform"], f["recipe"], f["stage"]) for f in failures}
+want = {
+    ("linux-64", "pc-host-conflict", "foreign-package"),
+    ("linux-64", "pc-missing", "build-environment"),
+    ("linux-64", "pc-wrong-order", "foreign-package"),
+    ("linux-64", "pc-run-conflict", "runtime"),
+    ("linux-aarch64", "pc-run-conflict", "runtime"),
+}
+assert got == want, (failures, Path(sys.argv[2]).read_text(encoding="utf-8"))
+messages = {(f["recipe"], f["stage"]): f["message"] for f in failures}
+assert "pc-no-such-package" in messages["pc-missing", "build-environment"].replace("- ", "-"), messages
+assert "/conda-forge/noarch/r-abind-" in messages["pc-wrong-order", "foreign-package"], messages
+assert "/conda-forge/linux-64/openssl-4" in messages["pc-host-conflict", "foreign-package"], messages
 PY
 
 # Builder 1: owns noarch (`--noarch-build-platform "${native_platform}"`), builds all 3 in parallel DAG order.
@@ -359,6 +442,7 @@ bash "${SCRIPT_DIR}/build.sh" \
   --output-dir "${build1_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -399,6 +483,7 @@ if bash "${SCRIPT_DIR}/build.sh" \
   --output-dir "${tmp_root}/build2-tampered-out" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -420,6 +505,7 @@ bash "${SCRIPT_DIR}/build.sh" \
   --output-dir "${build2_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -461,12 +547,13 @@ about:
   summary: Fixture TF12 sibling overwrite attempt
 YAML
 if bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${tf12_recipes}" \
+  --recipes-dir "$(stage_recipes "${tf12_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${tf12_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -523,6 +610,7 @@ kg_build() {
     --output-dir "${out}" \
     --cache-dir "${rattler_cache}" \
     --channel "file://${empty_chan}" \
+    --lock "${REPO_ROOT}/pixi.lock" \
     --provisioner-image "${provisioner_image}" \
     --runtime-image "${runtime_image}" \
     --rattler-index "${rattler_index_bin}" \
@@ -532,7 +620,7 @@ kg_build() {
 }
 
 # Without --keep-going, the first wave with a failed recipe stops the build.
-if kg_build "${kg_recipes}" "${tmp_root}/kg-stop-out" "${tmp_root}/kg-stop.log" \
+if kg_build "$(stage_recipes "${kg_recipes}")" "${tmp_root}/kg-stop-out" "${tmp_root}/kg-stop.log" \
   --noarch-build-platform "${native_platform}"; then
   echo "error: a failed recipe without --keep-going unexpectedly succeeded" >&2
   exit 1
@@ -545,7 +633,7 @@ fi
 
 # With --keep-going, each wave runs, the dependents of kg-fail are skipped, and the build fails at the end.
 kg1_out="${tmp_root}/kg1-out"
-if kg_build "${kg_recipes}" "${kg1_out}" "${tmp_root}/kg1.log" \
+if kg_build "$(stage_recipes "${kg_recipes}")" "${kg1_out}" "${tmp_root}/kg1.log" \
   --noarch-build-platform "${native_platform}" --keep-going; then
   echo "error: a failed recipe with --keep-going unexpectedly succeeded" >&2
   cat "${tmp_root}/kg1.log" >&2
@@ -582,6 +670,7 @@ grep -q '^::error::3 recipe(s) failed or were skipped' "${tmp_root}/kg-report.lo
 
 # The second builder skips each recipe that needs a failed or skipped noarch recipe of the first builder.
 kg_arch_recipes="${tmp_root}/kg-arch-recipes"
+cp -R "${kg_recipes}" "${kg_arch_recipes}"
 kg_recipe "${kg_arch_recipes}" kg-arch-ok arch ok kg-base
 kg_recipe "${kg_arch_recipes}" kg-arch-skip arch ok kg-after-fail
 kg_handoff="${tmp_root}/kg-handoff"
@@ -589,7 +678,7 @@ mkdir -p "${kg_handoff}/noarch"
 cp -- "${kg1_out}"/noarch/*.conda "${kg1_out}/noarch/repodata.json" "${kg_handoff}/noarch/"
 cp -- "${kg1_out}/manifest-noarch.sha256" "${kg_handoff}/manifest-noarch.sha256"
 kg2_out="${tmp_root}/kg2-out"
-if kg_build "${kg_arch_recipes}" "${kg2_out}" "${tmp_root}/kg2.log" \
+if kg_build "$(stage_recipes "${kg_arch_recipes}" linux-aarch64)" "${kg2_out}" "${tmp_root}/kg2.log" \
   --noarch-build-platform "${other_platform}" \
   --noarch-channel "${kg_handoff}" \
   --noarch-manifest "$(sha256_of "${kg_handoff}/manifest-noarch.sha256"):${kg_handoff}/manifest-noarch.sha256" \
@@ -609,7 +698,7 @@ from pathlib import Path
 out, platform = Path(sys.argv[1]), sys.argv[2]
 failures = json.loads((out / "build-failures.json").read_text(encoding="utf-8"))
 assert failures == [
-    {"name": "kg-arch-skip", "subdir": platform, "status": "skipped", "because": ["kg-after-fail"]},
+    {"name": "kg-arch-skip", "subdir": platform, "status": "skipped", "because": ["kg-after-fail", "kg-fail"]},
 ], failures
 built = sorted(line.split("  ", 1)[1].split("-1.0.0-")[0] for line in (out / "manifest.sha256").read_text(encoding="utf-8").splitlines())
 assert built == [f"{platform}/kg-arch-ok"], built
@@ -716,12 +805,13 @@ YAML
 
 kf38_out="${tmp_root}/kf38-out"
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${kf38_recipes}" \
+  --recipes-dir "$(stage_recipes "${kf38_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${kf38_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -748,12 +838,13 @@ kf38_offline_recipes="${tmp_root}/kf38-offline-recipes"
 mkdir -p "${kf38_offline_recipes}"
 cp -R "${kf38_recipes}/dag-http-src" "${kf38_offline_recipes}/"
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${kf38_offline_recipes}" \
+  --recipes-dir "$(stage_recipes "${kf38_offline_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${tmp_root}/kf38-offline-out" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -773,6 +864,7 @@ bash "${SCRIPT_DIR}/build.sh" \
   --output-dir "${empty_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}"
 test -f "${empty_out}/manifest.sha256"
@@ -793,6 +885,7 @@ bash "${SCRIPT_DIR}/build.sh" \
   --output-dir "${empty_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}"
 test -f "${empty_out}/manifest.sha256"
@@ -807,6 +900,7 @@ if bash "${SCRIPT_DIR}/build.sh" \
   --output-dir "${empty_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}" 2>"${tmp_root}/cf02.err"; then
   echo "error: build.sh --plan with missing planned recipes unexpectedly succeeded" >&2
@@ -971,12 +1065,13 @@ about:
 YAML
 
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${bad_soname_recipes}" \
+  --recipes-dir "$(stage_recipes "${bad_soname_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${bad_soname_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -1025,12 +1120,13 @@ about:
 YAML
 
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${bad_load_recipes}" \
+  --recipes-dir "$(stage_recipes "${bad_load_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${bad_load_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -1453,12 +1549,13 @@ about:
 YAML
 
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${big_exe_recipes}" \
+  --recipes-dir "$(stage_recipes "${big_exe_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${big_exe_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -1542,12 +1639,13 @@ about:
 YAML
 
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${bad_link_recipes}" \
+  --recipes-dir "$(stage_recipes "${bad_link_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${bad_link_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -2052,12 +2150,13 @@ mkdir -p "${inc_recipes}"
 cp -R "${recipes_src}/dag-inc.pkg" "${inc_recipes}/"
 inc_build_out="${tmp_root}/inc-build-out"
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${inc_recipes}" \
+  --recipes-dir "$(stage_recipes "${inc_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${inc_build_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${build1_out}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -2173,12 +2272,13 @@ run_index_channel_fs "${rattler_index_bin}" "${live_repro_chan}" "${runtime_imag
 
 repro_build_out="${tmp_root}/repro-build-out"
 if ! bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${repro_recipes}" \
+  --recipes-dir "$(stage_recipes "${repro_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${repro_build_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${live_repro_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
@@ -2218,12 +2318,13 @@ mkdir -p "${drift_only_recipes}"
 cp -R "${repro_recipes}/dag-base" "${drift_only_recipes}/"
 drift_only_out="${tmp_root}/drift-only-out"
 bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "${drift_only_recipes}" \
+  --recipes-dir "$(stage_recipes "${drift_only_recipes}")" \
   --target-platform "${native_platform}" \
   --noarch-build-platform "${native_platform}" \
   --output-dir "${drift_only_out}" \
   --cache-dir "${rattler_cache}" \
   --channel "file://${empty_chan}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
   --provisioner-image "${provisioner_image}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \

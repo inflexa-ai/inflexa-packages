@@ -20,19 +20,13 @@ source "${SCRIPT_DIR}/common.sh"
 if [[ "${1:-}" == "_build-one" ]]; then
   shift
   row="$1"
-  IFS=$'\t' read -r _wave pkg_name rel_dir exp_sd pkg_ver is_noarch <<<"${row}"
+  IFS=$'\t' read -r _wave pkg_name exp_sd pkg_ver is_noarch <<<"${row}"
 
   recipe_out="${DAG_TMP_WORK}/recipe-out/${pkg_name}"
   recipe_cache="${DAG_TMP_WORK}/recipe-cache/${pkg_name}"
   log_file="${DAG_TMP_WORK}/logs/${pkg_name}.log"
   mkdir -p -- "${recipe_out}" "${recipe_cache}" "${DAG_TMP_WORK}/logs" "${DAG_TMP_WORK}/pending" "${DAG_TMP_WORK}/results"
   chmod 0755 "${recipe_out}" "${recipe_cache}"
-
-  if [[ "${rel_dir}" == "." ]]; then
-    recipe_host_dir="${DAG_STAGED_RECIPES}"
-  else
-    recipe_host_dir="${DAG_STAGED_RECIPES}/${rel_dir}"
-  fi
 
   set_docker_loopback_args
   docker_args=(
@@ -44,12 +38,12 @@ if [[ "${1:-}" == "_build-one" ]]; then
     -e HOME=/tmp/home
     -e RATTLER_CACHE_DIR=/tmp/rattler-cache
     -e LC_ALL=C
-    -e "CPU_COUNT=${DAG_JOBS_PER_BUILD}"
-    -v "${recipe_host_dir}:/recipe:ro"
+    -v "${DAG_STAGED_RECIPES}/${pkg_name}:/recipe:ro"
     -v "${recipe_out}:/out:rw"
     -v "${DAG_CACHE_ABS}:/cache:ro"
     -v "${recipe_cache}:/tmp/rattler-cache:rw"
     -v "${DAG_INTRA_CHAN}:/intra-channel:ro"
+    -v "${DAG_LOCK_CHAN}:/lock-channel:ro"
   )
 
   rb_channels=(--channel "file:///intra-channel")
@@ -63,7 +57,8 @@ if [[ "${1:-}" == "_build-one" ]]; then
     fi
     rb_channels+=(--channel "${DAG_R2_CHANNEL_ARG}")
   fi
-  rb_channels+=(--channel conda-forge)
+  # With strict priority, each package name that the runtime holds resolves from pixi.lock only.
+  rb_channels+=(--channel "file:///lock-channel" --channel conda-forge)
 
   rc=0
   docker run "${docker_args[@]}" \
@@ -75,9 +70,9 @@ if [[ "${1:-}" == "_build-one" ]]; then
       /opt/build/bin/rattler-build build --no-config --recipe /recipe/recipe.yaml \
         --target-platform "$1" --noarch-build-platform "$2" \
         --package-format conda --channel-priority strict --error-overlapping-files \
-        --output-dir /out "${@:3}"
+        --parallel-builds "1:$3" --output-dir /out "${@:4}"
       chmod 0644 /out/*/*.conda 2>/dev/null || true
-    ' -- "${DAG_TARGET_PLATFORM}" "${DAG_NOARCH_BUILD_PLATFORM}" "${rb_channels[@]}" \
+    ' -- "${DAG_TARGET_PLATFORM}" "${DAG_NOARCH_BUILD_PLATFORM}" "${DAG_JOBS_PER_BUILD}" "${rb_channels[@]}" \
     >"${log_file}" 2>&1 || rc=$?
   rm -rf -- "${recipe_cache}"
   if [[ "${rc}" -ne 0 ]]; then
@@ -156,6 +151,7 @@ usage: build.sh \
   --output-dir <dir> \
   --cache-dir <dir> \
   --channel <r2-channel-url-or-file://dir> \
+  --lock <pixi.lock> \
   [--plan <plan.json>] \
   [--branch-slug <slug>] \
   [--provisioner-image <image>] \
@@ -179,6 +175,7 @@ target_platform=""
 output_dir=""
 cache_dir=""
 channel=""
+lock=""
 provisioner_image="${DEFAULT_PROVISIONER_IMAGE}"
 runtime_image="${DEFAULT_RUNTIME_IMAGE}"
 inflexa_pkg_bin=""
@@ -200,6 +197,7 @@ while [[ $# -gt 0 ]]; do
     --output-dir) output_dir="${2:-}"; shift 2 ;;
     --cache-dir) cache_dir="${2:-}"; shift 2 ;;
     --channel) channel="${2:-}"; shift 2 ;;
+    --lock) lock="${2:-}"; shift 2 ;;
     --provisioner-image) provisioner_image="${2:-}"; shift 2 ;;
     --runtime-image) runtime_image="${2:-}"; shift 2 ;;
     --inflexa-pkg-bin) inflexa_pkg_bin="${2:-}"; shift 2 ;;
@@ -216,7 +214,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${recipes_dir}" || -z "${target_platform}" || -z "${output_dir}" || -z "${cache_dir}" || -z "${channel}" ]]; then
+if [[ -z "${recipes_dir}" || -z "${target_platform}" || -z "${output_dir}" || -z "${cache_dir}" || -z "${channel}" || -z "${lock}" ]]; then
   usage
 fi
 
@@ -344,6 +342,9 @@ waves_tsv="${tmp_work}/waves.tsv"
 # Ensure SHA-256-locked `rattler-index` in EPHEMERAL `tmp_work` (never inside `--cache-dir`, C295 Rule 3).
 rattler_index_bin="$(ensure_rattler_index_bin "${rattler_index_arg}" "${tmp_work}/tools")"
 
+lock_chan="${tmp_work}/lock-channel"
+"${catalog_bin}" lock-channel --lock "${lock}" --platform "${target_platform}" --out-dir "${lock_chan}" >/dev/null
+
 intra_chan="${tmp_work}/intra-channel"
 run_index_channel_fs "${rattler_index_bin}" "${intra_chan}" "${runtime_image}"
 
@@ -384,6 +385,7 @@ export DAG_STAGED_RECIPES="${staged_recipes}"
 export DAG_CACHE_ABS="${cache_abs}"
 export DAG_TMP_WORK="${tmp_work}"
 export DAG_INTRA_CHAN="${intra_chan}"
+export DAG_LOCK_CHAN="${lock_chan}"
 export DAG_NOARCH_ABS="${noarch_abs}"
 export DAG_CHANNEL="${channel}"
 export DAG_CHAN_STATE="${chan_state}"

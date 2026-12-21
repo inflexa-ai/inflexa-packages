@@ -6,7 +6,9 @@ name: Packages DAG CI & R2 Publish
 # - `test` runs on pull requests and pushes to `main` on GitHub-hosted runners
 #   with zero secrets, zero access to self-hosted builders, and zero live
 #   CRAN/Bioconductor/GitHub/R2 network coupling (Q3).
-# - `plan`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `catalog-gate`,
+# - `precheck` solves the environments of each planned recipe on a GitHub-hosted runner, for both
+#   arches. No builder starts before it passes. It reports each failure in one run.
+# - `plan`, `precheck`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `catalog-gate`,
 #   `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
 #   per-builder non-canceling concurrency groups, verify SHA-256 digests of the
 #   hosted static musl `inflexa-pkg` and `inflexa-catalog` artifacts, keep
@@ -324,9 +326,46 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  precheck:
+    name: Solve each planned recipe without a compiler
+    needs: [plan, build-inflexa-pkg-amd64]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dag-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-linux-64
+          path: ${{ runner.temp }}/bin
+
+      - name: Solve the build, host, and runtime environments of linux-64 and linux-aarch64
+        env:
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          catalog_bin="${RUNNER_TEMP}/bin/inflexa-catalog"
+          printf '%s  %s\n' "${INFLEXA_CATALOG_SHA256}" "${catalog_bin}" | sha256sum --check --quiet
+          chmod 0755 "${catalog_bin}"
+          bash scripts/dag-ci/precheck.sh \
+            --plan-dir "${RUNNER_TEMP}/plan" \
+            --lock pixi.lock \
+            --channel "${CHANNEL_URL}" \
+            --inflexa-catalog-bin "${catalog_bin}" \
+            --failures-out "${RUNNER_TEMP}/precheck-failures.json"
+
   build-amd64:
     name: Build & gate noarch + linux-64 packages
-    needs: [plan, build-inflexa-pkg-amd64]
+    needs: [plan, precheck, build-inflexa-pkg-amd64]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ["self-hosted", "inflexa-builder"]
     timeout-minutes: 360
@@ -388,6 +427,7 @@ jobs:
             --output-dir "${out_dir}" \
             --cache-dir "${cache_root}" \
             --channel "${CHANNEL_URL}" \
+            --lock pixi.lock \
             --inflexa-pkg-bin "${pkg_bin}" \
             --inflexa-catalog-bin "${catalog_bin}" \
             --parallel-builds 4:4 \
@@ -557,6 +597,7 @@ jobs:
             --output-dir "${out_dir}" \
             --cache-dir "${cache_root}" \
             --channel "${CHANNEL_URL}" \
+            --lock pixi.lock \
             --inflexa-pkg-bin "${pkg_bin}" \
             --inflexa-catalog-bin "${catalog_bin}" \
             --parallel-builds 4:4 \

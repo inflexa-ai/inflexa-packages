@@ -26,12 +26,12 @@ use url::Url;
 use walkdir::WalkDir;
 
 use crate::dag_common::{
-    build_http_client, is_safe_filename, is_valid_platform, is_valid_sha256, is_valid_subdir,
-    normalize_channel_url, parse_conda_archive_filename, parse_conda_version, parse_recipe_header,
-    redact_channel_url, set_mode_0600, set_mode_0644, sha256_file, substitute_recipe_context,
-    url_filename, yaml_scalar_to_string,
+    VALID_SUBDIRS, build_http_client, is_safe_filename, is_valid_platform, is_valid_sha256,
+    is_valid_subdir, normalize_channel_url, parse_conda_archive_filename, parse_conda_version,
+    parse_recipe_header, redact_channel_url, set_mode_0600, set_mode_0644, sha256_file,
+    substitute_recipe_context, url_filename, yaml_scalar_to_string,
 };
-use crate::dag_plan::compute_topological_waves;
+use crate::dag_plan::{BUILD_ORDER_FILE, read_build_order};
 use crate::lock::MAX_LOCK_BYTES;
 use crate::repodata::{
     REPODATA_TIMEOUT_SECS, ReconcileOutcome, ReproducibilityFinding, fetch_subdir_repodata,
@@ -722,7 +722,6 @@ pub struct StagedRecipeMeta {
     pub version: String,
     pub noarch: bool,
     pub expected_subdir: String,
-    pub rel_dir: String,
     pub deps: Vec<String>,
     pub source_sha256s: Vec<String>,
 }
@@ -736,7 +735,8 @@ pub struct BuildWavesPlan {
 }
 
 /// Pre-cache verified recipe sources (including `Conditional`, `CF17`) into `<cache>/r-sources/`
-/// and emit deterministic topological waves (`build-plan.json` + optional `waves.tsv`).
+/// and emit the waves of the `build-order.json` of `recipes_dir` (`build-plan.json` + optional
+/// `waves.tsv`).
 pub async fn prepare_recipes_with_r_source_cache(
     recipes_dir: &Path,
     cache_dir: &Path,
@@ -752,6 +752,8 @@ pub async fn prepare_recipes_with_r_source_cache(
                 .to_string(),
         ));
     }
+
+    let order = read_build_order(recipes_dir)?;
 
     if out_recipes_dir.exists() || fs::symlink_metadata(out_recipes_dir).is_ok() {
         fs::remove_dir_all(out_recipes_dir).map_err(|source| CatalogError::Io {
@@ -811,7 +813,6 @@ pub async fn prepare_recipes_with_r_source_cache(
     recipe_files.sort();
 
     let mut recipes_meta: BTreeMap<String, StagedRecipeMeta> = BTreeMap::new();
-    let mut deps_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut cached_sources = 0usize;
 
     for recipe_file in recipe_files {
@@ -830,12 +831,16 @@ pub async fn prepare_recipes_with_r_source_cache(
         let pkg_name = hdr.name;
         let pkg_version = hdr.version;
         let is_noarch = hdr.noarch;
-        let deps_set = hdr.deps;
         let context = hdr.context;
+        let deps = order.needs.get(&pkg_name).ok_or_else(|| {
+            CatalogError::Dag(format!(
+                "{BUILD_ORDER_FILE} has no recipe {pkg_name:?} of {source_label}"
+            ))
+        })?;
 
-        if recipes_meta.contains_key(&pkg_name) {
+        if pkg_dir != out_recipes_dir.join(&pkg_name) {
             return Err(CatalogError::Dag(format!(
-                "duplicate recipe package name {pkg_name:?}"
+                "recipe {pkg_name:?} is not in the directory of its name: {source_label}"
             )));
         }
         if is_noarch && target_platform != noarch_build_platform {
@@ -878,20 +883,6 @@ pub async fn prepare_recipes_with_r_source_cache(
 
         source_shas.sort();
         source_shas.dedup();
-        let raw_rel_dir = pkg_dir
-            .strip_prefix(out_recipes_dir)
-            .unwrap_or(pkg_dir)
-            .to_string_lossy()
-            .replace('\\', "/");
-        // KF46: Emit explicit "." sentinel for root-level recipe.yaml so bash `IFS=$'\t' read`
-        // never collapses consecutive tab delimiters.
-        let rel_dir = if raw_rel_dir.is_empty() {
-            ".".to_string()
-        } else {
-            raw_rel_dir
-        };
-
-        deps_by_pkg.insert(pkg_name.clone(), deps_set.clone());
         recipes_meta.insert(
             pkg_name.clone(),
             StagedRecipeMeta {
@@ -899,14 +890,21 @@ pub async fn prepare_recipes_with_r_source_cache(
                 version: pkg_version,
                 noarch: is_noarch,
                 expected_subdir,
-                rel_dir,
-                deps: deps_set.into_iter().collect(),
+                deps: deps.iter().cloned().collect(),
                 source_sha256s: source_shas,
             },
         );
     }
 
-    let waves = compute_topological_waves(&deps_by_pkg)?;
+    let waves = order.waves;
+    let mut ordered: Vec<&String> = waves.iter().flatten().collect();
+    ordered.sort();
+    if !ordered.into_iter().eq(recipes_meta.keys()) {
+        return Err(CatalogError::Dag(format!(
+            "the waves of {BUILD_ORDER_FILE} do not hold each recipe of {} one time",
+            recipes_dir.display()
+        )));
+    }
     let plan_doc = BuildWavesPlan {
         target_platform: target_platform.to_string(),
         noarch_build_platform: noarch_build_platform.to_string(),
@@ -927,10 +925,9 @@ pub async fn prepare_recipes_with_r_source_cache(
             for name in wave {
                 let meta = &recipes_meta[name];
                 tsv.push_str(&format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\n",
                     wave_idx + 1,
                     meta.name,
-                    meta.rel_dir,
                     meta.expected_subdir,
                     meta.version,
                     if meta.noarch { "true" } else { "false" }
@@ -954,6 +951,7 @@ pub async fn prepare_recipes_with_r_source_cache(
 
 /// Inspect a private per-recipe `/out` directory (`TF12`, `CF15`): require EXACTLY ONE regular
 /// non-symlink `.conda` archive in `<expected_subdir>/<filename>.conda` matching `(name, version)`.
+/// The other directories of `/out` hold sources and work files of the recipe, not outputs.
 pub fn find_built_conda(
     recipe_out: &Path,
     expected_name: &str,
@@ -965,7 +963,12 @@ pub fn find_built_conda(
         source,
     })?;
     let mut found = Vec::new();
-    for entry in WalkDir::new(&resolved_out).follow_links(false) {
+    let output_dirs = VALID_SUBDIRS.map(|subdir| resolved_out.join(subdir));
+    for entry in output_dirs
+        .iter()
+        .filter(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+        .flat_map(|dir| WalkDir::new(dir).min_depth(1).follow_links(false))
+    {
         let entry = entry.map_err(|err| {
             CatalogError::Dag(format!("failed walking {}: {err}", resolved_out.display()))
         })?;
@@ -1283,7 +1286,8 @@ pub struct RecipeFailure {
     pub name: String,
     pub subdir: String,
     pub status: FailureStatus,
-    /// The failed or skipped dependencies of a skipped recipe.
+    /// The failed or skipped recipes that a skipped recipe needs, also through a recipe that
+    /// this build does not build.
     pub because: Vec<String>,
 }
 

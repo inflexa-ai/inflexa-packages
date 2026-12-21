@@ -2081,6 +2081,7 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             "build-inflexa-pkg-arm64",
             "catalog-gate",
             "plan",
+            "precheck",
             "publish",
             "smoke-live",
             "test",
@@ -2176,10 +2177,11 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         );
     }
 
-    // Secret-free jobs: test, plan, build-inflexa-pkg-*, build-amd64, build-arm64, catalog-gate, smoke-live.
+    // Secret-free jobs: test, plan, precheck, build-inflexa-pkg-*, build-amd64, build-arm64, catalog-gate, smoke-live.
     for secret_free in [
         "test",
         "plan",
+        "precheck",
         "build-inflexa-pkg-amd64",
         "build-inflexa-pkg-arm64",
         "build-amd64",
@@ -2261,12 +2263,24 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         ),
         "run_check_links must build the base-catalog image before it runs check-links.py"
     );
-    // Check that build-amd64 and build-arm64 do not pass removed dead --lock flag (KF52).
+    let precheck_job = jobs.get("precheck").expect("precheck job");
+    assert!(
+        precheck_job.contains("    runs-on: ubuntu-24.04")
+            && precheck_job.contains("scripts/dag-ci/precheck.sh"),
+        "the pre-check must run on a hosted runner"
+    );
+    assert!(
+        jobs.get("build-amd64")
+            .expect("build-amd64")
+            .lines()
+            .any(|l| l == "    needs: [plan, precheck, build-inflexa-pkg-amd64]"),
+        "build-amd64 must wait for the pre-check"
+    );
     for bjob in ["build-amd64", "build-arm64"] {
         let body = jobs.get(bjob).expect("build job");
         assert!(
-            !body.contains("--lock "),
-            "{bjob} must not pass removed dead --lock flag (KF52)"
+            body.contains("--lock pixi.lock"),
+            "{bjob} must resolve the packages of the runtime from pixi.lock"
         );
         assert!(
             body.contains("reconciled_manifest_sha256")

@@ -14,6 +14,7 @@ use inflexa_catalog::dag_common::{
     sha256_bytes, sha256_file, validate_smoke_channel_url, validate_test_prefix,
 };
 use inflexa_catalog::dag_plan::{check_plan_dir, compute_plan, write_plan_outputs};
+use inflexa_catalog::lock::write_lock_channel;
 use inflexa_catalog::manifest::{
     parse_archive_entry, parse_manifest_line, select_smoke_target, verify_manifests, write_manifest,
 };
@@ -75,6 +76,17 @@ fn write_recipe(recipes_dir: &Path, folder: &str, yaml: &str) {
     let dir = recipes_dir.join(folder);
     fs::create_dir_all(&dir).expect("mkdir recipe");
     fs::write(dir.join("recipe.yaml"), yaml).expect("write recipe.yaml");
+}
+
+/// Plan `recipes` against the channel directory `chan`, and return the output of `dag-plan`,
+/// which holds one `recipes-<target>` directory for each target.
+async fn staged_plan(tmp: &Path, recipes: &Path, chan: &Path) -> PathBuf {
+    let (plan, loaded) = compute_plan(recipes, &format!("file://{}", chan.display()), None)
+        .await
+        .expect("plan");
+    let out = tmp.join("staged-plan");
+    write_plan_outputs(&out, &plan, &loaded).expect("write plan");
+    out
 }
 
 async fn spawn_http_server(
@@ -362,7 +374,6 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
         vec!["r-base-pkg", "r-mid-noarch", "r-top-pkg"]
     );
     assert_eq!(plan.targets.linux_aarch64, vec!["r-base-pkg", "r-top-pkg"]);
-    assert!(plan.arm64_needs_noarch);
     assert!(plan.has_work);
 
     let plan_out = tmp.path().join("plan-out");
@@ -421,7 +432,6 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
         partial.targets.linux_aarch64,
         vec!["r-base-pkg", "r-top-pkg"]
     );
-    assert!(!partial.arm64_needs_noarch);
 
     // 3. Lockfile check: matching live + planned absent populates planned_locked_archives (CF12)
     let lock_ok = tmp.path().join("ok.lock");
@@ -710,8 +720,12 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
     let staged = tmp.path().join("staged");
     let bplan = tmp.path().join("build-plan.json");
     let waves_tsv = tmp.path().join("waves.tsv");
+    let empty_chan = tmp.path().join("empty-chan");
+    fs::create_dir_all(&empty_chan).expect("mkdir");
     let cached_n = prepare_recipes_with_r_source_cache(
-        &r_src,
+        &staged_plan(tmp.path(), &r_src, &empty_chan)
+            .await
+            .join("recipes-linux-64"),
         &cache_dir,
         &staged,
         &bplan,
@@ -1855,7 +1869,6 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
                     "version": "1.0.0",
                     "noarch": false,
                     "expected_subdir": "linux-64",
-                    "rel_dir": "pkg-a",
                     "deps": [],
                     "source_sha256s": []
                 }
@@ -1953,32 +1966,8 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
         "cbc extra err: {err_cbc_ext}"
     );
 
-    // 7. KF46: root-level `recipe.yaml` emits `.` sentinel in `waves.tsv`, `py_ver = None` emits `-`
-    //    sentinel in `sdist-rows.tsv`, and `select_smoke_target` emits `-` sentinel for empty sha.
-    let root_rec = tmp.path().join("root-recipe");
-    fs::create_dir_all(&root_rec).expect("mkdir");
-    fs::write(
-        root_rec.join("recipe.yaml"),
-        "package:\n  name: r-root\n  version: \"1.0.0\"\nbuild:\n  number: 0\n",
-    )
-    .expect("write root recipe");
-    let root_waves = tmp.path().join("root-waves.tsv");
-    prepare_recipes_with_r_source_cache(
-        &root_rec,
-        &tmp.path().join("root-cache"),
-        &tmp.path().join("root-staged"),
-        &tmp.path().join("root-bplan.json"),
-        Some(&root_waves),
-        "linux-64",
-        "linux-64",
-    )
-    .await
-    .expect("prepare root recipe");
-    let w_txt = fs::read_to_string(&root_waves).expect("read waves");
-    let w_cols: Vec<&str> = w_txt.trim_end().split('\t').collect();
-    assert_eq!(w_cols.len(), 6, "waves.tsv row: {w_txt:?}");
-    assert_eq!(w_cols[2], ".", "KF46: root rel_dir must emit `.` sentinel");
-
+    // 7. KF46: `py_ver = None` emits `-` sentinel in `sdist-rows.tsv`, and `select_smoke_target`
+    //    emits `-` sentinel for empty sha.
     // `py_ver = None` in `fetch_locked_archives` emits `-` sentinel before glibc, and local `file://`
     // conda archives stage strictly in ephemeral `run_archives_dir/conda/` (never `cache_dir/conda/`, CF44).
     let local_c_bytes = b"LOCAL_FILE_CONDA".to_vec();
@@ -2564,7 +2553,7 @@ async fn c314_failing_first_regression_probes() {
     let kf66_plan = tmp.path().join("kf66-build-plan.json");
     fs::write(
         &kf66_plan,
-        r#"{"target_platform":"linux-64","noarch_build_platform":"linux-64","waves":[["r-foo"]],"recipes":{"r-foo":{"name":"r-foo","version":"1.0.0","expected_subdir":"noarch","noarch":true,"rel_dir":"r-foo","deps":[],"source_sha256s":[]}}}"#,
+        r#"{"target_platform":"linux-64","noarch_build_platform":"linux-64","waves":[["r-foo"]],"recipes":{"r-foo":{"name":"r-foo","version":"1.0.0","expected_subdir":"noarch","noarch":true,"deps":[],"source_sha256s":[]}}}"#,
     )
     .expect("write kf66 plan");
     let kf66_out_mf = tmp.path().join("kf66-rec.sha256");
@@ -2617,7 +2606,7 @@ async fn c314_failing_first_regression_probes() {
     let kf66_bad_sd_plan = tmp.path().join("kf66-bad-sd-plan.json");
     fs::write(
         &kf66_bad_sd_plan,
-        r#"{"target_platform":"linux-64","noarch_build_platform":"linux-64","waves":[["r-foo"]],"recipes":{"r-foo":{"name":"r-foo","version":"1.0.0","expected_subdir":"win-64","noarch":false,"rel_dir":"r-foo","deps":[],"source_sha256s":[]}}}"#,
+        r#"{"target_platform":"linux-64","noarch_build_platform":"linux-64","waves":[["r-foo"]],"recipes":{"r-foo":{"name":"r-foo","version":"1.0.0","expected_subdir":"win-64","noarch":false,"deps":[],"source_sha256s":[]}}}"#,
     )
     .expect("write bad sd plan");
     let res_bad_sd = write_res_dir(
@@ -2646,7 +2635,7 @@ async fn c314_failing_first_regression_probes() {
     let kf66_dup_plan = tmp.path().join("kf66-dup-plan.json");
     fs::write(
         &kf66_dup_plan,
-        r#"{"target_platform":"linux-64","noarch_build_platform":"linux-64","waves":[["r-a","R-a"]],"recipes":{"r-a":{"name":"r-a","version":"1.0.0","expected_subdir":"noarch","noarch":true,"rel_dir":"r-a","deps":[],"source_sha256s":[]},"R-a":{"name":"R-a","version":"1.0.0","expected_subdir":"noarch","noarch":true,"rel_dir":"R-a","deps":[],"source_sha256s":[]}}}"#,
+        r#"{"target_platform":"linux-64","noarch_build_platform":"linux-64","waves":[["r-a","R-a"]],"recipes":{"r-a":{"name":"r-a","version":"1.0.0","expected_subdir":"noarch","noarch":true,"deps":[],"source_sha256s":[]},"R-a":{"name":"R-a","version":"1.0.0","expected_subdir":"noarch","noarch":true,"deps":[],"source_sha256s":[]}}}"#,
     )
     .expect("write dup plan");
     let res_dup = tmp.path().join("kf66-res-dup");
@@ -2843,7 +2832,6 @@ fn write_build_plan(path: &Path, platform: &str, recipes: &[(&str, usize, bool, 
                 "version": "1.0.0",
                 "noarch": noarch,
                 "expected_subdir": if *noarch { "noarch" } else { platform },
-                "rel_dir": name,
                 "deps": deps,
                 "source_sha256s": [],
             }),
@@ -3082,4 +3070,235 @@ fn collect_wave_collects_each_recipe_that_has_a_build_result() {
             .count(),
         1
     );
+}
+
+/// `r-top` (compiled) needs `r-mid` (noarch), and `r-mid` needs `r-base-pkg` (compiled). The
+/// arm64 build stages no noarch recipe, thus only the plan sees the edge between the two.
+fn write_compiled_noarch_compiled_chain(recipes: &Path) {
+    write_recipe(
+        recipes,
+        "r-base-pkg",
+        "package:\n  name: r-base-pkg\n  version: \"1.0.0\"\nbuild:\n  number: 0\n",
+    );
+    write_recipe(
+        recipes,
+        "r-mid",
+        "package:\n  name: r-mid\n  version: \"1.0.0\"\nbuild:\n  noarch: generic\nrequirements:\n  run:\n  - r-base-pkg\n",
+    );
+    write_recipe(
+        recipes,
+        "r-top",
+        "package:\n  name: r-top\n  version: \"1.0.0\"\nbuild:\n  number: 0\nrequirements:\n  host:\n  - r-mid\n",
+    );
+}
+
+/// The waves of the arm64 build of `recipes` against `chan`, and the path of its build plan.
+async fn arm64_waves(tmp: &Path, recipes: &Path, chan: &Path) -> (Vec<Vec<String>>, PathBuf) {
+    let plan_out = staged_plan(tmp, recipes, chan).await;
+    let build_plan = tmp.join("build-plan.json");
+    prepare_recipes_with_r_source_cache(
+        &plan_out.join("recipes-linux-aarch64"),
+        &tmp.join("cache"),
+        &tmp.join("staged"),
+        &build_plan,
+        None,
+        "linux-aarch64",
+        "linux-64",
+    )
+    .await
+    .expect("prepare-recipes");
+    let doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&build_plan).expect("read build plan"))
+            .expect("build plan JSON");
+    let waves = serde_json::from_value(doc["waves"].clone()).expect("waves");
+    (waves, build_plan)
+}
+
+#[tokio::test]
+async fn build_order_goes_through_a_noarch_recipe_that_the_target_does_not_build() {
+    let expected = vec![vec!["r-base-pkg".to_string()], vec!["r-top".to_string()]];
+
+    let tmp = TempDir::new().expect("tempdir");
+    let recipes = tmp.path().join("recipes");
+    write_compiled_noarch_compiled_chain(&recipes);
+    let chan = tmp.path().join("chan");
+    fs::create_dir_all(&chan).expect("mkdir");
+    let (waves, build_plan) = arm64_waves(tmp.path(), &recipes, &chan).await;
+    assert_eq!(
+        waves, expected,
+        "the noarch recipe is absent from the channel"
+    );
+
+    let results = tmp.path().join("results");
+    fs::create_dir_all(&results).expect("mkdir results");
+    assert_eq!(
+        skipped_recipes(&build_plan, 2, &results, None).expect("skipped"),
+        vec![failure(
+            "r-top",
+            "linux-aarch64",
+            FailureStatus::Skipped,
+            &["r-base-pkg"]
+        )],
+        "r-top cannot install r-mid when r-base-pkg failed"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let recipes = tmp.path().join("recipes");
+    write_compiled_noarch_compiled_chain(&recipes);
+    let chan = tmp.path().join("chan");
+    write_repodata(
+        &chan,
+        "noarch",
+        &[("r-mid-1.0.0-h0_0.conda", "r-mid", "1.0.0", None)],
+    );
+    write_repodata(&chan, "linux-64", &[]);
+    write_repodata(&chan, "linux-aarch64", &[]);
+    let (waves, _) = arm64_waves(tmp.path(), &recipes, &chan).await;
+    assert_eq!(waves, expected, "the noarch recipe is live in the channel");
+}
+
+fn runtime_lock(records: &[(&str, bool)]) -> String {
+    let mut env = String::new();
+    let mut packages = String::new();
+    for (url, has_sha256) in records {
+        env.push_str(&format!("      - conda: {url}\n"));
+        packages.push_str(&format!("- conda: {url}\n"));
+        if *has_sha256 {
+            packages.push_str(&format!("  sha256: {}\n", "a".repeat(64)));
+        }
+    }
+    format!(
+        "version: 6\nenvironments:\n  default:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\n    packages:\n      linux-64:\n{env}packages:\n{packages}"
+    )
+}
+
+#[test]
+fn lock_channel_holds_the_conda_forge_records_of_the_runtime_only() {
+    let tmp = TempDir::new().expect("tempdir");
+    let read = |out: &Path, subdir: &str| -> serde_json::Value {
+        serde_json::from_str(
+            &fs::read_to_string(out.join(subdir).join("repodata.json")).expect("read repodata"),
+        )
+        .expect("repodata JSON")
+    };
+
+    let lock_text = fs::read_to_string(repo_root().join("pixi.lock")).expect("read pixi.lock");
+    for platform in ["linux-64", "linux-aarch64"] {
+        let out = tmp.path().join(platform);
+        let runtime = write_lock_channel(&repo_root().join("pixi.lock"), platform, &out)
+            .expect("lock channel");
+        let doc = read(&out, platform);
+        assert_eq!(
+            doc["info"]["base_url"],
+            format!("https://conda.anaconda.org/conda-forge/{platform}/")
+        );
+        let records = doc["packages.conda"].as_object().expect("records");
+        let count = |doc: &serde_json::Value| {
+            ["packages", "packages.conda"]
+                .iter()
+                .map(|section| doc[*section].as_object().expect("section").len())
+                .sum::<usize>()
+        };
+        assert_eq!(runtime.len(), count(&doc) + count(&read(&out, "noarch")));
+        let r_base: Vec<_> = records
+            .iter()
+            .filter(|(_, record)| record["name"] == "r-base")
+            .collect();
+        let [(file, record)] = r_base.as_slice() else {
+            panic!("the runtime holds one r-base: {r_base:?}");
+        };
+        let sha256 = record["sha256"].as_str().expect("sha256");
+        assert!(
+            lock_text.contains(&format!(
+                "- conda: https://conda.anaconda.org/conda-forge/{platform}/{file}\n  sha256: {sha256}\n"
+            )),
+            "{file} has the sha256 of the lock"
+        );
+    }
+
+    let own = tmp.path().join("own.lock");
+    fs::write(
+        &own,
+        runtime_lock(&[
+            (
+                "https://conda.anaconda.org/conda-forge/linux-64/zlib-1.3.2-h0_0.conda",
+                true,
+            ),
+            (
+                "https://packages.inflexa.dev/linux-64/r-foo-1.0.0-h0_0.conda",
+                true,
+            ),
+        ]),
+    )
+    .expect("write lock");
+    let runtime = write_lock_channel(&own, "linux-64", &tmp.path().join("own")).expect("own");
+    let names: Vec<&str> = runtime
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    assert_eq!(names, ["zlib"]);
+
+    for (label, record) in [
+        (
+            "other channel",
+            (
+                "https://conda.anaconda.org/bioconda/linux-64/samtools-1.0-h0_0.conda",
+                true,
+            ),
+        ),
+        (
+            "other platform",
+            (
+                "https://conda.anaconda.org/conda-forge/linux-aarch64/zlib-1.3.2-h0_0.conda",
+                true,
+            ),
+        ),
+        (
+            "no sha256",
+            (
+                "https://conda.anaconda.org/conda-forge/linux-64/zlib-1.3.2-h0_0.conda",
+                false,
+            ),
+        ),
+    ] {
+        let bad = tmp.path().join("bad.lock");
+        fs::write(&bad, runtime_lock(&[record])).expect("write lock");
+        let err = write_lock_channel(&bad, "linux-64", &tmp.path().join("bad")).expect_err(label);
+        assert!(
+            err.to_string()
+                .contains("not a conda-forge archive of linux-64 with a sha256"),
+            "{label}: {err}"
+        );
+    }
+    let err = write_lock_channel(&own, "linux-aarch64", &tmp.path().join("none"))
+        .expect_err("platform without packages");
+    assert!(
+        err.to_string()
+            .contains("platform `linux-aarch64` is absent"),
+        "{err}"
+    );
+}
+
+#[test]
+fn find_built_conda_ignores_the_source_cache_and_the_work_directories() {
+    let tmp = TempDir::new().expect("tempdir");
+    let out = tmp.path().join("out");
+    // The git source of `immunedeconv` has a directory `.conda`.
+    fs::create_dir_all(out.join("src_cache/git/checkouts/abc/.conda")).expect("mkdir source");
+    fs::create_dir_all(out.join("bld/rattler-build_r-foo/work")).expect("mkdir work");
+    fs::write(
+        out.join("bld/rattler-build_r-foo/work/fixture-1.0-h0_0.conda"),
+        b"fixture",
+    )
+    .expect("write fixture");
+    fs::create_dir_all(out.join("noarch")).expect("mkdir noarch");
+    let archive = out.join("noarch/r-foo-1.0.0-h0_0.conda");
+    fs::write(&archive, b"archive").expect("write archive");
+    let (_, file) = find_built_conda(&out, "r-foo", "1.0.0", "noarch").expect("one archive");
+    assert_eq!(file, "r-foo-1.0.0-h0_0.conda");
+
+    fs::create_dir_all(out.join("linux-64")).expect("mkdir linux-64");
+    fs::write(out.join("linux-64/r-foo-1.0.0-h0_0.conda"), b"second").expect("write second");
+    let err = find_built_conda(&out, "r-foo", "1.0.0", "noarch").expect_err("two archives");
+    assert!(err.to_string().contains("must emit exactly 1"), "{err}");
 }

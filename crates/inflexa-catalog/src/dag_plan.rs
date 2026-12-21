@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -87,7 +86,6 @@ pub struct DagPlan {
     pub target_specs: PlanTargetSpecs,
     pub skipped: PlanSkipped,
     pub counts: PlanCounts,
-    pub arm64_needs_noarch: bool,
     pub has_work: bool,
     pub lock_records_checked: usize,
     pub planned_locked_archives: Vec<PlannedLockedArchive>,
@@ -156,69 +154,53 @@ pub fn load_recipes(recipes_dir: &Path) -> Result<BTreeMap<String, LoadedRecipe>
     Ok(recipes)
 }
 
-pub fn topological_sort_absent(
-    absent_names: &BTreeSet<String>,
-    recipes: &BTreeMap<String, LoadedRecipe>,
-) -> Result<Vec<String>> {
-    let mut in_degree: BTreeMap<String, usize> =
-        absent_names.iter().map(|n| (n.clone(), 0usize)).collect();
-    let mut dependents: BTreeMap<String, Vec<String>> = absent_names
-        .iter()
-        .map(|n| (n.clone(), Vec::new()))
-        .collect();
+/// Name of the file in each `recipes-<target>` directory that holds its [`BuildOrder`].
+pub const BUILD_ORDER_FILE: &str = "build-order.json";
 
-    for name in absent_names {
-        let rec = recipes
-            .get(name)
-            .ok_or_else(|| CatalogError::Dag(format!("missing recipe metadata for {name:?}")))?;
-        for dep in &rec.deps {
-            if absent_names.contains(dep) {
-                if let Some(list) = dependents.get_mut(dep) {
-                    list.push(name.clone());
-                }
-                if let Some(deg) = in_degree.get_mut(name) {
-                    *deg += 1;
-                }
-            }
-        }
-    }
-
-    let mut heap: BinaryHeap<Reverse<String>> = in_degree
-        .iter()
-        .filter(|(_, deg)| **deg == 0)
-        .map(|(n, _)| Reverse(n.clone()))
-        .collect();
-    let mut order = Vec::with_capacity(absent_names.len());
-
-    while let Some(Reverse(node)) = heap.pop() {
-        order.push(node.clone());
-        if let Some(next_list) = dependents.get(&node) {
-            for nxt in next_list {
-                if let Some(deg) = in_degree.get_mut(nxt) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        heap.push(Reverse(nxt.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    if order.len() != absent_names.len() {
-        let cycle_nodes: Vec<String> = in_degree
-            .into_iter()
-            .filter(|(_, deg)| *deg > 0)
-            .map(|(n, _)| n)
-            .collect();
-        return Err(CatalogError::Dag(format!(
-            "dependency cycle detected among absent recipes: {}",
-            cycle_nodes.join(", ")
-        )));
-    }
-    Ok(order)
+/// The build order of one target. `dag-plan` writes it from the graph of all recipes, because
+/// the recipes of one target do not show an edge that goes through a recipe of another target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildOrder {
+    pub waves: Vec<Vec<String>>,
+    /// The recipes that each target needs before its build. A recipe that the target does not
+    /// build (noarch on the other arch, or live in the channel) brings its own needs with it.
+    pub needs: BTreeMap<String, BTreeSet<String>>,
 }
 
-pub fn compute_topological_waves(
+pub fn build_order(
+    targets: &BTreeSet<String>,
+    recipes: &BTreeMap<String, LoadedRecipe>,
+) -> Result<BuildOrder> {
+    let mut needs = BTreeMap::new();
+    for name in targets {
+        let recipe = recipes
+            .get(name)
+            .ok_or_else(|| CatalogError::Dag(format!("missing recipe metadata for {name:?}")))?;
+        let mut needed = BTreeSet::new();
+        let mut stack: Vec<&String> = recipe.deps.iter().collect();
+        while let Some(dep) = stack.pop() {
+            let Some(dep_recipe) = recipes.get(dep) else {
+                continue;
+            };
+            if needed.insert(dep.clone()) && !targets.contains(dep) {
+                stack.extend(&dep_recipe.deps);
+            }
+        }
+        needs.insert(name.clone(), needed);
+    }
+    let waves = compute_topological_waves(&needs)?;
+    Ok(BuildOrder { waves, needs })
+}
+
+/// Read the build order of `recipes_dir`, a `recipes-<target>` directory of `dag-plan`.
+pub fn read_build_order(recipes_dir: &Path) -> Result<BuildOrder> {
+    let path = recipes_dir.join(BUILD_ORDER_FILE);
+    serde_json::from_str(&read_file_bounded(&path, MAX_PLAN_BYTES)?)
+        .map_err(|err| CatalogError::Dag(format!("invalid {}: {err}", path.display())))
+}
+
+fn compute_topological_waves(
     deps_by_pkg: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Vec<Vec<String>>> {
     let mut in_degree: BTreeMap<String, usize> =
@@ -276,40 +258,11 @@ pub fn compute_topological_waves(
             .map(|(n, _)| n)
             .collect();
         return Err(CatalogError::Dag(format!(
-            "dependency cycle detected among staged recipes: {}",
+            "dependency cycle detected among absent recipes: {}",
             cycle_nodes.join(", ")
         )));
     }
     Ok(waves)
-}
-
-pub fn compute_arm64_needs_noarch(
-    absent_arm64: &BTreeSet<String>,
-    absent_noarch: &BTreeSet<String>,
-    absent_all: &BTreeSet<String>,
-    recipes: &BTreeMap<String, LoadedRecipe>,
-) -> bool {
-    if absent_arm64.is_empty() || absent_noarch.is_empty() {
-        return false;
-    }
-    let mut visited = BTreeSet::new();
-    let mut stack: Vec<String> = absent_arm64.iter().cloned().collect();
-    while let Some(cur) = stack.pop() {
-        if !visited.insert(cur.clone()) {
-            continue;
-        }
-        if let Some(rec) = recipes.get(&cur) {
-            for dep in &rec.deps {
-                if absent_noarch.contains(dep) {
-                    return true;
-                }
-                if absent_all.contains(dep) && !visited.contains(dep) {
-                    stack.push(dep.clone());
-                }
-            }
-        }
-    }
-    false
 }
 
 enum LockCheckStatus {
@@ -533,20 +486,9 @@ pub async fn compute_plan(
         (0, Vec::new())
     };
 
-    let absent_all: BTreeSet<String> = absent_x64.union(&absent_arm64).cloned().collect();
-    let topo_all = topological_sort_absent(&absent_all, &recipes)?;
-
-    let order_x64: Vec<String> = topo_all
-        .iter()
-        .filter(|n| absent_x64.contains(*n))
-        .cloned()
-        .collect();
-    let order_arm64: Vec<String> = topo_all
-        .iter()
-        .filter(|n| absent_arm64.contains(*n))
-        .cloned()
-        .collect();
-    let order_noarch: Vec<String> = topo_all
+    let order_x64 = build_order(&absent_x64, &recipes)?.waves.concat();
+    let order_arm64 = build_order(&absent_arm64, &recipes)?.waves.concat();
+    let order_noarch: Vec<String> = order_x64
         .iter()
         .filter(|n| absent_noarch.contains(*n))
         .cloned()
@@ -562,8 +504,6 @@ pub async fn compute_plan(
         ));
     }
 
-    let arm64_needs_noarch =
-        compute_arm64_needs_noarch(&absent_arm64, &absent_noarch, &absent_all, &recipes);
     let has_work = !order_x64.is_empty() || !order_arm64.is_empty();
 
     let specs_x64: Vec<PlannedTargetSpec> = order_x64
@@ -615,7 +555,6 @@ pub async fn compute_plan(
             linux_64: skipped_x64,
             linux_aarch64: skipped_arm64,
         },
-        arm64_needs_noarch,
         has_work,
         lock_records_checked,
         planned_locked_archives,
@@ -698,6 +637,15 @@ pub fn write_plan_outputs(
             })?;
             copy_dir_tree_no_symlinks(&rec.dir, &target_dir.join(name))?;
         }
+        let order = build_order(&list.iter().cloned().collect(), recipes)?;
+        let json = serde_json::to_string_pretty(&order).map_err(|err| {
+            CatalogError::Dag(format!("failed serializing {BUILD_ORDER_FILE}: {err}"))
+        })?;
+        let order_file = target_dir.join(BUILD_ORDER_FILE);
+        fs::write(&order_file, format!("{json}\n")).map_err(|source| CatalogError::Io {
+            path: order_file.display().to_string(),
+            source,
+        })?;
     }
 
     let plan_file = staging.path().join("plan.json");
@@ -730,6 +678,11 @@ pub fn write_plan_outputs(
         source,
     })?;
     Ok(())
+}
+
+pub fn read_plan(path: &Path) -> Result<DagPlan> {
+    serde_json::from_str(&read_file_bounded(path, MAX_PLAN_BYTES)?)
+        .map_err(|err| CatalogError::Dag(format!("invalid plan JSON {}: {err}", path.display())))
 }
 
 /// Validate `--recipes-dir` against `plan.json` (`CF02`) and return expected target count.

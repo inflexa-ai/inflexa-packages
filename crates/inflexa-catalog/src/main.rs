@@ -15,10 +15,11 @@ use inflexa_catalog::dag_common::{
     validate_smoke_channel_url, validate_test_prefix,
 };
 use inflexa_catalog::dag_plan::{check_plan_dir, compute_plan, write_plan_outputs};
-use inflexa_catalog::lock::verify_lock_file;
+use inflexa_catalog::lock::{verify_lock_file, write_lock_channel};
 use inflexa_catalog::manifest::{
     format_specs_for_platform, select_smoke_target, verify_manifests, write_manifest,
 };
+use inflexa_catalog::precheck::{PrecheckOptions, precheck, report_failures};
 use inflexa_catalog::r_sources::validate_r_sources_file;
 use inflexa_catalog::repodata::{
     PROBE_TIMEOUT_SECS, REPODATA_TIMEOUT_SECS, check_expected_archives_in_repodata,
@@ -36,7 +37,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
+fn run_async<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -99,6 +100,32 @@ struct DagPlanArgs {
     out_dir: PathBuf,
     #[arg(long)]
     lock: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct LockChannelArgs {
+    #[arg(long)]
+    lock: PathBuf,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    out_dir: PathBuf,
+}
+
+#[derive(Parser)]
+struct PrecheckArgs {
+    #[arg(long)]
+    plan_dir: PathBuf,
+    #[arg(long)]
+    lock: PathBuf,
+    #[arg(long)]
+    channel: String,
+    #[arg(long)]
+    rattler_build: PathBuf,
+    #[arg(long)]
+    work_dir: PathBuf,
+    #[arg(long)]
+    failures_out: PathBuf,
 }
 
 #[derive(Parser)]
@@ -480,14 +507,37 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                     compute_plan(&a.recipes_dir, &a.channel, a.lock.as_deref()).await?;
                 write_plan_outputs(&a.out_dir, &plan, &recipes)?;
                 println!(
-                    "planned {} linux-64 ({} noarch) and {} linux-aarch64 recipes (arm64_needs_noarch={})",
-                    plan.counts.linux_64,
-                    plan.counts.noarch,
-                    plan.counts.linux_aarch64,
-                    plan.arm64_needs_noarch
+                    "planned {} linux-64 ({} noarch) and {} linux-aarch64 recipes",
+                    plan.counts.linux_64, plan.counts.noarch, plan.counts.linux_aarch64
                 );
                 Ok(())
             })
+        }
+        "lock-channel" => {
+            let Some(a) = parse_sub_args::<LockChannelArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let runtime = write_lock_channel(&a.lock, &a.platform, &a.out_dir)?;
+            println!("{}", runtime.len());
+            Ok(())
+        }
+        "precheck" => {
+            let Some(a) = parse_sub_args::<PrecheckArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let live_channel = run_async(async {
+                let client = build_http_client(PROBE_TIMEOUT_SECS)?;
+                let state = probe_channel(&client, &a.channel, "linux-64").await?;
+                Ok((state == "ready").then(|| a.channel.clone()))
+            })?;
+            let failures = precheck(&PrecheckOptions {
+                plan_dir: a.plan_dir,
+                lock: a.lock,
+                live_channel,
+                rattler_build: a.rattler_build,
+                work_dir: a.work_dir,
+            })?;
+            report_failures(&a.failures_out, &failures)
         }
         "check-plan-dir" => {
             let Some(a) = parse_sub_args::<CheckPlanDirArgs>(&cmd, args.collect())? else {
@@ -857,6 +907,8 @@ Usage:
   inflexa-catalog validate-smoke-url [--local-http] [--no-check-exists] <url>
   inflexa-catalog probe-channel --channel <url> --platform <linux-64|linux-aarch64>
   inflexa-catalog dag-plan --recipes-dir <dir> --channel <url> --out-dir <dir> [--lock <path>]
+  inflexa-catalog lock-channel --lock <path> --platform <plat> --out-dir <dir>
+  inflexa-catalog precheck --plan-dir <dir> --lock <path> --channel <url> --rattler-build <bin> --work-dir <abs-dir> --failures-out <path>
   inflexa-catalog check-plan-dir --plan <plan.json> --target-platform <plat> --recipes-dir <dir>
   inflexa-catalog prepare-recipes --recipes-dir <dir> --cache-dir <dir> --out-recipes <dir> --plan-out <path> [--waves-tsv-out <path>] --target-platform <plat> --noarch-build-platform <plat>
   inflexa-catalog find-built-conda --recipe-out <dir> --name <n> --version <v> --subdir <sd>
