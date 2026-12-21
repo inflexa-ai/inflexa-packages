@@ -93,6 +93,36 @@ This proxy is strictly harder than S3/R2, never looser.
 ### 8. `inflexa-catalog check-lock` activates `https://packages.inflexa.dev` for `default` only
 `crates/inflexa-catalog/src/lock.rs` activates `R2_CHANNEL_URL` in `is_allowed_conda_location` when `env_name == "default"` (strict HTTPS, host `packages.inflexa.dev`, no port/userinfo/query/fragment/traversal/`%`, path `/<subdir>/<file>.conda` with `<subdir>` in `{noarch, linux-64, linux-aarch64}`). `tools` and `build` continue to disallow `packages.inflexa.dev`, and `tools` continues to ban all R packages.
 
+### 9. The published recipe is the source of the build facts of a compiled package
+
+conda-forge and bioconda keep the recipe of each package in `info/recipe/` of the archive. The generator takes the system packages, the script, the patches, and the rpaths from there. The R dependencies stay from `DESCRIPTION`, because our version of the package decides them. Measured on the closure of 2026-12-21 (755 recipes, 369 compiled):
+
+| Fact | Number |
+| --- | --- |
+| Compiled packages with a published recipe | 357 of 369 (269 conda-forge, 88 bioconda); 1 of them (`r-xgboost`) has no declared requirements |
+| Published version = our version | 227 of 357; the sha256 of the source is equal for 225 of the 226 that have one |
+| Templates that render with a closed set of variables, for both targets with the same result | 356 of 356 |
+| Scripts that differ from `R CMD INSTALL` on linux | 30 of 357 |
+| Recipes with patches | 17; with the patcher of `rattler-build`, 14 of the 16 usable ones apply to our version. The other 2 (`r-nmf`, `r-reticulate`) are older versions |
+| Scripts that read the network | 0 |
+| Pre-check of the closure with the published facts (prototype) | 0 failures on both arches, 21 s |
+| Local `linux-aarch64` builds with the published facts (prototype; the packages with a special script or a patch, and the `Rsamtools` chain) | 32 of 34 build and load. `r-reticulate` stops on its old patch (B15). `r-desctools` had no `r-gld` for R 4.6 in the probe, where conda-forge gave the R dependencies |
+
+**The four settled points**
+
+1. *A published recipe of an older version* applies whole, as for the same version. The requirements, the script, and the patches belong together. No measured case needs a different rule: the older scripts of `r-rprotobuflib`, `r-lme4`, `r-glmnet`, and `r-mcmcpack` build our versions. The older scripts of `r-glmmtmb`, `r-signac`, and `r-azimuth` have no build yet. `rattler-build` stops a script at its first failed command, thus a script that names an absent file fails the build of its package. Limit: a `sed` that finds no match does not fail, and then the source stays as upstream wrote it.
+2. *A patch that does not apply* stops the generator when the published version is our version, because the source is the same file. For an older version, the generator leaves the patch out and names it in its report: the code that the patch changes is not there anymore. A patch that still applies stays, because upstream did not make the change (`r-diffbind`, `r-graph`, `r-rhtslib`).
+3. *The licenses of the copied files.* Each conda-forge recipe ships `recipe-scripts-license.txt` (BSD-3-Clause). bioconda ships none, and its repository is MIT. The license file goes with the copied files into the recipe directory, thus `rattler-build` puts it into `info/recipe/` of our archive.
+4. *The trust in a copied script.* A script runs only in the build container, where the source of the same package and the conda-forge compilers already run: no credentials, no capabilities, read-only caches. conda-forge gets no new trust. bioconda is a new party. A script can also download more code: none of the 357 does, but the published `r-v8` (not in the catalog) downloads `libv8` with no checksum. A committed file pins the sha256 of each published archive, thus a new script needs a change of that file in a pull request.
+
+**Rejected**
+
+- The resolved host environment of the published build, or its `depends`: neither names the declared requirements, and `depends` has no script and no patch.
+- The published recipe of a noarch package: it has no build fact that we need, and it does harm. 24 data packages have no build (they download the data in `post-link.sh`), and `r-spacexr` installs from GitHub in its script.
+- The newest published recipe at generate time, with no committed pin: the script that runs on a builder could change with no review.
+
+**Not covered:** a library that only a newer version of a package needs, an upstream version that does not compile (`r-cytolib`), a compiler crash (`r-marquee`), and a published artifact whose facts change later. The channel has the same name and version, thus `dag-plan` does not build it again.
+
 ## Responsibility map
 
 Each row is one rule that this change enforces.
@@ -124,6 +154,16 @@ Each row is one rule that this change enforces.
 | B8 | Only a dry run reads or writes kept outputs (user, 2026-12-21: this changes `C295` for dry runs only). A run that publishes builds each output. | `packages.yml` (`--kept-outputs` only in the `dry-run` branch) | `catalog_integration.rs` (workflow guard) | |
 | B9 | A kept output has the key of each input that can change it: the files of the recipe (they pin the sources and the patches), the image digest, the platforms, `build.sh` (it sets the flags), and the name and `sha256` of each package of the build and host environments. An output is kept under the key from its own archive, not under the key from before the build. | `output_key.rs` (`output_keys`), `build.sh` | `dag_ci.rs` `output_key_changes_with_each_input_and_is_the_same_before_and_after_the_build`; `test.sh` `[2/7]` (`kg-next`) | |
 | B10 | No build container mounts the kept outputs, and a kept output passes the same checks as a new output. | `build.sh` (`--kept-outputs` outside `--cache-dir`, `_build-one`) | `test.sh` `[2/7]` (`kg-in-cache`) | |
+| B11 | One published recipe is the source of each build fact of a compiled package: the system packages of `build`, `host`, and `run`, the script with its files, the patches, and the rpaths. `DESCRIPTION` is the only source of the R packages. The fixed tool set (B17) is the only addition. | missing (`published.rs`, `builder.rs`) | missing: `generate` on a fixture recipe of `r-rjags` (script, files, rpath) and `Rsamtools` (`liblzma-devel`) | Dry runs 3, 4, 6: `r-affyio`, `r-png`, `r-rhtslib`, `r-xml`, `r-magick`, `r-rsamtools`, `r-rjags`, `r-arrow` |
+| B12 | `sysreqs.rs` translates `SystemRequirements` only for a compiled package whose pin row says that it has no published recipe, and for the run-time programs of a noarch package (`pandoc`). A noarch package never takes a published recipe. | missing (`builder.rs`) | missing: a noarch fixture with a published recipe and `post-link.sh`; a compiled fixture with an empty row | |
+| B13 | `r-published.json` pins the URL and the sha256 of the published archive of each compiled package, or says that there is none. `generate` reads the archive only after the sha256 agrees. A compiled package with no row stops the run and names the package. `generate --update-published` is the only writer. No row is written by hand, and no row holds a build fact. With no `--published`, `generate` uses the translation only, as today: this is the build of one package on demand. `packages.yml` always passes `--published`. | missing (`published.rs`) | missing: a wrong sha256, a missing row, an update that adds and removes a row | |
+| B14 | The template renders with a closed set of variables, functions, and selectors. An unknown name, an unknown format, or a result that differs between the two targets stops the run and names the package. | missing (`published.rs`) | missing: an unknown selector, a requirement for one target only; an ignored live test renders each pin | |
+| B15 | A published recipe of an older version applies whole. A patch that does not apply stops the run for the same version. For an older version, the generator leaves it out and names it in the report. The check uses the patcher of `rattler-build` (`flickzeug`) with the same settings, thus the builder gives the same answer. | missing (`published.rs`) | missing: the same patch on the same version and on a newer version | `r-nmf`, `r-reticulate` |
+| B16 | The script, its files, and the patches apply only when the published source is the R source archive (`src/contrib/<Package>_<version>.tar.gz`), because they name paths from the root of the source. For another source tree, only the requirements apply. | missing (`published.rs`) | missing: a fixture with the source tree of `r-arrow` (`r/.`) | `r-arrow`, `r-azimuth`, `r-presto` |
+| B17 | The fixed tool set of a compiled recipe holds the compilers and each tool that the conda-forge build environment brings and the `provisioner` image does not. A published recipe does not name such a tool. | missing (`builder.rs` `COMPILED_BUILD`: add `patch`, delete the `hdf5r` override) | missing: `generate` of a compiled package lists `patch` | Dry run 5: `r-hdf5r` |
+| B18 | Each recipe directory with a copied file holds the license text of that file. | missing (`published.rs`; the bioconda text is in the crate) | missing: a conda-forge and a bioconda fixture | |
+| B19 | No copied code runs before the build container, and no copied code runs at the user. The generator reads the script and the patches as data. It copies only regular files inside `info/recipe/`, and never a link script (`*-link.sh`, `*-unlink.sh`). The sizes of the archive and of the files, and the steps of the render, have limits. | missing (`published.rs`) | missing: a link script, a symlink, a path outside of the directory, a render that does not end | |
+| B20 | `precheck` solves each recipe with its published facts before a builder starts, also a recipe with `pin_compatible` in `run`. | `precheck.rs` (B3); missing: `RenderedRequirements.run` reads strings only, and a pin stops the whole pre-check | missing: `test.sh` `[2/7]` with a pin in `run` | Prototype, 2026-12-22 |
 
 ### Access
 
@@ -133,6 +173,9 @@ Each row is one rule that this change enforces.
 | Maintainer `workflow_dispatch` (`publish_mode=dry-run`) | Runs `plan`, `build-amd64`, `build-arm64`, `catalog-gate` | Self-hosted builders + live R2 read-only repodata | Allowed; zero R2 write credentials; `publish` and `smoke-live` skipped. |
 | Maintainer `workflow_dispatch` on `main` (`publish_mode=test-prefix`) | Runs full pipeline + `publish` + `smoke-live` | `s3://<R2_BUCKET>/<test_prefix>` via `environment: r2-publish` | Allowed on `refs/heads/main` only; production root subdirs untouched. |
 | Maintainer `workflow_dispatch` on `main` (`publish_mode=production`) | Runs full pipeline + `publish` + `smoke-live` | `s3://<R2_BUCKET>` root via `environment: r2-publish` | Allowed on `refs/heads/main` only, after user approves the first real publication. |
+| Maintainer of a conda-forge or bioconda feedstock | Changes a build script or a patch | The feedstock | No effect on us until a pull request changes the sha256 in `r-published.json` (B13). |
+| `plan` job (`generate`) | Reads the pinned archives over HTTPS | conda-forge, bioconda | Allowed after the sha256 check. It reads the files and runs none of them (B19). |
+| Copied script in the build container | Runs with the source of its package | Self-hosted builder | Allowed with the limits of D2: no credentials, no capabilities, `:ro` caches. It has the network, as each package source has today. |
 | Anonymous `pixi` / `rattler` client | HTTP `GET`/`HEAD` on `https://packages.inflexa.dev` | Public R2 custom domain | Allowed (read-only); anonymous `PUT` rejected with HTTP 401/403. |
 
 ### Copies
@@ -140,6 +183,8 @@ Each row is one rule that this change enforces.
 | Copy | Key | Writer | Invalidation | Maximum staleness |
 | --- | --- | --- | --- | --- |
 | Persistent host archive cache (`/var/cache/inflexa-builder/<branch-slug>/archives/{conda,pypi,r-sources}/`) | Content-addressed by repo-anchored archive SHA-256 (`pixi.lock` / `r-sources.toml`); compressed downloaded archives ONLY — zero extracted trees and zero build outputs (`built-wheels/` and `built-conda/` deleted unconditionally, `C295`) | Host `inflexa-catalog` ONLY; build/sdist containers receive `:ro` mount ONLY; separate cache dir per branch (`TF13`) | Re-verified against repo anchor SHA-256 by `inflexa-pkg extract` before every per-run fresh extraction | 0 (content-addressed immutable downloaded archives) |
+| Pins of the published recipes (`r-published.json`, committed) | Package name; the value is the URL and the sha256 | `generate --update-published`, run by a person, in a pull request | A person runs the update again, for example when a build fails or for a new Bioconductor release | No limit: B15 applies to an old recipe, and an archive that the channel does not serve anymore stops the run |
+| Facts of a published recipe in `recipes/r-<name>/` (requirements, `build.sh`, files, patches, license) | The sha256 of the published archive and our source | `generate` | Made again in each run of `plan`. B9 puts each file into the key of a kept output | 0 |
 | Lock channel (`<work>/lock-channel*/`, `repodata.json` only) | `pixi.lock` of the commit, and the arch | `inflexa-catalog lock-channel` in `build.sh`, and `precheck` | Made again in each run, in the temporary directory of the run | 0 |
 | Predicted channel (`<work>/predicted-channel/`, `repodata.json` only, never a source of a build) | The plan of the run | `precheck` after each wave | Made again in each run | 0 |
 | Kept outputs of dry runs (`<cache>/<branch-slug>/dry-run-outputs/<key>/`) | Hash of each input of the output (B9) | `build.sh --kept-outputs` on the host after each check of the output | A different input gives a different key. An entry that no dry run used for 14 days is deleted | 0 (the key holds each input) |
@@ -155,7 +200,15 @@ Each row is one rule that this change enforces.
 | `build-amd64` and `catalog-gate (amd64)` (or two dispatches on `amd64`) | Shared non-canceling concurrency group `inflexa-builder-amd64` (`cancel-in-progress: false`) serializes all jobs sharing `/var/cache/inflexa-builder` on the `amd64` builder. |
 | `build-arm64` and `catalog-gate (arm64)` (or two dispatches on `arm64`) | Shared non-canceling concurrency group `inflexa-builder-arm64` (`cancel-in-progress: false`) serializes all jobs sharing `/var/cache/inflexa-builder` on the `arm64` builder. |
 | `build-amd64` and `build-arm64` in one run | `build-arm64` runs after `build-amd64` so `noarch` archives built once on `amd64` are handed to `arm64`; `catalog-gate` (`amd64` and `arm64`) runs in parallel on the two builders after `build-arm64`. |
+| Two pull requests that update `r-published.json` | One row for each line, in name order: git merges different rows, and reports a conflict for the same row. |
+| `generate` while conda-forge publishes a new build | No effect: `generate` reads the pinned archive, not the index. Only `--update-published` reads the index. |
 | Parallel recipe builds within one builder | Host `xargs -0 -P <BUILDS>` schedules independent topological-wave recipes concurrently in separate ephemeral `provisioner` containers (each with its own private `/out:rw` and a make jobserver of `rattler-build` with `<JOBS>` slots), indexing intra-DAG outputs between waves with `scripts/index-channel.sh fs`. |
+
+### Questions for the user
+
+1. **`r-arrow` (open before).** With the published recipe, it needs 6 more libraries of the same `libarrow` build. The pre-check finds a solution with the runtime on both arches. The archives are 6 MiB, plus their own dependencies (`aws-sdk-cpp` for S3, `libthrift`, `libutf8proc`). Add them to the runtime (`pixi.toml`), or let `r-arrow` bring them on demand?
+2. **`r-cytolib` and `r-marquee` (open before).** No rule of this map builds them.
+3. **The override of `V8`.** It is the last per-package entry after this change (`arrow`, `systemfonts`, and `hdf5r` go away). `V8` is not in the catalog, but a user can build it on demand. Its published recipe sets `DOWNLOAD_STATIC_LIBV8=1`, thus the build downloads `libv8` with no checksum. Our override pins the same archive with a sha256. Proposal: keep the override.
 
 ## Answers
 
