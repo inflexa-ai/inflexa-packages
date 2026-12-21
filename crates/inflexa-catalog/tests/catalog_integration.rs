@@ -2282,6 +2282,19 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             body.contains("--lock pixi.lock"),
             "{bjob} must resolve the packages of the runtime from pixi.lock"
         );
+        let kept: Vec<(&str, &str)> = body
+            .lines()
+            .zip(body.lines().skip(1))
+            .filter(|(_, line)| line.contains("--kept-outputs"))
+            .collect();
+        assert!(
+            matches!(
+                kept.as_slice(),
+                [(condition, _)]
+                    if condition.trim() == r#"if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then"#
+            ),
+            "{bjob} must read kept outputs in a dry run only: {kept:?}"
+        );
         assert!(
             body.contains("reconciled_manifest_sha256")
                 && body.contains("manifest-reconciled.sha256"),

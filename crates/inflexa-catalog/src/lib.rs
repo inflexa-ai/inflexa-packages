@@ -3,6 +3,7 @@ pub mod dag_common;
 pub mod dag_plan;
 pub mod lock;
 pub mod manifest;
+pub mod output_key;
 pub mod precheck;
 pub mod r_sources;
 pub mod repodata;

@@ -104,7 +104,7 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 
 ### Builder cache and reproducibility invariants
 
-- **Builder caches (Rule 3):** A builder cache holds only SHA-256-verified downloaded archives (`conda/`, `pypi/`, `r-sources/`) and the builder image. It never holds extracted trees and never holds build outputs (`built-wheels/` or `built-conda/`). Each branch uses its own cache directory.
+- **Builder caches (Rule 3):** A builder cache holds only SHA-256-verified downloaded archives (`conda/`, `pypi/`, `r-sources/`) and the builder image. It never holds extracted trees and, for a run that publishes, never holds build outputs (`built-wheels/` or `built-conda/`). Each branch uses its own cache directory. A dry run can keep its outputs for the next dry run (`build.sh --kept-outputs`), under a key of each input. No build container mounts them, and a run that publishes never reads them.
 - **Published channel as the only output cache:** A rebuild that produces a different `sha256` for an already-published `(name, version, file name)` never overwrites the published object. The run reports a reproducibility finding and uses the published artifact.
 
 ## Catalog and lockfile workflow

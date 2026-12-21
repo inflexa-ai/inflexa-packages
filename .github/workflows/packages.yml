@@ -12,11 +12,14 @@ name: Packages DAG CI & R2 Publish
 #   `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
 #   per-builder non-canceling concurrency groups, verify SHA-256 digests of the
 #   hosted static musl `inflexa-pkg` and `inflexa-catalog` artifacts, keep
-#   archive-only branch-scoped caches (zero build-output caches, C295), and
+#   archive-only branch-scoped caches (a run that publishes has zero build-output caches, C295), and
 #   never receive R2 credentials. `publish` runs on a fresh GitHub-hosted runner
 #   in `environment: r2-publish` on `refs/heads/main` only when `publish_mode`
 #   is `test-prefix` or `production`, verifying independent manifest SHA-256 job
 #   outputs before writing any byte to R2.
+# - In `dry-run` mode, a builder takes the output of an earlier dry run when no
+#   input of the recipe changed (`build.sh --kept-outputs`). A run that publishes
+#   never reads these outputs.
 # - In `dry-run` mode, each builder builds each recipe that does not need a
 #   failed recipe (`build.sh --keep-going`), skips its package gate when a
 #   recipe failed, and fails at the end with the list in the job summary.
@@ -414,7 +417,7 @@ jobs:
 
           keep_going=()
           if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then
-            keep_going=(--keep-going)
+            keep_going=(--keep-going --kept-outputs "${cache_root%/archives}/dry-run-outputs")
           fi
           # With --keep-going, build.sh writes a non-empty build-failures.json only after each wave and each manifest.
           recipes_failed="false"
@@ -585,7 +588,7 @@ jobs:
 
           keep_going=()
           if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then
-            keep_going=(--keep-going)
+            keep_going=(--keep-going --kept-outputs "${cache_root%/archives}/dry-run-outputs")
           fi
           recipes_failed="false"
           if ! bash scripts/dag-ci/build.sh \

@@ -5,29 +5,23 @@
 # - Zero format parsing and zero graph algorithms in bash (`inflexa-catalog` owns all
 #   recipe parsing, topological waves, channel probing, manifest checks, and C295
 #   reproducibility reconciliation; `inflexa-pkg extract` owns all archive unpacking).
-# - Zero persistent build-output caches (`built-conda/` deleted unconditionally, C295).
+# - A run that publishes has zero persistent build-output caches (C295). A dry run can keep its
+#   outputs for the next dry run (`--kept-outputs`), and no build container mounts them.
 # - `--cache-dir` holds ONLY SHA-256-verified downloaded archives (`r-sources/`)
 #   and is mounted `:ro` into every build container (never build outputs, C295/C301).
 set -euo pipefail
 
 export LC_ALL=C
 
+# A kept output that no dry run used for this number of days is deleted.
+readonly KEPT_OUTPUT_DAYS=14
+
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/dag-ci/common.sh
 source "${SCRIPT_DIR}/common.sh"
 
-# Internal per-recipe worker invoked by `xargs -P` for one topological wave.
-if [[ "${1:-}" == "_build-one" ]]; then
-  shift
-  row="$1"
-  IFS=$'\t' read -r _wave pkg_name exp_sd pkg_ver is_noarch <<<"${row}"
-
-  recipe_out="${DAG_TMP_WORK}/recipe-out/${pkg_name}"
-  recipe_cache="${DAG_TMP_WORK}/recipe-cache/${pkg_name}"
-  log_file="${DAG_TMP_WORK}/logs/${pkg_name}.log"
-  mkdir -p -- "${recipe_out}" "${recipe_cache}" "${DAG_TMP_WORK}/logs" "${DAG_TMP_WORK}/pending" "${DAG_TMP_WORK}/results"
-  chmod 0755 "${recipe_out}" "${recipe_cache}"
-
+# Set `docker_args` and `rb_channels` to the container and the channels of each `rattler-build` run.
+set_rattler_build_args() {
   set_docker_loopback_args
   docker_args=(
     --rm
@@ -38,14 +32,9 @@ if [[ "${1:-}" == "_build-one" ]]; then
     -e HOME=/tmp/home
     -e RATTLER_CACHE_DIR=/tmp/rattler-cache
     -e LC_ALL=C
-    -v "${DAG_STAGED_RECIPES}/${pkg_name}:/recipe:ro"
-    -v "${recipe_out}:/out:rw"
-    -v "${DAG_CACHE_ABS}:/cache:ro"
-    -v "${recipe_cache}:/tmp/rattler-cache:rw"
     -v "${DAG_INTRA_CHAN}:/intra-channel:ro"
     -v "${DAG_LOCK_CHAN}:/lock-channel:ro"
   )
-
   rb_channels=(--channel "file:///intra-channel")
   if [[ -n "${DAG_NOARCH_ABS}" ]]; then
     docker_args+=(-v "${DAG_NOARCH_ABS}:/noarch-channel:ro")
@@ -59,9 +48,54 @@ if [[ "${1:-}" == "_build-one" ]]; then
   fi
   # With strict priority, each package name that the runtime holds resolves from pixi.lock only.
   rb_channels+=(--channel "file:///lock-channel" --channel conda-forge)
+}
+
+# output_keys <render>: print `<package>\t<key>` for each output of a render (`inflexa-catalog output-keys`).
+output_keys() {
+  "${DAG_CATALOG_BIN}" output-keys \
+    --rendered "$1" \
+    --recipes-dir "${DAG_STAGED_RECIPES}" \
+    --image "${DAG_PROVISIONER_IMAGE}" \
+    --target-platform "${DAG_TARGET_PLATFORM}" \
+    --noarch-build-platform "${DAG_NOARCH_BUILD_PLATFORM}" \
+    --build-script "${SCRIPT_DIR}/build.sh"
+}
+
+# Internal per-recipe worker invoked by `xargs -P` for one topological wave.
+if [[ "${1:-}" == "_build-one" ]]; then
+  shift
+  row="$1"
+  IFS=$'\t' read -r _wave pkg_name exp_sd pkg_ver is_noarch <<<"${row}"
+
+  recipe_out="${DAG_TMP_WORK}/recipe-out/${pkg_name}"
+  recipe_cache="${DAG_TMP_WORK}/recipe-cache/${pkg_name}"
+  log_file="${DAG_TMP_WORK}/logs/${pkg_name}.log"
+  mkdir -p -- "${recipe_out}" "${recipe_cache}" "${DAG_TMP_WORK}/logs" "${DAG_TMP_WORK}/pending" "${DAG_TMP_WORK}/results"
+  chmod 0755 "${recipe_out}" "${recipe_cache}"
+
+  kept_output=""
+  if [[ -n "${DAG_KEPT_OUTPUTS}" ]]; then
+    key="$(awk -F'\t' -v name="${pkg_name}" '$1 == name { print $2 }' "${DAG_TMP_WORK}/output-keys.tsv")"
+    if [[ -n "${key}" && -d "${DAG_KEPT_OUTPUTS}/${key}" ]]; then
+      kept_output="${DAG_KEPT_OUTPUTS}/${key}"
+    fi
+  fi
 
   rc=0
-  docker run "${docker_args[@]}" \
+  if [[ -n "${kept_output}" ]]; then
+    echo "build.sh: ${pkg_name}: output of an earlier dry run"
+    mkdir -p -- "${recipe_out}/${exp_sd}"
+    cp -- "${kept_output}"/*.conda "${recipe_out}/${exp_sd}/"
+    touch -- "${kept_output}"
+  else
+    set_rattler_build_args
+    docker_args+=(
+      -v "${DAG_STAGED_RECIPES}/${pkg_name}:/recipe:ro"
+      -v "${recipe_out}:/out:rw"
+      -v "${DAG_CACHE_ABS}:/cache:ro"
+      -v "${recipe_cache}:/tmp/rattler-cache:rw"
+    )
+    docker run "${docker_args[@]}" \
     "${DAG_PROVISIONER_IMAGE}" \
     /bin/bash -euo pipefail -c '
       export PATH=/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -74,6 +108,7 @@ if [[ "${1:-}" == "_build-one" ]]; then
       chmod 0644 /out/*/*.conda 2>/dev/null || true
     ' -- "${DAG_TARGET_PLATFORM}" "${DAG_NOARCH_BUILD_PLATFORM}" "${DAG_JOBS_PER_BUILD}" "${rb_channels[@]}" \
     >"${log_file}" 2>&1 || rc=$?
+  fi
   rm -rf -- "${recipe_cache}"
   if [[ "${rc}" -ne 0 ]]; then
     echo "error: rattler-build failed for '${pkg_name}':" >&2
@@ -116,6 +151,18 @@ if [[ "${1:-}" == "_build-one" ]]; then
     --noarch "${is_noarch}" \
     ${reconcile_args[@]+"${reconcile_args[@]}"} \
     --result-out "${DAG_TMP_WORK}/pending/${pkg_name}.json")"
+  if [[ -n "${DAG_KEPT_OUTPUTS}" && -z "${kept_output}" ]]; then
+    IFS=$'\t' read -r _ key <<<"$(output_keys "${verify_dir}/${stem}/info/recipe/rendered_recipe.yaml")"
+    keep_dir="$(mktemp -d "${DAG_KEPT_OUTPUTS}/.new.XXXXXXXXXX")"
+    cp -- "${archive_path}" "${keep_dir}/"
+    chmod 0755 "${keep_dir}"
+    # A rename is atomic, thus no reader sees a part of an output.
+    if [[ -e "${DAG_KEPT_OUTPUTS}/${key}" ]]; then
+      rm -rf -- "${keep_dir}"
+    else
+      mv -- "${keep_dir}" "${DAG_KEPT_OUTPUTS}/${key}"
+    fi
+  fi
   rm -rf -- "${verify_dir}"
 
   # C295 + Rule 1: when reconciled to an already-published artifact, verify the downloaded
@@ -163,7 +210,11 @@ usage: build.sh \
   [--noarch-channel <dir> --noarch-manifest <sha256>:<path>] \
   [--parallel-builds <BUILDS[:JOBS]>] \
   [--keep-going] \
-  [--upstream-failures <build-failures.json>]
+  [--upstream-failures <build-failures.json>] \
+  [--kept-outputs <dir>]
+
+--kept-outputs is for dry runs only: it takes each output whose inputs did not change from an
+earlier dry run, and keeps the new outputs. A run that publishes must build each output.
 EOF
   exit 2
 }
@@ -187,6 +238,7 @@ noarch_manifest_spec=""
 parallel_builds="4:4"
 keep_going="false"
 upstream_failures=""
+kept_outputs=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -209,6 +261,7 @@ while [[ $# -gt 0 ]]; do
     --parallel-builds) parallel_builds="${2:-}"; shift 2 ;;
     --keep-going) keep_going="true"; shift ;;
     --upstream-failures) upstream_failures="${2:-}"; shift 2 ;;
+    --kept-outputs) kept_outputs="${2:-}"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "error: unknown flag: $1" >&2; usage ;;
   esac
@@ -262,6 +315,17 @@ done
 mkdir -p -- "${output_dir}" "${cache_dir}"
 output_abs="$(real_dir "${output_dir}")"
 cache_abs="$(real_dir "${cache_dir}")"
+
+kept_abs=""
+if [[ -n "${kept_outputs}" ]]; then
+  mkdir -p -- "${kept_outputs}"
+  kept_abs="$(real_dir "${kept_outputs}")"
+  if [[ "${kept_abs}/" == "${cache_abs}/"* ]]; then
+    echo "error: --kept-outputs must be outside --cache-dir, which each build container mounts" >&2
+    exit 1
+  fi
+  find "${kept_abs}" -mindepth 1 -maxdepth 1 -type d -mtime "+${KEPT_OUTPUT_DAYS}" -exec rm -rf -- {} +
+fi
 
 tmp_work="$(mktemp_dir)"
 cleanup() { rm -rf -- "${tmp_work}"; }
@@ -393,6 +457,7 @@ export DAG_R2_CHANNEL_ARG="${r2_channel_arg}"
 export DAG_LOCAL_CHAN_ABS="${local_chan_abs}"
 export DAG_JOBS_PER_BUILD="${jobs_per_build}"
 export DAG_UID_GID="${uid_gid}"
+export DAG_KEPT_OUTPUTS="${kept_abs}"
 
 upstream_args=()
 if [[ -n "${upstream_failures}" ]]; then
@@ -414,6 +479,31 @@ while [[ "${wave_idx}" -le "${total_waves}" ]]; do
   wave_names="$(awk -F'\t' '{ printf "%s%s", (NR>1?", ":""), $2 }' "${wave_file}")"
   wave_len="$(wc -l < "${wave_file}" | tr -d ' ')"
   echo "build.sh: wave ${wave_idx}/${total_waves} (${wave_len} recipe(s)): ${wave_names}"
+
+  if [[ -n "${kept_abs}" && -s "${wave_file}" ]]; then
+    set_rattler_build_args
+    mkdir -p -- "${tmp_work}/render-cache"
+    render_args=()
+    while IFS=$'\t' read -r _ pkg_name _; do
+      render_args+=(--recipe "/recipes/${pkg_name}/recipe.yaml")
+    done < "${wave_file}"
+    # A recipe without a key builds, and its build reports the error.
+    if docker run "${docker_args[@]}" \
+      -v "${staged_recipes}:/recipes:ro" \
+      -v "${tmp_work}/render-cache:/tmp/rattler-cache:rw" \
+      "${provisioner_image}" \
+      /opt/build/bin/rattler-build build --no-config --render-only --with-solve --continue-on-failure \
+      --log-style plain --color never --channel-priority strict \
+      --target-platform "${target_platform}" --noarch-build-platform "${noarch_build_platform}" \
+      "${rb_channels[@]}" "${render_args[@]}" \
+      > "${tmp_work}/wave-render.json" 2> "${tmp_work}/wave-render.log"; then
+      output_keys "${tmp_work}/wave-render.json" > "${tmp_work}/output-keys.tsv"
+    else
+      echo "build.sh: wave ${wave_idx}/${total_waves}: no output keys, thus each recipe builds:" >&2
+      tail -n 20 "${tmp_work}/wave-render.log" >&2
+      : > "${tmp_work}/output-keys.tsv"
+    fi
+  fi
 
   # Fixed-width parallel worker pool over one ephemeral container per recipe (Rule 2, TF12).
   # Use NUL-delimited `xargs -0 -n 1` so tab-separated fields stay intact on both BSD and GNU xargs.

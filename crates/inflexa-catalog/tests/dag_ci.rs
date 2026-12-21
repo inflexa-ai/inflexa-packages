@@ -18,6 +18,7 @@ use inflexa_catalog::lock::write_lock_channel;
 use inflexa_catalog::manifest::{
     parse_archive_entry, parse_manifest_line, select_smoke_target, verify_manifests, write_manifest,
 };
+use inflexa_catalog::output_key::{BuildInputs, output_keys};
 use inflexa_catalog::repodata::{
     LiveArchiveRecord, LiveChannelIndex, ReconcileOutcome, fetch_channel_index, probe_channel,
     reconcile_archive_against_published, validate_repodata_file,
@@ -3301,4 +3302,92 @@ fn find_built_conda_ignores_the_source_cache_and_the_work_directories() {
     fs::write(out.join("linux-64/r-foo-1.0.0-h0_0.conda"), b"second").expect("write second");
     let err = find_built_conda(&out, "r-foo", "1.0.0", "noarch").expect_err("two archives");
     assert!(err.to_string().contains("must emit exactly 1"), "{err}");
+}
+
+#[test]
+fn output_key_changes_with_each_input_and_is_the_same_before_and_after_the_build() {
+    let tmp = TempDir::new().expect("tempdir");
+    let recipes = tmp.path().join("recipes");
+    write_recipe(&recipes, "r-foo", "package:\n  name: r-foo\n");
+    let patch = recipes.join("r-foo/fix.patch");
+    fs::write(&patch, "patch 1").expect("write patch");
+    let script = tmp.path().join("build.sh");
+    fs::write(&script, "flags 1").expect("write script");
+    let render = |build_sha: &str, host_sha: &str| {
+        serde_json::json!({
+            "recipe": { "package": { "name": "r-foo", "version": "1.0.0" } },
+            "finalized_dependencies": {
+                "build": { "specs": [], "resolved": [{ "name": "make", "sha256": build_sha }] },
+                "host": { "specs": [], "resolved": [
+                    { "name": "zlib", "sha256": host_sha },
+                    { "name": "r-base", "sha256": "bb" },
+                ] },
+                "run": { "depends": [] },
+            },
+        })
+    };
+    let rendered = tmp.path().join("rendered");
+    let key = |text: String, image: &str, target: &str| {
+        fs::write(&rendered, text).expect("write render");
+        let inputs = BuildInputs {
+            image,
+            target_platform: target,
+            noarch_build_platform: "linux-64",
+            build_script: &script,
+        };
+        output_keys(&rendered, &recipes, &inputs).map(|keys| {
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].0, "r-foo");
+            keys[0].1.clone()
+        })
+    };
+    let image = "provisioner@sha256:01";
+    let wave = |build: &str, host: &str| serde_json::json!([render(build, host)]).to_string();
+    let base = key(wave("aa", "cc"), image, "linux-64").expect("key");
+
+    let in_archive = yaml_serde::to_string(&render("aa", "cc")).expect("YAML");
+    assert_eq!(
+        key(in_archive, image, "linux-64").expect("archive key"),
+        base
+    );
+
+    let mut keys = BTreeSet::from([base.clone()]);
+    let mut differs = |label: &str, other: String| {
+        assert!(
+            keys.insert(other),
+            "the key does not change with the {label}"
+        );
+    };
+    differs(
+        "build package",
+        key(wave("ab", "cc"), image, "linux-64").expect("key"),
+    );
+    differs(
+        "host package",
+        key(wave("aa", "cd"), image, "linux-64").expect("key"),
+    );
+    differs(
+        "image",
+        key(wave("aa", "cc"), "provisioner@sha256:02", "linux-64").expect("key"),
+    );
+    differs(
+        "platform",
+        key(wave("aa", "cc"), image, "linux-aarch64").expect("key"),
+    );
+    fs::write(&patch, "patch 2").expect("write patch");
+    differs(
+        "patch",
+        key(wave("aa", "cc"), image, "linux-64").expect("key"),
+    );
+    fs::write(&script, "flags 2").expect("write script");
+    differs(
+        "build script",
+        key(wave("aa", "cc"), image, "linux-64").expect("key"),
+    );
+
+    let err = key(wave("aa", "cc"), "provisioner:latest", "linux-64").expect_err("tag");
+    assert!(err.to_string().contains("image with a digest"), "{err}");
+    let no_sha = wave("aa", "cc").replace(r#""sha256":"cc""#, r#""size":1"#);
+    let err = key(no_sha, image, "linux-64").expect_err("no sha256");
+    assert!(err.to_string().contains("zlib has no sha256"), "{err}");
 }

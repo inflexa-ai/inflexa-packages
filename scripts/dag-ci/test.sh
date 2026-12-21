@@ -634,7 +634,7 @@ fi
 # With --keep-going, each wave runs, the dependents of kg-fail are skipped, and the build fails at the end.
 kg1_out="${tmp_root}/kg1-out"
 if kg_build "$(stage_recipes "${kg_recipes}")" "${kg1_out}" "${tmp_root}/kg1.log" \
-  --noarch-build-platform "${native_platform}" --keep-going; then
+  --noarch-build-platform "${native_platform}" --keep-going --kept-outputs "${tmp_root}/kg-kept"; then
   echo "error: a failed recipe with --keep-going unexpectedly succeeded" >&2
   cat "${tmp_root}/kg1.log" >&2
   exit 1
@@ -667,6 +667,29 @@ fi
 grep -qx '| kg-fail | noarch | failed |  |' "${kg_summary}"
 grep -qx '| kg-after-fail | noarch | skipped | kg-fail |' "${kg_summary}"
 grep -q '^::error::3 recipe(s) failed or were skipped' "${tmp_root}/kg-report.log"
+
+# The next dry run takes the outputs whose inputs did not change, byte for byte, and builds the rest.
+# kg-indep changes, thus kg-indep and kg-late (which needs it) build again.
+kg_next_recipes="${tmp_root}/kg-next-recipes"
+cp -R "${kg_recipes}" "${kg_next_recipes}"
+kg_recipe "${kg_next_recipes}" kg-fail noarch ok
+printf '# changed\n' >> "${kg_next_recipes}/kg-indep/recipe.yaml"
+kg_next_out="${tmp_root}/kg-next-out"
+if ! kg_build "$(stage_recipes "${kg_next_recipes}")" "${kg_next_out}" "${tmp_root}/kg-next.log" \
+  --noarch-build-platform "${native_platform}" --keep-going --kept-outputs "${tmp_root}/kg-kept"; then
+  cat "${tmp_root}/kg-next.log" >&2
+  exit 1
+fi
+[[ "$(grep 'output of an earlier dry run' "${tmp_root}/kg-next.log")" == "build.sh: kg-base: output of an earlier dry run" ]] \
+  || { cat "${tmp_root}/kg-next.log" >&2; exit 1; }
+kg_base_line="$(grep 'noarch/kg-base-' "${kg1_out}/manifest.sha256")"
+grep -qxF "${kg_base_line}" "${kg_next_out}/manifest.sha256"
+if kg_build "$(stage_recipes "${kg_next_recipes}")" "${kg_next_out}" "${tmp_root}/kg-in-cache.log" \
+  --noarch-build-platform "${native_platform}" --kept-outputs "${rattler_cache}/kept"; then
+  echo "error: --kept-outputs inside --cache-dir unexpectedly passed" >&2
+  exit 1
+fi
+grep -q 'must be outside --cache-dir' "${tmp_root}/kg-in-cache.log"
 
 # The second builder skips each recipe that needs a failed or skipped noarch recipe of the first builder.
 kg_arch_recipes="${tmp_root}/kg-arch-recipes"

@@ -19,6 +19,7 @@ use inflexa_catalog::lock::{verify_lock_file, write_lock_channel};
 use inflexa_catalog::manifest::{
     format_specs_for_platform, select_smoke_target, verify_manifests, write_manifest,
 };
+use inflexa_catalog::output_key::{BuildInputs, output_keys};
 use inflexa_catalog::precheck::{PrecheckOptions, precheck, report_failures};
 use inflexa_catalog::r_sources::validate_r_sources_file;
 use inflexa_catalog::repodata::{
@@ -126,6 +127,22 @@ struct PrecheckArgs {
     work_dir: PathBuf,
     #[arg(long)]
     failures_out: PathBuf,
+}
+
+#[derive(Parser)]
+struct OutputKeysArgs {
+    #[arg(long)]
+    rendered: PathBuf,
+    #[arg(long)]
+    recipes_dir: PathBuf,
+    #[arg(long)]
+    image: String,
+    #[arg(long)]
+    target_platform: String,
+    #[arg(long)]
+    noarch_build_platform: String,
+    #[arg(long)]
+    build_script: PathBuf,
 }
 
 #[derive(Parser)]
@@ -539,6 +556,21 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             })?;
             report_failures(&a.failures_out, &failures)
         }
+        "output-keys" => {
+            let Some(a) = parse_sub_args::<OutputKeysArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let inputs = BuildInputs {
+                image: &a.image,
+                target_platform: &a.target_platform,
+                noarch_build_platform: &a.noarch_build_platform,
+                build_script: &a.build_script,
+            };
+            for (name, key) in output_keys(&a.rendered, &a.recipes_dir, &inputs)? {
+                println!("{name}\t{key}");
+            }
+            Ok(())
+        }
         "check-plan-dir" => {
             let Some(a) = parse_sub_args::<CheckPlanDirArgs>(&cmd, args.collect())? else {
                 return Ok(());
@@ -909,6 +941,7 @@ Usage:
   inflexa-catalog dag-plan --recipes-dir <dir> --channel <url> --out-dir <dir> [--lock <path>]
   inflexa-catalog lock-channel --lock <path> --platform <plat> --out-dir <dir>
   inflexa-catalog precheck --plan-dir <dir> --lock <path> --channel <url> --rattler-build <bin> --work-dir <abs-dir> --failures-out <path>
+  inflexa-catalog output-keys --rendered <render.json|rendered_recipe.yaml> --recipes-dir <dir> --image <image@digest> --target-platform <plat> --noarch-build-platform <plat> --build-script <path>
   inflexa-catalog check-plan-dir --plan <plan.json> --target-platform <plat> --recipes-dir <dir>
   inflexa-catalog prepare-recipes --recipes-dir <dir> --cache-dir <dir> --out-recipes <dir> --plan-out <path> [--waves-tsv-out <path>] --target-platform <plat> --noarch-build-platform <plat>
   inflexa-catalog find-built-conda --recipe-out <dir> --name <n> --version <v> --subdir <sd>
