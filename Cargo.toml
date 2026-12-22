@@ -30,6 +30,7 @@ minijinja = { version = "=3.1.0", default-features = false, features = ["builtin
 jsonschema = { version = "=0.63.2", default-features = false }
 pep440_rs = "0.7"
 pep508_rs = "0.9"
+percent-encoding = "2"
 purl = { version = "0.1", default-features = false }
 r-description = "0.4"
 rattler = { version = "=0.55.13", default-features = false, features = ["rustls"] }

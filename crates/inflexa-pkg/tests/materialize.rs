@@ -286,10 +286,21 @@ struct WheelFixtureSpec {
 
 /// Build a real `.whl` zip archive and return `(wheel_path, wheel_filename)`.
 fn build_wheel_archive(out_dir: &Path, spec: &WheelFixtureSpec) -> (PathBuf, String) {
-    fs::create_dir_all(out_dir).expect("create wheel out dir");
     let dist_name = spec.name.replace('-', "_");
     let filename = format!("{dist_name}-{}-{}.whl", spec.version, spec.tag);
-    let wheel_path = out_dir.join(&filename);
+    build_wheel_archive_as(out_dir, spec, &filename, &[&spec.tag])
+}
+
+/// Build `spec` under `filename`, with one `Tag:` line in `WHEEL` for each of `wheel_tags`.
+fn build_wheel_archive_as(
+    out_dir: &Path,
+    spec: &WheelFixtureSpec,
+    filename: &str,
+    wheel_tags: &[&str],
+) -> (PathBuf, String) {
+    fs::create_dir_all(out_dir).expect("create wheel out dir");
+    let dist_name = spec.name.replace('-', "_");
+    let wheel_path = out_dir.join(filename);
     let dist_info = format!("{dist_name}-{}.dist-info", spec.version);
 
     let file = fs::File::create(&wheel_path).expect("create .whl");
@@ -313,10 +324,11 @@ fn build_wheel_archive(out_dir: &Path, spec: &WheelFixtureSpec) -> (PathBuf, Str
     zip.write_all(metadata.as_bytes()).expect("write METADATA");
     record_lines.push(format!("{metadata_path},,"));
 
-    let wheel_txt = format!(
-        "Wheel-Version: 1.0\nGenerator: test-fixture\nRoot-Is-Purelib: true\nTag: {}\n",
-        spec.tag
-    );
+    let mut wheel_txt =
+        String::from("Wheel-Version: 1.0\nGenerator: test-fixture\nRoot-Is-Purelib: true\n");
+    for tag in wheel_tags {
+        wheel_txt.push_str(&format!("Tag: {tag}\n"));
+    }
     let wheel_meta_path = format!("{dist_info}/WHEEL");
     zip.start_file(&wheel_meta_path, opts).expect("start WHEEL");
     zip.write_all(wheel_txt.as_bytes()).expect("write WHEEL");
@@ -341,7 +353,7 @@ fn build_wheel_archive(out_dir: &Path, spec: &WheelFixtureSpec) -> (PathBuf, Str
         .expect("write RECORD");
 
     zip.finish().expect("finish .whl");
-    (wheel_path, filename)
+    (wheel_path, filename.to_string())
 }
 
 fn cache_wheel_archive(wheel_path: &Path, cache_dir: &Path) {
@@ -7113,4 +7125,729 @@ fn scenario_materialize_counts_pypi_wheel_33_copies_in_writable_and_readonly_cac
         same_prefix_bytes >= min_prefix,
         "same-fs prefix_bytes={same_prefix_bytes} expected >= {min_prefix}"
     );
+}
+
+/// Where `materialize` finds the wheel of a [`WheelIdentityCase`].
+#[derive(Debug, Clone, Copy)]
+enum WheelPlace {
+    /// `pkg-cache/<stem of the file>/`: the exact directory when the lock names the same file,
+    /// and a directory of the scan when it names another file or an sdist.
+    StemDir,
+    /// `pkg-cache/demo-1.0/`.
+    NameDir,
+    Custom,
+}
+
+/// One wheel of the package `demo`. Each fact that names it is a field.
+struct WheelIdentityCase {
+    what: &'static str,
+    place: WheelPlace,
+    /// The version and the filename of the lock entry. `None` for a custom wheel that no lock
+    /// entry names.
+    lock: Option<(&'static str, &'static str)>,
+    file: &'static str,
+    metadata_version: &'static str,
+    wheel_tags: &'static [&'static str],
+}
+
+impl WheelIdentityCase {
+    fn run(&self) -> std::process::Output {
+        let subdir = host_subdir();
+        let work = TempDir::new().expect("tempdir");
+        let archives = work.path().join("archives");
+        let pkg_cache = work.path().join("pkg-cache");
+        let custom = work.path().join("custom");
+        fs::create_dir_all(&custom).expect("custom dir");
+        let python = cached_conda_package(&archives, &pkg_cache, &python_spec(subdir));
+
+        let spec = wheel_spec(
+            "demo",
+            self.metadata_version,
+            wheel_files(&[("demo_marker.py", b"")]),
+            Vec::new(),
+        );
+        let out_dir = match self.place {
+            WheelPlace::Custom => &custom,
+            WheelPlace::StemDir | WheelPlace::NameDir => &archives,
+        };
+        let (wheel, _) = build_wheel_archive_as(out_dir, &spec, self.file, self.wheel_tags);
+        match self.place {
+            WheelPlace::StemDir => {
+                let stem = self.file.strip_suffix(".whl").expect(".whl");
+                cache_wheel_archive(&wheel, &pkg_cache.join(stem));
+            }
+            WheelPlace::NameDir => cache_wheel_archive(&wheel, &pkg_cache.join("demo-1.0")),
+            WheelPlace::Custom => {}
+        }
+
+        let lock = work.path().join("project.lock");
+        let pypi = self
+            .lock
+            .map(|(version, file)| pypi_lock_entry("demo", version, file));
+        lock_with(&lock, subdir, vec![python], pypi.into_iter().collect());
+        let prefix = work.path().join("env");
+        let out = run_materialize(&lock, &pkg_cache, Some(&custom), &prefix, work.path());
+        assert_eq!(
+            out.status.success(),
+            prefix
+                .join("lib/python3.12/site-packages/demo_marker.py")
+                .is_file(),
+            "{}: {}",
+            self.what,
+            stderr_of(&out)
+        );
+        out
+    }
+}
+
+const LOCAL: &str = "demo-1.0+local-py3-none-any.whl";
+const PURE: &str = "demo-1.0-py3-none-any.whl";
+const SDIST: &str = "demo-1.0.tar.gz";
+const PY3: &[&str] = &["py3-none-any"];
+/// It fits Python 3.12, and it is not the tag of [`PURE`].
+const CP312: &[&str] = &["cp312-none-any"];
+
+/// Spec: "The version of a wheel can leave out the local part".
+#[test]
+fn a_local_version_can_be_absent_from_the_lock_entry_and_from_metadata() {
+    use WheelPlace::{Custom, StemDir};
+    let case = |what, place, lock, metadata_version| WheelIdentityCase {
+        what,
+        place,
+        lock,
+        file: LOCAL,
+        metadata_version,
+        wheel_tags: PY3,
+    };
+    let failed: Vec<String> = [
+        case(
+            "exact dir, lock and METADATA without it",
+            StemDir,
+            Some(("1.0", LOCAL)),
+            "1.0",
+        ),
+        case(
+            "exact dir, METADATA without it",
+            StemDir,
+            Some(("1.0+local", LOCAL)),
+            "1.0",
+        ),
+        case(
+            "exact dir, lock without it",
+            StemDir,
+            Some(("1.0", LOCAL)),
+            "1.0+local",
+        ),
+        case(
+            "exact dir, all with it",
+            StemDir,
+            Some(("1.0+local", LOCAL)),
+            "1.0+local",
+        ),
+        case("scan for an sdist", StemDir, Some(("1.0", SDIST)), "1.0"),
+        case(
+            "custom exact, both without it",
+            Custom,
+            Some(("1.0", LOCAL)),
+            "1.0",
+        ),
+        case(
+            "custom exact, METADATA without it",
+            Custom,
+            Some(("1.0+local", LOCAL)),
+            "1.0",
+        ),
+        case(
+            "custom for an sdist",
+            Custom,
+            Some(("1.0", SDIST)),
+            "1.0+local",
+        ),
+        case("custom without a lock entry", Custom, None, "1.0"),
+        WheelIdentityCase {
+            file: "demo-1.0%2Blocal-py3-none-any.whl",
+            ..case(
+                "exact dir with the raw name of the URL",
+                StemDir,
+                Some(("1.0", "demo-1.0%2Blocal-py3-none-any.whl")),
+                "1.0",
+            )
+        },
+    ]
+    .iter()
+    .filter_map(|case| {
+        let out = case.run();
+        (!out.status.success()).then(|| format!("{}: {}", case.what, stderr_of(&out)))
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Spec: "Facts of different wheels are refused". Each message names the fact that differs.
+#[test]
+fn a_wheel_whose_facts_name_different_wheels_is_refused() {
+    use WheelPlace::{Custom, NameDir, StemDir};
+    let case = |what, place, lock, file, metadata_version, wheel_tags| WheelIdentityCase {
+        what,
+        place,
+        lock,
+        file,
+        metadata_version,
+        wheel_tags,
+    };
+    const LOCK_ENTRY: &str = "the lock entry names";
+    const RAW: &str = "demo-1.0%2Blocal-py3-none-any.whl";
+    const TWO: &str = "demo-1.0-cp311.py3-none-any.whl";
+    const VARIANT: &str = "demo-1.0-py3-none-any-cuda130.whl";
+    let line: &'static str = Box::leak(format!("py3-none-{}", ["any"; 64].join(".")).into());
+    let long_line: &'static [&'static str] = Box::leak(Box::new([line]));
+    let locked = Some(("1.0", PURE));
+    let sdist = Some(("1.0", SDIST));
+    let build = Some(("1.0", "demo-1.0-1-py3-none-any.whl"));
+    let cases = [
+        (
+            case("exact dir, METADATA", StemDir, locked, PURE, "2.0", PY3),
+            "METADATA",
+        ),
+        (
+            case(
+                "exact dir, lock entry",
+                StemDir,
+                Some(("2.0", PURE)),
+                PURE,
+                "1.0",
+                PY3,
+            ),
+            LOCK_ENTRY,
+        ),
+        (
+            case(
+                "raw dir, lock entry",
+                StemDir,
+                Some(("2.0", RAW)),
+                RAW,
+                "2.0",
+                PY3,
+            ),
+            LOCK_ENTRY,
+        ),
+        (
+            case(
+                "raw dir, METADATA",
+                StemDir,
+                Some(("1.0", RAW)),
+                RAW,
+                "2.0",
+                PY3,
+            ),
+            "METADATA",
+        ),
+        (
+            case("custom, METADATA", Custom, locked, PURE, "2.0", PY3),
+            "METADATA",
+        ),
+        (
+            case("exact dir, WHEEL", StemDir, locked, PURE, "1.0", CP312),
+            "no tag in common",
+        ),
+        (
+            case("scan, WHEEL", StemDir, sdist, PURE, "1.0", CP312),
+            "no tag in common",
+        ),
+        (
+            case("custom exact, WHEEL", Custom, locked, PURE, "1.0", CP312),
+            "no tag in common",
+        ),
+        (
+            case("custom fallback, WHEEL", Custom, build, PURE, "1.0", CP312),
+            "no tag in common",
+        ),
+        (
+            case(
+                "custom for an sdist, WHEEL",
+                Custom,
+                sdist,
+                PURE,
+                "1.0",
+                CP312,
+            ),
+            "no tag in common",
+        ),
+        (
+            case("custom alone, WHEEL", Custom, None, PURE, "1.0", CP312),
+            "no tag in common",
+        ),
+        (
+            case(
+                "the common tag does not fit",
+                StemDir,
+                Some(("1.0", TWO)),
+                TWO,
+                "1.0",
+                &["cp311.cp312-none-any"],
+            ),
+            "does not fit",
+        ),
+        (
+            case(
+                "name dir, Python ABI",
+                NameDir,
+                sdist,
+                PURE,
+                "1.0",
+                &["cp311-none-any"],
+            ),
+            "does not fit",
+        ),
+        (
+            case(
+                "WHEEL variant",
+                StemDir,
+                locked,
+                PURE,
+                "1.0",
+                &["py3-none-any-cuda130"],
+            ),
+            "variant",
+        ),
+        (
+            case("custom variant", Custom, None, VARIANT, "1.0", PY3),
+            "variant",
+        ),
+        (
+            case(
+                "WHEEL variant with a build tag",
+                StemDir,
+                locked,
+                PURE,
+                "1.0",
+                &["py3-none-any", "1-py3-none-any-cuda130"],
+            ),
+            "`1-py3-none-any-cuda130`",
+        ),
+        (
+            case(
+                "WHEEL variant with a wrong label",
+                StemDir,
+                locked,
+                PURE,
+                "1.0",
+                &["py3-none-any", "py3-none-any-CUDA"],
+            ),
+            "`py3-none-any-CUDA`",
+        ),
+        (
+            case(
+                "WHEEL line without a limit",
+                StemDir,
+                locked,
+                PURE,
+                "1.0",
+                long_line,
+            ),
+            "longer than 255 bytes",
+        ),
+    ];
+    let failed: Vec<String> = cases
+        .iter()
+        .filter_map(|(case, fact)| {
+            let out = case.run();
+            let stderr = stderr_of(&out);
+            // A lock entry that contradicts itself is an error of the lockfile.
+            let code = if *fact == LOCK_ENTRY {
+                EXIT_USAGE
+            } else {
+                EXIT_ERROR
+            };
+            let refused = out.status.code() == Some(i32::from(code)) && stderr.contains(fact);
+            (!refused).then(|| {
+                format!(
+                    "{}: exit {:?}, not {fact:?}: {stderr}",
+                    case.what,
+                    out.status.code()
+                )
+            })
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A wheel of `demo` in the store of a [`SelectionCase`].
+struct StoredWheel {
+    /// The directory in `pkg-cache/`. `None` puts the archive into `custom-pkgs/`.
+    dir: Option<&'static str>,
+    file: &'static str,
+    metadata_version: &'static str,
+    wheel_tags: &'static [&'static str],
+}
+
+fn cached(dir: &'static str, metadata_version: &'static str) -> StoredWheel {
+    StoredWheel {
+        dir: Some(dir),
+        file: PURE,
+        metadata_version,
+        wheel_tags: PY3,
+    }
+}
+
+fn custom(file: &'static str, metadata_version: &'static str) -> StoredWheel {
+    StoredWheel {
+        dir: None,
+        file,
+        metadata_version,
+        wheel_tags: PY3,
+    }
+}
+
+/// A lock entry and more than one wheel, or one wheel that is not the locked file.
+struct SelectionCase {
+    what: &'static str,
+    version: &'static str,
+    file: &'static str,
+    pinned: bool,
+    wheels: Vec<StoredWheel>,
+    /// The index of the wheel that is installed, or the refusal.
+    expected: Result<usize, &'static str>,
+}
+
+impl SelectionCase {
+    fn gap(&self) -> Option<String> {
+        let subdir = host_subdir();
+        let work = TempDir::new().expect("tempdir");
+        let archives = work.path().join("archives");
+        let pkg_cache = work.path().join("pkg-cache");
+        let custom_pkgs = work.path().join("custom");
+        fs::create_dir_all(&custom_pkgs).expect("custom dir");
+        let python = cached_conda_package(&archives, &pkg_cache, &python_spec(subdir));
+        let mut locked_sha256 = rattler_digest::compute_bytes_digest::<Sha256>(b"-");
+        for (index, wheel) in self.wheels.iter().enumerate() {
+            let marker = index.to_string();
+            let spec = wheel_spec(
+                "demo",
+                wheel.metadata_version,
+                wheel_files(&[("demo_marker.py", marker.as_bytes())]),
+                Vec::new(),
+            );
+            let out_dir = match wheel.dir {
+                Some(_) => archives.join(&marker),
+                None => custom_pkgs.clone(),
+            };
+            let (path, _) = build_wheel_archive_as(&out_dir, &spec, wheel.file, wheel.wheel_tags);
+            if let Some(dir) = wheel.dir {
+                cache_wheel_archive(&path, &pkg_cache.join("wheels").join(dir));
+            }
+            if wheel.file == self.file {
+                locked_sha256 = compute_file_digest::<Sha256>(&path).expect("wheel sha256");
+            }
+        }
+        let hash = self.pinned.then_some(PackageHashes::Sha256(locked_sha256));
+        let lock = work.path().join("project.lock");
+        let pypi = pypi_lock_entry_with_hash("demo", self.version, self.file, hash);
+        lock_with(&lock, subdir, vec![python], vec![pypi]);
+        let prefix = work.path().join("env");
+        let out = run_materialize(&lock, &pkg_cache, Some(&custom_pkgs), &prefix, work.path());
+        let stderr = stderr_of(&out);
+        let installed =
+            fs::read_to_string(prefix.join("lib/python3.12/site-packages/demo_marker.py"));
+        let met = match self.expected {
+            Ok(index) => installed.as_deref().ok() == Some(index.to_string().as_str()),
+            Err(message) => {
+                out.status.code() == Some(i32::from(EXIT_ERROR))
+                    && installed.is_err()
+                    && stderr.contains(message)
+            }
+        };
+        (!met).then(|| {
+            format!(
+                "{}: exit {:?}, installed {installed:?}, expected {:?}: {stderr}",
+                self.what,
+                out.status.code(),
+                self.expected
+            )
+        })
+    }
+}
+
+/// Spec: "A lock entry selects one wheel".
+#[test]
+fn a_lock_entry_selects_one_wheel() {
+    const PURE_DIR: &str = "demo-1.0-py3-none-any";
+    const LOCAL_DIR: &str = "demo-1.0+local-py3-none-any";
+    const RAW_DIR: &str = "demo-1.0%2Blocal-py3-none-any";
+    const BUILD_1: &str = "demo-1.0-1-py3-none-any.whl";
+    const BUILD_2: &str = "demo-1.0-2-py3-none-any.whl";
+    const OTHER_PLATFORM: &str = "demo-1.0-cp312-cp312-win32.whl";
+    const ABSENT: &str = "is absent from";
+    let locked_file = |what, file, wheels, expected| SelectionCase {
+        what,
+        version: "1.0",
+        file,
+        pinned: true,
+        wheels,
+        expected,
+    };
+    const SBSA: &[&str] = &["py3-none-manylinux2014_sbsa"];
+    let sdist = |what, version, wheels, expected| SelectionCase {
+        what,
+        version,
+        file: SDIST,
+        pinned: true,
+        wheels,
+        expected,
+    };
+    let gaps: Vec<String> = [
+        locked_file(
+            "the cache has another build of the locked file",
+            BUILD_2,
+            vec![cached("demo-1.0-1-py3-none-any", "1.0")],
+            Err(ABSENT),
+        ),
+        locked_file(
+            "the cache has another tag than the locked file",
+            "demo-1.0-cp312-none-any.whl",
+            vec![StoredWheel {
+                wheel_tags: &["cp312-none-any", "py3-none-any"],
+                ..cached(PURE_DIR, "1.0")
+            }],
+            Err(ABSENT),
+        ),
+        locked_file(
+            "the cache has another version under its raw name",
+            PURE,
+            vec![cached(RAW_DIR, "1.0")],
+            Err(ABSENT),
+        ),
+        locked_file(
+            "the cache has another spelling of the version",
+            PURE,
+            vec![cached("demo-1.0.0-py3-none-any", "1.0.0")],
+            Err(ABSENT),
+        ),
+        locked_file(
+            "the cache has a directory without a filename",
+            PURE,
+            vec![cached("demo-1.0", "1.0")],
+            Err(ABSENT),
+        ),
+        SelectionCase {
+            pinned: false,
+            ..locked_file(
+                "without a hash, another build of the version",
+                BUILD_2,
+                vec![cached("demo-1.0-1-py3-none-any", "1.0")],
+                Ok(0),
+            )
+        },
+        SelectionCase {
+            pinned: false,
+            ..locked_file(
+                "without a hash, a tag that the locked file does not have",
+                "demo-1.0-cp312-none-any.whl",
+                vec![StoredWheel {
+                    wheel_tags: &["cp312-none-any", "py3-none-any"],
+                    ..cached(PURE_DIR, "1.0")
+                }],
+                Err("no tag in common"),
+            )
+        },
+        SelectionCase {
+            pinned: false,
+            ..locked_file(
+                "without a hash, METADATA has another local version than the locked file",
+                "demo-1.0+a-py3-none-any.whl",
+                vec![cached("demo-1.0", "1.0+b")],
+                Err("`METADATA` names"),
+            )
+        },
+        SelectionCase {
+            pinned: false,
+            ..locked_file(
+                "without a hash, METADATA leaves out the local version of the locked file",
+                "demo-1.0+a-py3-none-any.whl",
+                vec![cached("demo-1.0", "1.0")],
+                Ok(0),
+            )
+        },
+        SelectionCase {
+            pinned: false,
+            ..locked_file(
+                "without a hash, another version",
+                PURE,
+                vec![cached(LOCAL_DIR, "1.0")],
+                Err(ABSENT),
+            )
+        },
+        locked_file(
+            "the raw name of the locked file has another spelling",
+            PURE,
+            vec![cached("Demo-1.0-py3-none-any", "1.0")],
+            Ok(0),
+        ),
+        locked_file(
+            "a custom wheel with a local version is not the locked file",
+            PURE,
+            vec![cached(PURE_DIR, "1.0"), custom(LOCAL, "1.0+local")],
+            Err("conflicts with"),
+        ),
+        locked_file(
+            "a custom wheel with another spelling of the version is not the locked file",
+            PURE,
+            vec![
+                cached(PURE_DIR, "1.0"),
+                custom("demo-1.0.0-py3-none-any.whl", "1.0.0"),
+            ],
+            Err("conflicts with"),
+        ),
+        locked_file(
+            "a custom wheel with another build is not the locked file",
+            PURE,
+            vec![cached(PURE_DIR, "1.0"), custom(BUILD_1, "1.0")],
+            Err("conflicts with"),
+        ),
+        locked_file(
+            "a custom wheel for another platform",
+            PURE,
+            vec![
+                cached(PURE_DIR, "1.0"),
+                StoredWheel {
+                    wheel_tags: &["cp312-cp312-win32"],
+                    ..custom(OTHER_PLATFORM, "1.0")
+                },
+            ],
+            Ok(0),
+        ),
+        locked_file(
+            "a custom wheel of another version for another platform",
+            PURE,
+            vec![
+                cached(PURE_DIR, "1.0"),
+                StoredWheel {
+                    wheel_tags: &["cp312-cp312-win32"],
+                    ..custom("demo-2.0-cp312-cp312-win32.whl", "2.0")
+                },
+            ],
+            Err("conflicts with"),
+        ),
+        locked_file(
+            "WHEEL of the locked file in the cache has another platform",
+            PURE,
+            vec![StoredWheel {
+                wheel_tags: SBSA,
+                ..cached(PURE_DIR, "1.0")
+            }],
+            Ok(0),
+        ),
+        locked_file(
+            "WHEEL of the locked file in custom-pkgs has another platform",
+            PURE,
+            vec![StoredWheel {
+                wheel_tags: SBSA,
+                ..custom(PURE, "1.0")
+            }],
+            Ok(0),
+        ),
+        locked_file(
+            "METADATA of the locked file has another version",
+            PURE,
+            vec![cached(PURE_DIR, "2.0")],
+            Err("METADATA"),
+        ),
+        locked_file(
+            "the locked file is for another platform",
+            OTHER_PLATFORM,
+            vec![cached("demo-1.0-cp312-cp312-win32", "1.0")],
+            Err("does not fit"),
+        ),
+        SelectionCase {
+            pinned: false,
+            ..locked_file(
+                "without a hash, WHEEL has another platform",
+                PURE,
+                vec![StoredWheel {
+                    wheel_tags: SBSA,
+                    ..cached(PURE_DIR, "1.0")
+                }],
+                Err("no tag in common"),
+            )
+        },
+        locked_file(
+            "a custom wheel that is the locked file",
+            PURE,
+            vec![cached(PURE_DIR, "1.0"), custom(PURE, "1.0")],
+            Ok(0),
+        ),
+        sdist(
+            "the exact version wins in the cache",
+            "1.0",
+            vec![cached(LOCAL_DIR, "1.0+local"), cached(PURE_DIR, "1.0")],
+            Ok(1),
+        ),
+        sdist(
+            "the exact version wins in custom-pkgs",
+            "1.0",
+            vec![cached(LOCAL_DIR, "1.0+local"), custom(PURE, "1.0")],
+            Ok(1),
+        ),
+        sdist(
+            "the exact version wins over a directory without a filename",
+            "1.0+local",
+            vec![cached("demo-1.0", "1.0"), cached(LOCAL_DIR, "1.0")],
+            Ok(1),
+        ),
+        sdist(
+            "a directory without a filename that does not fit",
+            "1.0",
+            vec![
+                StoredWheel {
+                    wheel_tags: &["cp311-none-any"],
+                    ..cached("demo-1.0", "1.0")
+                },
+                cached(PURE_DIR, "1.0"),
+            ],
+            Ok(1),
+        ),
+        sdist(
+            "a wheel with a local version, alone",
+            "1.0",
+            vec![cached(LOCAL_DIR, "1.0")],
+            Ok(0),
+        ),
+        sdist(
+            "METADATA leaves out the local version of the directory",
+            "1.0+local",
+            vec![cached("demo-1.0+local", "1.0")],
+            Ok(0),
+        ),
+        sdist(
+            "METADATA has a local version that the directory leaves out",
+            "1.0",
+            vec![cached("demo-1.0", "1.0+local")],
+            Ok(0),
+        ),
+        sdist(
+            "METADATA has another version than a directory without a filename",
+            "1.0",
+            vec![cached("demo-1.0", "2.0")],
+            Err("`METADATA` names `demo 2.0`, not `demo 1.0`"),
+        ),
+        sdist(
+            "the raw directory has another tag than WHEEL",
+            "1.0",
+            vec![StoredWheel {
+                wheel_tags: CP312,
+                ..cached(RAW_DIR, "1.0")
+            }],
+            Err("no tag in common"),
+        ),
+        sdist(
+            "a directory name with a wrong label",
+            "1.0",
+            vec![cached("demo-1.0-py3-none-any-CUDA", "1.0")],
+            Err(ABSENT),
+        ),
+    ]
+    .iter()
+    .filter_map(SelectionCase::gap)
+    .collect();
+    assert!(gaps.is_empty(), "{}", gaps.join("\n"));
 }
