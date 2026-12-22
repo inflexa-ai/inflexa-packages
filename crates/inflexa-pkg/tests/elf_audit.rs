@@ -2330,3 +2330,527 @@ fn scenario_a_position_independent_executable_in_the_cache_searches_its_own_cach
         "a program in the cache searches `a-1.0-0/lib`, not `lib` of the prefix: {stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn scenario_inert_absent_build_host_absolute_rpath_is_skipped_while_writable_or_managed_fail() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1) Inert absent build-host absolute DT_RPATH (conda-forge perl shape) alongside valid
+    // `$ORIGIN/../lib` passes without adding the absent path to search dirs.
+    let ok_prefix = tmp.path().join("perl-ok");
+    write_file(
+        &ok_prefix.join("lib/libdep.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+    write_file(
+        &ok_prefix.join("lib/libperl.so"),
+        x86_64_elf(
+            header::ET_DYN,
+            &["libdep.so.1", "libc.so.6"],
+            &[
+                "/home/conda/feedstock_root/build_artifacts/perl_1790377356518/_build_env/lib:$ORIGIN",
+            ],
+        ),
+    );
+    let ok_out = run_elf_audit(&[&ok_prefix], None);
+    assert_eq!(
+        ok_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "inert absent build-host RPATH must pass: stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    // 1b) Inert absent build-host absolute DT_RUNPATH passes just like DT_RPATH (KF10).
+    let ok_runpath_prefix = tmp.path().join("perl-runpath-ok");
+    write_file(
+        &ok_runpath_prefix.join("lib/libdep.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+    write_file(
+        &ok_runpath_prefix.join("lib/libperl_runpath.so"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_DYN,
+            e_machine: header::EM_X86_64,
+            needed: &["libdep.so.1", "libc.so.6"],
+            rpaths: &[],
+            runpaths: &[
+                "/home/conda/feedstock_root/build_artifacts/perl_1790377356518/_build_env/lib:$ORIGIN",
+            ],
+            interp: None,
+        }),
+    );
+    let ok_rp_out = run_elf_audit(&[&ok_runpath_prefix], None);
+    assert_eq!(
+        ok_rp_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "inert absent build-host DT_RUNPATH must pass: stderr={}",
+        String::from_utf8_lossy(&ok_rp_out.stderr)
+    );
+
+    // 2) Negative cases that MUST still fail:
+    // - absent path under world-writable `/tmp`
+    // - absent path under a user-owned writable directory (`tmp.path()`)
+    // - absent path under managed prefixes (`/opt/env`, `/opt/tools`, `/opt/build`)
+    // - `$ORIGIN` traversal escaping outside prefix to a nonexistent path
+    // - glibc dynamic string tokens (`$LIB`, `${LIB}`, `$PLATFORM`, `${PLATFORM}`) (CF06)
+    // - `..` traversal in an absolute path
+    // - existing outside path (`/usr/lib`)
+    // Note: `other_prefixes` under root-owned dirs and dangling symlinks under accepted dirs
+    // are tested directly in `elf_audit.rs` unit tests so `/tmp` or user ownership never shadows
+    // those branches (KF10, KF24, KF30).
+    let user_absent = tmp.path().join("user-absent-dir/lib");
+
+    let cases: Vec<(&str, bool, String)> = vec![
+        (
+            "writable_tmp",
+            false,
+            "/tmp/inflexa-nonexistent-rpath/lib:$ORIGIN".to_string(),
+        ),
+        (
+            "writable_user_dir",
+            false,
+            format!("{}:$ORIGIN", user_absent.display()),
+        ),
+        (
+            "managed_opt_env",
+            false,
+            "/opt/env/inflexa-nonexistent-lib:$ORIGIN".to_string(),
+        ),
+        (
+            "managed_opt_tools",
+            false,
+            "/opt/tools/inflexa-nonexistent-lib:$ORIGIN".to_string(),
+        ),
+        (
+            "managed_opt_build",
+            false,
+            "/opt/build/inflexa-nonexistent-lib:$ORIGIN".to_string(),
+        ),
+        (
+            "origin_escape_absent",
+            false,
+            "$ORIGIN/../../../../../../../../home/conda/nonexistent:$ORIGIN".to_string(),
+        ),
+        (
+            "dst_dollar_lib",
+            false,
+            "/home/conda/$LIB/nonexistent:$ORIGIN".to_string(),
+        ),
+        (
+            "dst_braced_lib",
+            false,
+            "/home/conda/${LIB}/nonexistent:$ORIGIN".to_string(),
+        ),
+        (
+            "dst_dollar_platform",
+            false,
+            "/home/conda/$PLATFORM/nonexistent:$ORIGIN".to_string(),
+        ),
+        (
+            "dst_braced_platform_runpath",
+            true,
+            "/home/conda/${PLATFORM}/nonexistent:$ORIGIN".to_string(),
+        ),
+        (
+            "dotdot_in_absolute",
+            false,
+            "/home/conda/../nonexistent:$ORIGIN".to_string(),
+        ),
+        ("existing_usr_lib", false, "/usr/lib:$ORIGIN".to_string()),
+        (
+            "writable_tmp_runpath",
+            true,
+            "/tmp/inflexa-nonexistent-runpath/lib:$ORIGIN".to_string(),
+        ),
+    ];
+
+    for (label, use_runpath, rpath) in cases {
+        let p = tmp.path().join(format!("neg-{label}"));
+        write_file(
+            &p.join("lib/libdep.so.1"),
+            x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+        );
+        let elf = if use_runpath {
+            build_elf64_le(&Elf64Spec {
+                e_type: header::ET_DYN,
+                e_machine: header::EM_X86_64,
+                needed: &["libdep.so.1", "libc.so.6"],
+                rpaths: &[],
+                runpaths: &[&rpath],
+                interp: None,
+            })
+        } else {
+            x86_64_elf(header::ET_DYN, &["libdep.so.1", "libc.so.6"], &[&rpath])
+        };
+        write_file(&p.join("lib/libtarget.so"), elf);
+        let out = run_elf_audit(&[p.as_path()], None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_ERROR)),
+            "negative case `{label}` (rpath={rpath:?}) must fail; stdout={} stderr={stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let expected_tag = if use_runpath {
+            "unsafe DT_RUNPATH entry"
+        } else {
+            "unsafe DT_RPATH entry"
+        };
+        assert!(
+            stderr.contains(expected_tag),
+            "negative case `{label}` must report {expected_tag}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn scenario_elf_audit_json_emits_walked_elf_files_on_passed_and_failed_runs_kf48() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1) Passed prefix with dynamic executable, dynamic shared library, and static executable.
+    let ok_prefix = tmp.path().join("ok-elf-files");
+    let pkg_cache = tmp.path().join("pkg-cache");
+    write_file(
+        &pkg_cache.join("demo-1.0-0/lib/libdemo.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+    fs::create_dir_all(ok_prefix.join("lib")).expect("mkdir lib");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        pkg_cache.join("demo-1.0-0/lib/libdemo.so.1"),
+        ok_prefix.join("lib/libdemo.so.1"),
+    )
+    .expect("symlink libdemo");
+    write_file(
+        &ok_prefix.join("bin/dyn-app"),
+        build_elf64_le(&Elf64Spec {
+            e_type: header::ET_EXEC,
+            e_machine: header::EM_X86_64,
+            needed: &["libdemo.so.1", "libc.so.6"],
+            rpaths: &["$ORIGIN/../lib"],
+            runpaths: &[],
+            interp: Some("/lib64/ld-linux-x86-64.so.2"),
+        }),
+    );
+    // Genuine static ET_EXEC ELF64 with one PT_LOAD and no PT_DYNAMIC phdr.
+    let mut static_elf = vec![0u8; 64 + 56];
+    static_elf[0..4].copy_from_slice(header::ELFMAG);
+    static_elf[header::EI_CLASS] = header::ELFCLASS64;
+    static_elf[header::EI_DATA] = header::ELFDATA2LSB;
+    static_elf[header::EI_VERSION] = header::EV_CURRENT;
+    static_elf[16..18].copy_from_slice(&header::ET_EXEC.to_le_bytes());
+    static_elf[18..20].copy_from_slice(&header::EM_X86_64.to_le_bytes());
+    static_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    static_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    static_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    static_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    static_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    static_elf[64..68].copy_from_slice(&goblin::elf::program_header::PT_LOAD.to_le_bytes());
+    static_elf[68..72].copy_from_slice(
+        &(goblin::elf::program_header::PF_R | goblin::elf::program_header::PF_X).to_le_bytes(),
+    );
+    static_elf[96..104].copy_from_slice(&120u64.to_le_bytes());
+    static_elf[104..112].copy_from_slice(&120u64.to_le_bytes());
+    static_elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    write_file(&ok_prefix.join("bin/static-app"), static_elf);
+
+    let pass_run = json::run_json(
+        "elf-audit",
+        [
+            "--prefix".as_ref(),
+            ok_prefix.as_os_str(),
+            "--pkg-cache".as_ref(),
+            pkg_cache.as_os_str(),
+        ],
+    );
+    assert_eq!(
+        pass_run.code,
+        i32::from(EXIT_OK),
+        "doc: {} stderr: {}",
+        pass_run.doc,
+        pass_run.stderr
+    );
+    assert_eq!(pass_run.doc["schema"], 1);
+    assert_eq!(pass_run.doc["outcome"], "passed");
+    let p0 = &pass_run.doc["prefixes"][0];
+    let files = p0["elf_files"].as_array().expect("elf_files array");
+    assert_eq!(
+        p0["elf_files_audited"].as_u64(),
+        Some(files.len() as u64),
+        "elf_files length must equal elf_files_audited: {}",
+        pass_run.doc
+    );
+    let by_rel: std::collections::BTreeMap<&str, &serde_json::Value> = files
+        .iter()
+        .map(|v| (v["file"].as_str().expect("file str"), v))
+        .collect();
+    assert_eq!(by_rel["bin/dyn-app"]["kind"], "executable");
+    assert_eq!(by_rel["bin/dyn-app"]["dynamic"], true);
+    assert_eq!(by_rel["bin/static-app"]["kind"], "executable");
+    assert_eq!(by_rel["bin/static-app"]["dynamic"], false);
+    assert_eq!(by_rel["lib/libdemo.so.1"]["kind"], "library");
+    assert_eq!(by_rel["lib/libdemo.so.1"]["dynamic"], true);
+    assert!(
+        by_rel["lib/libdemo.so.1"]["real_path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("demo-1.0-0/lib/libdemo.so.1")),
+        "real_path must resolve symlink into pkg-cache: {}",
+        by_rel["lib/libdemo.so.1"]
+    );
+
+    // 2) Failed prefix STILL emits `elf_files` so `compare-ldd.py targets` works on failing runs!
+    let fail_prefix = tmp.path().join("fail-elf-files");
+    write_file(
+        &fail_prefix.join("lib/libbroken.so.1"),
+        x86_64_elf(header::ET_DYN, &["libmissing_xyz.so.9", "libc.so.6"], &[]),
+    );
+    let fail_run = json::run_json("elf-audit", ["--prefix".as_ref(), fail_prefix.as_os_str()]);
+    assert_eq!(
+        fail_run.code,
+        i32::from(EXIT_ERROR),
+        "doc: {}",
+        fail_run.doc
+    );
+    assert_eq!(fail_run.doc["schema"], 1);
+    assert_eq!(fail_run.doc["outcome"], "failed");
+    let fp0 = &fail_run.doc["prefixes"][0];
+    let f_files = fp0["elf_files"].as_array().expect("failed elf_files array");
+    assert_eq!(f_files.len(), 1, "doc: {}", fail_run.doc);
+    assert_eq!(f_files[0]["file"], "lib/libbroken.so.1");
+    assert_eq!(f_files[0]["kind"], "library");
+    assert_eq!(f_files[0]["dynamic"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_elf_audit_emits_intra_prefix_symlink_aliases_kinds_and_unreadable_file_kf54_kf59() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. KF54: placeholder-copied regular prefix library `lib/libfoo.so.1.2.3` + same-dir
+    //    intra-prefix symlink `lib/libfoo.so.1 -> libfoo.so.1.2.3` + cross-dir intra-prefix
+    //    symlink `lib/sub/liborig.so -> ../liborig.so.1` with `$ORIGIN` RPATH + PIE/PT_INTERP
+    //    `kind` classification (KF59).
+    let prefix = tmp.path().join("kf54-prefix");
+    write_file(
+        &prefix.join("lib/libfoo.so.1.2.3"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+    symlink_path(
+        Path::new("libfoo.so.1.2.3"),
+        &prefix.join("lib/libfoo.so.1"),
+    );
+    write_file(
+        &prefix.join("lib/libdep.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+    // `lib/liborig.so.1` uses `$ORIGIN` to find `libdep.so.1` in `lib/`, while cross-dir alias
+    // `lib/sub/liborig.so -> ../liborig.so.1` expands `$ORIGIN` to `lib/sub/` (where `libdep.so.1`
+    // is absent -> cross-dir alias must be audited for its own `$ORIGIN` and emitted in `elf_files`).
+    write_file(
+        &prefix.join("lib/liborig.so.1"),
+        x86_64_elf(header::ET_DYN, &["libdep.so.1", "libc.so.6"], &["$ORIGIN"]),
+    );
+    symlink_path(
+        Path::new("../liborig.so.1"),
+        &prefix.join("lib/sub/liborig.so"),
+    );
+    // KF59 `kind` cases:
+    //   - `bin/pie-df1`: ET_DYN with DF_1_PIE (and even DT_SONAME) -> `executable`
+    //   - `bin/pie-old`: ET_DYN with PT_INTERP and NO DT_SONAME -> `executable`
+    //   - `lib/libinterp.so.1`: ET_DYN with PT_INTERP AND DT_SONAME (like libc.so.6) -> `library`
+    write_file(
+        &prefix.join("bin/pie-df1"),
+        build_elf64_le_dyn(
+            &Elf64Spec {
+                e_type: header::ET_DYN,
+                e_machine: header::EM_X86_64,
+                needed: &["libfoo.so.1", "libc.so.6"],
+                rpaths: &["$ORIGIN/../lib"],
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            },
+            Some("libpie.so.1"),
+            dynamic::DF_1_PIE,
+        ),
+    );
+    write_file(
+        &prefix.join("bin/pie-old"),
+        build_elf64_le_dyn(
+            &Elf64Spec {
+                e_type: header::ET_DYN,
+                e_machine: header::EM_X86_64,
+                needed: &["libc.so.6"],
+                rpaths: &[],
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            },
+            None,
+            0,
+        ),
+    );
+    write_file(
+        &prefix.join("lib/libinterp.so.1"),
+        build_elf64_le_dyn(
+            &Elf64Spec {
+                e_type: header::ET_DYN,
+                e_machine: header::EM_X86_64,
+                needed: &["libc.so.6"],
+                rpaths: &[],
+                runpaths: &[],
+                interp: Some("/lib64/ld-linux-x86-64.so.2"),
+            },
+            Some("libinterp.so.1"),
+            0,
+        ),
+    );
+
+    let run = json::run_json("elf-audit", ["--prefix".as_ref(), prefix.as_os_str()]);
+    // Cross-dir alias `lib/sub/liborig.so` fails on `libdep.so.1` because its `$ORIGIN` is `lib/sub`.
+    assert_eq!(run.code, i32::from(EXIT_ERROR), "doc={}", run.doc);
+    assert_eq!(run.doc["outcome"], "failed");
+    let failures = run.doc["failures"].as_array().expect("failures array");
+    assert!(
+        failures.iter().any(|f| {
+            f["file"] == "lib/sub/liborig.so"
+                && f["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("libdep.so.1"))
+        }),
+        "KF54: cross-dir intra-prefix symlink must be audited for its own $ORIGIN: {}",
+        run.doc
+    );
+
+    let p0 = &run.doc["prefixes"][0];
+    // 6 audited in parsed_elfs: bin/pie-df1, bin/pie-old, lib/libdep.so.1, lib/libfoo.so.1.2.3,
+    // lib/libinterp.so.1, lib/liborig.so.1, lib/sub/liborig.so -> 7 parsed_elfs, PLUS 1 same-dir
+    // alias `lib/libfoo.so.1` -> 8 entries in `elf_files`!
+    assert_eq!(
+        p0["elf_files_audited"], 7,
+        "elf_files_audited must count parsed_elfs only: {}",
+        run.doc
+    );
+    let files = p0["elf_files"].as_array().expect("elf_files array");
+    let by_rel: std::collections::BTreeMap<&str, &serde_json::Value> = files
+        .iter()
+        .map(|v| (v["file"].as_str().expect("file"), v))
+        .collect();
+    assert_eq!(
+        files.len(),
+        8,
+        "KF54: elf_files must include same-dir intra-prefix symlink alias lib/libfoo.so.1: {:?}",
+        by_rel.keys().collect::<Vec<_>>()
+    );
+    let canon_foo = fs::canonicalize(prefix.join("lib/libfoo.so.1.2.3"))
+        .expect("canon foo")
+        .display()
+        .to_string();
+    assert_eq!(by_rel["lib/libfoo.so.1"]["kind"], "library");
+    assert_eq!(by_rel["lib/libfoo.so.1"]["dynamic"], true);
+    assert_eq!(
+        by_rel["lib/libfoo.so.1"]["real_path"],
+        canon_foo.as_str(),
+        "KF54: intra-prefix alias must emit target real_path"
+    );
+    assert_eq!(by_rel["lib/sub/liborig.so"]["kind"], "library");
+    assert_eq!(by_rel["bin/pie-df1"]["kind"], "executable");
+    assert_eq!(by_rel["bin/pie-old"]["kind"], "executable");
+    assert_eq!(by_rel["lib/libinterp.so.1"]["kind"], "library");
+
+    // 2. KF59 / CF18: unreadable 0o000 ELF regular file in prefix must fail closed.
+    if !running_as_root() {
+        let unread_prefix = tmp.path().join("kf59-unreadable");
+        let secret_elf = unread_prefix.join("lib/libunreadable.so.1");
+        write_file(&secret_elf, x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]));
+        fs::set_permissions(&secret_elf, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let _restore = RestoreMode(vec![secret_elf.clone()]);
+
+        let unread_run = json::run_json(
+            "elf-audit",
+            ["--prefix".as_ref(), unread_prefix.as_os_str()],
+        );
+        assert_eq!(
+            unread_run.code,
+            i32::from(EXIT_ERROR),
+            "KF59/CF18: unreadable 0o000 ELF file must fail closed: {}",
+            unread_run.doc
+        );
+        assert_eq!(unread_run.doc["outcome"], "failed");
+        let u_failures = unread_run.doc["failures"]
+            .as_array()
+            .expect("unreadable failures");
+        assert!(
+            u_failures
+                .iter()
+                .any(|f| f["file"] == "lib/libunreadable.so.1"),
+            "KF59/CF18: unreadable ELF file must be named in failures: {}",
+            unread_run.doc
+        );
+    }
+}
+
+#[test]
+fn scenario_cross_dir_intra_prefix_symlink_without_origin_is_audited_separately_kf64() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("kf64-prefix");
+    fs::create_dir_all(prefix.join("lib/sub")).expect("mkdir lib/sub");
+    fs::create_dir_all(prefix.join("bin")).expect("mkdir bin");
+
+    // 1. Broken library WITHOUT `$ORIGIN` RPATH + cross-dir intra-prefix symlink:
+    //    `elf-audit` must report the unresolved SONAME under BOTH `lib/libbroken.so.1` AND
+    //    `lib/sub/libbroken.so.1` so `compare-ldd.py` (same-dir KF21) sees a finding for both.
+    write_file(
+        &prefix.join("lib/libbroken.so.1"),
+        x86_64_elf(header::ET_DYN, &["libmissing_kf64.so.9"], &[]),
+    );
+    std::os::unix::fs::symlink("../libbroken.so.1", prefix.join("lib/sub/libbroken.so.1"))
+        .expect("symlink cross-dir broken");
+
+    // 2. Inherited-RPATH library loaded by `bin/app` from `lib/libmid.so.1`, with an unreferenced
+    //    cross-dir symlink `lib/sub/libmid.so.1 -> ../libmid.so.1` (no `$ORIGIN`). `lib/libmid.so.1`
+    //    passes via `bin/app`'s inherited `DT_RPATH`, while `lib/sub/libmid.so.1` has no loader in
+    //    `lib/sub/` and MUST still be audited standalone (reporting `libpriv_kf64.so.1`).
+    fs::create_dir_all(prefix.join("lib/priv")).expect("mkdir lib/priv");
+    write_file(
+        &prefix.join("lib/priv/libpriv_kf64.so.1"),
+        x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+    );
+    write_file(
+        &prefix.join("lib/libmid.so.1"),
+        x86_64_elf(header::ET_DYN, &["libpriv_kf64.so.1"], &[]),
+    );
+    std::os::unix::fs::symlink("../libmid.so.1", prefix.join("lib/sub/libmid.so.1"))
+        .expect("symlink cross-dir mid");
+    write_file(
+        &prefix.join("bin/app"),
+        x86_64_elf(
+            header::ET_EXEC,
+            &["libmid.so.1"],
+            &["$ORIGIN/../lib", "$ORIGIN/../lib/priv"],
+        ),
+    );
+
+    let run = json::run_json("elf-audit", ["--prefix".as_ref(), prefix.as_os_str()]);
+    assert_eq!(run.code, i32::from(EXIT_ERROR), "doc={}", run.doc);
+    let failures = run.doc["failures"].as_array().expect("failures");
+    let failed_files: std::collections::BTreeSet<&str> =
+        failures.iter().filter_map(|f| f["file"].as_str()).collect();
+    assert!(
+        failed_files.contains("lib/libbroken.so.1")
+            && failed_files.contains("lib/sub/libbroken.so.1"),
+        "KF64: broken library and its cross-dir symlink must both be reported: {:?}",
+        failures
+    );
+    assert!(
+        !failed_files.contains("lib/libmid.so.1"),
+        "lib/libmid.so.1 should pass via bin/app inherited DT_RPATH: {:?}",
+        failures
+    );
+    assert!(
+        failed_files.contains("lib/sub/libmid.so.1"),
+        "KF64: unreferenced cross-dir symlink lib/sub/libmid.so.1 must be audited standalone: {:?}",
+        failures
+    );
+}

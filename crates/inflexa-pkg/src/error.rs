@@ -64,6 +64,9 @@ pub enum PkgError {
     #[error("materialize error: {}", Sanitized(.0))]
     Materialize(String),
 
+    #[error("extract error: {}", Sanitized(.0))]
+    Extract(String),
+
     #[error("missing resolved license for {}:\n{}", format_missing_count(.0.len()), format_missing_licenses(.0))]
     MissingLicense(Vec<String>),
 
@@ -96,6 +99,7 @@ impl PkgError {
             Self::Io { .. }
             | Self::Solve(_)
             | Self::Materialize(_)
+            | Self::Extract(_)
             | Self::Sbom(_)
             | Self::ElfAudit(_)
             | Self::LoadCheck(_) => EXIT_ERROR,
@@ -114,6 +118,7 @@ impl PkgError {
             | Self::Conflict(_)
             | Self::Solve(_)
             | Self::Materialize(_)
+            | Self::Extract(_)
             | Self::MissingLicense(_)
             | Self::Sbom(_)
             | Self::ElfAudit(_)
@@ -215,6 +220,88 @@ pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
+fn collect_missing_ancestors(dir: &Path) -> Vec<PathBuf> {
+    let mut to_create = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && !cur.exists() {
+        to_create.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    to_create
+}
+
+pub fn create_dir_all_with_mode(dir: &Path, mode: u32) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(PkgError::Io {
+                path: dir.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "path exists and is not a directory",
+                ),
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: dir.display().to_string(),
+                source,
+            });
+        }
+    }
+
+    let to_create = collect_missing_ancestors(dir);
+
+    for d in to_create.into_iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(mode);
+        }
+        let created = match builder.create(&d) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::metadata(&d).map_err(|source| PkgError::Io {
+                    path: d.display().to_string(),
+                    source,
+                })?;
+                if !meta.is_dir() {
+                    return Err(PkgError::Io {
+                        path: d.display().to_string(),
+                        source: err,
+                    });
+                }
+                false
+            }
+            Err(source) => {
+                return Err(PkgError::Io {
+                    path: d.display().to_string(),
+                    source,
+                });
+            }
+        };
+        #[cfg(unix)]
+        if created {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&d, fs::Permissions::from_mode(mode)).map_err(|source| {
+                PkgError::Io {
+                    path: d.display().to_string(),
+                    source,
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn canonical_dir(raw: &Path, flag: &str) -> Result<PathBuf> {
     let raw_display = sanitize_single_line(&raw.display().to_string());
     let meta = fs::metadata(raw).map_err(|source| PkgError::Io {
@@ -253,16 +340,24 @@ pub(crate) fn read_bytes_bounded(
     Ok(buf)
 }
 
+pub(crate) fn read_string_bounded(
+    path: &Path,
+    max_bytes: usize,
+    on_oversize: impl FnOnce() -> PkgError,
+) -> Result<String> {
+    let buf = read_bytes_bounded(path, max_bytes, on_oversize)?;
+    String::from_utf8(buf).map_err(|err| PkgError::Io {
+        path: sanitize_single_line(&path.display().to_string()),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })
+}
+
 pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {
-    let buf = read_bytes_bounded(path, max_bytes, || {
+    read_string_bounded(path, max_bytes, || {
         PkgError::Usage(format!(
             "file `{}` exceeds maximum size of {max_bytes} bytes",
             sanitize_single_line(&path.display().to_string())
         ))
-    })?;
-    String::from_utf8(buf).map_err(|err| PkgError::Io {
-        path: sanitize_single_line(&path.display().to_string()),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
     })
 }
 
@@ -295,7 +390,14 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_url_userinfo;
+    use std::fs;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::{
+        EXIT_ERROR, PkgError, create_dir_all_with_mode, read_string_bounded, redact_url_userinfo,
+    };
 
     #[test]
     fn redact_url_userinfo_replaces_credentials_only() {
@@ -329,5 +431,90 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(redact_url_userinfo(input), expected, "input: {input}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_with_mode_preserves_existing_and_stops_on_empty_component() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+
+        // Empty path is a clean no-op.
+        create_dir_all_with_mode(Path::new(""), 0o755).expect("empty path ok");
+
+        // Existing 0o700 dir must stay 0o700 when called with 0o755.
+        let dir_700 = tmp.path().join("existing-700");
+        fs::create_dir(&dir_700).expect("mkdir");
+        fs::set_permissions(&dir_700, fs::Permissions::from_mode(0o700)).expect("chmod");
+        create_dir_all_with_mode(&dir_700, 0o755).expect("existing 700 ok");
+        assert_eq!(
+            fs::metadata(&dir_700).expect("stat").permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Existing 0o755 dir must stay 0o755 when called with 0o700, and new children get 0o700.
+        let dir_755 = tmp.path().join("existing-755");
+        fs::create_dir(&dir_755).expect("mkdir");
+        fs::set_permissions(&dir_755, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let child = dir_755.join("a/b");
+        create_dir_all_with_mode(&child, 0o700).expect("nested 700 ok");
+        assert_eq!(
+            fs::metadata(&dir_755).expect("stat").permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(dir_755.join("a"))
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&child).expect("stat").permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Existing regular file must fail closed with Io(AlreadyExists).
+        let reg = tmp.path().join("regular-file");
+        fs::write(&reg, b"x").expect("write");
+        let err = create_dir_all_with_mode(&reg, 0o755).expect_err("regular file must fail");
+        assert!(
+            matches!(err, PkgError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+            "unexpected err: {err:?}"
+        );
+
+        // System temp_dir (root-owned `/tmp`) must succeed without EPERM chmod.
+        create_dir_all_with_mode(&std::env::temp_dir(), 0o700).expect("system temp_dir ok");
+
+        // KF68: nonexistent relative path MUST stop at empty parent component (`""`) without
+        // pushing `""` into the ancestor list.
+        let rel = Path::new("inflexa-nonexistent-rel-kf68-parent/sub");
+        let missing = super::collect_missing_ancestors(rel);
+        assert_eq!(
+            missing,
+            vec![
+                std::path::PathBuf::from("inflexa-nonexistent-rel-kf68-parent/sub"),
+                std::path::PathBuf::from("inflexa-nonexistent-rel-kf68-parent"),
+            ],
+            "KF68: ancestor walk must stop on empty parent component"
+        );
+    }
+
+    #[test]
+    fn read_string_bounded_uses_caller_error_on_oversize() {
+        let tmp = TempDir::new().expect("tempdir");
+        let p = tmp.path().join("big.txt");
+        fs::write(&p, b"0123456789").expect("write");
+        assert_eq!(
+            read_string_bounded(&p, 10, || PkgError::Materialize("too big".to_string()))
+                .expect("exact limit passes"),
+            "0123456789"
+        );
+        let err = read_string_bounded(&p, 9, || PkgError::Materialize("too big".to_string()))
+            .expect_err("over limit fails");
+        assert_eq!(err.code(), EXIT_ERROR);
+        assert!(matches!(err, PkgError::Materialize(_)), "got: {err:?}");
     }
 }

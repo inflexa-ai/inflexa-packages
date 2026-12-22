@@ -1,7 +1,7 @@
-mod conda;
-mod pypi;
+pub mod conda;
+pub mod pypi;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Bound;
@@ -14,14 +14,15 @@ use rattler_conda_types::{PackageName, PrefixRecord, RepoDataRecord, Subdir};
 use schemars::JsonSchema;
 use serde::Serialize;
 use uv_install_wheel::InstallState;
+use walkdir::WalkDir;
 
 use crate::config::{is_forbidden_tools_r_package, is_supported_platform};
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::lockfile::{normalize_lexical_path, read_lockfile, require_env_records};
 use crate::materialize::conda::{
-    CondaPackageSource, cache_dir_name, conda_destinations, index_custom_conda_archives,
-    link_cached_conda_package, preflight_cached_conda, preflight_custom_conda_archive,
-    unpack_and_link_custom_conda,
+    CondaIndexExpectation, CondaPackageSource, cache_dir_name, conda_destinations,
+    index_custom_conda_archives, link_cached_conda_package, preflight_cached_conda,
+    preflight_custom_conda_archive, unpack_and_link_custom_conda, validate_conda_index_json,
 };
 use crate::materialize::pypi::{
     ResolvedWheel, WheelDestinations, build_python_layout, index_custom_wheels,
@@ -87,6 +88,8 @@ pub struct MaterializeSummary {
     pub custom_conda_packages: usize,
     pub pypi_packages: usize,
     pub mode: LinkMode,
+    pub copied_executable_bytes: u64,
+    pub prefix_bytes: u64,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -221,6 +224,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
 
     let mut observed_strategy: Option<LinkStrategy> = None;
     let mut did_unpack_custom = false;
+    let mut copied_executable_bytes = 0u64;
     let mut remaining_sources = conda_sources;
 
     for operation in &transaction.operations {
@@ -235,7 +239,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         })?;
         match source {
             CondaPackageSource::CachedDir(preflight) => {
-                let strategy = link_cached_conda_package(
+                let (strategy, copied) = link_cached_conda_package(
                     new_record,
                     *preflight,
                     &prefix,
@@ -245,6 +249,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
                 )
                 .await?;
                 observed_strategy = Some(strategy);
+                copied_executable_bytes = copied_executable_bytes.saturating_add(copied);
             }
             CondaPackageSource::CustomArchive(custom) => {
                 unpack_and_link_custom_conda(
@@ -279,17 +284,20 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         let install_state = InstallState::default();
         for wheel in &resolved_wheels {
             match install_resolved_wheel(wheel, &layout, prefix.path(), &install_state)? {
-                Some(strategy) => {
+                (Some(strategy), copied) => {
                     if observed_strategy.is_none() {
                         observed_strategy = Some(strategy);
                     }
+                    copied_executable_bytes = copied_executable_bytes.saturating_add(copied);
                 }
-                None => {
+                (None, _) => {
                     did_unpack_custom = true;
                 }
             }
         }
     }
+
+    let prefix_bytes = compute_prefix_bytes(prefix.path())?;
 
     Ok(MaterializeSummary {
         environment: request.environment,
@@ -299,7 +307,63 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         custom_conda_packages: custom_conda_count,
         pypi_packages: resolved_wheels.len(),
         mode: LinkMode::new(observed_strategy, did_unpack_custom),
+        copied_executable_bytes,
+        prefix_bytes,
     })
+}
+
+fn compute_prefix_bytes(prefix: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    #[cfg(unix)]
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+
+    for entry in WalkDir::new(prefix).follow_links(false) {
+        let entry = entry.map_err(|err| {
+            let path = err.path().unwrap_or(prefix).display().to_string();
+            match err.into_io_error() {
+                Some(source) => PkgError::Io { path, source },
+                None => PkgError::Materialize(format!("failed walking prefix `{path}`")),
+            }
+        })?;
+        let file_type = entry.file_type();
+        if file_type.is_dir() {
+            continue;
+        }
+        let meta = if file_type.is_file() {
+            entry.metadata().map_err(|err| {
+                let path = entry.path().display().to_string();
+                match err.into_io_error() {
+                    Some(source) => PkgError::Io { path, source },
+                    None => PkgError::Materialize(format!("failed stating `{path}`")),
+                }
+            })?
+        } else if file_type.is_symlink() {
+            match fs::metadata(entry.path()) {
+                Ok(target_meta) if target_meta.is_file() => target_meta,
+                Ok(_) => continue,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(PkgError::Io {
+                        path: entry.path().display().to_string(),
+                        source,
+                    });
+                }
+            }
+        } else {
+            continue;
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !seen.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+        }
+        total = total.saturating_add(meta.len());
+    }
+
+    Ok(total)
 }
 
 fn resolve_target_prefix(environment: &str, explicit_prefix: Option<PathBuf>) -> Result<PathBuf> {
@@ -393,7 +457,7 @@ fn validate_prefix_for_python_scripts(target_prefix: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_target_platform(requested: Option<Subdir>) -> Result<Subdir> {
+pub(crate) fn resolve_target_platform(requested: Option<Subdir>) -> Result<Subdir> {
     let subdir = match requested {
         Some(subdir) => subdir,
         None => Subdir::current().ok_or_else(|| {
@@ -560,33 +624,15 @@ async fn resolve_conda_packages(
         }
 
         if let Some((archive_path, index_json)) = custom_conda_map.get(&key) {
-            if !record.package_record.subdir.is_empty() {
-                if index_json.subdir.as_deref() != Some(record.package_record.subdir.as_str()) {
-                    return Err(PkgError::Materialize(format!(
-                        "custom conda package `{key}` (`{}`) subdir mismatch: expected `{}`, found `{}`",
-                        archive_path.display(),
-                        record.package_record.subdir,
-                        index_json.subdir.as_deref().unwrap_or("<missing>")
-                    )));
-                }
-            } else if !matches!(
-                index_json.subdir.as_deref(),
-                Some(s) if s == target_platform.as_str() || s == "noarch"
-            ) {
-                return Err(PkgError::Materialize(format!(
-                    "custom conda package `{key}` (`{}`) subdir `{}` is incompatible with target platform `{target_platform}`",
-                    archive_path.display(),
-                    index_json.subdir.as_deref().unwrap_or("<missing>")
-                )));
-            }
-            if index_json.noarch != record.package_record.noarch {
-                return Err(PkgError::Materialize(format!(
-                    "custom conda package `{key}` (`{}`) noarch mismatch: expected `{:?}`, found `{:?}`",
-                    archive_path.display(),
-                    record.package_record.noarch,
-                    index_json.noarch
-                )));
-            }
+            validate_conda_index_json(
+                index_json,
+                CondaIndexExpectation::LockedRecord {
+                    expected: &record.package_record,
+                    target_platform,
+                },
+                &format!("{key} ({})", archive_path.display()),
+                "custom conda package",
+            )?;
             let preflight =
                 preflight_custom_conda_archive(archive_path, &record.package_record, &key)?;
             used_custom_keys.insert(key.clone());
@@ -622,17 +668,15 @@ async fn resolve_conda_packages(
                 index_json.name.as_normalized()
             )));
         }
-        let subdir_ok = matches!(
-            index_json.subdir.as_deref(),
-            Some(s) if s == target_platform.as_str() || s == "noarch"
-        );
-        if !subdir_ok {
-            return Err(PkgError::Materialize(format!(
-                "custom conda package `{key}` (`{}`) has incompatible subdir `{}` for target platform `{target_platform}`",
-                archive_path.display(),
-                index_json.subdir.as_deref().unwrap_or("<missing>")
-            )));
-        }
+        validate_conda_index_json(
+            index_json,
+            CondaIndexExpectation::TargetPlatform {
+                expected_cache_key: None,
+                target_platform,
+            },
+            &format!("{key} ({})", archive_path.display()),
+            "custom conda package",
+        )?;
 
         let record =
             rattler_package_streaming::fs::repodata_record_from_package_archive(archive_path)
