@@ -196,7 +196,9 @@ fn make_wheel_archive(
         .unix_permissions(0o600);
 
     let dist_info = format!("{}-{}.dist-info", meta_name.replace('-', "_"), meta_version);
-    let meta = format!("Metadata-Version: 2.1\nName: {meta_name}\nVersion: {meta_version}\n");
+    let meta = format!(
+        "Metadata-Version: 2.1\nName: {meta_name}\nVersion: {meta_version}\nLicense: MIT\n"
+    );
     let whl =
         format!("Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: {wheel_tag}\n");
 
@@ -320,7 +322,7 @@ fn scenario_extract_lockfile_json_verifies_conda_wheels_sdist_and_permissions() 
                 version: "1.0.0".parse().expect("ver"),
                 location: Verbatim::new(UrlOrPath::Url(
                     Url::parse(
-                        "https://files.pythonhosted.org/packages/purepkg-1.0.0-py3-none-any.whl",
+                        "https://files.pythonhosted.org/packages/Purepkg-1.0.0%2Blocal-py3-none-any.whl",
                     )
                     .expect("url"),
                 )),
@@ -394,7 +396,9 @@ fn scenario_extract_lockfile_json_verifies_conda_wheels_sdist_and_permissions() 
         fs::metadata(&py_bin).expect("stat").permissions().mode() & 0o755,
         0o755
     );
-    let pure_init = out_dir.join("wheels/purepkg-1.0.0-py3-none-any/purepkg/__init__.py");
+    // `sbom` and `materialize` look for the raw name of the URL. The lock entry and `METADATA`
+    // leave out the local part of the version.
+    let pure_init = out_dir.join("wheels/Purepkg-1.0.0%2Blocal-py3-none-any/purepkg/__init__.py");
     assert!(pure_init.is_file());
     assert_eq!(
         fs::metadata(&pure_init).expect("stat").permissions().mode() & 0o444,
@@ -402,7 +406,7 @@ fn scenario_extract_lockfile_json_verifies_conda_wheels_sdist_and_permissions() 
     );
     assert!(
         out_dir
-            .join("wheels/csdist-2.0.0-cp312-cp312-manylinux_2_17_x86_64/csdist/__init__.py")
+            .join("wheels/csdist-2.0.0/csdist/__init__.py")
             .is_file()
     );
 
@@ -454,7 +458,9 @@ fn scenario_extract_lockfile_json_verifies_conda_wheels_sdist_and_permissions() 
     assert_eq!(bad_abi_run.code, i32::from(EXIT_ERROR));
     assert_eq!(bad_abi_run.doc["outcome"], "error");
     assert!(
-        bad_abi_run.stderr.contains("not compatible"),
+        bad_abi_run
+            .stderr
+            .contains("does not fit `linux-64` with Python 3.12"),
         "stderr: {}",
         bad_abi_run.stderr
     );
@@ -538,7 +544,7 @@ fn scenario_extract_standalone_archives_rejects_missing_paths_tampered_hashes_an
     );
     assert!(
         good_out
-            .join("wheels/demo-1.0.0-py3-none-any/demo/__init__.py")
+            .join("wheels/demo-1.0.0/demo/__init__.py")
             .is_file()
     );
 
@@ -625,7 +631,8 @@ fn scenario_extract_standalone_archives_rejects_missing_paths_tampered_hashes_an
     );
     assert_eq!(mn.code, i32::from(EXIT_ERROR));
     assert!(
-        mn.stderr.contains("metadata name `demo` does not match"),
+        mn.stderr
+            .contains("`METADATA` names `demo 1.0.0`, not `other-1.0.0"),
         "stderr: {}",
         mn.stderr
     );
@@ -1036,7 +1043,7 @@ fn scenario_extract_wheel_record_missing_musllinux_data_tamper_and_nested_umask_
             res.stderr
         );
         assert!(
-            res.stderr.contains("incompatible"),
+            res.stderr.contains("does not fit `linux-64`"),
             "stderr: {}",
             res.stderr
         );
@@ -1689,7 +1696,9 @@ fn scenario_extract_rejects_multi_tag_musllinux_only_wheel_and_oversized_metadat
     assert_eq!(sneaky_run.doc["outcome"], "error");
     assert_eq!(sneaky_run.doc["error"]["class"], "io");
     assert!(
-        sneaky_run.stderr.contains("WHEEL` tags"),
+        sneaky_run
+            .stderr
+            .contains("`WHEEL` (`cp312-cp312-musllinux_1_2_x86_64`) does not fit"),
         "KF57 stderr must explain WHEEL tag incompatibility: {}",
         sneaky_run.stderr
     );
@@ -1725,7 +1734,9 @@ fn scenario_extract_rejects_multi_tag_musllinux_only_wheel_and_oversized_metadat
         split_run.stderr
     );
     assert!(
-        split_run.stderr.contains("WHEEL` tags"),
+        split_run
+            .stderr
+            .contains("`cp311-cp311-manylinux_2_17_x86_64`) does not fit `linux-64`"),
         "stderr: {}",
         split_run.stderr
     );
@@ -1806,4 +1817,456 @@ fn scenario_extract_rejects_multi_tag_musllinux_only_wheel_and_oversized_metadat
         "stderr: {}",
         huge_run.stderr
     );
+}
+
+/// A lockfile with the environments `a` and `b`, Python 3.12, and one PyPI package. `archives`
+/// holds the archives of the lockfile.
+struct TwoEnvironments {
+    tmp: TempDir,
+    platform: Subdir,
+    lock: PathBuf,
+    archives: PathBuf,
+    python: PathBuf,
+}
+
+impl TwoEnvironments {
+    /// Each `locks` row is the version of `package`, its file, and the hash of the file. `store`
+    /// holds the wheels that the lockfile names.
+    fn new(
+        platform: Subdir,
+        package: &str,
+        locks: [(&str, &str, Sha256Hash); 2],
+        store: &[&Path],
+    ) -> Self {
+        let tmp = TempDir::new().expect("temp dir");
+        let archives = tmp.path().join("archives");
+        fs::create_dir_all(archives.join("conda")).expect("conda store");
+        fs::create_dir_all(archives.join("pypi")).expect("pypi store");
+        let (python, record) = make_conda_archive(
+            &tmp.path().join("raw"),
+            "python",
+            "3.12.8",
+            "h0_0",
+            platform.as_str(),
+            NoArchType::none(),
+            &[("bin/python", b"#!/bin/sh\n", true)],
+            false,
+            false,
+        );
+        let sha256 = record.package_record.sha256.expect("python sha256");
+        let stored = |kind: &str, sha256: &Sha256Hash, ext: &str| {
+            archives.join(kind).join(sha256_hex(sha256) + ext)
+        };
+        fs::copy(&python, stored("conda", &sha256, ".conda")).expect("store python");
+        for wheel in store {
+            let sha256 = compute_file_digest::<Sha256>(wheel).expect("wheel sha256");
+            fs::copy(wheel, stored("pypi", &sha256, ".whl")).expect("store wheel");
+        }
+
+        let mut builder = LockFileBuilder::new()
+            .with_platforms(vec![PlatformData {
+                name: platform.as_str().parse().expect("platform name"),
+                subdir: platform,
+                virtual_packages: vec!["__glibc=2.28".to_string()],
+            }])
+            .expect("with_platforms");
+        for (env, (version, file, sha256)) in ["a", "b"].into_iter().zip(locks) {
+            builder.set_channels(
+                env,
+                [LockChannel::from("https://conda.anaconda.org/conda-forge/")],
+            );
+            builder.set_pypi_indexes(
+                env,
+                PypiIndexes {
+                    indexes: vec![Url::parse("https://pypi.org/simple").expect("index")],
+                    find_links: Vec::new(),
+                },
+            );
+            builder
+                .add_environment_platform(env, platform.as_str())
+                .expect("add platform");
+            builder
+                .add_conda_package(
+                    env,
+                    platform.as_str(),
+                    CondaPackageData::from(record.clone()),
+                )
+                .expect("add python");
+            let url = Url::parse(&format!("https://files.pythonhosted.org/packages/{file}"));
+            builder
+                .add_pypi_package(
+                    env,
+                    platform.as_str(),
+                    PypiPackageData::Distribution(Box::new(PypiDistributionData {
+                        name: package.parse().expect("name"),
+                        version: version.parse().expect("version"),
+                        location: Verbatim::from(UrlOrPath::Url(url.expect("url"))),
+                        index_url: None,
+                        hash: Some(PackageHashes::Sha256(sha256)),
+                        requires_dist: Vec::new(),
+                        requires_python: None,
+                    })),
+                )
+                .expect("add the PyPI package");
+        }
+        let lock = tmp.path().join("pixi.lock");
+        fs::write(&lock, builder.finish().render_to_string().expect("render")).expect("write lock");
+        Self {
+            tmp,
+            platform,
+            lock,
+            archives,
+            python,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    fn command(&self, subcommand: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"));
+        command.args([subcommand, "--platform", self.platform.as_str()]);
+        command
+    }
+
+    fn extract(&self, envs: &[&str], built: &[&Path], out: &Path) -> std::process::Output {
+        let mut command = self.command("extract");
+        command.arg("--lock").arg(&self.lock);
+        command.arg("--archives-dir").arg(&self.archives);
+        for env in envs {
+            command.args(["--env", env]);
+        }
+        for wheel in built {
+            command.arg("--wheel").arg(wheel);
+        }
+        command.arg("--out").arg(out);
+        command.output().expect("run extract")
+    }
+
+    fn extract_archives(&self, archives: &[&Path], out: &Path) -> std::process::Output {
+        let mut command = self.command("extract");
+        for archive in archives {
+            command.arg("--archive").arg(archive);
+        }
+        command.arg("--out").arg(out);
+        command.output().expect("run extract")
+    }
+
+    /// The content of `demo.py` that `materialize` installs, or its error.
+    fn installed(&self, env: &str, pkg_cache: &Path) -> Result<String, String> {
+        let prefixes = TempDir::new_in(self.tmp.path()).expect("temp dir");
+        let prefix = prefixes.path().join("env");
+        let mut command = self.command("materialize");
+        command.arg("--lock").arg(&self.lock).args(["--env", env]);
+        command.arg("--pkg-cache").arg(pkg_cache);
+        let run = command.arg("--prefix").arg(&prefix).output().expect("run");
+        if !run.status.success() {
+            return Err(String::from_utf8_lossy(&run.stderr).into_owned());
+        }
+        let module = prefix.join("lib/python3.12/site-packages/demo.py");
+        Ok(fs::read_to_string(module).expect("demo.py"))
+    }
+}
+
+fn demo_wheel(dir: &Path, filename: &str, content: &[u8]) -> (PathBuf, Sha256Hash) {
+    let payload: &[(&str, &[u8])] = &[("demo.py", content)];
+    make_wheel_archive(dir, filename, "demo", "1.0", "py3-none-any", payload, false)
+}
+
+fn sdist_sha256() -> Sha256Hash {
+    rattler_digest::compute_bytes_digest::<Sha256>(b"the sdist")
+}
+
+#[test]
+fn each_environment_gets_the_built_wheel_with_its_exact_version() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (exact, _) = demo_wheel(tmp.path(), "demo-1.0-py3-none-any.whl", b"exact");
+    let (local, _) = demo_wheel(tmp.path(), "demo-1.0+local-py3-none-any.whl", b"local");
+    let locked = TwoEnvironments::new(
+        Subdir::Linux64,
+        "demo",
+        [
+            ("1.0", "demo-1.0.tar.gz", sdist_sha256()),
+            ("1.0+local", "demo-1.0%2Blocal.tar.gz", sdist_sha256()),
+        ],
+        &[],
+    );
+    let out = locked.path("out");
+    let run = locked.extract(&["a", "b"], &[&exact, &local], &out);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    assert_eq!(locked.installed("a", &out).as_deref(), Ok("exact"));
+    assert_eq!(locked.installed("b", &out).as_deref(), Ok("local"));
+}
+
+#[test]
+fn two_locked_files_that_differ_never_share_a_directory() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (one, one_sha256) = demo_wheel(&tmp.path().join("1"), "demo-1.0-py3-none-any.whl", b"one");
+    let (two, two_sha256) = demo_wheel(&tmp.path().join("2"), "demo-1.0-py3-none-any.whl", b"two");
+    let locked = TwoEnvironments::new(
+        Subdir::Linux64,
+        "demo",
+        [
+            ("1.0", "demo-1.0-py3-none-any.whl", one_sha256),
+            ("1.0", "Demo-1.0-py3-none-any.whl", two_sha256),
+        ],
+        &[&one, &two],
+    );
+    let run = locked.extract(&["a", "b"], &[], &locked.path("out"));
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    assert!(stderr.contains("conflicting PyPI wheels"), "{stderr}");
+}
+
+/// Spec: "extract writes the directory that the other commands read".
+#[test]
+fn sbom_and_materialize_read_the_directory_that_extract_writes() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (file, sha256) = make_wheel_archive(
+        tmp.path(),
+        "demo-1.0+local-py3-none-any.whl",
+        "demo",
+        "1.0+local",
+        "py3-none-any",
+        &[("demo.py", b"local")],
+        false,
+    );
+    let entry = ("1.0+local", "Demo-1.0%2Blocal-py3-none-any.whl", sha256);
+    let locked = TwoEnvironments::new(Subdir::Linux64, "demo", [entry, entry], &[&file]);
+    let out = locked.path("out");
+    let run = locked.extract(&["a", "b"], &[], &out);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(locked.installed("a", &out).as_deref(), Ok("local"));
+
+    let sbom = locked.path("sbom.json");
+    let mut command = locked.command("sbom");
+    command.arg("--lockfile").arg(&locked.lock);
+    command.arg("--pkg-cache").arg(&out);
+    let run = command.arg("--output").arg(&sbom).output().expect("sbom");
+    assert!(run.status.success(), "{run:?}");
+    let sbom = fs::read_to_string(sbom).expect("the SBOM");
+    assert!(sbom.contains("pkg:pypi/demo@1.0+local"), "{sbom}");
+}
+
+/// Spec: "Only a file with the hash of its lock entry takes the place of a locked file".
+#[test]
+fn only_a_file_with_its_locked_hash_takes_the_place_of_a_locked_file() {
+    const FILE: &str = "demo-1.0-py3-none-any.whl";
+    let tmp = TempDir::new().expect("temp dir");
+    let (file, file_sha256) = demo_wheel(&tmp.path().join("locked"), FILE, b"locked");
+    let (built, _) = demo_wheel(&tmp.path().join("built"), FILE, b"built");
+    let locked = TwoEnvironments::new(
+        Subdir::Linux64,
+        "demo",
+        [
+            ("1.0", "demo-1.0.tar.gz", sdist_sha256()),
+            ("1.0", FILE, file_sha256),
+        ],
+        &[&file],
+    );
+    let absent = |out: &Path| {
+        let error = locked.installed("b", out).expect_err("no locked file");
+        assert!(error.contains("is absent from"), "{error}");
+    };
+
+    let of_archives = locked.path("of-archives");
+    let run = locked.extract_archives(&[&locked.python, &built], &of_archives);
+    assert!(run.status.success(), "{run:?}");
+    absent(&of_archives);
+    assert_eq!(locked.installed("a", &of_archives).as_deref(), Ok("built"));
+
+    let dist_info = "demo-1.0.dist-info";
+    let wheel_in_conda = [
+        ("demo.py".to_string(), "conda"),
+        (
+            format!("{dist_info}/METADATA"),
+            "Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n",
+        ),
+        (
+            format!("{dist_info}/WHEEL"),
+            "Wheel-Version: 1.0\nTag: py3-none-any\n",
+        ),
+        (format!("{dist_info}/RECORD"), "demo.py,,\n"),
+    ];
+    let wheel_in_conda: Vec<(&str, &[u8], bool)> = wheel_in_conda
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_bytes(), false))
+        .collect();
+    let (conda, _) = make_conda_archive(
+        &tmp.path().join("conda"),
+        "demo-1.0-py3",
+        "none",
+        "any",
+        "linux-64",
+        NoArchType::none(),
+        &wheel_in_conda,
+        false,
+        false,
+    );
+    let of_conda = locked.path("of-conda");
+    let run = locked.extract_archives(&[&locked.python, &conda], &of_conda);
+    assert!(run.status.success(), "{run:?}");
+    absent(&of_conda);
+
+    let of_a = locked.path("of-a");
+    let run = locked.extract(&["a"], &[&built], &of_a);
+    assert!(run.status.success(), "{run:?}");
+    absent(&of_a);
+
+    let of_both = locked.path("of-both");
+    let run = locked.extract(&["a", "b"], &[&built], &of_both);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(locked.installed("a", &of_both).as_deref(), Ok("built"));
+    assert_eq!(locked.installed("b", &of_both).as_deref(), Ok("locked"));
+
+    let stored = format!("pypi/{}.whl", sha256_hex(&file_sha256));
+    fs::copy(&built, locked.archives.join(stored)).expect("replace the stored file");
+    let of_wrong_hash = locked.path("of-wrong-hash");
+    let run = locked.extract(&["b"], &[], &of_wrong_hash);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    assert!(stderr.contains("sha256 mismatch"), "{stderr}");
+    assert!(!of_wrong_hash.join("wheels/demo-1.0-py3-none-any").exists());
+}
+
+/// Spec: "The hash of the lock entry stands for the tags of `WHEEL`". The names are the ones of
+/// the real wheel: NVIDIA writes another platform into `WHEEL` than into the filename.
+#[test]
+fn a_locked_file_is_not_compared_with_the_tags_of_wheel() {
+    const PACKAGE: &str = "nvidia-cusparselt-cu13";
+    const FILE: &str = "nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_aarch64.whl";
+    let tmp = TempDir::new().expect("temp dir");
+    let (file, file_sha256) = make_wheel_archive(
+        tmp.path(),
+        FILE,
+        PACKAGE,
+        "0.8.1",
+        "py3-none-manylinux2014_sbsa",
+        &[("demo.py", b"nvidia")],
+        false,
+    );
+    let locked = TwoEnvironments::new(
+        Subdir::LinuxAarch64,
+        PACKAGE,
+        [
+            (
+                "0.8.1",
+                "nvidia_cusparselt_cu13-0.8.1.tar.gz",
+                sdist_sha256(),
+            ),
+            ("0.8.1", FILE, file_sha256),
+        ],
+        &[&file],
+    );
+    let out = locked.path("out");
+    let run = locked.extract(&["b"], &[], &out);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(locked.installed("b", &out).as_deref(), Ok("nvidia"));
+
+    for run in [
+        locked.extract(&["a"], &[&file], &locked.path("built")),
+        locked.extract_archives(&[&file], &locked.path("archive")),
+    ] {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+        assert!(stderr.contains("no tag in common"), "{stderr}");
+    }
+}
+
+/// Spec: "A wheel that loses its filename has no other tag in `WHEEL`". `py3` of `WHEEL` fits
+/// Python 3.12, and the filename `cp311` does not.
+#[test]
+fn a_wheel_that_loses_its_filename_has_no_other_tag_in_wheel() {
+    const LOCKED: &str = "demo-1.0-cp312-none-any.whl";
+    let tmp = TempDir::new().expect("temp dir");
+    let wheel = |file: &str, tag: &str| {
+        let tags = format!("{tag}-none-any\nTag: py3-none-any");
+        let payload: &[(&str, &[u8])] = &[("demo.py", tag.as_bytes())];
+        make_wheel_archive(tmp.path(), file, "demo", "1.0", &tags, payload, false)
+    };
+    let (more, _) = wheel("demo-1.0-cp311-none-any.whl", "cp311");
+    let (same, _) = wheel("demo-1.0-cp310.py3-none-any.whl", "cp310");
+    let (file, file_sha256) = wheel(LOCKED, "cp312");
+    let locked = TwoEnvironments::new(
+        Subdir::Linux64,
+        "demo",
+        [
+            ("1.0", "demo-1.0.tar.gz", sdist_sha256()),
+            ("1.0", LOCKED, file_sha256),
+        ],
+        &[&file],
+    );
+
+    let out = locked.path("same");
+    let run = locked.extract_archives(&[&locked.python, &same], &out);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(locked.installed("a", &out).as_deref(), Ok("cp310"));
+
+    let out = locked.path("more");
+    let run = locked.extract_archives(&[&locked.python, &more], &out);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "installed {:?}: {stderr}",
+        locked.installed("a", &out)
+    );
+    assert!(stderr.contains("the tag `py3-none-any`"), "{stderr}");
+
+    let out = locked.path("locked");
+    let run = locked.extract(&["b"], &[], &out);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(locked.installed("b", &out).as_deref(), Ok("cp312"));
+}
+
+/// Spec: "A lock entry selects one wheel". PEP 440 says that the versions are equal.
+#[test]
+fn the_file_of_another_environment_never_stands_for_a_locked_file() {
+    let tmp = TempDir::new().expect("temp dir");
+    let wheel = |version: &str, content: &[u8]| {
+        let file = format!("demo-{version}-py3-none-any.whl");
+        let payload: &[(&str, &[u8])] = &[("demo.py", content)];
+        let tag = "py3-none-any";
+        make_wheel_archive(tmp.path(), &file, "demo", version, tag, payload, false)
+    };
+    let (short, short_sha256) = wheel("1.0", b"short");
+    let (long, long_sha256) = wheel("1.0.0", b"long");
+    let locked = TwoEnvironments::new(
+        Subdir::Linux64,
+        "demo",
+        [
+            ("1.0", "demo-1.0-py3-none-any.whl", short_sha256),
+            ("1.0.0", "demo-1.0.0-py3-none-any.whl", long_sha256),
+        ],
+        &[&short, &long],
+    );
+    let of_b = locked.path("of-b");
+    let run = locked.extract(&["b"], &[], &of_b);
+    assert!(run.status.success(), "{run:?}");
+    let error = locked.installed("a", &of_b).expect_err("no locked file");
+    assert!(error.contains("is absent from"), "{error}");
+
+    let of_both = locked.path("of-both");
+    let run = locked.extract(&["a", "b"], &[], &of_both);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(locked.installed("a", &of_both).as_deref(), Ok("short"));
+    assert_eq!(locked.installed("b", &of_both).as_deref(), Ok("long"));
+}
+
+#[test]
+fn an_archive_of_a_wheel_variant_is_refused() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (wheel, _) = demo_wheel(tmp.path(), "demo-1.0-py3-none-any-cuda130.whl", b"");
+    let run = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["extract", "--platform", "linux-64", "--archive"])
+        .arg(wheel)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .output()
+        .expect("run extract");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    assert!(stderr.contains("variant `cuda130`"), "{stderr}");
 }

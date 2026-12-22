@@ -1,5 +1,6 @@
 pub mod conda;
 pub mod pypi;
+pub(crate) mod wheel_identity;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;

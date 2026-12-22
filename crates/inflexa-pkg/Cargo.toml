@@ -18,6 +18,7 @@ futures-util.workspace = true
 goblin.workspace = true
 pep440_rs.workspace = true
 pep508_rs.workspace = true
+percent-encoding.workspace = true
 purl.workspace = true
 rattler.workspace = true
 rattler_conda_types.workspace = true

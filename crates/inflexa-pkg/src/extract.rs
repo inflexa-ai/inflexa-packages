@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rattler::install::PythonInfo;
 use rattler_conda_types::{PackageRecord, RepoDataRecord, Subdir};
 use rattler_digest::{Md5, Md5Hash, Sha256, Sha256Hash, compute_file_digest};
-use rattler_lock::PypiPackageData;
+use rattler_lock::{PackageHashes, PypiPackageData};
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -27,10 +27,11 @@ use crate::materialize::conda::{
     read_conda_package_dir,
 };
 use crate::materialize::pypi::{
-    WheelEnvTarget, WheelFilenameTarget, extract_locked_wheel_filename,
-    validate_extracted_wheel_dir, validate_wheel_filename, wheel_cache_dir_name_safe,
+    WheelEnvTarget, WheelFilenameTarget, extract_locked_wheel_filename, locked_wheel_dir_name,
+    unlocked_wheel_dir_name, validate_extracted_wheel_dir, validate_wheel_filename,
 };
 use crate::materialize::resolve_target_platform;
+use crate::materialize::wheel_identity::{Wanted, WheelName, check_wheel_identity};
 use crate::output::{ErrorReport, Report, serialize_path};
 
 const EXTRACT_CONCURRENCY_LIMIT: usize = 8;
@@ -144,8 +145,10 @@ struct WheelExtractTask {
     dest_dir: PathBuf,
     wheel_filename: WheelFilename,
     expected_sha256: Option<Sha256Hash>,
-    expected_md5: Option<Md5Hash>,
-    env_targets: Option<Vec<WheelEnvTarget>>,
+    /// `None` for a built wheel and for an archive without a lockfile.
+    locked_hash: Option<PackageHashes>,
+    /// The environments that lock the wheel. Without one, the platform alone decides.
+    env_targets: Vec<WheelEnvTarget>,
 }
 
 fn locate_content_addressed_archive(archives_dirs: &[PathBuf], rel: &Path) -> Result<PathBuf> {
@@ -205,8 +208,7 @@ async fn extract_from_lockfile(
 
     let lock = read_lockfile(lock_path)?;
 
-    let mut built_by_key: BTreeMap<(UvPackageName, UvVersion), Vec<(PathBuf, WheelFilename)>> =
-        BTreeMap::new();
+    let mut built_by_name: BTreeMap<UvPackageName, Vec<(PathBuf, WheelName)>> = BTreeMap::new();
     let mut built_all: Vec<(PathBuf, WheelFilename)> = Vec::with_capacity(built_wheels.len());
     for wheel_path in built_wheels {
         let meta = fs::symlink_metadata(wheel_path).map_err(|source| PkgError::Io {
@@ -231,14 +233,16 @@ async fn extract_from_lockfile(
         let wf = WheelFilename::from_str(file_name).map_err(|err| {
             PkgError::Extract(format!("invalid built wheel filename `{file_name}`: {err}"))
         })?;
-        built_by_key
-            .entry((wf.name.clone(), wf.version.clone()))
+        built_by_name
+            .entry(wf.name.clone())
             .or_default()
-            .push((wheel_path.clone(), wf.clone()));
+            .push((wheel_path.clone(), WheelName::File(wf.clone())));
         built_all.push((wheel_path.clone(), wf));
     }
 
     let mut conda_tasks_by_key: BTreeMap<String, CondaExtractTask> = BTreeMap::new();
+    // The key is in lower case: on a filesystem that ignores case, two names that differ only in
+    // case are one directory.
     let mut wheel_tasks_by_key: BTreeMap<String, WheelExtractTask> = BTreeMap::new();
     let mut used_built_wheels: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -313,7 +317,7 @@ async fn extract_from_lockfile(
                 ))
             })?;
 
-            if let Some(locked_wf) = extract_locked_wheel_filename(dist)? {
+            if let Some(locked_wf) = extract_locked_wheel_filename(dist, &name, &version)? {
                 let hashes = dist.hash.as_ref().ok_or_else(|| {
                     PkgError::Lock(format!(
                         "locked PyPI wheel `{locked_wf}` in `{env_name}` ({target_platform}) is missing sha256"
@@ -324,44 +328,46 @@ async fn extract_from_lockfile(
                         "locked PyPI wheel `{locked_wf}` in `{env_name}` ({target_platform}) is missing sha256"
                     ))
                 })?;
-                if !env_target.matches_filename(&locked_wf) {
-                    return Err(PkgError::Extract(format!(
-                        "locked PyPI wheel `{locked_wf}` is not compatible with `{env_name}` ({target_platform})"
-                    )));
-                }
+                check_wheel_identity(
+                    &WheelName::File(locked_wf.clone()),
+                    None,
+                    None,
+                    WheelFilenameTarget::Env(&env_target),
+                )
+                .map_err(|err| {
+                    PkgError::Extract(format!(
+                        "locked PyPI wheel `{locked_wf}` in `{env_name}` ({target_platform}): {err}"
+                    ))
+                })?;
                 let archive_path = locate_content_addressed_archive(
                     archives_dirs,
                     &Path::new("pypi").join(format!("{}.whl", sha256_hex(&expected_sha256))),
                 )?;
-                let cache_key = wheel_cache_dir_name_safe(&locked_wf)?;
+                let cache_key = locked_wheel_dir_name(dist, &locked_wf)?;
 
-                if let Some(existing) = wheel_tasks_by_key.get_mut(&cache_key) {
+                if let Some(existing) = wheel_tasks_by_key.get_mut(&cache_key.to_lowercase()) {
                     if existing.expected_sha256 != Some(expected_sha256) {
                         return Err(PkgError::Extract(format!(
                             "conflicting PyPI wheels for `{cache_key}` across environments"
                         )));
                     }
-                    if let Some(targets) = existing.env_targets.as_mut() {
-                        targets.push(env_target.clone());
-                    }
+                    existing.env_targets.push(env_target.clone());
                 } else {
                     wheel_tasks_by_key.insert(
-                        cache_key.clone(),
+                        cache_key.to_lowercase(),
                         WheelExtractTask {
                             archive_path,
                             dest_dir: out_dir.join("wheels").join(&cache_key),
                             wheel_filename: locked_wf,
                             expected_sha256: Some(expected_sha256),
-                            expected_md5: hashes.md5().copied(),
-                            env_targets: Some(vec![env_target.clone()]),
+                            locked_hash: Some(hashes.clone()),
+                            env_targets: vec![env_target.clone()],
                         },
                     );
                 }
             } else {
-                let mut matched: Vec<(PathBuf, WheelFilename)> = Vec::new();
-                if let Some(exact) = built_by_key.get(&(name.clone(), version.clone())) {
-                    matched.extend(exact.iter().cloned());
-                }
+                let built = built_by_name.get(&name).cloned().unwrap_or_default();
+                let mut matched = Wanted::Sdist(&name, &version).select(built, |(_, wheel)| wheel);
                 if matched.is_empty() {
                     return Err(PkgError::Extract(format!(
                         "locked PyPI sdist `{name} {version}` in `{env_name}` ({target_platform}) has no matching `--wheel` archive"
@@ -377,40 +383,40 @@ async fn extract_from_lockfile(
                         labels.join(", ")
                     )));
                 }
-                let (wheel_path, wf) = matched.remove(0);
-                if !env_target.matches_filename(&wf) {
-                    return Err(PkgError::Extract(format!(
-                        "built wheel `{}` (`{wf}`) is not compatible with `{env_name}` ({target_platform})",
-                        wheel_path.display()
-                    )));
-                }
+                let (wheel_path, wheel) = matched.remove(0);
+                let wf =
+                    check_wheel_identity(&wheel, None, None, WheelFilenameTarget::Env(&env_target))
+                        .map_err(|err| {
+                            PkgError::Extract(format!(
+                                "built wheel `{}` in `{env_name}` ({target_platform}): {err}",
+                                wheel_path.display()
+                            ))
+                        })?;
                 used_built_wheels.insert(wheel_path.clone());
                 let actual_sha256 =
                     compute_file_digest::<Sha256>(&wheel_path).map_err(|source| PkgError::Io {
                         path: wheel_path.display().to_string(),
                         source,
                     })?;
-                let cache_key = wheel_cache_dir_name_safe(&wf)?;
+                let cache_key = unlocked_wheel_dir_name(&wf)?;
 
-                if let Some(existing) = wheel_tasks_by_key.get_mut(&cache_key) {
+                if let Some(existing) = wheel_tasks_by_key.get_mut(&cache_key.to_lowercase()) {
                     if existing.expected_sha256 != Some(actual_sha256) {
                         return Err(PkgError::Extract(format!(
                             "conflicting built PyPI wheels for `{cache_key}` across environments; extract each environment into its own `--out` directory"
                         )));
                     }
-                    if let Some(targets) = existing.env_targets.as_mut() {
-                        targets.push(env_target.clone());
-                    }
+                    existing.env_targets.push(env_target.clone());
                 } else {
                     wheel_tasks_by_key.insert(
-                        cache_key.clone(),
+                        cache_key.to_lowercase(),
                         WheelExtractTask {
                             archive_path: wheel_path,
                             dest_dir: out_dir.join("wheels").join(&cache_key),
                             wheel_filename: wf,
                             expected_sha256: Some(actual_sha256),
-                            expected_md5: None,
-                            env_targets: Some(vec![env_target.clone()]),
+                            locked_hash: None,
+                            env_targets: vec![env_target.clone()],
                         },
                     );
                 }
@@ -494,10 +500,9 @@ async fn extract_standalone_archives(
             let wf = validate_wheel_filename(
                 file_name,
                 None,
-                None,
                 WheelFilenameTarget::Platform(target_platform),
             )?;
-            let cache_key = wheel_cache_dir_name_safe(&wf)?;
+            let cache_key = unlocked_wheel_dir_name(&wf)?;
             if !seen_wheel_keys.insert(cache_key.clone()) {
                 return Err(PkgError::Extract(format!(
                     "duplicate `--archive` wheel key `{cache_key}`"
@@ -508,8 +513,8 @@ async fn extract_standalone_archives(
                 dest_dir: out_dir.join("wheels").join(&cache_key),
                 wheel_filename: wf,
                 expected_sha256: None,
-                expected_md5: None,
-                env_targets: None,
+                locked_hash: None,
+                env_targets: Vec::new(),
             });
         } else {
             return Err(PkgError::Usage(format!(
@@ -672,13 +677,13 @@ fn extract_one_wheel(task: WheelExtractTask, target_platform: Subdir) -> Result<
             )));
         }
     }
-    if let Some(expected_md5) = task.expected_md5 {
+    if let Some(expected_md5) = task.locked_hash.as_ref().and_then(PackageHashes::md5) {
         let actual_md5 =
             compute_file_digest::<Md5>(&task.archive_path).map_err(|source| PkgError::Io {
                 path: task.archive_path.display().to_string(),
                 source,
             })?;
-        if actual_md5 != expected_md5 {
+        if actual_md5 != *expected_md5 {
             return Err(PkgError::Extract(format!(
                 "wheel `{}` (`{}`) md5 mismatch",
                 task.wheel_filename,
@@ -706,9 +711,10 @@ fn extract_one_wheel(task: WheelExtractTask, target_platform: Subdir) -> Result<
     validate_extracted_wheel_dir(
         &task.dest_dir,
         &task.wheel_filename,
+        task.locked_hash.as_ref(),
         &hashed_pairs,
         target_platform,
-        task.env_targets.as_deref(),
+        &task.env_targets,
         &task.archive_path.display().to_string(),
     )?;
 

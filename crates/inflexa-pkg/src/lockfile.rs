@@ -24,9 +24,13 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
             Component::RootDir => normalized.push(component.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = normalized.pop();
-            }
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => normalized.push(".."),
+            },
             Component::Normal(part) => normalized.push(part),
         }
     }
@@ -252,8 +256,28 @@ fn extract_records_for_platform(
 
 #[cfg(test)]
 mod tests {
-    use super::wheel_cache_dir_name;
+    use std::path::Path;
+
+    use super::{normalize_lexical_path, wheel_cache_dir_name};
     use url::Url;
+
+    #[test]
+    fn a_normalized_path_stays_outside_of_its_start() {
+        for (path, normalized) in [
+            ("../lib", "../lib"),
+            ("a/../../b", "../b"),
+            ("../../x", "../../x"),
+            ("./a/./b/../c", "a/c"),
+            ("/../x", "/x"),
+            ("/a/../../x", "/x"),
+        ] {
+            assert_eq!(
+                normalize_lexical_path(Path::new(path)),
+                Path::new(normalized),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn wheel_cache_dir_name_handles_plain_build_tag_local_version_and_second_index() {
@@ -302,7 +326,6 @@ mod tests {
 
     #[test]
     fn wheel_cache_dir_name_matches_lock_packages_py_on_same_inputs() {
-        use std::path::Path;
         use std::process::Command;
 
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -103,6 +103,59 @@ When `--custom-pkgs` is provided, `inflexa-pkg materialize` SHALL unpack `custom
 - **WHEN** a conda package entry, a wheel archive entry, or a cached wheel `RECORD` entry targets `conda-meta/` or `__clobbers__/` in any ASCII case (for example `Conda-Meta/x.json`)
 - **THEN** `inflexa-pkg materialize` exits with code `1` naming the entry before it creates `--prefix`
 
+### Requirement: One rule decides which wheel a set of facts names
+The filename of a wheel SHALL be its identity. `inflexa-pkg materialize` and `inflexa-pkg extract` SHALL parse each fact that names a wheel one time and refuse a fact that does not parse, select the wheel by what the lock entry names, and then check this one wheel.
+
+- **Select:** A lock entry with a file and a hash SHALL select only a wheel with the same filename, the build tag and the spelling of the version included: `1.0` and `1.0.0` are different files. For a locked sdist, a wheel with exactly the version of the lock entry SHALL win, and a wheel with a local version SHALL stand for the version without it only when no exact one exists. A wheel in `custom-pkgs/` for a locked package that is not the selected wheel SHALL be an error, except a build of the same version for another target.
+- **Version:** The lock entry and `METADATA` SHALL each have the name of the filename, and the version of the filename or that version without its local part. This applies to the filename of the wheel and to the locked filename. A name and version in `METADATA` of more than 255 bytes SHALL refuse the wheel. A directory `<name>-<version>` has no filename: its version and the version of `METADATA` SHALL be equal, or one SHALL be the other without its local part.
+- **Tag:** The tag of the filename SHALL fit the environment. When the Python version is known, the tag set of `uv` SHALL decide alone if a tag fits. The hash of a lock entry fixes the content of its file, thus `WHEEL` SHALL not be compared with the filename of a file that this hash covers. For each other wheel (built from a sdist, in `custom-pkgs/` without a hash in the lockfile, from `extract --archive`, or of a lock entry without a hash), one tag SHALL be in one `Tag:` line of `WHEEL`, in the filename, and in the locked filename, and that tag SHALL fit the environment. A `Tag:` line that is not a tag, has a build tag, or is longer than 255 bytes SHALL refuse the wheel.
+- **Variant:** A wheel variant SHALL be refused.
+- **Place:** `inflexa-pkg extract` SHALL write a locked wheel to the directory name that `inflexa-pkg sbom` and `inflexa-pkg materialize` look for, the last part of its URL without `.whl`, only after the archive has the hash of the lock entry. It SHALL write each other wheel to `wheels/<name>-<version>/`, which is not a wheel filename, thus such a wheel never takes the place of a locked file. This directory loses the filename, thus `inflexa-pkg extract` SHALL refuse such a wheel when `WHEEL` has a tag that the filename does not have. `inflexa-pkg materialize` SHALL never read the directory of a conda package as a wheel.
+
+The error SHALL name the fact that differs.
+
+#### Scenario: The version of a wheel can leave out the local part
+- **WHEN** a wheel has the filename `demo-1.0+local-py3-none-any.whl`, and the lock entry, `METADATA`, or both have the version `1.0`
+- **THEN** `inflexa-pkg materialize` installs the wheel from its cache directory, and from `custom-pkgs/`
+
+#### Scenario: Facts of different wheels are refused
+- **WHEN** `METADATA` of a wheel in `pkg-cache/` or in `custom-pkgs/` has another version, or a wheel that no hash of the lockfile covers has the filename tag `py3-none-any` and the `WHEEL` tag `cp312-none-any`, or a `Tag:` line with a variant label
+- **THEN** `inflexa-pkg materialize` exits with code `1` and names the fact that differs, before it creates `--prefix`
+
+#### Scenario: A lock entry that does not name its file is an error of the lockfile
+- **WHEN** a lock entry has the version `2.0` and the file `demo-1.0-py3-none-any.whl`
+- **THEN** `inflexa-pkg materialize` exits with code `2` and names the lock entry and the file
+
+#### Scenario: A lock entry selects one wheel
+- **WHEN** the lockfile has the file `demo-1.0-2-py3-none-any.whl` with its hash, and `pkg-cache/` has only `demo-1.0-1-py3-none-any/`
+- **THEN** `inflexa-pkg materialize` exits with code `1` and says that the package is absent
+- **WHEN** the lockfile has the file `demo-1.0-py3-none-any.whl` with its hash, and `pkg-cache/` has only `demo-1.0.0-py3-none-any/`
+- **THEN** `inflexa-pkg materialize` exits with code `1` and says that the package is absent
+- **WHEN** the lockfile has the sdist of `demo 1.0`, and `pkg-cache/` has a wheel of `1.0` and a wheel of `1.0+local`
+- **THEN** `inflexa-pkg materialize` installs the wheel of `1.0`
+- **WHEN** the lockfile selects `demo-1.0-py3-none-any.whl`, and `custom-pkgs/` has `demo-1.0+local-py3-none-any.whl`
+- **THEN** `inflexa-pkg materialize` exits with code `1` and names the two wheels
+
+#### Scenario: A wheel that loses its filename has no other tag in `WHEEL`
+- **WHEN** `inflexa-pkg extract --archive` reads `demo-1.0-cp311-none-any.whl`, and its `WHEEL` has the tags `cp311-none-any` and `py3-none-any`
+- **THEN** it exits with code `1` and names the tag `py3-none-any`
+
+#### Scenario: Only a file with the hash of its lock entry takes the place of a locked file
+- **WHEN** `inflexa-pkg extract` gets a wheel with the filename of a locked file through `--archive`, or through `--wheel` for a locked sdist, or a conda package whose directory has the name of a locked file, and `inflexa-pkg materialize` reads the result for a lock entry with this file and its hash
+- **THEN** `inflexa-pkg materialize` exits with code `1` and says that the package is absent
+- **WHEN** the archive of a locked file does not have the hash of the lock entry
+- **THEN** `inflexa-pkg extract` exits with code `1` and does not write the directory of the file
+
+#### Scenario: The hash of the lock entry stands for the tags of WHEEL
+- **WHEN** the lockfile has the file `nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_aarch64.whl` with its hash, and its `WHEEL` has the tag `py3-none-manylinux2014_sbsa`
+- **THEN** `inflexa-pkg extract` and `inflexa-pkg materialize` use the wheel on `linux-aarch64`
+- **WHEN** a wheel with the same two facts is built from a sdist, or comes from `extract --archive`
+- **THEN** `inflexa-pkg extract` exits with code `1` and names the filename and the tag of `WHEEL`
+
+#### Scenario: extract writes the directory that the other commands read
+- **WHEN** the URL of a locked wheel ends with `Purepkg-1.0.0%2Blocal-py3-none-any.whl`
+- **THEN** `inflexa-pkg extract` writes `wheels/Purepkg-1.0.0%2Blocal-py3-none-any/`
+
 ### Requirement: Same-filesystem linking uses hardlinks or reflinks
 When a cached package directory and the target prefix reside on the same filesystem and support reflinks or hardlinks, `inflexa-pkg materialize` SHALL install unpatched regular package files from `pkg-cache/<name>-<version>-<build>/` using reflinks or hardlinks rather than symlinks, while copying and patching files with prefix placeholders and preserving intra-package softlinks.
 
