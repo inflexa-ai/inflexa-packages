@@ -1,3 +1,5 @@
+mod archive;
+pub mod bounded;
 pub mod cli;
 pub mod config;
 pub mod elf_audit;

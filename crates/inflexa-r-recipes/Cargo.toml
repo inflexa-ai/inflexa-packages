@@ -16,6 +16,7 @@ flickzeug.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 inflexa-catalog = { path = "../inflexa-catalog" }
+inflexa-pkg = { path = "../inflexa-pkg" }
 minijinja.workspace = true
 r-description.workspace = true
 rattler_conda_types.workspace = true

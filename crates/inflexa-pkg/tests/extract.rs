@@ -1,7 +1,7 @@
 mod json;
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2269,4 +2269,125 @@ fn an_archive_of_a_wheel_variant_is_refused() {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert_eq!(run.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
     assert!(stderr.contains("variant `cuda130`"), "{stderr}");
+}
+
+fn run_extract_under_umask(umask: &str, archive: &Path, out: &Path) -> (Option<i32>, String) {
+    let output = Command::new("/bin/sh")
+        .args(["-c", &format!("umask {umask} && exec \"$@\""), "--"])
+        .arg(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["extract", "--platform", "linux-64", "--archive"])
+        .arg(archive)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .expect("run extract");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// 129 zstd frames of 64 MiB of zeros in a file of some KiB. The zeros are the end marker of the tar
+/// stream and data after it.
+fn make_conda_past_the_limit(dir: &Path) -> PathBuf {
+    let frame = zstd::encode_all(io::repeat(0).take(64 << 20), 1).expect("zstd");
+    let path = dir.join("r-huge-1.0.0-h0_0.conda");
+    let mut zip = ZipWriter::new(fs::File::create(&path).expect("create .conda"));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file("pkg-r-huge-1.0.0-h0_0.tar.zst", stored)
+        .expect("start entry");
+    zip.write_all(&frame.repeat(129)).expect("write entry");
+    zip.finish().expect("finish .conda");
+    path
+}
+
+/// A wheel whose central directory declares `declared` bytes for each `demo/*.bin` file.
+fn make_wheel_with_declared_size(dir: &Path, declared: u32) -> PathBuf {
+    let (path, _) = make_wheel_archive(
+        dir,
+        "demo-1.0-py3-none-any.whl",
+        "demo",
+        "1.0",
+        "py3-none-any",
+        &[
+            ("demo/a.bin", &[0u8; 4096][..]),
+            ("demo/b.bin", &[0u8; 4096][..]),
+            ("demo/c.bin", &[0u8; 4096][..]),
+        ],
+        false,
+    );
+    let mut bytes = fs::read(&path).expect("read wheel");
+    let mut patched = 0;
+    for at in 0..bytes.len() - 46 {
+        if bytes[at..].starts_with(b"PK\x01\x02") && bytes[at + 46..].starts_with(b"demo/") {
+            bytes[at + 24..at + 28].copy_from_slice(&declared.to_le_bytes());
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 3, "central directory entries of `demo/`");
+    fs::write(&path, bytes).expect("write wheel");
+    path
+}
+
+#[test]
+fn an_archive_that_unpacks_past_the_limit_is_refused() {
+    let tmp = TempDir::new().expect("temp dir");
+    let cases = [
+        (
+            "conda",
+            make_conda_past_the_limit(tmp.path()),
+            "unpacks to more than 8 GiB",
+        ),
+        (
+            "wheel entry",
+            make_wheel_with_declared_size(tmp.path(), 10),
+            "cannot read entry #0: File is larger than its declared uncompressed size",
+        ),
+    ];
+    for (label, archive, message) in cases {
+        let out = tmp.path().join(format!("out-{label}"));
+        let (code, stderr) = run_extract_under_umask("0022", &archive, &out);
+        assert_eq!(code, Some(i32::from(EXIT_ERROR)), "{label}: {stderr}");
+        assert!(stderr.contains(message), "{label}: {stderr}");
+    }
+}
+
+#[test]
+fn an_extracted_tree_is_writable_for_its_owner_alone() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (conda, _) = make_conda_archive(
+        &tmp.path().join("conda"),
+        "r-open",
+        "1.0.0",
+        "h0_0",
+        "noarch",
+        NoArchType::generic(),
+        &[
+            ("share/deep/ok.txt", b"ok\n", false),
+            ("bin/run", b"#!/bin/sh\n", true),
+        ],
+        false,
+        false,
+    );
+    let (wheel, _) = make_wheel_archive(
+        tmp.path(),
+        "demo-1.0-py3-none-any.whl",
+        "demo",
+        "1.0",
+        "py3-none-any",
+        &[("demo/__init__.py", b"")],
+        false,
+    );
+    for (label, archive) in [("conda", conda), ("wheel", wheel)] {
+        let out = tmp.path().join(format!("out-{label}"));
+        let (code, stderr) = run_extract_under_umask("0000", &archive, &out);
+        assert_eq!(code, Some(i32::from(EXIT_OK)), "{label}: {stderr}");
+        let open: Vec<String> = walkdir::WalkDir::new(&out)
+            .into_iter()
+            .map(|entry| entry.expect("walk"))
+            .filter(|entry| entry.metadata().expect("stat").permissions().mode() & 0o7022 != 0)
+            .map(|entry| entry.path().display().to_string())
+            .collect();
+        assert!(open.is_empty(), "{label}: writable for others: {open:#?}");
+    }
 }

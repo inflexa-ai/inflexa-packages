@@ -14,6 +14,7 @@ use std::io::BufReader;
 use std::path::{Component, Path};
 use std::str::FromStr;
 
+use inflexa_pkg::bounded::Bounded;
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -21,8 +22,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::error::{RecipeError, Result};
 use crate::fetch::{
-    Bounded, Fetch, FetchError, FetchResult, MAX_DOCUMENT_BYTES, from_io, map_fetch_error,
-    read_bounded, url,
+    Fetch, FetchError, FetchResult, MAX_DOCUMENT_BYTES, from_io, map_fetch_error, read_bounded, url,
 };
 use crate::resolve::Package;
 use crate::sysreqs::Mapped;

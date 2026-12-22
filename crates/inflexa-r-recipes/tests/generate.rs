@@ -2239,32 +2239,48 @@ async fn a_pax_record_over_the_document_limit_fails_the_run() {
     }
 }
 
-/// A sparse entry is refused: an R source archive holds none, and `tar`
-/// reads its map into memory.
+/// An R source archive holds no sparse entry, whose map `tar` reads into memory, and no PAX `size`
+/// key, which can hide a record from the check of the raw entries.
 #[tokio::test]
-async fn a_sparse_entry_in_an_archive_is_refused() {
-    let mut archive = common::raw_entry(b"alpha/DESCRIPTION", tar::EntryType::Regular, ALPHA);
-    archive.extend(common::raw_entry(
-        b"alpha/src/data",
-        tar::EntryType::GNUSparse,
-        b"",
-    ));
-    archive.extend(common::TAR_END);
-    let fake = one_archive("alpha", common::gzip(&archive));
-    let err = run(
-        &GenerateRequest {
-            cran_roots: vec!["alpha".to_string()],
-            ..request()
-        },
-        &fake,
-    )
-    .await
-    .expect_err("a sparse entry");
-    assert_eq!(err.exit_code(), usage(EXIT_USAGE));
-    assert_eq!(
-        err.to_string(),
-        "invalid https://cran.r-project.org/src/contrib/alpha_1.0.tar.gz/src/data: a sparse entry"
-    );
+async fn an_archive_entry_that_escapes_the_size_checks_is_refused() {
+    for (path, kind, contents, expected) in [
+        (
+            &b"alpha/src/data"[..],
+            tar::EntryType::GNUSparse,
+            &b""[..],
+            "src/data: a sparse entry",
+        ),
+        (
+            b"alpha/PaxHeaders/data",
+            tar::EntryType::XHeader,
+            b"10 size=0\n",
+            "PaxHeaders/data: a PAX record with a size key",
+        ),
+    ] {
+        let mut archive = common::raw_entry(b"alpha/DESCRIPTION", tar::EntryType::Regular, ALPHA);
+        archive.extend(common::raw_entry(path, kind, contents));
+        archive.extend(common::raw_entry(
+            b"alpha/data",
+            tar::EntryType::Regular,
+            b"",
+        ));
+        archive.extend(common::TAR_END);
+        let fake = one_archive("alpha", common::gzip(&archive));
+        let err = run(
+            &GenerateRequest {
+                cran_roots: vec!["alpha".to_string()],
+                ..request()
+            },
+            &fake,
+        )
+        .await
+        .expect_err(expected);
+        assert_eq!(err.exit_code(), usage(EXIT_USAGE));
+        assert_eq!(
+            err.to_string(),
+            format!("invalid https://cran.r-project.org/src/contrib/alpha_1.0.tar.gz/{expected}")
+        );
+    }
 }
 
 /// The scan compares the components of a path: `.`, `//`, and a leading

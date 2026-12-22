@@ -8,7 +8,7 @@ use std::str::FromStr;
 use rattler::install::PythonInfo;
 use rattler_conda_types::Subdir;
 use rattler_conda_types::utils::ensure_safe_path_component;
-use rattler_digest::{Md5, Sha256, Sha256Hash, compute_file_digest};
+use rattler_digest::{Sha256, Sha256Hash, compute_file_digest};
 use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPath};
 use tempfile::Builder;
 use uv_distribution_filename::WheelFilename;
@@ -23,6 +23,7 @@ use uv_platform_tags::Tags;
 use uv_pypi_types::{Metadata10, Scheme};
 use zip::ZipArchive;
 
+use crate::archive::OpenArchive;
 use crate::error::{
     PkgError, Result, format_error_chain, read_string_bounded, sanitize_single_line,
 };
@@ -1034,11 +1035,11 @@ fn preflight_custom_wheel(
     layout: &Layout,
 ) -> Result<(Sha256Hash, WheelDestinations)> {
     let label = wheel_filename.to_string();
-    let actual_sha256 =
-        compute_file_digest::<Sha256>(archive_path).map_err(|source| PkgError::Io {
-            path: archive_path.display().to_string(),
-            source,
-        })?;
+    let archive = OpenArchive::open(archive_path).map_err(|source| PkgError::Io {
+        path: archive_path.display().to_string(),
+        source,
+    })?;
+    let actual_sha256 = archive.sha256;
     if let Some(hashes) = wanted.and_then(Wanted::hash) {
         if let Some(expected_sha256) = hashes.sha256()
             && &actual_sha256 != expected_sha256
@@ -1048,26 +1049,17 @@ fn preflight_custom_wheel(
                 archive_path.display()
             )));
         }
-        if let Some(expected_md5) = hashes.md5() {
-            let actual_md5 =
-                compute_file_digest::<Md5>(archive_path).map_err(|source| PkgError::Io {
-                    path: archive_path.display().to_string(),
-                    source,
-                })?;
-            if &actual_md5 != expected_md5 {
-                return Err(PkgError::Materialize(format!(
-                    "custom wheel `{label}` (`{}`) md5 digest mismatch",
-                    archive_path.display()
-                )));
-            }
+        if let Some(expected_md5) = hashes.md5()
+            && &archive.md5 != expected_md5
+        {
+            return Err(PkgError::Materialize(format!(
+                "custom wheel `{label}` (`{}`) md5 digest mismatch",
+                archive_path.display()
+            )));
         }
     }
 
-    let file = fs::File::open(archive_path).map_err(|source| PkgError::Io {
-        path: archive_path.display().to_string(),
-        source,
-    })?;
-    let mut archive = ZipArchive::new(file).map_err(|err| {
+    let mut archive = ZipArchive::new(archive.into_file()).map_err(|err| {
         PkgError::Materialize(format!(
             "custom wheel `{}` is not a valid zip archive: {err}",
             archive_path.display()
@@ -1986,12 +1978,11 @@ pub(crate) fn install_resolved_wheel(
             Ok((Some(strategy), copied))
         }
         WheelSource::CustomArchive { path, sha256 } => {
-            let current_sha256 =
-                compute_file_digest::<Sha256>(path).map_err(|source| PkgError::Io {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-            if &current_sha256 != sha256 {
+            let archive = OpenArchive::open(path).map_err(|source| PkgError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            if &archive.sha256 != sha256 {
                 return Err(PkgError::Materialize(format!(
                     "custom wheel `{}` changed sha256 digest between preflight and extraction",
                     path.display()
@@ -2006,18 +1997,12 @@ pub(crate) fn install_resolved_wheel(
                     source,
                 })?;
 
-            let file = fs_err::File::open(path).map_err(|source| PkgError::Io {
-                path: path.display().to_string(),
-                source,
+            let hashed_files = archive.unpack_wheel(staging.path()).map_err(|err| {
+                PkgError::Materialize(format!(
+                    "failed to unpack custom wheel `{}`: {err}",
+                    path.display()
+                ))
             })?;
-            let (hashed_files, _) =
-                uv_extract::unzip_and_hash(file, staging.path()).map_err(|err| {
-                    PkgError::Materialize(format!(
-                        "failed to unpack custom wheel `{}`: {}",
-                        path.display(),
-                        format_error_chain(&err)
-                    ))
-                })?;
 
             let _healed = validate_and_heal_record(
                 staging.path(),

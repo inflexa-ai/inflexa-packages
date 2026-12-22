@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rattler::install::PythonInfo;
 use rattler_conda_types::{PackageRecord, RepoDataRecord, Subdir};
-use rattler_digest::{Md5, Md5Hash, Sha256, Sha256Hash, compute_file_digest};
+use rattler_digest::{Md5Hash, Sha256, Sha256Hash, compute_file_digest};
 use rattler_lock::{PackageHashes, PypiPackageData};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -18,7 +18,8 @@ use uv_normalize::PackageName as UvPackageName;
 use uv_pep440::Version as UvVersion;
 use walkdir::WalkDir;
 
-use crate::error::{PkgError, Result, create_dir_all_with_mode, format_error_chain};
+use crate::archive::OpenArchive;
+use crate::error::{PkgError, Result, create_dir_all_with_mode};
 use crate::lockfile::{
     normalize_lexical_path, read_lockfile, redact_url_or_path, require_env_records,
 };
@@ -590,49 +591,38 @@ async fn run_extract_tasks(
 }
 
 fn extract_one_conda(task: CondaExtractTask, target_platform: Subdir) -> Result<()> {
-    if let Some(expected_sha256) = task.expected_sha256 {
-        let actual_sha256 =
-            compute_file_digest::<Sha256>(&task.archive_path).map_err(|source| PkgError::Io {
-                path: task.archive_path.display().to_string(),
-                source,
-            })?;
-        if actual_sha256 != expected_sha256 {
-            return Err(PkgError::Extract(format!(
-                "conda archive `{}` (`{}`) sha256 mismatch: expected `{}`, got `{}`",
-                task.cache_key,
-                task.archive_path.display(),
-                sha256_hex(&expected_sha256),
-                sha256_hex(&actual_sha256),
-            )));
-        }
-    }
-
-    create_dir_all_with_mode(&task.dest_dir, 0o755)?;
-    let extract_result = rattler_package_streaming::fs::extract(&task.archive_path, &task.dest_dir)
-        .map_err(|err| {
-            PkgError::Extract(format!(
-                "failed to extract conda archive `{}`: {}",
-                task.archive_path.display(),
-                format_error_chain(&err)
-            ))
-        })?;
-
+    let archive = OpenArchive::open(&task.archive_path).map_err(|source| PkgError::Io {
+        path: task.archive_path.display().to_string(),
+        source,
+    })?;
     if let Some(expected_sha256) = task.expected_sha256
-        && extract_result.sha256 != expected_sha256
+        && archive.sha256 != expected_sha256
     {
         return Err(PkgError::Extract(format!(
-            "conda archive `{}` changed sha256 digest during extraction",
-            task.archive_path.display()
+            "conda archive `{}` (`{}`) sha256 mismatch: expected `{}`, got `{}`",
+            task.cache_key,
+            task.archive_path.display(),
+            sha256_hex(&expected_sha256),
+            sha256_hex(&archive.sha256),
         )));
     }
     if let Some(expected_md5) = task.expected_md5
-        && extract_result.md5 != expected_md5
+        && archive.md5 != expected_md5
     {
         return Err(PkgError::Extract(format!(
-            "conda archive `{}` md5 mismatch during extraction",
+            "conda archive `{}` (`{}`) md5 mismatch",
+            task.cache_key,
             task.archive_path.display()
         )));
     }
+
+    create_dir_all_with_mode(&task.dest_dir, 0o755)?;
+    archive.unpack_conda(&task.dest_dir).map_err(|err| {
+        PkgError::Extract(format!(
+            "failed to extract conda archive `{}`: {err}",
+            task.archive_path.display()
+        ))
+    })?;
 
     let expectation = match &task.expected_record {
         Some(expected) => CondaIndexExpectation::LockedRecord {
@@ -661,50 +651,38 @@ fn extract_one_conda(task: CondaExtractTask, target_platform: Subdir) -> Result<
 }
 
 fn extract_one_wheel(task: WheelExtractTask, target_platform: Subdir) -> Result<()> {
-    if let Some(expected_sha256) = task.expected_sha256 {
-        let actual_sha256 =
-            compute_file_digest::<Sha256>(&task.archive_path).map_err(|source| PkgError::Io {
-                path: task.archive_path.display().to_string(),
-                source,
-            })?;
-        if actual_sha256 != expected_sha256 {
-            return Err(PkgError::Extract(format!(
-                "wheel `{}` (`{}`) sha256 mismatch: expected `{}`, got `{}`",
-                task.wheel_filename,
-                task.archive_path.display(),
-                sha256_hex(&expected_sha256),
-                sha256_hex(&actual_sha256),
-            )));
-        }
-    }
-    if let Some(expected_md5) = task.locked_hash.as_ref().and_then(PackageHashes::md5) {
-        let actual_md5 =
-            compute_file_digest::<Md5>(&task.archive_path).map_err(|source| PkgError::Io {
-                path: task.archive_path.display().to_string(),
-                source,
-            })?;
-        if actual_md5 != *expected_md5 {
-            return Err(PkgError::Extract(format!(
-                "wheel `{}` (`{}`) md5 mismatch",
-                task.wheel_filename,
-                task.archive_path.display()
-            )));
-        }
-    }
-
-    create_dir_all_with_mode(&task.dest_dir, 0o755)?;
-    let extract_file = fs_err::File::open(&task.archive_path).map_err(|source| PkgError::Io {
+    let archive = OpenArchive::open(&task.archive_path).map_err(|source| PkgError::Io {
         path: task.archive_path.display().to_string(),
         source,
     })?;
-    let (hashed_files, _) =
-        uv_extract::unzip_and_hash(extract_file, &task.dest_dir).map_err(|err| {
-            PkgError::Extract(format!(
-                "failed to extract wheel `{}`: {}",
-                task.archive_path.display(),
-                format_error_chain(&err)
-            ))
-        })?;
+    if let Some(expected_sha256) = task.expected_sha256
+        && archive.sha256 != expected_sha256
+    {
+        return Err(PkgError::Extract(format!(
+            "wheel `{}` (`{}`) sha256 mismatch: expected `{}`, got `{}`",
+            task.wheel_filename,
+            task.archive_path.display(),
+            sha256_hex(&expected_sha256),
+            sha256_hex(&archive.sha256),
+        )));
+    }
+    if let Some(expected_md5) = task.locked_hash.as_ref().and_then(PackageHashes::md5)
+        && archive.md5 != *expected_md5
+    {
+        return Err(PkgError::Extract(format!(
+            "wheel `{}` (`{}`) md5 mismatch",
+            task.wheel_filename,
+            task.archive_path.display()
+        )));
+    }
+
+    create_dir_all_with_mode(&task.dest_dir, 0o755)?;
+    let hashed_files = archive.unpack_wheel(&task.dest_dir).map_err(|err| {
+        PkgError::Extract(format!(
+            "failed to extract wheel `{}`: {err}",
+            task.archive_path.display()
+        ))
+    })?;
 
     let hashed_pairs: Vec<(&Path, u64)> =
         hashed_files.iter().map(|f| (f.path(), f.size())).collect();
@@ -827,8 +805,8 @@ fn refuse_non_empty_out_dir(out_dir: &Path) -> Result<()> {
     )))
 }
 
-// Guarantee `--user 1000:1000` inside `runtime` can traverse extracted directories and read
-// regular files regardless of the host process umask (KF31), without touching symlinks.
+// The user `1000:1000` of `runtime` reads the tree, and only its owner can write it, for each umask
+// of the host and each mode in the archive.
 fn normalize_extracted_permissions(root: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -854,9 +832,9 @@ fn normalize_extracted_permissions(root: &Path) -> Result<()> {
             })?;
             let mode = meta.permissions().mode();
             let desired = if ft.is_dir() {
-                mode | 0o755
+                0o755
             } else if ft.is_file() {
-                let base = mode | 0o444;
+                let base = (mode & 0o755) | 0o444;
                 if (base & 0o100) != 0 {
                     base | 0o111
                 } else {
@@ -865,7 +843,7 @@ fn normalize_extracted_permissions(root: &Path) -> Result<()> {
             } else {
                 continue;
             };
-            if desired != mode {
+            if desired != mode & 0o7777 {
                 fs::set_permissions(entry.path(), fs::Permissions::from_mode(desired)).map_err(
                     |source| PkgError::Io {
                         path: entry.path().display().to_string(),

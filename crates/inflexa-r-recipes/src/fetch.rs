@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use flate2::read::{GzDecoder, MultiGzDecoder};
+use inflexa_pkg::bounded::{Bounded, Budget, PastLimit, TarRefusal, refuse_records};
 use rattler_conda_types::Version;
 use rattler_digest::{Md5, Sha256};
 use tar::Archive;
@@ -67,75 +68,16 @@ pub enum FetchError {
 
 pub type FetchResult<T> = Result<T, FetchError>;
 
-/// The one rule of each byte limit: a read passes `max_bytes` bytes and fails
-/// on the byte after them, so a document of exactly the limit is complete.
-struct Budget {
-    max_bytes: usize,
-    used: usize,
-}
-
-impl Budget {
-    fn new(max_bytes: usize) -> Self {
-        Self { max_bytes, used: 0 }
-    }
-
-    fn spend(&mut self, bytes: usize) -> FetchResult<()> {
-        self.used = self.used.saturating_add(bytes);
-        if self.used > self.max_bytes {
-            return Err(FetchError::TooLarge {
-                max_bytes: self.max_bytes,
-            });
+impl From<PastLimit> for FetchError {
+    fn from(past: PastLimit) -> Self {
+        Self::TooLarge {
+            max_bytes: past.max_bytes,
         }
-        Ok(())
-    }
-}
-
-/// The payload of the I/O error that `Bounded` gives past its limit, so that
-/// `from_io` gives back `TooLarge` with the limit that stopped the read.
-#[derive(Debug, thiserror::Error)]
-#[error("the read passed the limit of {max_bytes} bytes")]
-struct PastLimit {
-    max_bytes: usize,
-}
-
-/// A reader that obeys a `Budget`: a file, a gzip stream, an archive, or an
-/// entry of an archive.
-pub(crate) struct Bounded<R> {
-    inner: R,
-    budget: Budget,
-}
-
-impl<R: Read> Bounded<R> {
-    pub(crate) fn new(inner: R, max_bytes: usize) -> Self {
-        Self {
-            inner,
-            budget: Budget::new(max_bytes),
-        }
-    }
-}
-
-impl<R: Read> Read for Bounded<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.budget.max_bytes.saturating_sub(self.budget.used);
-        let allowed = buf.len().min(left.saturating_add(1));
-        let read = self.inner.read(&mut buf[..allowed])?;
-        self.budget.spend(read).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                PastLimit {
-                    max_bytes: self.budget.max_bytes,
-                },
-            )
-        })?;
-        Ok(read)
     }
 }
 
 pub(crate) fn from_io(err: io::Error) -> FetchError {
-    match err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<PastLimit>())
-    {
+    match PastLimit::of(&err) {
         Some(past) => FetchError::TooLarge {
             max_bytes: past.max_bytes,
         },
@@ -609,7 +551,11 @@ fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballF
     let mut file = File::open(path).map_err(from_io)?;
     let (sha256, md5) = hash_file(&file).map_err(from_io)?;
     file.rewind().map_err(from_io)?;
-    refuse_records(Archive::new(expanded(&file, max_expanded)))?;
+    refuse_records(
+        &mut Archive::new(expanded(&file, max_expanded)),
+        MAX_DOCUMENT_BYTES,
+    )
+    .map_err(from_refusal)?;
     file.rewind().map_err(from_io)?;
     let (description, has_src) = scan_entries(Archive::new(expanded(&file, max_expanded)))?;
     let description =
@@ -627,34 +573,15 @@ pub(crate) fn expanded(file: &File, max_bytes: usize) -> Bounded<MultiGzDecoder<
     Bounded::new(MultiGzDecoder::new(BufReader::new(file)), max_bytes)
 }
 
-/// `tar` reads a PAX record, a GNU long name or long link, and the map of a
-/// sparse entry into memory before it gives the next entry. This pass over
-/// the raw entries refuses such a record over the document limit, and each
-/// sparse entry, which an R source archive does not hold. A PAX `size` key
-/// moves the entry boundaries of the normal pass and not of this one, so a
-/// record that only the normal pass sees is bounded by the expanded limit
-/// alone: the build runs the `configure` of the same archive, so a scan that
-/// is harder than the build protects nothing.
-fn refuse_records(mut archive: Archive<impl Read>) -> FetchResult<()> {
-    for entry in archive.entries().map_err(from_io)?.raw(true) {
-        let entry = entry.map_err(from_io)?;
-        let kind = entry.header().entry_type();
-        if kind.is_gnu_sparse() {
-            let path = entry.path().map_err(from_io)?;
-            return Err(FetchError::Invalid {
-                path: package_path(&path).unwrap_or_else(|| path.display().to_string()),
-                detail: "a sparse entry".to_string(),
-            });
-        }
-        let is_record =
-            kind.is_pax_local_extensions() || kind.is_gnu_longname() || kind.is_gnu_longlink();
-        if is_record && entry.header().entry_size().map_err(from_io)? > MAX_DOCUMENT_BYTES as u64 {
-            return Err(FetchError::TooLarge {
-                max_bytes: MAX_DOCUMENT_BYTES,
-            });
-        }
+fn from_refusal(refusal: TarRefusal) -> FetchError {
+    match refusal {
+        TarRefusal::Io(err) => from_io(err),
+        TarRefusal::Record { max_bytes } => FetchError::TooLarge { max_bytes },
+        TarRefusal::Entry { path, detail } => FetchError::Invalid {
+            path: package_path(&path).unwrap_or_else(|| path.display().to_string()),
+            detail: detail.to_string(),
+        },
     }
-    Ok(())
 }
 
 /// The path of an archive entry under the package directory, from its
