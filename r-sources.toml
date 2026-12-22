@@ -297,6 +297,13 @@ commit = "b444f3c51f1ed38f400b2b8bc435cd40fabe6f4e"
 repo = "cran/RPMM"
 commit = "7cae8050edf089b1a4dd5c476ed40820736027c9"
 
+[[github]]
+# cytolib 2.26.0 does not compile with BH 1.93: its copy of Boost.Filesystem does not agree with these headers,
+# and GatingHierarchy.cpp does not include boost/foreach.hpp; CRAN mirror at BH 1.90.0-1.
+repo = "cran/BH"
+tag = "1.90.0-1"
+commit = "34e2aebf16b25054434503223ae14cffac908a2e"
+
 # Pinned non-GitHub git sources
 [[git]]
 # Deprecated and dropped from Bioconductor 3.23; pinned to RELEASE_3_22 (DEP 1.32.0).
