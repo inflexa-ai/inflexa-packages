@@ -223,6 +223,21 @@ repo = "Danko-Lab/BayesPrism"
 subdir = "BayesPrism"
 commit = "19052052a6f30833b27e2148294459b0ba2f923e"
 
+# Immune deconvolution
+# MCPcounter.estimate downloads its marker table when the caller gives none, thus an offline caller passes it.
+[[github]]
+repo = "ebecht/MCPcounter"
+subdir = "Source"
+commit = "b6eac73e91c246fcff0bb1a5c68a816cd588fc48"
+
+[[github]]
+repo = "cit-bioinfo/mMCP-counter"
+commit = "cec69714e0028a0b46f19b3192c48d26f8eaa177"
+
+[[github]]
+repo = "dviraran/xCell"
+commit = "20e2919eefd37e15af35f29f4944e30697098a28"
+
 # CyTOF batch correction
 [[github]]
 repo = "saeyslab/CytoNorm"
