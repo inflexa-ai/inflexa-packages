@@ -745,6 +745,166 @@ fn scenario_lock_enforces_bounded_url_host_allowlist() {
 }
 
 #[test]
+fn scenario_lock_accepts_r2_channel_in_default_only_and_rejects_invalid_r2_urls() {
+    let base = minimal_valid_lock();
+
+    // Positive: `default` accepts `https://packages.inflexa.dev/{noarch,linux-64,linux-aarch64}/<file>.conda`.
+    let with_r2_default = base
+        .replace(
+            "        - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda\n",
+            "        - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda\n        - conda: https://packages.inflexa.dev/linux-64/r-jsonlite-2.0.0-r46h1234_0.conda\n        - conda: https://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda\n",
+        )
+        .replace(
+            "        - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/python-3.12.16-h5f976f7_0_cpython.conda\n",
+            "        - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/python-3.12.16-h5f976f7_0_cpython.conda\n        - conda: https://packages.inflexa.dev/linux-aarch64/r-jsonlite-2.0.0-r46h5678_0.conda\n        - conda: https://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda\n",
+        )
+        + &format!(
+            "  - conda: https://packages.inflexa.dev/linux-64/r-jsonlite-2.0.0-r46h1234_0.conda\n    sha256: \"{VALID_SHA256}\"\n  - conda: https://packages.inflexa.dev/linux-aarch64/r-jsonlite-2.0.0-r46h5678_0.conda\n    sha256: \"{VALID_SHA256}\"\n  - conda: https://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda\n    sha256: \"{VALID_SHA256}\"\n"
+        );
+    verify_lock_str(&with_r2_default).expect("R2 URLs in default must be accepted");
+
+    // Negative: R2 URL in `tools` is rejected even for a non-R package.
+    let r2_in_tools = base.replace(
+        "https://conda.anaconda.org/bioconda/linux-64/plink2-2.0.0b1.post4-hea6131b_0.conda",
+        "https://packages.inflexa.dev/linux-64/plink2-2.0.0b1.post4-hea6131b_0.conda",
+    );
+    let err = verify_lock_str(&r2_in_tools).expect_err("R2 URL in tools must fail");
+    assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+    assert!(
+        err.to_string().contains(
+            "environment `tools` (linux-64) has disallowed conda URL \"https://packages.inflexa.dev/linux-64/plink2-2.0.0b1.post4-hea6131b_0.conda\""
+        ),
+        "got: {err}"
+    );
+
+    // Negative: R2 URL in `build` is also rejected (only `default` allows packages.inflexa.dev, KF19).
+    let r2_in_build = base
+        .replace(
+            "  tools:\n",
+            "  build:\n    channels:\n      - url: https://conda.anaconda.org/conda-forge/\n    packages:\n      linux-64:\n        - conda: https://packages.inflexa.dev/linux-64/gcc-14.0.0-0.conda\n      linux-aarch64:\n        - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/python-3.12.16-h5f976f7_0_cpython.conda\n  tools:\n",
+        )
+        + &format!(
+            "  - conda: https://packages.inflexa.dev/linux-64/gcc-14.0.0-0.conda\n    sha256: \"{VALID_SHA256}\"\n"
+        );
+    let err_build = verify_lock_str(&r2_in_build).expect_err("R2 URL in build must fail");
+    assert!(
+        matches!(err_build, CatalogError::Validation(_)),
+        "got: {err_build}"
+    );
+    assert!(
+        err_build.to_string().contains(
+            "environment `build` (linux-64) has disallowed conda URL \"https://packages.inflexa.dev/linux-64/gcc-14.0.0-0.conda\""
+        ),
+        "got: {err_build}"
+    );
+
+    // Negative: malformed/unsafe R2 URLs in `default` are rejected.
+    for (label, bad_url) in [
+        (
+            "http scheme",
+            "http://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "explicit port",
+            "https://packages.inflexa.dev:8443/noarch/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "explicit default port 443 (CF14)",
+            "https://packages.inflexa.dev:443/noarch/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "path traversal collapsed by url::Url (CF14)",
+            "https://packages.inflexa.dev/foo/../noarch/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "single-dot segment collapsed by url::Url (CF14)",
+            "https://packages.inflexa.dev/./noarch/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "conda-forge explicit default port 443 (CF14)",
+            "https://conda.anaconda.org:443/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+        ),
+        (
+            "conda-forge traversal collapsed by url::Url (CF14)",
+            "https://conda.anaconda.org/conda-forge/../conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+        ),
+        (
+            "userinfo",
+            "https://user:pass@packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "unknown subdir",
+            "https://packages.inflexa.dev/win-64/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "non-conda extension",
+            "https://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.tar.bz2",
+        ),
+        (
+            "nested prefix path",
+            "https://packages.inflexa.dev/test-prefix/noarch/r-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "query string",
+            "https://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda?token=1",
+        ),
+        (
+            "fragment",
+            "https://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda#frag",
+        ),
+        (
+            "percent encoding",
+            "https://packages.inflexa.dev/noarch/%72-glue-1.8.0-r46h1234_0.conda",
+        ),
+        (
+            "hidden dotfile",
+            "https://packages.inflexa.dev/noarch/.r-glue-1.8.0-r46h1234_0.conda",
+        ),
+    ] {
+        let mutated = base.replace(
+            "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda",
+            bad_url,
+        );
+        let err =
+            verify_lock_str(&mutated).expect_err(&format!("R2 case `{label}` must be rejected"));
+        assert!(matches!(err, CatalogError::Validation(_)), "got: {err}");
+        assert!(
+            err.to_string().contains("has disallowed conda URL"),
+            "R2 case `{label}` unexpected error: {err}"
+        );
+    }
+
+    // CF14: Top-level `packages:` entry with `:443` or `..` must also fail even when
+    // `environments:` uses the normalized URL (closing raw/normalized skew).
+    let packages_only_port443 = with_r2_default.replacen(
+        "\n  - conda: https://packages.inflexa.dev/noarch/r-glue-1.8.0-r46h1234_0.conda\n",
+        "\n  - conda: https://packages.inflexa.dev:443/noarch/r-glue-1.8.0-r46h1234_0.conda\n",
+        1,
+    );
+    let err_pkg_only = verify_lock_str(&packages_only_port443)
+        .expect_err("top-level packages :443 URL must fail (CF14)");
+    assert!(matches!(err_pkg_only, CatalogError::Validation(_)));
+    assert!(
+        err_pkg_only
+            .to_string()
+            .contains("packages section has disallowed conda URL"),
+        "got: {err_pkg_only}"
+    );
+
+    // CF14 class check: PyPI URL with explicit `:443` must also be rejected.
+    let pypi_port443 = base.replace(
+        "https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl",
+        "https://files.pythonhosted.org:443/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl",
+    );
+    let err_pypi = verify_lock_str(&pypi_port443).expect_err("PyPI :443 URL must fail (CF14)");
+    assert!(matches!(err_pypi, CatalogError::Validation(_)));
+    assert!(
+        err_pypi.to_string().contains("has disallowed PyPI URL"),
+        "got: {err_pypi}"
+    );
+}
+
+#[test]
 fn file_io_errors_expose_source_and_enforce_size_limits() {
     let tmp = TempDir::new().expect("tempdir");
 
@@ -1770,4 +1930,103 @@ fn scenario_tools_environment_supplies_libx11_for_tk() {
     }
 
     verify_lock_file(&root.join("pixi.lock")).expect("committed pixi.lock must pass check-lock");
+}
+
+#[test]
+fn scenario_ci_rejects_yaml_and_ctypes_imports() {
+    let root = repo_root();
+
+    // C294 Rule 5 CI check: `.github/workflows/ci.yml` invokes `scripts/check-python-imports.py`,
+    // which passes on the repository and rejects `yaml` and `ctypes` imports (except `yaml` in
+    // `scripts/base-catalog/lock-packages.py`, while still banning `ctypes` even there).
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+    assert!(
+        ci_yml.contains("python3 -I scripts/check-python-imports.py"),
+        "ci.yml must run scripts/check-python-imports.py (C294)"
+    );
+    let check_py = root.join("scripts/check-python-imports.py");
+    let repo_ok = Command::new("python3")
+        .args(["-I"])
+        .arg(&check_py)
+        .args(["--repo-root"])
+        .arg(&root)
+        .output()
+        .expect("run check-python-imports.py on repo");
+    assert!(
+        repo_ok.status.success(),
+        "check-python-imports.py failed on repo: {}",
+        String::from_utf8_lossy(&repo_ok.stderr)
+    );
+
+    let fake_repo = TempDir::new().expect("fake repo");
+    let bad_yaml = fake_repo.path().join("bad_yaml.py");
+    fs::write(&bad_yaml, "import yaml\n").expect("write bad_yaml");
+    let bad_from_yaml = fake_repo.path().join("bad_from_yaml.py");
+    fs::write(&bad_from_yaml, "from yaml.loader import SafeLoader\n").expect("write bad_from_yaml");
+    let bad_ctypes = fake_repo.path().join("bad_ctypes.py");
+    fs::write(&bad_ctypes, "import ctypes.util\n").expect("write bad_ctypes");
+    let bad_dyn = fake_repo.path().join("bad_dyn.py");
+    fs::write(&bad_dyn, "m = __import__('ctypes')\n").expect("write bad_dyn");
+    let bad_kw = fake_repo.path().join("bad_kw.py");
+    fs::write(
+        &bad_kw,
+        "import importlib\nm = importlib.import_module(name='yaml')\n",
+    )
+    .expect("write bad_kw");
+    let ok_comment = fake_repo.path().join("ok_comment.py");
+    fs::write(
+        &ok_comment,
+        "# import yaml\ns = 'import ctypes'\nimport json\n",
+    )
+    .expect("write ok_comment");
+    let exc_dir = fake_repo.path().join("scripts/base-catalog");
+    fs::create_dir_all(&exc_dir).expect("mkdir exc");
+    let exc_yaml = exc_dir.join("lock-packages.py");
+    fs::write(&exc_yaml, "import yaml\n").expect("write exc_yaml");
+
+    for bad_file in [&bad_yaml, &bad_from_yaml, &bad_ctypes, &bad_dyn, &bad_kw] {
+        let res = Command::new("python3")
+            .args(["-I"])
+            .arg(&check_py)
+            .args(["--repo-root"])
+            .arg(fake_repo.path())
+            .arg(bad_file)
+            .output()
+            .expect("run check-python-imports negative");
+        assert!(
+            !res.status.success(),
+            "check-python-imports must reject {}",
+            bad_file.display()
+        );
+    }
+    for ok_file in [&ok_comment, &exc_yaml] {
+        let res = Command::new("python3")
+            .args(["-I"])
+            .arg(&check_py)
+            .args(["--repo-root"])
+            .arg(fake_repo.path())
+            .arg(ok_file)
+            .output()
+            .expect("run check-python-imports positive");
+        assert!(
+            res.status.success(),
+            "check-python-imports must allow {}: {}",
+            ok_file.display(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    // Even the sole exception file MUST still be rejected if it imports `ctypes`.
+    fs::write(&exc_yaml, "import yaml\nimport ctypes\n").expect("write exc_ctypes");
+    let exc_bad = Command::new("python3")
+        .args(["-I"])
+        .arg(&check_py)
+        .args(["--repo-root"])
+        .arg(fake_repo.path())
+        .arg(&exc_yaml)
+        .output()
+        .expect("run check-python-imports exc ctypes");
+    assert!(
+        !exc_bad.status.success(),
+        "lock-packages.py must still be rejected for ctypes"
+    );
 }
