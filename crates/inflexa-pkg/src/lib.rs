@@ -2,8 +2,9 @@ pub mod cli;
 pub mod config;
 pub mod elf_audit;
 pub mod error;
+pub mod extract;
 pub mod load_check;
-mod lockfile;
+pub mod lockfile;
 pub mod materialize;
 pub mod output;
 pub mod project;
@@ -17,11 +18,12 @@ use clap::Parser;
 use clap::error::ErrorKind;
 
 use crate::cli::{
-    Cli, Commands, ElfAuditArgs, LoadCheckArgs, MaterializeArgs, SbomArgs, SolveArgs,
+    Cli, Commands, ElfAuditArgs, ExtractArgs, LoadCheckArgs, MaterializeArgs, SbomArgs, SolveArgs,
 };
 use crate::config::{ChannelConfig, parse_supported_platform};
 use crate::elf_audit::{ElfAuditRequest, ElfAuditResult};
 use crate::error::{EXIT_OK, PkgError, Result};
+use crate::extract::{ExtractRequest, ExtractResult, ExtractSource, ExtractSummary};
 use crate::load_check::{LoadCheckRequest, LoadCheckResult};
 use crate::materialize::{MaterializeRequest, MaterializeResult, MaterializeSummary};
 use crate::output::{CliOutput, emit, error_json, render_schema};
@@ -88,6 +90,17 @@ where
                 output.json,
                 execute_materialize(args).await,
                 MaterializeResult::from_run,
+            )
+        }
+        Commands::Extract(args) => {
+            let output = args.output_args;
+            if output.json_schema {
+                return schema_output::<ExtractResult>();
+            }
+            emit(
+                output.json,
+                execute_extract(args).await,
+                ExtractResult::from_run,
             )
         }
         Commands::LoadCheck(args) => {
@@ -236,4 +249,56 @@ async fn execute_materialize(args: MaterializeArgs) -> Result<MaterializeSummary
     };
 
     materialize::materialize_prefix(request).await
+}
+
+async fn execute_extract(args: ExtractArgs) -> Result<ExtractSummary> {
+    let platform = match args.platform.as_deref() {
+        Some(raw) => Some(
+            parse_supported_platform(raw)
+                .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))?,
+        ),
+        None => None,
+    };
+
+    let out_dir = args
+        .out
+        .ok_or_else(|| PkgError::Usage("`--out` is required".to_string()))?;
+
+    let source = if !args.archives.is_empty() {
+        ExtractSource::Archives(args.archives)
+    } else if let Some(lock_path) = args.lock {
+        if args.archives_dirs.is_empty() {
+            return Err(PkgError::Usage(
+                "at least one `--archives-dir` is required with `--lock`".to_string(),
+            ));
+        }
+        let environments = if args.envs.is_empty() {
+            vec!["default".to_string()]
+        } else {
+            let mut deduped = Vec::with_capacity(args.envs.len());
+            for name in args.envs {
+                if !deduped.contains(&name) {
+                    deduped.push(name);
+                }
+            }
+            deduped
+        };
+        ExtractSource::Lockfile {
+            lock_path,
+            archives_dirs: args.archives_dirs,
+            environments,
+            built_wheels: args.wheels,
+        }
+    } else {
+        return Err(PkgError::Usage(
+            "either `--lock` (with `--archives-dir`) or `--archive` is required".to_string(),
+        ));
+    };
+
+    extract::extract_pkg_cache(ExtractRequest {
+        source,
+        out_dir,
+        platform,
+    })
+    .await
 }

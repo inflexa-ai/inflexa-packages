@@ -6,7 +6,7 @@ Defines the machine contract of `inflexa-pkg`: the `--json` result and the `--js
 ## Requirements
 
 ### Requirement: `--json` gives one result document on stdout
-Each subcommand (`solve`, `materialize`, `load-check`, `elf-audit`, `sbom`) SHALL accept `--json`. With `--json`, stdout SHALL hold exactly one JSON document, the result of the subcommand, followed by one newline, and the human text SHALL go to stderr. Without `--json`, stdout SHALL not change. `--help` and `--version` SHALL print their text on stdout also with `--json`, because they are not a run of a subcommand. The exit code SHALL be the same with and without `--json` for the same input.
+Each subcommand (`solve`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`) SHALL accept `--json`. With `--json`, stdout SHALL hold exactly one JSON document, the result of the subcommand, followed by one newline, and the human text SHALL go to stderr. Without `--json`, stdout SHALL not change. `--help` and `--version` SHALL print their text on stdout also with `--json`, because they are not a run of a subcommand. The exit code SHALL be the same with and without `--json` for the same input.
 
 #### Scenario: Successful subcommand with `--json`
 - **WHEN** a subcommand succeeds with `--json`
@@ -20,6 +20,7 @@ Each subcommand (`solve`, `materialize`, `load-check`, `elf-audit`, `sbom`) SHAL
 Each result SHALL be a JSON object with the fields `schema` (the number `1`) and `outcome`. The values of `outcome` SHALL be:
 - `solve`: `solved`, `conflict`, or `error`
 - `materialize`: `materialized` or `error`
+- `extract`: `extracted` or `error`
 - `load-check` and `elf-audit`: `passed`, `failed`, or `error`
 - `sbom`: `written` or `error`
 
@@ -90,18 +91,18 @@ The text report of a solved result SHALL give one line for each move, with the e
 - **THEN** `moved` holds the entry with each field, the document validates against the schema that `--json-schema` prints, and the text report on stderr gives one line for the move
 
 ### Requirement: `materialize` and `sbom` results
-The `materialize` result SHALL hold `environment`, `platform`, `prefix`, `conda_packages`, `custom_conda_packages`, `pypi_packages`, and `mode` (`reflink/hardlink`, `hardlink`, `symlink`, `unpack`, or `none`). The `sbom` result SHALL hold `output` (the path of the SBOM), `components`, `conda`, and `pypi` (the counts).
+The `materialize` result SHALL hold `environment`, `platform`, `prefix`, `conda_packages`, `custom_conda_packages`, `pypi_packages`, `mode` (`reflink/hardlink`, `hardlink`, `symlink`, `unpack`, or `none`), `copied_executable_bytes`, and `prefix_bytes`. `copied_executable_bytes` and `prefix_bytes` are additive unsigned integer fields, and the `schema` number (`1`) SHALL not change. The `sbom` result SHALL hold `output` (the path of the SBOM), `components`, `conda`, and `pypi` (the counts).
 
 #### Scenario: Materialize result gives the counts and the mode
 - **WHEN** `materialize --json` assembles a prefix
-- **THEN** the result gives the counts and the link mode that the text report gives
+- **THEN** the result gives `copied_executable_bytes` and `prefix_bytes` alongside the counts and the link mode that the text report gives, validates against `materialize --json-schema`, and keeps `"schema": 1`
 
 #### Scenario: SBOM result gives the output path and the counts
 - **WHEN** `sbom --json` writes an SBOM
 - **THEN** the result gives the path and the counts that the text report gives
 
 ### Requirement: `load-check` and `elf-audit` results
-The `load-check` and `elf-audit` results with the outcome `passed` or `failed` SHALL hold `prefixes`, a list with one entry for each checked prefix. A `load-check` entry SHALL have `prefix`, `python_modules_checked`, `r_namespaces_checked`, `r_batches_run`, and `cli_binaries_checked`. An `elf-audit` entry SHALL have `prefix` and `elf_files_audited`. A `failed` result SHALL also hold `failures`, which is not empty. A `load-check` failure SHALL have `prefix`, `category` (`python`, `r`, or `cli`), `target`, and `detail`. An `elf-audit` failure SHALL have `prefix`, `file`, and `detail`.
+The `load-check` and `elf-audit` results with the outcome `passed` or `failed` SHALL hold `prefixes`, a list with one entry for each checked prefix. A `load-check` entry SHALL have `prefix`, `python_modules_checked`, `r_namespaces_checked`, `r_batches_run`, and `cli_binaries_checked`. An `elf-audit` entry SHALL have `prefix`, `elf_files_audited`, and `elf_files` (an additive list of walked ELF entries including intra-prefix ELF symlink aliases, each holding `file`, `kind` as `executable` or `library`, `dynamic`, and `real_path`; the `schema` number `1` SHALL not change). A `failed` result SHALL also hold `failures`, which is not empty. A `load-check` failure SHALL have `prefix`, `category` (`python`, `r`, or `cli`), `target`, and `detail`. An `elf-audit` failure SHALL have `prefix`, `file`, and `detail`.
 
 #### Scenario: Load-check failure as data
 - **WHEN** `load-check --json` runs on a prefix where a CLI binary cannot load a shared library
@@ -110,3 +111,14 @@ The `load-check` and `elf-audit` results with the outcome `passed` or `failed` S
 #### Scenario: ELF audit failure as data
 - **WHEN** `elf-audit --json` runs on a prefix where an ELF file needs an absent SONAME
 - **THEN** it exits `1`, `outcome` is `failed`, and `failures` holds an entry with the file and the absent SONAME in `detail`
+
+#### Scenario: ELF audit result emits walked ELF entries on passed and failed runs
+- **WHEN** `elf-audit --json` runs on a prefix with ELF executables and shared libraries
+- **THEN** each `prefixes` entry includes `elf_files` with `file`, `kind`, `dynamic`, and `real_path`, validates against `elf-audit --json-schema`, and keeps `"schema": 1`
+
+### Requirement: `extract` result
+The `extract` result with the outcome `extracted` SHALL hold `out` (the path of the extracted `pkg-cache/` directory), `platform`, `environments`, `conda_packages`, and `pypi_wheels` (the counts), and `extract --json-schema` SHALL print its JSON Schema without reading any input file.
+
+#### Scenario: Extract result gives output path and extracted counts
+- **WHEN** `extract --json` extracts verified `.conda`/`.tar.bz2` and `.whl` archives for a lockfile
+- **THEN** `outcome` is `extracted`, the result gives `out`, `platform`, `environments`, `conda_packages`, and `pypi_wheels`, and validates against `extract --json-schema` under `"schema": 1`

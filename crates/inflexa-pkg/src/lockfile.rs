@@ -17,7 +17,7 @@ pub(crate) struct EnvPlatformRecords {
     pub(crate) virtual_packages: Vec<String>,
 }
 
-pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

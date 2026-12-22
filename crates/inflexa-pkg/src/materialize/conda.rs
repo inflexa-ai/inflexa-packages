@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -11,21 +12,29 @@ use rattler::install::{
     PythonInfo, link_file, link_package, python_entry_point_template,
 };
 use rattler_conda_types::package::{
-    AboutJson, EntryPoint, Files, IndexJson, LinkJson, NoArchLinks, PackageFile, PathType,
-    PathsEntry, PathsJson, PythonEntryPoints,
+    AboutJson, EntryPoint, Files, HasPrefix, IndexJson, LinkJson, NoArchLinks, NoLink, NoSoftlink,
+    PackageFile, PathType, PathsEntry, PathsJson, PythonEntryPoints,
 };
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::prefix_record::{self, Link, LinkType};
 use rattler_conda_types::utils::ensure_safe_path_component;
-use rattler_conda_types::{PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir};
+use rattler_conda_types::{
+    PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir, Version,
+};
 use rattler_digest::{Md5, Md5Hash, Sha256, Sha256Hash, compute_bytes_digest, compute_file_digest};
 use rattler_package_streaming::ExtractError;
 use tempfile::{Builder, NamedTempFile};
 use uv_install_wheel::reserved_script_name;
 
 use crate::elf_audit::{ElfHeadError, read_at_most, read_elf_head};
-use crate::error::{PkgError, Result, format_error_chain};
+use crate::error::{
+    PkgError, Result, format_error_chain, read_string_bounded, sanitize_single_line,
+};
 use crate::lockfile::normalize_lexical_path;
+
+pub const MAX_CONDA_INDEX_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONDA_PATHS_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CONDA_LINK_BYTES: usize = 4 * 1024 * 1024;
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -36,12 +45,39 @@ pub enum LinkStrategy {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PreflightCondaPackage {
-    pub(crate) package_dir: PathBuf,
-    pub(crate) index_json: IndexJson,
-    pub(crate) paths_json: PathsJson,
-    pub(crate) link_json: Option<LinkJson>,
+pub struct CondaPackageDir {
+    pub package_dir: PathBuf,
+    pub index_json: IndexJson,
+    pub paths_json: PathsJson,
+    pub link_json: Option<LinkJson>,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct CondaReadOptions {
+    pub require_paths_json: bool,
+    pub verify_paths_sha256: bool,
+    pub enforce_install_rules: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CondaIndexExpectation<'a> {
+    LockedRecord {
+        expected: &'a PackageRecord,
+        target_platform: Subdir,
+    },
+    TargetPlatform {
+        expected_cache_key: Option<&'a str>,
+        target_platform: Subdir,
+    },
+    BuiltRecipe {
+        expected_name: &'a str,
+        expected_version: &'a Version,
+        expected_subdir: &'a str,
+        expected_noarch: bool,
+    },
+}
+
+pub(crate) type PreflightCondaPackage = CondaPackageDir;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreflightCustomConda {
@@ -89,18 +125,165 @@ pub(crate) fn cache_dir_name_from_index(index: &IndexJson) -> Result<String> {
     Ok(dir_name)
 }
 
+pub(crate) fn parse_conda_archive_cache_key(
+    file_name: &str,
+) -> Result<(&'static str, String, bool)> {
+    let (ext, is_conda_format) = if file_name.ends_with(".conda") {
+        (".conda", true)
+    } else if file_name.ends_with(".tar.bz2") {
+        (".tar.bz2", false)
+    } else {
+        return Err(PkgError::Lock(format!(
+            "unsupported conda archive filename `{file_name}`"
+        )));
+    };
+    let key = file_name.strip_suffix(ext).unwrap_or(file_name).to_string();
+    ensure_safe_path_component(&key).map_err(|err| {
+        PkgError::Materialize(format!(
+            "unsafe conda archive filename `{file_name}`: {err}"
+        ))
+    })?;
+    Ok((ext, key, is_conda_format))
+}
+
+/// Single workspace validator for `info/index.json` identity, cache key, subdir, and noarch
+/// (`C301` Point 1, `C305` Point 1). Called by `materialize`, `extract`, and `verify-built-conda`.
+pub fn validate_conda_index_json(
+    index_json: &IndexJson,
+    expectation: CondaIndexExpectation<'_>,
+    context: &str,
+    label: &str,
+) -> Result<()> {
+    match expectation {
+        CondaIndexExpectation::LockedRecord {
+            expected,
+            target_platform,
+        } => {
+            if index_json.name.as_normalized() != expected.name.as_normalized()
+                || index_json.version != expected.version
+                || index_json.build != expected.build
+            {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` metadata mismatch: found `{}-{}-{}`",
+                    index_json.name.as_normalized(),
+                    index_json.version,
+                    index_json.build
+                )));
+            }
+            if !expected.subdir.is_empty() {
+                if index_json.subdir.as_deref() != Some(expected.subdir.as_str()) {
+                    return Err(PkgError::Materialize(format!(
+                        "{label} `{context}` subdir mismatch: expected `{}`, found `{}`",
+                        expected.subdir,
+                        index_json.subdir.as_deref().unwrap_or("<missing>")
+                    )));
+                }
+            } else if !matches!(
+                index_json.subdir.as_deref(),
+                Some(s) if s == target_platform.as_str() || s == "noarch"
+            ) {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` subdir `{}` is incompatible with target platform `{target_platform}`",
+                    index_json.subdir.as_deref().unwrap_or("<missing>")
+                )));
+            }
+            if index_json.noarch != expected.noarch {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` noarch mismatch: expected `{:?}`, found `{:?}`",
+                    expected.noarch, index_json.noarch
+                )));
+            }
+            Ok(())
+        }
+        CondaIndexExpectation::TargetPlatform {
+            expected_cache_key,
+            target_platform,
+        } => {
+            if let Some(expected_key) = expected_cache_key {
+                let actual_key = cache_dir_name_from_index(index_json)?;
+                if actual_key != expected_key {
+                    return Err(PkgError::Materialize(format!(
+                        "{label} `{context}` metadata `{actual_key}` does not match expected `{expected_key}`"
+                    )));
+                }
+            }
+            if !matches!(
+                index_json.subdir.as_deref(),
+                Some(s) if s == target_platform.as_str() || s == "noarch"
+            ) {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` subdir `{}` is incompatible with target platform `{target_platform}`",
+                    index_json.subdir.as_deref().unwrap_or("<missing>")
+                )));
+            }
+            Ok(())
+        }
+        CondaIndexExpectation::BuiltRecipe {
+            expected_name,
+            expected_version,
+            expected_subdir,
+            expected_noarch,
+        } => {
+            let got_name = index_json.name.as_normalized().to_ascii_lowercase();
+            if got_name != expected_name.to_ascii_lowercase() {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` index.json name {got_name:?} does not match planned {expected_name:?}"
+                )));
+            }
+            let got_ver_norm = index_json
+                .version
+                .to_string()
+                .trim()
+                .to_ascii_lowercase()
+                .replace('-', "_");
+            let got_ver = Version::from_str(&got_ver_norm).map_err(|err| {
+                PkgError::Materialize(format!(
+                    "{label} `{context}` index.json invalid version `{}`: {err}",
+                    index_json.version
+                ))
+            })?;
+            if got_ver != *expected_version {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` index.json version `{}` does not match planned `{expected_version}`",
+                    index_json.version
+                )));
+            }
+            let got_sd = index_json.subdir.as_deref().unwrap_or("");
+            if got_sd != expected_subdir {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` index.json subdir {got_sd:?} does not match planned {expected_subdir:?}"
+                )));
+            }
+            let got_noarch = !index_json.noarch.is_none();
+            if got_noarch != expected_noarch {
+                return Err(PkgError::Materialize(format!(
+                    "{label} `{context}` index.json noarch={got_noarch} does not match planned noarch={expected_noarch}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn preflight_cached_conda(
     package_dir: &Path,
     expected: &PackageRecord,
     cache_key: &str,
     target_platform: Subdir,
 ) -> Result<PreflightCondaPackage> {
-    validate_conda_package_dir(
+    read_conda_package_dir(
         package_dir,
-        expected,
         cache_key,
-        target_platform,
         "cached conda package",
+        CondaReadOptions {
+            require_paths_json: false,
+            verify_paths_sha256: false,
+            enforce_install_rules: true,
+        },
+        CondaIndexExpectation::LockedRecord {
+            expected,
+            target_platform,
+        },
     )
 }
 
@@ -284,116 +467,328 @@ fn noarch_python_entry_points(link_json: &LinkJson) -> &[EntryPoint] {
     }
 }
 
-fn validate_conda_package_dir(
+/// Read a regular non-symlink file under `info/` of an extracted conda package directory,
+/// verifying `info/` and every intermediate subdirectory is a real non-symlink directory,
+/// the leaf is a regular file, and its size stays within `max_bytes` (`C301` Point 1, `KF44`/`TF14`).
+/// Returns `Ok(None)` only when `info/`, an intermediate subdirectory, or the leaf file is absent.
+pub fn read_conda_info_file_bounded_opt(
     package_dir: &Path,
-    expected: &PackageRecord,
-    cache_key: &str,
-    target_platform: Subdir,
+    rel_under_info: &Path,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Option<String>> {
+    let canonical_dir = fs::canonicalize(package_dir).map_err(|source| PkgError::Io {
+        path: package_dir.display().to_string(),
+        source,
+    })?;
+    let info_dir = canonical_dir.join("info");
+    match fs::symlink_metadata(&info_dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(PkgError::Materialize(format!(
+                    "package `{context}` metadata directory `info` is not a real directory"
+                )));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: info_dir.display().to_string(),
+                source,
+            });
+        }
+    }
+
+    let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_under_info.components() {
+        match comp {
+            Component::Normal(part) => comps.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PkgError::Materialize(format!(
+                    "package `{context}` contains invalid metadata path `info/{}`",
+                    rel_under_info.display()
+                )));
+            }
+        }
+    }
+    let Some((leaf, parents)) = comps.split_last() else {
+        return Err(PkgError::Materialize(format!(
+            "package `{context}` contains empty metadata path under `info/`"
+        )));
+    };
+
+    let mut cur = info_dir;
+    for parent in parents {
+        cur.push(parent);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(PkgError::Materialize(format!(
+                        "package `{context}` metadata directory `info/{}` is not a real directory",
+                        rel_under_info
+                            .parent()
+                            .unwrap_or_else(|| Path::new(""))
+                            .display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(PkgError::Io {
+                    path: cur.display().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+
+    cur.push(leaf);
+    let meta = match fs::symlink_metadata(&cur) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PkgError::Io {
+                path: cur.display().to_string(),
+                source,
+            });
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(PkgError::Materialize(format!(
+            "package `{context}` metadata file `info/{}` is not a regular file",
+            rel_under_info.display()
+        )));
+    }
+    let text = read_string_bounded(&cur, max_bytes, || {
+        PkgError::Materialize(format!(
+            "package `{context}` metadata file `{}` exceeds maximum size of {max_bytes} bytes",
+            sanitize_single_line(&cur.display().to_string())
+        ))
+    })?;
+    Ok(Some(text))
+}
+
+/// Read a required regular non-symlink file under `info/` of an extracted conda package directory.
+pub fn read_conda_info_file_bounded(
+    package_dir: &Path,
+    rel_under_info: &Path,
+    max_bytes: usize,
+    context: &str,
+) -> Result<String> {
+    read_conda_info_file_bounded_opt(package_dir, rel_under_info, max_bytes, context)?.ok_or_else(
+        || {
+            PkgError::Materialize(format!(
+                "package `{context}` is missing `info/{}`",
+                rel_under_info.display()
+            ))
+        },
+    )
+}
+
+/// Single workspace reader for extracted `.conda` / `.tar.bz2` package directories (`C301` Point 1,
+/// `C305` Point 1, `KF44`/`TF14`). Enforces non-symlink `info/` directory, regular-file bounded
+/// metadata reads, `index.json` identity/subdir/noarch validation, safe relative paths,
+/// non-escaping ancestors, regular-file hardlinks, and optional `paths.json` SHA-256 verification.
+pub fn read_conda_package_dir(
+    package_dir: &Path,
+    context: &str,
     label: &str,
-) -> Result<PreflightCondaPackage> {
+    options: CondaReadOptions,
+    expectation: CondaIndexExpectation<'_>,
+) -> Result<CondaPackageDir> {
     let canonical_dir = fs::canonicalize(package_dir).map_err(|source| PkgError::Io {
         path: package_dir.display().to_string(),
         source,
     })?;
 
-    let index_json = IndexJson::from_package_directory(&canonical_dir).map_err(|err| {
+    let index_text = read_conda_info_file_bounded(
+        &canonical_dir,
+        Path::new("index.json"),
+        MAX_CONDA_INDEX_BYTES,
+        context,
+    )?;
+    let index_json = <IndexJson as PackageFile>::from_str(&index_text).map_err(|err| {
         PkgError::Materialize(format!(
-            "{label} `{cache_key}` is incomplete or invalid (`info/index.json`): {err}"
+            "{label} `{context}` is incomplete or invalid (`info/index.json`): {err}"
         ))
     })?;
+    validate_conda_index_json(&index_json, expectation, context, label)?;
 
-    if index_json.name.as_normalized() != expected.name.as_normalized()
-        || index_json.version != expected.version
-        || index_json.build != expected.build
-    {
-        return Err(PkgError::Materialize(format!(
-            "{label} `{cache_key}` metadata mismatch: found `{}-{}-{}`",
-            index_json.name.as_normalized(),
-            index_json.version,
-            index_json.build
-        )));
-    }
-    if !expected.subdir.is_empty() {
-        if index_json.subdir.as_deref() != Some(expected.subdir.as_str()) {
-            return Err(PkgError::Materialize(format!(
-                "{label} `{cache_key}` subdir mismatch: expected `{}`, found `{}`",
-                expected.subdir,
-                index_json.subdir.as_deref().unwrap_or("<missing>")
-            )));
-        }
-    } else if !matches!(
-        index_json.subdir.as_deref(),
-        Some(s) if s == target_platform.as_str() || s == "noarch"
-    ) {
-        return Err(PkgError::Materialize(format!(
-            "{label} `{cache_key}` subdir `{}` is incompatible with target platform `{target_platform}`",
-            index_json.subdir.as_deref().unwrap_or("<missing>")
-        )));
-    }
-    if index_json.noarch != expected.noarch {
-        return Err(PkgError::Materialize(format!(
-            "{label} `{cache_key}` noarch mismatch: expected `{:?}`, found `{:?}`",
-            expected.noarch, index_json.noarch
-        )));
-    }
-
-    let paths_json = PathsJson::from_package_directory_with_deprecated_fallback(&canonical_dir)
-        .map_err(|err| {
+    let paths_json = if options.require_paths_json {
+        let paths_text = read_conda_info_file_bounded(
+            &canonical_dir,
+            Path::new("paths.json"),
+            MAX_CONDA_PATHS_BYTES,
+            context,
+        )?;
+        <PathsJson as PackageFile>::from_str(&paths_text).map_err(|err| {
             PkgError::Materialize(format!(
-                "{label} `{cache_key}` is incomplete or invalid (`info/paths.json`): {err}"
+                "{label} `{context}` is incomplete or invalid (`info/paths.json`): {err}"
+            ))
+        })?
+    } else if let Some(paths_text) = read_conda_info_file_bounded_opt(
+        &canonical_dir,
+        Path::new("paths.json"),
+        MAX_CONDA_PATHS_BYTES,
+        context,
+    )? {
+        <PathsJson as PackageFile>::from_str(&paths_text).map_err(|err| {
+            PkgError::Materialize(format!(
+                "{label} `{context}` is incomplete or invalid (`info/paths.json`): {err}"
+            ))
+        })?
+    } else {
+        let files_text = read_conda_info_file_bounded(
+            &canonical_dir,
+            Path::new("files"),
+            MAX_CONDA_PATHS_BYTES,
+            context,
+        )?;
+        let files = <Files as PackageFile>::from_str(&files_text).map_err(|err| {
+            PkgError::Materialize(format!(
+                "{label} `{context}` is incomplete or invalid (`info/files`): {err}"
             ))
         })?;
+        let has_prefix = match read_conda_info_file_bounded_opt(
+            &canonical_dir,
+            Path::new("has_prefix"),
+            MAX_CONDA_PATHS_BYTES,
+            context,
+        )? {
+            Some(text) => Some(<HasPrefix as PackageFile>::from_str(&text).map_err(|err| {
+                PkgError::Materialize(format!(
+                    "{label} `{context}` has invalid `info/has_prefix`: {err}"
+                ))
+            })?),
+            None => None,
+        };
+        let no_link = match read_conda_info_file_bounded_opt(
+            &canonical_dir,
+            Path::new("no_link"),
+            MAX_CONDA_PATHS_BYTES,
+            context,
+        )? {
+            Some(text) => Some(<NoLink as PackageFile>::from_str(&text).map_err(|err| {
+                PkgError::Materialize(format!(
+                    "{label} `{context}` has invalid `info/no_link`: {err}"
+                ))
+            })?),
+            None => None,
+        };
+        let no_softlink = match read_conda_info_file_bounded_opt(
+            &canonical_dir,
+            Path::new("no_softlink"),
+            MAX_CONDA_PATHS_BYTES,
+            context,
+        )? {
+            Some(text) => Some(<NoSoftlink as PackageFile>::from_str(&text).map_err(|err| {
+                PkgError::Materialize(format!(
+                    "{label} `{context}` has invalid `info/no_softlink`: {err}"
+                ))
+            })?),
+            None => None,
+        };
+        PathsJson::from_deprecated(files, has_prefix, no_link, no_softlink, |rel| {
+            validate_relative_package_path(rel, context)?;
+            ensure_no_escaping_ancestors(&canonical_dir, rel, context)?;
+            let full = canonical_dir.join(rel);
+            let meta = fs::symlink_metadata(&full).map_err(|_| {
+                PkgError::Materialize(format!(
+                    "{label} `{context}` is incomplete: missing payload file `{}`",
+                    rel.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                Ok(PathType::SoftLink)
+            } else if meta.file_type().is_dir() {
+                Ok(PathType::Directory)
+            } else {
+                Ok(PathType::HardLink)
+            }
+        })?
+    };
 
     for entry in &paths_json.paths {
-        validate_relative_package_path(&entry.relative_path, cache_key)?;
-        reject_reserved_bin_entry(
-            &entry.relative_path,
-            &index_json.name,
-            index_json.noarch.is_python(),
-            cache_key,
-        )?;
-        ensure_no_escaping_ancestors(&canonical_dir, &entry.relative_path, cache_key)?;
+        validate_relative_package_path(&entry.relative_path, context)?;
+        if options.enforce_install_rules {
+            reject_reserved_bin_entry(
+                &entry.relative_path,
+                &index_json.name,
+                index_json.noarch.is_python(),
+                context,
+            )?;
+        }
+        ensure_no_escaping_ancestors(&canonical_dir, &entry.relative_path, context)?;
         let source_path = canonical_dir.join(&entry.relative_path);
         match entry.path_type {
             PathType::HardLink => {
                 let meta = fs::symlink_metadata(&source_path).map_err(|_| {
                     PkgError::Materialize(format!(
-                        "{label} `{cache_key}` is incomplete: missing payload file `{}`",
+                        "{label} `{context}` is incomplete: missing payload file `{}`",
                         entry.relative_path.display()
                     ))
                 })?;
                 if !meta.file_type().is_file() {
                     return Err(PkgError::Materialize(format!(
-                        "{label} `{cache_key}` entry `{}` declared as regular file is not a regular file",
+                        "{label} `{context}` entry `{}` declared as regular file is not a regular file",
                         entry.relative_path.display()
                     )));
+                }
+                if options.verify_paths_sha256 {
+                    let expected_hash = entry.sha256.ok_or_else(|| {
+                        PkgError::Materialize(format!(
+                            "{label} `{context}` entry `{}` is missing sha256 in `info/paths.json`",
+                            entry.relative_path.display()
+                        ))
+                    })?;
+                    let actual_hash =
+                        compute_file_digest::<Sha256>(&source_path).map_err(|source| {
+                            PkgError::Io {
+                                path: source_path.display().to_string(),
+                                source,
+                            }
+                        })?;
+                    if actual_hash != expected_hash {
+                        return Err(PkgError::Materialize(format!(
+                            "{label} `{context}` entry `{}` sha256 mismatch against `info/paths.json`",
+                            entry.relative_path.display()
+                        )));
+                    }
                 }
             }
             PathType::SoftLink => {
                 let meta = fs::symlink_metadata(&source_path).map_err(|_| {
                     PkgError::Materialize(format!(
-                        "{label} `{cache_key}` is incomplete: missing softlink `{}`",
+                        "{label} `{context}` is incomplete: missing softlink `{}`",
                         entry.relative_path.display()
                     ))
                 })?;
                 if !meta.file_type().is_symlink() {
                     return Err(PkgError::Materialize(format!(
-                        "{label} `{cache_key}` entry `{}` declared as softlink is not a symlink",
+                        "{label} `{context}` entry `{}` declared as softlink is not a symlink",
                         entry.relative_path.display()
                     )));
                 }
-                let link_target = fs::read_link(&source_path).map_err(|source| PkgError::Io {
-                    path: source_path.display().to_string(),
-                    source,
-                })?;
-                validate_symlink_target_within_root(&entry.relative_path, &link_target, cache_key)?;
+                if options.enforce_install_rules {
+                    let link_target =
+                        fs::read_link(&source_path).map_err(|source| PkgError::Io {
+                            path: source_path.display().to_string(),
+                            source,
+                        })?;
+                    validate_symlink_target_within_root(
+                        &entry.relative_path,
+                        &link_target,
+                        context,
+                    )?;
+                }
             }
             PathType::Directory => {
                 if let Ok(meta) = fs::symlink_metadata(&source_path)
                     && !meta.file_type().is_dir()
                 {
                     return Err(PkgError::Materialize(format!(
-                        "{label} `{cache_key}` directory entry `{}` is not a real directory",
+                        "{label} `{context}` directory entry `{}` is not a real directory",
                         entry.relative_path.display()
                     )));
                 }
@@ -401,26 +796,31 @@ fn validate_conda_package_dir(
         }
     }
 
-    let link_json = if index_json.noarch.is_python() {
-        match LinkJson::from_package_directory(&canonical_dir) {
-            Ok(link_json) => {
+    let link_json = if options.enforce_install_rules && index_json.noarch.is_python() {
+        match read_conda_info_file_bounded_opt(
+            &canonical_dir,
+            Path::new("link.json"),
+            MAX_CONDA_LINK_BYTES,
+            context,
+        )? {
+            Some(link_text) => {
+                let link_json = <LinkJson as PackageFile>::from_str(&link_text).map_err(|err| {
+                    PkgError::Materialize(format!(
+                        "{label} `{context}` has invalid `info/link.json`: {err}"
+                    ))
+                })?;
                 for entry_point in noarch_python_entry_points(&link_json) {
-                    validate_entry_point_command(entry_point, cache_key)?;
+                    validate_entry_point_command(entry_point, context)?;
                 }
                 Some(link_json)
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(PkgError::Materialize(format!(
-                    "{label} `{cache_key}` has invalid `info/link.json`: {err}"
-                )));
-            }
+            None => None,
         }
     } else {
         None
     };
 
-    Ok(PreflightCondaPackage {
+    Ok(CondaPackageDir {
         package_dir: canonical_dir,
         index_json,
         paths_json,
@@ -492,10 +892,11 @@ pub(crate) async fn link_cached_conda_package(
     driver: &InstallDriver,
     target_platform: Subdir,
     python_info: Option<&PythonInfo>,
-) -> Result<LinkStrategy> {
+) -> Result<(LinkStrategy, u64)> {
     let sample_file = preflight.package_dir.join(IndexJson::package_path());
     let strategy = probe_link_strategy(&sample_file, target_prefix.path())?;
     let package_dir = preflight.package_dir.clone();
+    let mut copied_executable_bytes = 0u64;
 
     match strategy {
         LinkStrategy::SameFilesystem { prefer_reflink } => {
@@ -543,7 +944,7 @@ pub(crate) async fn link_cached_conda_package(
             )?;
         }
         LinkStrategy::Symlink => {
-            let paths = link_conda_cross_fs(
+            let (paths, copied) = link_conda_cross_fs(
                 record,
                 preflight,
                 target_prefix,
@@ -551,6 +952,7 @@ pub(crate) async fn link_cached_conda_package(
                 target_platform,
                 python_info,
             )?;
+            copied_executable_bytes = copied;
 
             write_prefix_record(
                 target_prefix,
@@ -565,7 +967,7 @@ pub(crate) async fn link_cached_conda_package(
         }
     }
 
-    Ok(strategy)
+    Ok((strategy, copied_executable_bytes))
 }
 
 pub(crate) async fn unpack_and_link_custom_conda(
@@ -617,12 +1019,19 @@ pub(crate) async fn unpack_and_link_custom_conda(
     }
 
     let key = cache_dir_name(&record.package_record)?;
-    let validated = validate_conda_package_dir(
+    let validated = read_conda_package_dir(
         staging.path(),
-        &record.package_record,
         &key,
-        target_platform,
         "custom conda package",
+        CondaReadOptions {
+            require_paths_json: false,
+            verify_paths_sha256: false,
+            enforce_install_rules: true,
+        },
+        CondaIndexExpectation::LockedRecord {
+            expected: &record.package_record,
+            target_platform,
+        },
     )?;
     let link_json = validated.link_json;
     let is_noarch_python = validated.index_json.noarch.is_python();
@@ -680,7 +1089,7 @@ fn link_conda_cross_fs(
     driver: &InstallDriver,
     target_platform: Subdir,
     python_info: Option<&PythonInfo>,
-) -> Result<Vec<prefix_record::PathsEntry>> {
+) -> Result<(Vec<prefix_record::PathsEntry>, u64)> {
     let target_prefix_str = target_prefix.path().to_str().ok_or_else(|| {
         PkgError::Materialize("target prefix path is not valid UTF-8".to_string())
     })?;
@@ -740,6 +1149,7 @@ fn link_conda_cross_fs(
 
     let mod_time = package_modification_time(&package_dir);
     let mut installed_paths = Vec::with_capacity(computed_paths.len());
+    let mut copied_executable_bytes = 0u64;
 
     for (entry, computed_path) in computed_paths {
         let clobber_dest = clobber_paths.get(&computed_path).cloned();
@@ -804,7 +1214,8 @@ fn link_conda_cross_fs(
             PathType::HardLink => {
                 let source_path = package_dir.join(&entry.relative_path);
                 let dest_path = target_prefix.path().join(&dest_rel);
-                let path_type = place_cache_file(&source_path, &dest_path)?;
+                let (path_type, copied) = place_cache_file(&source_path, &dest_path)?;
+                copied_executable_bytes = copied_executable_bytes.saturating_add(copied);
                 installed_paths.push(prefix_record::PathsEntry {
                     relative_path: dest_rel,
                     original_path: if is_clobber {
@@ -844,7 +1255,7 @@ fn link_conda_cross_fs(
     }
 
     installed_paths.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(installed_paths)
+    Ok((installed_paths, copied_executable_bytes))
 }
 
 #[allow(
@@ -1135,11 +1546,11 @@ pub(crate) fn create_symlink_replacing_existing(source: &Path, destination: &Pat
 
 // Symlink mode places a cache file as a copy when it executes, else as a symlink. `ld.so` takes
 // `$ORIGIN` of a program from its canonical path, thus a symlinked program searches its cache
-// package, not the flat prefix (#33). Gives the conda path type of the result.
+// package, not the flat prefix (#33). Gives the conda path type and the bytes copied by this rule.
 pub(crate) fn place_cache_file(
     source: &Path,
     destination: &Path,
-) -> Result<prefix_record::PathType> {
+) -> Result<(prefix_record::PathType, u64)> {
     let source_err = |err| PkgError::Io {
         path: source.display().to_string(),
         source: err,
@@ -1148,7 +1559,7 @@ pub(crate) fn place_cache_file(
     let meta = file.metadata().map_err(source_err)?;
     if !executes(&mut file, &meta).map_err(source_err)? {
         create_symlink_replacing_existing(source, destination)?;
-        return Ok(prefix_record::PathType::SoftLink);
+        return Ok((prefix_record::PathType::SoftLink, 0));
     }
     atomic_replace_path(destination, |dst| {
         copy_to_new_file(&file, meta.permissions(), dst)
@@ -1160,7 +1571,7 @@ pub(crate) fn place_cache_file(
             destination.display()
         ))
     })?;
-    Ok(prefix_record::PathType::HardLink)
+    Ok((prefix_record::PathType::HardLink, meta.len()))
 }
 
 // A new file, never a write through an existing path: an existing destination is
@@ -1461,6 +1872,346 @@ mod tests {
         assert!(
             fs::symlink_metadata(&destination).is_err(),
             "nothing is placed"
+        );
+    }
+
+    #[test]
+    fn conda_reader_enforces_bounded_reads_symlinks_traversal_and_index_expectations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pkg = tmp.path().join("demo-1.0.0-h0_0");
+        fs::create_dir_all(pkg.join("info/recipe")).expect("mkdir");
+        fs::write(
+            pkg.join("info/index.json"),
+            r#"{"name":"demo","version":"1.0.0","build":"h0_0","build_number":0,"subdir":"linux-64","depends":[]}"#,
+        )
+        .expect("write index");
+        fs::write(
+            pkg.join("info/paths.json"),
+            r#"{"paths_version":1,"paths":[]}"#,
+        )
+        .expect("write paths");
+        fs::write(pkg.join("info/recipe/recipe.yaml"), "exact12345").expect("write recipe");
+
+        // Exact bounded-read limit passes; max_bytes + 1 fails with PkgError::Materialize (exit 1, KF60).
+        let exact =
+            read_conda_info_file_bounded_opt(&pkg, Path::new("recipe/recipe.yaml"), 10, "demo")
+                .expect("exact limit")
+                .expect("present");
+        assert_eq!(exact, "exact12345");
+        let over =
+            read_conda_info_file_bounded_opt(&pkg, Path::new("recipe/recipe.yaml"), 9, "demo")
+                .expect_err("oversize must fail");
+        assert_eq!(over.code(), crate::error::EXIT_ERROR);
+        assert!(
+            matches!(over, PkgError::Materialize(_))
+                && over.to_string().contains("exceeds maximum size"),
+            "KF60: expected Materialize oversize error, got: {over:?}"
+        );
+
+        // Traversal and empty `rel_under_info` fail closed (KF59).
+        for bad in ["../outside", "/etc/passwd", "recipe/../../outside", ""] {
+            let err = read_conda_info_file_bounded_opt(&pkg, Path::new(bad), 1024, "demo")
+                .expect_err("bad rel_under_info must fail");
+            assert!(
+                matches!(err, PkgError::Materialize(_)),
+                "bad path {bad:?} gave: {err:?}"
+            );
+        }
+
+        // Symlinked `info/paths.json`, `info/files`, `info/link.json`, and `info/recipe/` fail closed (KF59).
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, r#"{"paths_version":1,"paths":[]}"#).expect("write outside");
+        let outside_dir = tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside-dir");
+        fs::write(outside_dir.join("recipe.yaml"), "ok").expect("write");
+
+        let sym_paths_pkg = tmp.path().join("sym-paths");
+        fs::create_dir_all(sym_paths_pkg.join("info")).expect("mkdir");
+        fs::copy(
+            pkg.join("info/index.json"),
+            sym_paths_pkg.join("info/index.json"),
+        )
+        .expect("cp");
+        std::os::unix::fs::symlink(&outside, sym_paths_pkg.join("info/paths.json")).expect("sym");
+        let err_sp = read_conda_package_dir(
+            &sym_paths_pkg,
+            "demo-1.0.0-h0_0",
+            "conda",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::TargetPlatform {
+                expected_cache_key: Some("demo-1.0.0-h0_0"),
+                target_platform: Subdir::Linux64,
+            },
+        )
+        .expect_err("symlinked paths.json must fail");
+        assert!(
+            err_sp.to_string().contains("not a regular file"),
+            "{err_sp}"
+        );
+
+        let sym_files_pkg = tmp.path().join("sym-files");
+        fs::create_dir_all(sym_files_pkg.join("info")).expect("mkdir");
+        fs::copy(
+            pkg.join("info/index.json"),
+            sym_files_pkg.join("info/index.json"),
+        )
+        .expect("cp");
+        std::os::unix::fs::symlink(&outside, sym_files_pkg.join("info/files")).expect("sym");
+        let err_sf = read_conda_package_dir(
+            &sym_files_pkg,
+            "demo-1.0.0-h0_0",
+            "conda",
+            CondaReadOptions {
+                require_paths_json: false,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::TargetPlatform {
+                expected_cache_key: Some("demo-1.0.0-h0_0"),
+                target_platform: Subdir::Linux64,
+            },
+        )
+        .expect_err("symlinked info/files must fail");
+        assert!(
+            err_sf.to_string().contains("not a regular file"),
+            "{err_sf}"
+        );
+
+        let sym_link_pkg = tmp.path().join("sym-link");
+        fs::create_dir_all(sym_link_pkg.join("info")).expect("mkdir");
+        fs::write(
+            sym_link_pkg.join("info/index.json"),
+            r#"{"name":"demo","version":"1.0.0","build":"py_0","build_number":0,"subdir":"noarch","noarch":"python","depends":[]}"#,
+        )
+        .expect("idx");
+        fs::write(
+            sym_link_pkg.join("info/paths.json"),
+            r#"{"paths_version":1,"paths":[]}"#,
+        )
+        .expect("paths");
+        std::os::unix::fs::symlink(&outside, sym_link_pkg.join("info/link.json")).expect("sym");
+        let err_sl = read_conda_package_dir(
+            &sym_link_pkg,
+            "demo-1.0.0-py_0",
+            "conda",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: true,
+            },
+            CondaIndexExpectation::TargetPlatform {
+                expected_cache_key: Some("demo-1.0.0-py_0"),
+                target_platform: Subdir::Linux64,
+            },
+        )
+        .expect_err("symlinked info/link.json must fail");
+        assert!(
+            err_sl.to_string().contains("not a regular file"),
+            "{err_sl}"
+        );
+
+        let sym_rdir_pkg = tmp.path().join("sym-rdir");
+        fs::create_dir_all(sym_rdir_pkg.join("info")).expect("mkdir");
+        std::os::unix::fs::symlink(&outside_dir, sym_rdir_pkg.join("info/recipe")).expect("sym");
+        let err_sr = read_conda_info_file_bounded_opt(
+            &sym_rdir_pkg,
+            Path::new("recipe/recipe.yaml"),
+            1024,
+            "demo",
+        )
+        .expect_err("symlinked info/recipe dir must fail");
+        assert!(
+            err_sr.to_string().contains("not a real directory"),
+            "{err_sr}"
+        );
+
+        // `validate_conda_index_json` covers BuiltRecipe + TargetPlatform + LockedRecord (C305 Point 1).
+        let v1 = Version::from_str("1.0.0").expect("v1");
+        let v2 = Version::from_str("2.0.0").expect("v2");
+        read_conda_package_dir(
+            &pkg,
+            "demo",
+            "built conda archive",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: true,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::BuiltRecipe {
+                expected_name: "demo",
+                expected_version: &v1,
+                expected_subdir: "linux-64",
+                expected_noarch: false,
+            },
+        )
+        .expect("matching BuiltRecipe passes");
+
+        let err_ver = read_conda_package_dir(
+            &pkg,
+            "demo",
+            "built conda archive",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: true,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::BuiltRecipe {
+                expected_name: "demo",
+                expected_version: &v2,
+                expected_subdir: "linux-64",
+                expected_noarch: false,
+            },
+        )
+        .expect_err("version mismatch fails");
+        assert!(err_ver.to_string().contains("version"), "{err_ver}");
+
+        let err_key = read_conda_package_dir(
+            &pkg,
+            "other-1.0.0-h0_0",
+            "conda archive",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::TargetPlatform {
+                expected_cache_key: Some("other-1.0.0-h0_0"),
+                target_platform: Subdir::Linux64,
+            },
+        )
+        .expect_err("cache key mismatch fails");
+        assert!(
+            err_key.to_string().contains("does not match expected"),
+            "{err_key}"
+        );
+
+        let err_sd = read_conda_package_dir(
+            &pkg,
+            "demo-1.0.0-h0_0",
+            "conda archive",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::TargetPlatform {
+                expected_cache_key: Some("demo-1.0.0-h0_0"),
+                target_platform: Subdir::LinuxAarch64,
+            },
+        )
+        .expect_err("incompatible subdir fails");
+        assert!(
+            err_sd
+                .to_string()
+                .contains("incompatible with target platform"),
+            "{err_sd}"
+        );
+
+        // KF68: cover `CondaIndexExpectation::LockedRecord` (matching + build, subdir, noarch mismatches).
+        let locked_ok = PackageRecord::new(
+            PackageName::from_str("demo").expect("name"),
+            Version::from_str("1.0.0").expect("v1"),
+            rattler_conda_types::package::BuildString::new_unchecked("h0_0"),
+        );
+        let mut locked_linux = locked_ok.clone();
+        locked_linux.subdir = "linux-64".to_string();
+        read_conda_package_dir(
+            &pkg,
+            "demo-1.0.0-h0_0",
+            "cached conda package",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::LockedRecord {
+                expected: &locked_linux,
+                target_platform: Subdir::Linux64,
+            },
+        )
+        .expect("matching LockedRecord passes");
+
+        let mut locked_bad_build = locked_linux.clone();
+        locked_bad_build.build = rattler_conda_types::package::BuildString::new_unchecked("h9_9");
+        let err_lb = read_conda_package_dir(
+            &pkg,
+            "demo-1.0.0-h9_9",
+            "cached conda package",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::LockedRecord {
+                expected: &locked_bad_build,
+                target_platform: Subdir::Linux64,
+            },
+        )
+        .expect_err("LockedRecord build mismatch fails");
+        assert!(err_lb.to_string().contains("metadata mismatch"), "{err_lb}");
+
+        let mut locked_bad_sd = locked_linux.clone();
+        locked_bad_sd.subdir = "linux-aarch64".to_string();
+        let err_lsd = read_conda_package_dir(
+            &pkg,
+            "demo-1.0.0-h0_0",
+            "cached conda package",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::LockedRecord {
+                expected: &locked_bad_sd,
+                target_platform: Subdir::LinuxAarch64,
+            },
+        )
+        .expect_err("LockedRecord subdir mismatch fails");
+        assert!(err_lsd.to_string().contains("subdir mismatch"), "{err_lsd}");
+
+        let mut locked_bad_noarch = locked_linux;
+        locked_bad_noarch.noarch = rattler_conda_types::NoArchType::python();
+        let err_lna = read_conda_package_dir(
+            &pkg,
+            "demo-1.0.0-h0_0",
+            "cached conda package",
+            CondaReadOptions {
+                require_paths_json: true,
+                verify_paths_sha256: false,
+                enforce_install_rules: false,
+            },
+            CondaIndexExpectation::LockedRecord {
+                expected: &locked_bad_noarch,
+                target_platform: Subdir::Linux64,
+            },
+        )
+        .expect_err("LockedRecord noarch mismatch fails");
+        assert!(err_lna.to_string().contains("noarch mismatch"), "{err_lna}");
+
+        // `parse_conda_archive_cache_key` checks extensions and path safety.
+        assert_eq!(
+            parse_conda_archive_cache_key("demo-1.0.0-h0_0.conda").expect("conda"),
+            (".conda", "demo-1.0.0-h0_0".to_string(), true)
+        );
+        assert_eq!(
+            parse_conda_archive_cache_key("demo-1.0.0-h0_0.tar.bz2").expect("tbz2"),
+            (".tar.bz2", "demo-1.0.0-h0_0".to_string(), false)
+        );
+        assert!(
+            parse_conda_archive_cache_key("../evil.conda")
+                .expect_err("traversal fails")
+                .to_string()
+                .contains("unsafe conda archive filename")
+        );
+        assert!(
+            parse_conda_archive_cache_key("bad.zip")
+                .expect_err("bad ext fails")
+                .to_string()
+                .contains("unsupported conda archive filename")
         );
     }
 }
