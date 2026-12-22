@@ -1,0 +1,9 @@
+[workspace]
+name = "dag-ci-publish-tools"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+channel-priority = "strict"
+
+[dependencies]
+rattler-build = "==0.81.0"
+rattler-index = "==0.34.12"

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Strict local S3 reverse proxy (C280) for testing `scripts/dag-ci/publish.sh`.
+
+Fronts a real local MinIO instance and enforces invariants strictly harder than
+S3/R2 (never looser):
+  1. Path-style addressing only (`/<bucket>/...`); rejects virtual-host Host headers.
+  2. Every `.conda` `PUT` MUST carry `If-None-Match: *` (atomic write-once).
+  3. Every repodata or CEP-16 shard `PUT` (`repodata.json`, `repodata.json.zst`,
+     `repodata_shards.msgpack.zst`, `shards/*.msgpack.zst`) MUST carry either
+     `If-None-Match: *` or a single strong quoted ETag in `If-Match` (`^"[^"]+"$`).
+  4. Records every request (accepted or rejected) as JSONL to `--log-file`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import http.server
+import json
+import posixpath
+import re
+import signal
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+
+REPODATA_BASENAMES = {
+    "repodata.json",
+    "repodata.json.zst",
+    "repodata_shards.msgpack.zst",
+}
+STRONG_ETAG_RE = re.compile(r'^"[^"]+"$')
+
+
+def check_strict_rules(
+    method: str,
+    raw_path: str,
+    host_header: str,
+    bucket: str,
+    if_match: str | None,
+    if_none_match: str | None,
+) -> str | None:
+    """Return a rejection reason string, or None when the request obeys all rules."""
+    host_only = host_header.split(":", 1)[0].strip().lower()
+    if host_only.startswith(f"{bucket.lower()}."):
+        return f"virtual-host addressing rejected for bucket {bucket!r}"
+
+    path_only = urllib.parse.urlsplit(raw_path).path
+    if not (path_only == f"/{bucket}" or path_only.startswith(f"/{bucket}/")):
+        return f"non-path-style request path rejected: {path_only!r}"
+
+    if method == "PUT":
+        base = posixpath.basename(path_only)
+        if base.endswith(".conda"):
+            if (if_none_match or "").strip() != "*":
+                return f"missing required If-None-Match: * on .conda PUT ({path_only})"
+        elif base in REPODATA_BASENAMES or (
+            "/shards/" in path_only and base.endswith(".msgpack.zst")
+        ):
+            has_inm = (if_none_match or "").strip() == "*"
+            im_val = (if_match or "").strip()
+            # Reject wildcard `If-Match: *`, weak `W/"..."`, and multi-ETag lists; require
+            # one strong quoted ETag (CF13, CF19, KF42).
+            has_specific_im = bool(STRONG_ETAG_RE.match(im_val))
+            if not (has_inm or has_specific_im):
+                return (
+                    f"missing required specific ETag precondition (quoted If-Match or If-None-Match: *) "
+                    f"on repodata PUT ({path_only})"
+                )
+    return None
+
+
+def make_handler(
+    upstream_host: str,
+    upstream_port: int,
+    bucket: str,
+    log_file: Path,
+    log_lock: threading.Lock,
+) -> type[http.server.BaseHTTPRequestHandler]:
+    class StrictS3Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _record(
+            self,
+            status: int,
+            rejected_reason: str | None,
+        ) -> None:
+            entry = {
+                "method": self.command,
+                "path": self.path,
+                "host": self.headers.get("Host", ""),
+                "if_match": self.headers.get("If-Match"),
+                "if_none_match": self.headers.get("If-None-Match"),
+                "status": status,
+                "rejected_reason": rejected_reason,
+            }
+            line = json.dumps(entry, sort_keys=True) + "\n"
+            with log_lock:
+                with log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+
+        def _read_request_body(self) -> bytes:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks: list[bytes] = []
+                while True:
+                    size_line = self.rfile.readline()
+                    if not size_line:
+                        break
+                    size = int(size_line.split(b";", 1)[0].strip(), 16)
+                    if size == 0:
+                        self.rfile.readline()
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline()
+                return b"".join(chunks)
+            cl = self.headers.get("Content-Length")
+            if cl is None:
+                return b""
+            return self.rfile.read(int(cl))
+
+        def _handle(self) -> None:
+            body = self._read_request_body()
+            reason = check_strict_rules(
+                self.command,
+                self.path,
+                self.headers.get("Host", ""),
+                bucket,
+                self.headers.get("If-Match"),
+                self.headers.get("If-None-Match"),
+            )
+            if reason is not None:
+                payload = (reason + "\n").encode("utf-8")
+                self._record(400, reason)
+                self.send_response(400)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+                return
+
+            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=60)
+            try:
+                forward_headers: dict[str, str] = {}
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in ("connection", "transfer-encoding", "proxy-connection"):
+                        continue
+                    forward_headers[k] = v
+                if body or self.command in ("PUT", "POST"):
+                    forward_headers["Content-Length"] = str(len(body))
+                conn.request(self.command, self.path, body=body, headers=forward_headers)
+                resp = conn.getresponse()
+                resp_body = b"" if self.command == "HEAD" else resp.read()
+                self._record(resp.status, None)
+
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    kl = k.lower()
+                    if kl in ("connection", "transfer-encoding", "content-length"):
+                        continue
+                    self.send_header(k, v)
+                if self.command == "HEAD":
+                    cl_header = resp.getheader("Content-Length")
+                    if cl_header is not None:
+                        self.send_header("Content-Length", cl_header)
+                else:
+                    self.send_header("Content-Length", str(len(resp_body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command != "HEAD" and resp_body:
+                    self.wfile.write(resp_body)
+            finally:
+                conn.close()
+
+        do_GET = _handle
+        do_HEAD = _handle
+        do_PUT = _handle
+        do_POST = _handle
+        do_DELETE = _handle
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    return StrictS3Handler
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Strict S3 ETag/path-style reverse proxy.")
+    parser.add_argument("--upstream", required=True, help="e.g. http://127.0.0.1:9000")
+    parser.add_argument("--bucket", required=True)
+    parser.add_argument("--log-file", required=True, type=Path)
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--port-file", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    parsed = urllib.parse.urlsplit(args.upstream)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
+        print("error: --upstream must be http://<host>:<port>", file=sys.stderr)
+        return 2
+
+    args.log_file.parent.mkdir(parents=True, exist_ok=True)
+    args.log_file.touch(exist_ok=True)
+
+    handler = make_handler(
+        parsed.hostname,
+        parsed.port,
+        args.bucket,
+        args.log_file,
+        threading.Lock(),
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    actual_port = server.server_address[1]
+    if args.port_file is not None:
+        args.port_file.write_text(f"{actual_port}\n", encoding="utf-8")
+
+    def stop(_signum: int, _frame: object) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,10 +11,10 @@ pub const MAX_LOCK_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const DEFAULT_GLIBC_VERSION: (u16, u16) = (2, 28);
 pub(crate) const DEFAULT_OSX_VERSION: (u16, u16) = (14, 0);
 
-pub(crate) struct EnvPlatformRecords {
-    pub(crate) conda: Vec<RepoDataRecord>,
-    pub(crate) pypi: Vec<PypiPackageData>,
-    pub(crate) virtual_packages: Vec<String>,
+pub struct EnvPlatformRecords {
+    pub conda: Vec<RepoDataRecord>,
+    pub pypi: Vec<PypiPackageData>,
+    pub virtual_packages: Vec<String>,
 }
 
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -172,7 +172,7 @@ pub(crate) fn extract_env_records(
     extract_records_for_platform(env, platform, env_name, subdir)
 }
 
-pub(crate) fn require_env_records(
+pub fn require_env_records(
     lock: &LockFile,
     env_name: &str,
     subdir: Subdir,

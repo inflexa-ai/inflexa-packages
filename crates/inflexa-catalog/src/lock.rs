@@ -1,9 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
+use inflexa_pkg::config::parse_supported_platform;
+use inflexa_pkg::error::create_dir_all_with_mode;
+use inflexa_pkg::lockfile::{read_lockfile, require_env_records};
 use rattler_lock::{LockFile, UrlOrPath};
 use serde::Deserialize;
 
+use crate::dag_common::set_mode_0644;
 use crate::{CatalogError, Result, read_file_bounded};
 
 pub const MAX_LOCK_BYTES: usize = 32 * 1024 * 1024;
@@ -15,6 +20,9 @@ const CONDA_FORGE_PREFIX: &str = "/conda-forge/";
 const BIOCONDA_PREFIX: &str = "/bioconda/";
 const R2_HOST: &str = "packages.inflexa.dev";
 const PYPI_HOST: &str = "files.pythonhosted.org";
+
+/// The environment of `pixi.lock` that the runtime image installs at `/opt/env`.
+pub const RUNTIME_ENV: &str = "default";
 
 #[derive(Deserialize)]
 struct RawLockFile {
@@ -140,6 +148,96 @@ pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
     } else {
         Err(CatalogError::Validation(errors.into_iter().collect()))
     }
+}
+
+/// One conda-forge package of the runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePackage {
+    pub name: String,
+    pub version: String,
+    pub build: String,
+}
+
+/// Write a channel that holds only the conda-forge records of the runtime environment of `lock_path`.
+/// Ahead of conda-forge with strict priority, it makes the lock the only source of each package
+/// name that the runtime holds. The channel holds no archive: `info.base_url` (CEP 15) points at
+/// conda-forge, and each record has the sha256 of the lock.
+///
+/// The records of our own channel are left out, because a build can replace them.
+pub fn write_lock_channel(
+    lock_path: &Path,
+    platform: &str,
+    out_dir: &Path,
+) -> Result<Vec<RuntimePackage>> {
+    let subdir = parse_supported_platform(platform)
+        .map_err(|err| CatalogError::Lock(format!("unsupported platform: {err}")))?;
+    let lock = read_lockfile(lock_path)?;
+    let mut subdirs = BTreeMap::from([
+        ("noarch", serde_json::Map::new()),
+        (platform, serde_json::Map::new()),
+    ]);
+    let mut runtime = Vec::new();
+    for record in require_env_records(&lock, RUNTIME_ENV, subdir)?.conda {
+        let url = record.url.as_str();
+        if url.starts_with(&format!("{R2_CHANNEL_URL}/")) {
+            continue;
+        }
+        let package = &record.package_record;
+        let entry = url
+            .strip_prefix(&format!("https://{CONDA_HOST}{CONDA_FORGE_PREFIX}"))
+            .and_then(|rel| rel.split_once('/'))
+            .and_then(|(subdir, file)| Some((subdirs.get_mut(subdir)?, file)))
+            .filter(|_| package.sha256.is_some());
+        let Some((records, file)) = entry else {
+            return Err(CatalogError::Lock(format!(
+                "environment `{RUNTIME_ENV}` has a record that is not a conda-forge archive of {platform} with a sha256: {url}"
+            )));
+        };
+        let value = serde_json::to_value(package)
+            .map_err(|err| CatalogError::Lock(format!("cannot serialize {url}: {err}")))?;
+        records.insert(file.to_string(), value);
+        runtime.push(RuntimePackage {
+            name: package.name.as_normalized().to_string(),
+            version: package.version.to_string(),
+            build: package.build.to_string(),
+        });
+    }
+
+    for (subdir, records) in subdirs {
+        let base_url = format!("https://{CONDA_HOST}{CONDA_FORGE_PREFIX}{subdir}/");
+        write_repodata(out_dir, subdir, Some(&base_url), records)?;
+    }
+    Ok(runtime)
+}
+
+/// Write `<channel_dir>/<subdir>/repodata.json` with `records`, keyed by archive file name.
+pub fn write_repodata(
+    channel_dir: &Path,
+    subdir: &str,
+    base_url: Option<&str>,
+    records: serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let mut info = serde_json::json!({ "subdir": subdir });
+    if let Some(base_url) = base_url {
+        info["base_url"] = base_url.into();
+    }
+    let (conda, tar_bz2): (serde_json::Map<_, _>, serde_json::Map<_, _>) = records
+        .into_iter()
+        .partition(|(file, _)| file.ends_with(".conda"));
+    let doc = serde_json::json!({
+        "info": info,
+        "packages": tar_bz2,
+        "packages.conda": conda,
+        "repodata_version": 2,
+    });
+    let dir = channel_dir.join(subdir);
+    create_dir_all_with_mode(&dir, 0o755)?;
+    let path = dir.join("repodata.json");
+    fs::write(&path, doc.to_string()).map_err(|source| CatalogError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    set_mode_0644(&path)
 }
 
 fn has_raw_path_smuggling(path: &str) -> bool {

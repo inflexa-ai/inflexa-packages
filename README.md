@@ -12,11 +12,12 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-published.json`: the pinned conda-forge and bioconda archives whose recipes give the build facts of the compiled R packages. Only `inflexa-r-recipes generate --update-published` writes it.
-- `crates/inflexa-catalog`: R source pin validator (`check-r-sources`) and `pixi.lock` validator (`check-lock`).
+- `crates/inflexa-catalog`: CI and repository tools for R source pins (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `images/`: the `Dockerfile` of the `runtime` and `provisioner` container images, their checks, and the offline check fixture (`images/smoke/`).
 - `scripts/base-catalog/`: the build, the check, the tests, and the publication of the SquashFS base catalog image, and the fixture of the tests (`scripts/base-catalog/smoke/`).
+- `scripts/dag-ci/`: incremental DAG planning, topological `rattler-build`, offline `runtime` gates, `ldd` comparison, two-phase R2 publication, anonymous smoke installation, and `scripts/dag-ci/test.sh`.
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
 ## Run `inflexa-pkg solve`
@@ -186,6 +187,25 @@ On a runner whose user has docker and no sudo, `scripts/base-catalog/host-run.sh
 `.github/workflows/base-catalog.yml` has the jobs `test`, `build`, and `publish`. `test` runs on each pull request and on each push to `main` that changes the workflow, the scripts, or `images/Dockerfile`: it builds the fixture image, checks it, and runs the tests on GitHub-hosted runners. `build` makes the real catalog on the self-hosted builders, two times per architecture, and checks one image. It runs each week with `continue-on-error` and writes the image size and the result of the check into the run summary. It also runs on `workflow_dispatch`.
 
 `publish` runs only from a dispatch on `main`, in the environment `base-catalog-publish`, and runs `publish.sh`. The job reads the repository variables `BASE_CATALOG_ROLE_ARN`, `BASE_CATALOG_BUCKET`, and `BASE_CATALOG_REGION`. When one is absent, the job fails before it assumes the role. On the builders, sudo is not necessary for the runner user: the check runs through `host-run.sh` in a privileged container.
+
+## Run the incremental DAG CI and R2 publication pipeline
+
+`scripts/dag-ci/` builds absent `.conda` packages against live R2 repodata, runs the offline `ghcr.io/inflexa-ai/runtime` gate, and publishes them to Cloudflare R2 (`https://packages.inflexa.dev`):
+
+```bash
+scripts/dag-ci/test.sh \
+  --inflexa-pkg-bin /abs/path/to/inflexa-pkg \
+  --inflexa-catalog-bin /abs/path/to/inflexa-catalog
+```
+
+- `inflexa-catalog dag-plan` compares generated recipes against target channel repodata only, places `noarch` on `linux-64` only, and fails on cycles or lockfile mismatches.
+- `scripts/dag-ci/precheck.sh` solves each planned recipe on `linux-64` and `linux-aarch64` without a compiler, and reports each failure in one run.
+- `scripts/dag-ci/build.sh` compiles absent recipes in topological waves inside one ephemeral `provisioner` container per recipe with a read-only archive cache. It validates outputs through `inflexa-pkg extract` and reports a reproducibility finding without overwrite when an archive already exists with a different `sha256`. `linux-aarch64` does a SHA-256 check of each `noarch` handoff archive before it builds.
+- `scripts/dag-ci/gate.sh` builds PyPI sdists fresh in throwaway `provisioner` containers and unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `compare-ldd.py`, and `load-check` inside offline `runtime`. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.
+- `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes. Then it runs write-once `rattler-build publish` and ETag-locked `rattler-index s3`.
+- `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of sharded repodata and anonymous write rejection, and runs anonymous `pixi install` for the exact new build.
+
+`.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `precheck`, `build-amd64`, `build-arm64`, `catalog-gate`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), and `smoke-live`. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary.
 
 ## Contribute
 
