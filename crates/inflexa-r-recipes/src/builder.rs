@@ -1,9 +1,12 @@
+use std::collections::BTreeSet;
+
 use crate::dcf::{Dependency, is_base_package};
 use crate::error::{RecipeError, Result};
 use crate::fetch::{BIOCONDUCTOR_URL, CRAN_URL};
+use crate::published::{Copied, SCRIPT, Taken};
 use crate::recipe::{
     About, Build, DynamicLinking, GitSource, PackageHeader, R_BASE_SPEC, Recipe, Requirements,
-    Source, Test, UrlSource,
+    Script, Source, Test, UrlSource,
 };
 use crate::resolve::{Origin, Package, bioc_path};
 use crate::sysreqs::{Mapped, override_for};
@@ -13,16 +16,25 @@ const BUILD_SCRIPT: &str = "R CMD INSTALL --build .";
 const R_LICENSE_DIR: &str = "${{ PREFIX }}/lib/R/share/licenses/";
 
 /// The build requirements of each compiled package. The generator does not
-/// predict the languages or the BLAS link of a package from its files,
-/// because `configure` writes files at build time (`src/Makevars`).
-/// `r-base` brings `libblas` and `liblapack` into the host and run
-/// environments, so they are no requirement of their own.
-const COMPILED_BUILD: [&str; 4] = [
+/// predict the languages, the BLAS link, or the libraries of a package from
+/// its files, because `configure` writes files at build time
+/// (`src/Makevars`). `r-base` brings `libblas` and `liblapack` into the host
+/// and run environments, so they are no requirement of their own. A published
+/// recipe does not name `patch`: the build environment of conda-forge has it,
+/// and the `provisioner` image does not (`r-hdf5r`).
+const COMPILED_BUILD: [&str; 6] = [
     "${{ compiler('c') }}",
     "${{ compiler('cxx') }}",
     "${{ compiler('fortran') }}",
     "make",
+    "pkg-config",
+    "patch",
 ];
+
+/// The host requirements of each compiled package without a published recipe.
+/// `r-base` brings only the runtime `libzlib`, and packages include `zlib.h` or link `-lz` with no
+/// `SystemRequirements` entry.
+pub(crate) const COMPILED_HOST: [&str; 1] = ["zlib"];
 
 /// What the generator knows about one package of the closure when it writes
 /// the recipe.
@@ -33,8 +45,10 @@ pub struct PackageFacts<'a> {
     /// Whether the package directory has a `src` entry, of any type.
     pub has_src: bool,
     pub needs_compilation: Option<bool>,
-    /// The conda packages that `SystemRequirements` maps to.
+    /// The conda packages of `SystemRequirements`, for a package with no
+    /// published recipe.
     pub mapped: &'a Mapped,
+    pub published: Option<&'a Taken>,
     pub license: &'a str,
     pub title: &'a str,
     pub description: &'a str,
@@ -46,24 +60,21 @@ pub struct BuildContext {
     pub bioc_version: String,
 }
 
-/// Keep the first spec of each conda package name: a dependency of both
-/// `Imports` and `LinkingTo` keeps the constraint of `Imports`.
-fn dedup(items: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for item in items {
-        // A Jinja expression such as a compiler is one spec of its own.
-        let name = if item.starts_with("${{") {
-            item.clone()
-        } else {
-            item.split_whitespace().next().unwrap_or(&item).to_string()
-        };
-        if !names.contains(&name) {
-            names.push(name);
-            out.push(item);
-        }
-    }
-    out
+/// Drop each spec that adds nothing: a second copy, and a bare name next to a
+/// constraint of the same package. Two constraints of one package both stay.
+fn dedup(items: Vec<String>) -> Vec<String> {
+    let constrained: BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| {
+            let end = item.find(|c: char| c.is_whitespace() || "<>=!~".contains(c))?;
+            Some(item[..end].to_string())
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    items
+        .into_iter()
+        .filter(|item| !constrained.contains(item) && seen.insert(item.clone()))
+        .collect()
 }
 
 fn archive_name(package: &Package) -> String {
@@ -72,6 +83,7 @@ fn archive_name(package: &Package) -> String {
 
 fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
     let package = facts.package;
+    let patches = copied(facts).map_or_else(Vec::new, |copied| copied.patches.clone());
     let mut sources = Vec::new();
     match &package.origin {
         Origin::Cran => {
@@ -84,6 +96,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                     ],
                     sha256: facts.sha256.map(str::to_string),
                     target_directory: None,
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -99,6 +112,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                     )],
                     sha256: facts.sha256.map(str::to_string),
                     target_directory: None,
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -112,6 +126,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                     )],
                     sha256: facts.sha256.map(str::to_string),
                     target_directory: None,
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -141,6 +156,10 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
     sources
 }
 
+fn copied<'a>(facts: &PackageFacts<'a>) -> Option<&'a Copied> {
+    facts.published.and_then(|taken| taken.copied.as_ref())
+}
+
 fn subdir_of(origin: &Origin) -> Option<&str> {
     match origin {
         Origin::GitHub { subdir, .. } | Origin::Git { subdir, .. } => subdir.as_deref(),
@@ -151,11 +170,9 @@ fn subdir_of(origin: &Origin) -> Option<&str> {
 /// The commands of the build: the environment of the override first, then the
 /// install of the package directory. Each value is quoted: a space in a value
 /// ends an `export` assignment.
-fn build_script(origin: &Origin, override_: Option<&crate::sysreqs::Override>) -> Vec<String> {
-    let mut script: Vec<String> = override_
-        .map(|override_| &override_.script_env)
-        .into_iter()
-        .flatten()
+fn build_script(origin: &Origin, env: &[(&str, &str)]) -> Vec<String> {
+    let mut script: Vec<String> = env
+        .iter()
         .map(|(name, value)| format!("export {name}=\"{value}\""))
         .collect();
     script.push(match subdir_of(origin) {
@@ -170,7 +187,9 @@ fn home(facts: &PackageFacts<'_>) -> String {
     if let Some(urls) = facts.url
         && let Some(first) = urls
             .split(|c: char| c == ',' || c.is_whitespace())
-            .find(|url| !url.is_empty())
+            .find(|url| {
+                url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            })
     {
         return first.to_string();
     }
@@ -195,93 +214,162 @@ fn is_plain_file_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Map an R `License` field to a license expression and the license files to
+/// The R license forms that `map_license` knows: the form, its SPDX
+/// expression, and the license texts that `r-base` ships for it in
+/// `lib/R/share/licenses/`. The SPDX id is the one of R
+/// `share/licenses/license.db`, except where a row says otherwise.
+const R_LICENSE_FORMS: &[(&str, &str, &[&str])] = &[
+    ("GPL-2", "GPL-2.0-only", &["GPL-2"]),
+    ("GPL-3", "GPL-3.0-only", &["GPL-3"]),
+    ("GPL (>= 2)", "GPL-2.0-or-later", &["GPL-2"]),
+    ("GPL (>= 2.0)", "GPL-2.0-or-later", &["GPL-2"]),
+    ("GPL (>= 3)", "GPL-3.0-or-later", &["GPL-3"]),
+    ("GPL (>= 3.0)", "GPL-3.0-or-later", &["GPL-3"]),
+    ("GPL (== 2)", "GPL-2.0-only", &["GPL-2"]),
+    ("GPL (== 3)", "GPL-3.0-only", &["GPL-3"]),
+    ("GPL (> 2)", "GPL-3.0-or-later", &["GPL-3"]),
+    ("GPL (== 3.0)", "GPL-3.0-only", &["GPL-3"]),
+    ("GPL version 2", "GPL-2.0-only", &["GPL-2"]),
+    (
+        "GNU General Public License (>= 3)",
+        "GPL-3.0-or-later",
+        &["GPL-3"],
+    ),
+    (
+        "GNU General Public License version 3",
+        "GPL-3.0-only",
+        &["GPL-3"],
+    ),
+    (
+        "GNU General Public License v3.0.",
+        "GPL-3.0-only",
+        &["GPL-3"],
+    ),
+    // With no version number, each GNU license text lets the user select each
+    // version that the FSF published: the GPL starts at version 1, the LGPL at
+    // version 2.0. `r-base` ships no GPL 1 text.
+    ("GPL", "GPL-1.0-or-later", &["GPL-2", "GPL-3"]),
+    (
+        "GNU General Public License",
+        "GPL-1.0-or-later",
+        &["GPL-2", "GPL-3"],
+    ),
+    (
+        "LGPL",
+        "LGPL-2.0-or-later",
+        &["LGPL-2", "LGPL-2.1", "LGPL-3"],
+    ),
+    ("LGPL-2", "LGPL-2.0-only", &["LGPL-2"]),
+    ("LGPL-2.1", "LGPL-2.1-only", &["LGPL-2.1"]),
+    ("LGPL-3", "LGPL-3.0-only", &["LGPL-3"]),
+    ("LGPL (>= 2)", "LGPL-2.0-or-later", &["LGPL-2"]),
+    ("LGPL (>= 2.0)", "LGPL-2.0-or-later", &["LGPL-2"]),
+    ("LGPL (>= 2.1)", "LGPL-2.1-or-later", &["LGPL-2.1"]),
+    ("LGPL (>= 3)", "LGPL-3.0-or-later", &["LGPL-3"]),
+    ("AGPL-3", "AGPL-3.0-only", &["AGPL-3"]),
+    ("AGPL (>= 3)", "AGPL-3.0-or-later", &["AGPL-3"]),
+    ("AGPL-3.0-only", "AGPL-3.0-only", &["AGPL-3"]),
+    ("MIT", "MIT", &["MIT"]),
+    ("MIT License", "MIT", &["MIT"]),
+    ("Apache License (>= 2.0)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License (>= 2)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License (== 2.0)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License (== 2)", "Apache-2.0", &["Apache-2.0"]),
+    ("Apache License 2.0", "Apache-2.0", &["Apache-2.0"]),
+    ("BSD_2_clause", "BSD-2-Clause", &["BSD_2_clause"]),
+    ("BSD 2-clause License", "BSD-2-Clause", &["BSD_2_clause"]),
+    ("BSD_3_clause", "BSD-3-Clause", &["BSD_3_clause"]),
+    ("Artistic-2.0", "Artistic-2.0", &["Artistic-2.0"]),
+    ("Artistic License 2.0", "Artistic-2.0", &["Artistic-2.0"]),
+    ("CC0", "CC0-1.0", &["CC0-1.0"]),
+    // `r-base` ships no copy of the Mozilla Public License: the package
+    // `LICENSE` file holds it, as the `r-data.table` feedstock does.
+    ("MPL-2.0", "MPL-2.0", &[]),
+    ("MPL (>= 2)", "MPL-2.0", &[]),
+    ("Mozilla Public License 2.0", "MPL-2.0", &[]),
+    // `r-base` ships no copy of these licenses. SPDX deprecates the
+    // `license.db` id `BSD-2-Clause-FreeBSD` for `BSD-2-Clause-Views`, and
+    // `rattler-build` refuses the deprecated id.
+    ("BSL", "BSL-1.0", &[]),
+    ("BSL-1.0", "BSL-1.0", &[]),
+    ("CeCILL-2", "CECILL-2.0", &[]),
+    ("Common Public License Version 1.0", "CPL-1.0", &[]),
+    ("Lucent Public License", "LPL-1.02", &[]),
+    ("FreeBSD", "BSD-2-Clause-Views", &[]),
+    // R defines `Unlimited`, and SPDX has no id for it.
+    ("Unlimited", "LicenseRef-Unlimited", &[]),
+];
+
+/// Map an R `License` field to an SPDX expression and the license files to
 /// ship, as conda-forge does: a standard license takes the copy that `r-base`
-/// ships in `lib/R/share/licenses/`, and `+ file X` adds `X` from the package.
-/// A field that names a file alone (`file LICENSE`) gives the SPDX reference
-/// `LicenseRef-<Package>`: the file holds the terms.
+/// ships in `lib/R/share/licenses/`, and `file X` adds `X` from the package.
+///
+/// Writing R Extensions: `|` separates alternatives, and `+ file X` after a
+/// license adds the terms of `X`. A template license (MIT, BSD) takes the
+/// year and the holder from `X`, thus it stays as it is. Any other license
+/// gets `AND LicenseRef-<Package>`, because `X` restricts it. An alternative
+/// that names a file alone adds no term, and a field with no term gives
+/// `LicenseRef-<Package>`. A form matches without regard to white space, as R
+/// reads `GPL (>=2)` as `GPL (>= 2)`. A form that the table does not know
+/// fails the run, because `rattler-build` refuses a license that is not SPDX.
 pub fn map_license(license: &str, package: &str) -> Result<(String, Vec<String>)> {
-    const KNOWN: &[(&str, &str, Option<&str>)] = &[
-        ("GPL-2", "GPL-2.0-only", Some("GPL-2")),
-        ("GPL-3", "GPL-3.0-only", Some("GPL-3")),
-        ("GPL (>= 2)", "GPL-2.0-or-later", Some("GPL-2")),
-        ("GPL (>= 2.0)", "GPL-2.0-or-later", Some("GPL-2")),
-        ("GPL (>= 3)", "GPL-3.0-or-later", Some("GPL-3")),
-        ("GPL (>= 3.0)", "GPL-3.0-or-later", Some("GPL-3")),
-        ("GPL (== 2)", "GPL-2.0-only", Some("GPL-2")),
-        ("GPL (== 3)", "GPL-3.0-only", Some("GPL-3")),
-        ("LGPL-2", "LGPL-2.0-only", Some("LGPL-2")),
-        ("LGPL-2.1", "LGPL-2.1-only", Some("LGPL-2.1")),
-        ("LGPL-3", "LGPL-3.0-only", Some("LGPL-3")),
-        ("LGPL (>= 2)", "LGPL-2.0-or-later", Some("LGPL-2")),
-        ("LGPL (>= 2.1)", "LGPL-2.1-or-later", Some("LGPL-2.1")),
-        ("LGPL (>= 3)", "LGPL-3.0-or-later", Some("LGPL-3")),
-        ("AGPL-3", "AGPL-3.0-only", Some("AGPL-3")),
-        ("AGPL (>= 3)", "AGPL-3.0-or-later", Some("AGPL-3")),
-        ("MIT", "MIT", Some("MIT")),
-        ("MIT License", "MIT", Some("MIT")),
-        ("Apache License (>= 2.0)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License (>= 2)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License (== 2.0)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License (== 2)", "Apache-2.0", Some("Apache-2.0")),
-        ("Apache License 2.0", "Apache-2.0", Some("Apache-2.0")),
-        ("BSD_2_clause", "BSD-2-Clause", Some("BSD_2_clause")),
-        ("BSD 2-clause License", "BSD-2-Clause", Some("BSD_2_clause")),
-        ("BSD_3_clause", "BSD-3-Clause", Some("BSD_3_clause")),
-        ("Artistic-2.0", "Artistic-2.0", Some("Artistic-2.0")),
-        ("Artistic License 2.0", "Artistic-2.0", Some("Artistic-2.0")),
-        ("GPL (> 2)", "GPL-3.0-or-later", Some("GPL-3")),
-        ("GPL (== 3.0)", "GPL-3.0-only", Some("GPL-3")),
-        (
-            "GNU General Public License (>= 3)",
-            "GPL-3.0-or-later",
-            Some("GPL-3"),
-        ),
-        (
-            "GNU General Public License version 3",
-            "GPL-3.0-only",
-            Some("GPL-3"),
-        ),
-        ("LGPL (>= 2.0)", "LGPL-2.0-or-later", Some("LGPL-2")),
-        // `r-base` ships no copy of the Mozilla Public License: the package
-        // `LICENSE` file holds it, as the `r-data.table` feedstock does.
-        ("MPL-2.0", "MPL-2.0", None),
-        ("MPL (>= 2)", "MPL-2.0", None),
-        ("Mozilla Public License 2.0", "MPL-2.0", None),
-        ("CC0", "CC0-1.0", Some("CC0-1.0")),
-    ];
-    let mut parts: Vec<String> = Vec::new();
+    fn ship(files: &mut Vec<String>, file: String) {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    let same_form = |form: &str, part: &str| {
+        form.chars()
+            .filter(|c| !c.is_whitespace())
+            .eq(part.chars().filter(|c| !c.is_whitespace()))
+    };
+    let no_mapping = |part: &str| {
+        RecipeError::source(format!(
+            "{package}: License {license:?}: {part:?} has no SPDX mapping"
+        ))
+    };
+    let mut terms: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
-    for part in license.split(['|', '+']).map(str::trim) {
-        if part.is_empty() {
-            continue;
-        }
-        if part.to_ascii_lowercase().contains("file") {
-            let file = part.split_whitespace().last().unwrap_or("");
-            if !is_plain_file_name(file) {
-                return Err(RecipeError::source(format!(
-                    "{package}: License {license:?}: {file:?} is not a plain file name"
-                )));
+    for alternative in license.split('|').map(str::trim) {
+        let mut base: Option<&str> = None;
+        let mut has_file = false;
+        for part in alternative.split('+').map(str::trim) {
+            if part.is_empty() {
+                continue;
             }
-            files.push(file.to_string());
-            continue;
-        }
-        match KNOWN.iter().find(|(raw, _, _)| *raw == part) {
-            Some((_, spdx, Some(bundled))) => {
-                let path = format!("{R_LICENSE_DIR}{bundled}");
-                if !files.contains(&path) {
-                    files.push(path);
+            if let ["file", file] = part.split_whitespace().collect::<Vec<_>>()[..] {
+                if !is_plain_file_name(file) {
+                    return Err(RecipeError::source(format!(
+                        "{package}: License {license:?}: {file:?} is not a plain file name"
+                    )));
                 }
-                parts.push((*spdx).to_string());
+                ship(&mut files, file.to_string());
+                has_file = true;
+                continue;
             }
-            Some((_, spdx, None)) => parts.push((*spdx).to_string()),
-            None => parts.push(part.to_string()),
+            let (_, spdx, texts) = R_LICENSE_FORMS
+                .iter()
+                .find(|(form, _, _)| same_form(form, part))
+                .ok_or_else(|| no_mapping(part))?;
+            if base.replace(spdx).is_some() {
+                return Err(no_mapping(alternative));
+            }
+            for text in *texts {
+                ship(&mut files, format!("{R_LICENSE_DIR}{text}"));
+            }
+        }
+        match base {
+            Some(spdx) if has_file && !matches!(spdx, "MIT" | "BSD-2-Clause" | "BSD-3-Clause") => {
+                terms.push(format!("{spdx} AND LicenseRef-{package}"));
+            }
+            Some(spdx) => terms.push(spdx.to_string()),
+            None => {}
         }
     }
-    if parts.is_empty() {
-        parts.push(format!("LicenseRef-{package}"));
+    if terms.is_empty() {
+        terms.push(format!("LicenseRef-{package}"));
     }
-    Ok((parts.join(" OR "), files))
+    Ok((terms.join(" OR "), files))
 }
 
 fn dependency_specs(package: &Package, include_linking_to: bool) -> Vec<String> {
@@ -300,19 +388,24 @@ fn dependency_specs(package: &Package, include_linking_to: bool) -> Vec<String> 
     specs
 }
 
+/// A `src` entry of any type makes a package compiled: `configure` can write
+/// the sources.
+pub fn is_compiled(package: &Package, needs_compilation: Option<bool>, has_src: bool) -> bool {
+    needs_compilation == Some(true) || !package.linking_to.is_empty() || has_src
+}
+
 pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Recipe> {
     let package = facts.package;
-    let mapped = facts.mapped;
-    let override_ = override_for(&package.name);
+    let mapped = facts.published.map_or(facts.mapped, |taken| &taken.system);
+    let env = override_for(&package.name).map_or_else(Vec::new, |override_| override_.script_env);
 
-    let compiled =
-        facts.needs_compilation == Some(true) || !package.linking_to.is_empty() || facts.has_src;
+    let compiled = is_compiled(package, facts.needs_compilation, facts.has_src);
 
     let mut host = vec![R_BASE_SPEC.to_string()];
     host.extend(dependency_specs(package, true));
     host.extend(mapped.host.iter().cloned());
-    if let Some(override_) = &override_ {
-        host.extend(override_.host.iter().cloned());
+    if compiled && facts.published.is_none() {
+        host.extend(COMPILED_HOST.map(String::from));
     }
     let host = dedup(host);
 
@@ -327,7 +420,10 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
     if compiled {
         build.extend(COMPILED_BUILD.map(String::from));
         dynamic_linking = Some(DynamicLinking {
-            rpaths: vec!["lib/R/lib/".to_string(), "lib/".to_string()],
+            rpaths: match facts.published {
+                Some(taken) => taken.rpaths.clone(),
+                None => vec!["lib/R/lib/".to_string(), "lib/".to_string()],
+            },
         });
     }
     build.extend(mapped.build.iter().cloned());
@@ -344,7 +440,16 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
         build: Build {
             number: 0,
             noarch,
-            script: build_script(&package.origin, override_.as_ref()),
+            script: match copied(facts) {
+                Some(_) => Script::File {
+                    file: SCRIPT.to_string(),
+                    env: env
+                        .into_iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                },
+                None => Script::Commands(build_script(&package.origin, &env)),
+            },
             dynamic_linking,
         },
         requirements: Requirements { build, host, run },
@@ -408,6 +513,7 @@ mod tests {
             has_src: false,
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
+            published: None,
             license: "MIT + file LICENSE",
             title: "Implementation of a gluing operator",
             description: "An implementation of glue.\n",
@@ -441,6 +547,38 @@ mod tests {
         assert_eq!(recipe.tests[0].script, ["R -e \"library('glue')\""]);
     }
 
+    /// `rattler-build` refuses a recipe whose `homepage` is not an absolute
+    /// URL. BayesSpace 1.24.0 writes `URL: edward130603.github.io/BayesSpace`.
+    #[test]
+    fn the_homepage_is_the_first_http_url_of_the_url_field() {
+        let package = package("BayesSpace", "1.24.0", Origin::Bioc(BiocRepo::Software));
+        for (url, homepage) in [
+            (
+                "edward130603.github.io/BayesSpace",
+                "https://bioconductor.org/packages/bioc/BayesSpace",
+            ),
+            (
+                "edward130603.github.io/BayesSpace, ftp://x.org/y, http://x.org/BayesSpace",
+                "http://x.org/BayesSpace",
+            ),
+        ] {
+            let facts = PackageFacts {
+                package: &package,
+                sha256: Some("sha"),
+                has_src: false,
+                needs_compilation: Some(false),
+                mapped: &Mapped::default(),
+                published: None,
+                license: "MIT + file LICENSE",
+                title: "T",
+                description: "D.",
+                url: Some(url),
+            };
+            let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+            assert_eq!(recipe.about.homepage, homepage, "URL: {url}");
+        }
+    }
+
     #[test]
     fn a_compiled_package_gets_compilers_rpaths_and_linkingto_in_host_only() {
         let mut package = Package {
@@ -455,6 +593,7 @@ mod tests {
             has_src: true,
             needs_compilation: Some(true),
             mapped: &map_system_requirements("GNU make, C++17"),
+            published: None,
             license: "LGPL (>= 3)",
             title: "Differential gene expression analysis",
             description: "Estimate variance-mean dependence.",
@@ -463,7 +602,17 @@ mod tests {
         let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
         let yaml = recipe.to_string();
         assert!(!yaml.contains("noarch"), "{yaml}");
-        assert_eq!(recipe.requirements.build, COMPILED_BUILD);
+        assert_eq!(
+            recipe.requirements.build,
+            [
+                "${{ compiler('c') }}",
+                "${{ compiler('cxx') }}",
+                "${{ compiler('fortran') }}",
+                "make",
+                "pkg-config",
+                "patch",
+            ]
+        );
         assert_eq!(
             recipe.requirements.host,
             [
@@ -471,8 +620,9 @@ mod tests {
                 "r-summarizedexperiment",
                 "r-rcpp >=0.11.0",
                 "r-rcpparmadillo",
+                "zlib",
             ],
-            "r-base brings libblas and liblapack"
+            "r-base brings libblas and liblapack, and only the runtime libzlib"
         );
         assert_eq!(
             recipe.requirements.run,
@@ -511,6 +661,7 @@ mod tests {
             has_src: true,
             needs_compilation: Some(true),
             mapped: &Mapped::default(),
+            published: None,
             license: "GPL (>= 2)",
             title: "t",
             description: "d",
@@ -532,6 +683,7 @@ mod tests {
             mapped: &map_system_requirements(
                 "cmake (>= 3.2.0) which is used only on Linux, nlopt (>= 2.7.0), pandoc",
             ),
+            published: None,
             license: "LGPL-3",
             title: "t",
             description: "d",
@@ -545,11 +697,16 @@ mod tests {
                 "${{ compiler('cxx') }}",
                 "${{ compiler('fortran') }}",
                 "make",
+                "pkg-config",
+                "patch",
                 "cmake",
             ],
             "make of the fixed set is listed once"
         );
-        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "nlopt"]);
+        assert_eq!(
+            recipe.requirements.host,
+            ["r-base ==4.6.2", "nlopt", "zlib"]
+        );
         assert_eq!(
             recipe.requirements.run,
             ["r-base ==4.6.2", "nlopt", "pandoc"]
@@ -573,6 +730,7 @@ mod tests {
             has_src: false,
             needs_compilation: None,
             mapped: &Mapped::default(),
+            published: None,
             license: "GPL-2 | GPL-3",
             title: "t",
             description: "d",
@@ -588,7 +746,7 @@ mod tests {
         );
         assert_eq!(
             recipe.build.script,
-            ["cd BayesPrism && R CMD INSTALL --build ."]
+            Script::Commands(vec!["cd BayesPrism && R CMD INSTALL --build .".to_string()])
         );
         let v8 = build_recipe(
             &PackageFacts {
@@ -597,6 +755,7 @@ mod tests {
                 has_src: true,
                 needs_compilation: Some(true),
                 mapped: &Mapped::default(),
+                published: None,
                 license: "MIT",
                 title: "t",
                 description: "d",
@@ -607,11 +766,11 @@ mod tests {
         .expect("the recipe builds");
         assert_eq!(
             v8.build.script,
-            [
-                "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"",
-                "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"",
-                "R CMD INSTALL --build .",
-            ]
+            Script::Commands(vec![
+                "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"".to_string(),
+                "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"".to_string(),
+                "R CMD INSTALL --build .".to_string(),
+            ])
         );
         assert!(recipe.build.noarch.as_deref() == Some("generic"));
         assert_eq!(
@@ -633,6 +792,7 @@ mod tests {
             has_src: false,
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
+            published: None,
             license: "GPL (>= 3)",
             title: "t",
             description: "d",
@@ -640,7 +800,10 @@ mod tests {
         };
         let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
         assert!(recipe.build.noarch.is_none());
-        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "r-rcppeigen"]);
+        assert_eq!(
+            recipe.requirements.host,
+            ["r-base ==4.6.2", "r-rcppeigen", "zlib"]
+        );
         assert_eq!(recipe.requirements.run, ["r-base ==4.6.2"]);
     }
 
@@ -657,6 +820,7 @@ mod tests {
             has_src: true,
             needs_compilation: Some(true),
             mapped: &map_system_requirements("libv8-dev (Debian) or v8-devel (Fedora)"),
+            published: None,
             license: "MIT",
             title: "t",
             description: "d",
@@ -665,7 +829,7 @@ mod tests {
         let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
         assert_eq!(
             recipe.requirements.host,
-            ["r-base ==4.6.2", "r-rcpp >=0.12.12", "r-bh"]
+            ["r-base ==4.6.2", "r-rcpp >=0.12.12", "r-bh", "zlib"]
         );
         assert_eq!(
             recipe.requirements.run,
@@ -685,6 +849,7 @@ mod tests {
             has_src: false,
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
+            published: None,
             license: "MIT",
             title: "t",
             description: "d",
@@ -709,7 +874,7 @@ mod tests {
         );
         assert_eq!(
             mapped("Unlimited", "pkg"),
-            ("Unlimited".to_string(), vec![])
+            ("LicenseRef-Unlimited".to_string(), vec![])
         );
         assert_eq!(
             mapped("GPL (>= 2) | BSD_3_clause + file LICENSE", "pkg").0,
@@ -775,6 +940,180 @@ mod tests {
             "MIT",
             "a leading separator leaves no empty part"
         );
+    }
+
+    /// The forms of the R catalog that the table did not know. Each SPDX id is
+    /// the `SPDX` field of R `share/licenses/license.db`, except where noted.
+    #[test]
+    fn each_r_form_of_the_catalog_maps_to_spdx() {
+        for (license, spdx) in [
+            ("GPL (>=2)", "GPL-2.0-or-later"),
+            ("GPL (>=3)", "GPL-3.0-or-later"),
+            ("LGPL (>=2)", "LGPL-2.0-or-later"),
+            ("GPL version 2", "GPL-2.0-only"),
+            ("GNU General Public License v3.0.", "GPL-3.0-only"),
+            ("BSL", "BSL-1.0"),
+            ("BSL-1.0", "BSL-1.0"),
+            ("AGPL-3.0-only", "AGPL-3.0-only"),
+            ("CeCILL-2", "CECILL-2.0"),
+            ("Common Public License Version 1.0", "CPL-1.0"),
+            ("Lucent Public License", "LPL-1.02"),
+            // license.db gives `BSD-2-Clause-FreeBSD`, which SPDX deprecates
+            // for `BSD-2-Clause-Views` and rattler-build 0.81.0 refuses.
+            (
+                "FreeBSD | GPL-2 | file LICENSE",
+                "BSD-2-Clause-Views OR GPL-2.0-only",
+            ),
+            // R defines `Unlimited`, and SPDX has no id for it.
+            (
+                "MIT + file LICENSE | Unlimited",
+                "MIT OR LicenseRef-Unlimited",
+            ),
+            // With no version number, each GNU license text lets the user
+            // select each version that the FSF published: the GPL starts at
+            // version 1, the LGPL at version 2.0.
+            ("GPL", "GPL-1.0-or-later"),
+            ("GNU General Public License", "GPL-1.0-or-later"),
+            ("LGPL", "LGPL-2.0-or-later"),
+        ] {
+            assert_eq!(mapped(license, "pkg").0, spdx, "License: {license}");
+        }
+        assert_eq!(
+            mapped("BSL", "pkg").1,
+            Vec::<String>::new(),
+            "r-base ships no Boost license file"
+        );
+        assert_eq!(
+            mapped("GPL (>=2)", "pkg").1,
+            [format!("{R_LICENSE_DIR}GPL-2")]
+        );
+        assert_eq!(
+            mapped("AGPL-3.0-only", "cytolib").1,
+            [format!("{R_LICENSE_DIR}AGPL-3")]
+        );
+        assert_eq!(
+            mapped("GPL", "pkg").1,
+            [
+                format!("{R_LICENSE_DIR}GPL-2"),
+                format!("{R_LICENSE_DIR}GPL-3")
+            ],
+            "r-base ships no GPL 1 text"
+        );
+        assert_eq!(
+            mapped("LGPL", "pkg").1,
+            [
+                format!("{R_LICENSE_DIR}LGPL-2"),
+                format!("{R_LICENSE_DIR}LGPL-2.1"),
+                format!("{R_LICENSE_DIR}LGPL-3"),
+            ]
+        );
+    }
+
+    /// Writing R Extensions: `+ file LICENSE` completes a template license
+    /// (MIT, BSD), and after another license the file holds terms that
+    /// restrict it. `| file LICENSE` is an alternative that adds no term.
+    #[test]
+    fn a_license_file_completes_a_template_and_restricts_another_license() {
+        for (license, package, expression, files) in [
+            (
+                "GPL-3 + file LICENSE",
+                "ergm",
+                "GPL-3.0-only AND LicenseRef-ergm",
+                vec![format!("{R_LICENSE_DIR}GPL-3"), "LICENSE".to_string()],
+            ),
+            (
+                "Artistic-2.0 + file LICENSE",
+                "pkg",
+                "Artistic-2.0 AND LicenseRef-pkg",
+                vec![
+                    format!("{R_LICENSE_DIR}Artistic-2.0"),
+                    "LICENSE".to_string(),
+                ],
+            ),
+            (
+                "file LICENSE + GPL (>= 2)",
+                "pkg",
+                "GPL-2.0-or-later AND LicenseRef-pkg",
+                vec!["LICENSE".to_string(), format!("{R_LICENSE_DIR}GPL-2")],
+            ),
+            (
+                "MIT + file LICENCE",
+                "pkg",
+                "MIT",
+                vec![format!("{R_LICENSE_DIR}MIT"), "LICENCE".to_string()],
+            ),
+            (
+                "BSD 2-clause License + file LICENSE",
+                "pkg",
+                "BSD-2-Clause",
+                vec![
+                    format!("{R_LICENSE_DIR}BSD_2_clause"),
+                    "LICENSE".to_string(),
+                ],
+            ),
+            (
+                "GPL-3 | file LICENSE",
+                "pkg",
+                "GPL-3.0-only",
+                vec![format!("{R_LICENSE_DIR}GPL-3"), "LICENSE".to_string()],
+            ),
+            (
+                "GPL-2 + file LICENSE | BSD_3_clause + file LICENSE",
+                "pkg",
+                "GPL-2.0-only AND LicenseRef-pkg OR BSD-3-Clause",
+                vec![
+                    format!("{R_LICENSE_DIR}GPL-2"),
+                    "LICENSE".to_string(),
+                    format!("{R_LICENSE_DIR}BSD_3_clause"),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                mapped(license, package),
+                (expression.to_string(), files),
+                "License: {license}"
+            );
+        }
+    }
+
+    /// rattler-build 0.81.0 parses `about.license` with the `spdx` crate in
+    /// strict mode, which refuses a deprecated id such as `BSD-2-Clause-FreeBSD`.
+    #[test]
+    fn each_spdx_value_of_the_table_parses_in_strict_mode() {
+        for (form, spdx, _) in R_LICENSE_FORMS {
+            for expression in [
+                (*spdx).to_string(),
+                format!("{spdx} AND LicenseRef-data.table OR MIT"),
+            ] {
+                if let Err(err) = spdx::Expression::parse(&expression) {
+                    panic!("{form:?} gives {expression:?}, which strict SPDX refuses: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_license_form_without_a_spdx_mapping_is_refused() {
+        for (license, part) in [
+            ("EUPL", "EUPL"),
+            ("EUPL | file LICENSE", "EUPL"),
+            ("EUPL + file LICENSE", "EUPL"),
+            (
+                "MIT + file LICENSE | Free for academic use",
+                "Free for academic use",
+            ),
+            ("GPL-2 + GPL-3", "GPL-2 + GPL-3"),
+            ("MIT + file", "file"),
+            ("MIT + file LICENSE NOTICE", "file LICENSE NOTICE"),
+            ("see the file LICENSE", "see the file LICENSE"),
+        ] {
+            let err = map_license(license, "knitr").expect_err("no SPDX mapping");
+            assert!(matches!(err, RecipeError::Source(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!("knitr: License {license:?}: {part:?} has no SPDX mapping")
+            );
+        }
     }
 
     #[test]

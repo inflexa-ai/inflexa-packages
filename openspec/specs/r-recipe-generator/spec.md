@@ -6,7 +6,7 @@ Defines `inflexa-r-recipes`, the library and command that turn CRAN, Bioconducto
 ## Requirements
 
 ### Requirement: The generator reads the upstream indexes and the pinned descriptions
-`inflexa-r-recipes` SHALL read CRAN `PACKAGES` and the Bioconductor `PACKAGES` files of `bioc`, `data/annotation`, and `data/experiment` for the version that `bioconductor` in `r-sources.toml` names, parse each record in Debian control format with a format library, and read the `DESCRIPTION` of each `[[github]]` and `[[git]]` source at its pinned `commit` (of `subdir` when the entry sets it). Each read SHALL be bounded in size, also the output of a git command, and a `DESCRIPTION` over 4 MiB SHALL fail the run at the limit with exit code `2` on each path. The generator SHALL read no file of a source tree other than `DESCRIPTION`: of the tree it asks only whether the package directory has a `src` entry. The scan of a source archive SHALL read each gzip member, SHALL find `DESCRIPTION` (a regular file only) and `src` by the components of each path, SHALL refuse a PAX or GNU long-name record over 4 MiB and each sparse entry before `tar` reads them into memory, SHALL stop at 1 GiB expanded, and SHALL remove the archive after the scan. The first failure of a package SHALL stop the run: no other archive starts to download after it. An `MD5sum` of an index record SHALL be 32 hex digits. A `git` command SHALL stop a transfer that stays under 1000 bytes a second for 60 seconds, and SHALL stop after 60 seconds in all. An error message SHALL show each character of upstream text that is not a letter, a digit, ASCII punctuation, or a space as its escape, so that upstream text cannot start a line of the log. A `DESCRIPTION` field that holds `{{`, `{%`, or `{#` SHALL fail the parse, because `rattler-build` renders each string of the recipe as a template on the build host. The token of `GITHUB_TOKEN` SHALL go to `https://api.github.com` only.
+`inflexa-r-recipes` SHALL read CRAN `PACKAGES` and the Bioconductor `PACKAGES` files of `bioc`, `data/annotation`, and `data/experiment` for the version that `bioconductor` in `r-sources.toml` names, parse each record in Debian control format with a format library, and read the `DESCRIPTION` of each `[[github]]` and `[[git]]` source at its pinned `commit` (of `subdir` when the entry sets it). Each read SHALL be bounded in size, also the output of a git command, and a `DESCRIPTION` over 4 MiB SHALL fail the run at the limit with exit code `2` on each path. The generator SHALL read no file of a source tree other than `DESCRIPTION` and the files that a published patch names: of the rest of the tree it asks only whether the package directory has a `src` entry. The scan of a source archive SHALL read each gzip member, SHALL find `DESCRIPTION` (a regular file only) and `src` by the components of each path, SHALL refuse a PAX or GNU long-name record over 4 MiB and each sparse entry before `tar` reads them into memory, and SHALL stop at 1 GiB expanded. The generator SHALL remove the archive, the published archive, and the unpacked source of a patch check when the package is done, thus at most 4 packages have files on disk at one time, and an archive of the CRAN `Archive/` stays until the run ends. The first failure of a package SHALL stop the run: no other archive starts to download after it. An `MD5sum` of an index record SHALL be 32 hex digits. The archive of an index package SHALL have the name, the version, the `MD5sum`, and the `Depends`, `Imports`, and `LinkingTo` of its record, because the closure takes the dependencies from the record: a difference SHALL fail the run. A `git` command SHALL stop a transfer that stays under 1000 bytes a second for 60 seconds, and SHALL stop after 60 seconds in all. An error message SHALL show each character of upstream text that is not a letter, a digit, ASCII punctuation, or a space as its escape, so that upstream text cannot start a line of the log. A `DESCRIPTION` field that holds `{{`, `{%`, or `{#` SHALL fail the parse, because `rattler-build` renders each string of the recipe as a template on the build host. The token of `GITHUB_TOKEN` SHALL go to `https://api.github.com` only.
 
 #### Scenario: The indexes and the pinned sources load
 - **WHEN** `inflexa-r-recipes generate --sources r-sources.toml` runs
@@ -56,9 +56,13 @@ Defines `inflexa-r-recipes`, the library and command that turn CRAN, Bioconducto
 - **WHEN** the download of each archive of a closure of 6 index packages fails
 - **THEN** the generator fails, no more archives than the 4 downloads in flight are requested, and no recipe is written
 
-#### Scenario: Each archive is removed after its scan
-- **WHEN** the closure has 6 index packages
-- **THEN** at most the 4 archives in flight are on disk at one time
+#### Scenario: Each archive is removed when its package is done
+- **WHEN** the closure has 6 index packages, with or without a published recipe
+- **THEN** at most the archives of the 4 packages in flight are on disk at one time
+
+#### Scenario: Other dependencies in the index than in the archive fail the run
+- **WHEN** the `PACKAGES` record of a package has `Imports: dep`, and the `DESCRIPTION` of its archive has `Imports: dep (>= 1.0)`
+- **THEN** the generator fails with exit code `2`, names the package and `Imports`, and writes no recipe
 
 #### Scenario: An `MD5sum` that is not 32 hex digits is refused
 - **WHEN** a `PACKAGES` record has an `MD5sum` that is not 32 hex digits, also with a continuation line
@@ -88,15 +92,15 @@ The generator SHALL resolve the closure of the roots over `Depends`, `Imports`, 
 - **THEN** the generator fails with exit code `2` and names the dependency and the packages that need it
 
 ### Requirement: The generator emits noarch and architecture recipes with serde types
-The generator SHALL write `recipe.yaml` through serde types and a YAML serializer. A package without compiled code (`NeedsCompilation` not `yes`, no `LinkingTo`, and no `src` entry in the package directory) SHALL get `build.noarch: generic` and no build requirement. A package with compiled code (`NeedsCompilation: yes`, a `LinkingTo` entry, or a `src` entry of any type) SHALL get one fixed build set, `${{ compiler('c') }}`, `${{ compiler('cxx') }}`, `${{ compiler('fortran') }}`, and `make`, and `dynamic_linking.rpaths` of `lib/R/lib/` and `lib/`. The generator SHALL not predict the languages or the BLAS link of a package, and SHALL add no `libblas` and no `liblapack`: `r-base` brings both into `host` and `run`. Every recipe SHALL pin `r-base ==4.6.2` in `host` and `run`, map each dependency of `Depends` and `Imports` to `r-<name>` in lowercase with its version constraint in `host` and in `run`, map a dependency that only `LinkingTo` names to `host` alone, change `-` to `_` in each version, and pin an archive source by `sha256` and a git source by `rev`. `about.license` SHALL never be empty: an R `License` field that names a file alone gives `LicenseRef-<Package>` and that file. A `+ file X` part of `License` SHALL be a plain file name, and an empty part SHALL give no license part.
+The generator SHALL write `recipe.yaml` through serde types and a YAML serializer. A package without compiled code (`NeedsCompilation` not `yes`, no `LinkingTo`, and no `src` entry in the package directory) SHALL get `build.noarch: generic` and no build requirement. A package with compiled code (`NeedsCompilation: yes`, a `LinkingTo` entry, or a `src` entry of any type) SHALL get one fixed build set, `${{ compiler('c') }}`, `${{ compiler('cxx') }}`, `${{ compiler('fortran') }}`, `make`, `pkg-config`, and `patch`, and, when it has no published recipe, one fixed host set, `zlib`, and `dynamic_linking.rpaths` of `lib/R/lib/` and `lib/`. The fixed build set SHALL hold each tool that the conda-forge build environment brings and the `provisioner` image does not, because a published recipe does not name such a tool. The generator SHALL not predict the languages, the BLAS link, or the libraries of a package, and SHALL add no `libblas` and no `liblapack` of its own: `r-base` brings both into `host` and `run`. `r-base` brings only the runtime `libzlib`, thus the fixed host set adds the `zlib` headers and link library. A section SHALL keep each constraint of a package, and SHALL drop only a second copy and a bare name next to a constraint. The generator SHALL write each recipe directory anew, so that no file of an earlier run stays. Every recipe SHALL pin `r-base ==4.6.2` in `host` and `run`, map each dependency of `Depends` and `Imports` to `r-<name>` in lowercase with its version constraint in `host` and in `run`, map a dependency that only `LinkingTo` names to `host` alone, change `-` to `_` in each version, and pin an archive source by `sha256` and a git source by `rev`. `about.license` SHALL never be empty. The generator SHALL split `License` into alternatives at `|`, split each alternative into parts at `+`, and join the terms of the alternatives with `OR`. A `file X` part SHALL be the word `file` and one plain file name, and the recipe SHALL ship `X`. An empty part SHALL give no term. Each other part SHALL map to an SPDX expression and to the license texts that `r-base` ships, through one table of R license forms, compared without regard to white space. The SPDX id SHALL be the one of R `share/licenses/license.db` where `rattler-build` accepts it, and `LicenseRef-<name>` only where SPDX has no id. A versionless `GPL` (also `GNU General Public License`) SHALL map to `GPL-1.0-or-later` with the `GPL-2` and `GPL-3` texts, and a versionless `LGPL` SHALL map to `LGPL-2.0-or-later` with the `LGPL-2`, `LGPL-2.1`, and `LGPL-3` texts. An alternative with a license and a file SHALL give the license alone when the license is a template (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`), and `<license> AND LicenseRef-<Package>` otherwise. An alternative with a file alone SHALL add no term, and a field with no term SHALL give `LicenseRef-<Package>`. A part that the table does not know, or an alternative with two licenses, SHALL fail the run with exit code `2`, name the package and that text, and write no recipe.
 
 #### Scenario: A package without compiled code gets a noarch recipe
 - **WHEN** a package has `NeedsCompilation: no` and no `LinkingTo`
 - **THEN** its recipe has `noarch: generic`, no `build` requirements, `r-base ==4.6.2` and the mapped dependencies in `host` and `run`, the `sha256` of the source, and a `script` test that loads the package
 
 #### Scenario: A package with compiled code gets an architecture recipe
-- **WHEN** a package has `NeedsCompilation: yes`
-- **THEN** its recipe has no `noarch`, `${{ compiler('c') }}`, `${{ compiler('cxx') }}`, `${{ compiler('fortran') }}`, and `make` in `build`, the `rpaths`, and the same host and run dependencies
+- **WHEN** a package has `NeedsCompilation: yes` and no published recipe
+- **THEN** its recipe has no `noarch`, `${{ compiler('c') }}`, `${{ compiler('cxx') }}`, `${{ compiler('fortran') }}`, `make`, `pkg-config`, and `patch` in `build`, the `rpaths`, the same host and run dependencies, and `zlib` in `host`
 
 #### Scenario: A `src` entry makes a package compiled
 - **WHEN** a GitHub source, a `[[git]]` source, or a source archive has a `src` entry in its package directory (a directory or a symbolic link) and no `NeedsCompilation` field or `NeedsCompilation: no`
@@ -104,7 +108,7 @@ The generator SHALL write `recipe.yaml` through serde types and a YAML serialize
 
 #### Scenario: A package that links BLAS gets no BLAS requirement
 - **WHEN** a source archive has `src/Makevars.in` that links `$(LAPACK_LIBS) $(BLAS_LIBS)`
-- **THEN** its recipe has the fixed build set and only `r-base ==4.6.2` in `host` and `run`
+- **THEN** its recipe has the fixed build set, only `r-base ==4.6.2` and `zlib` in `host`, and only `r-base ==4.6.2` in `run`
 
 #### Scenario: A package that only LinkingTo names stays in host
 - **WHEN** a package has `LinkingTo: RcppEigen` and no `Imports` entry for `RcppEigen`
@@ -126,12 +130,44 @@ The generator SHALL write `recipe.yaml` through serde types and a YAML serialize
 - **WHEN** a `DESCRIPTION` has an empty `License` field, or one with a dangling `+` or `|`
 - **THEN** `about.license` is `LicenseRef-<Package>` or the named parts, never an empty string
 
+#### Scenario: Each published constraint stays
+- **WHEN** the published recipe has `make >=4.4` in `build`, and `zlib`, `zlib >=1.2`, and `zlib <2` in `host`
+- **THEN** the recipe has `make >=4.4` and no bare `make` in `build`, and `zlib >=1.2` and `zlib <2` in `host`
+
+#### Scenario: A second run leaves no file of the first run
+- **WHEN** a run writes `r-any/patches/Makevars`, and the next run into the same directory has no such file
+- **THEN** the recipe directory has no `patches/Makevars`
+
+#### Scenario: A license form of R maps to its SPDX id
+- **WHEN** a `DESCRIPTION` has `License: GPL (>=2)`, `License: BSL`, `License: FreeBSD | GPL-2 | file LICENSE`, or `License: MIT + file LICENSE | Unlimited`
+- **THEN** `about.license` is `GPL-2.0-or-later`, `BSL-1.0`, `BSD-2-Clause-Views OR GPL-2.0-only`, or `MIT OR LicenseRef-Unlimited`
+
+#### Scenario: A versionless GNU license maps to each version
+- **WHEN** a `DESCRIPTION` has `License: GPL` or `License: LGPL`
+- **THEN** `about.license` is `GPL-1.0-or-later` with the `GPL-2` and `GPL-3` texts of `r-base`, or `LGPL-2.0-or-later` with the `LGPL-2`, `LGPL-2.1`, and `LGPL-3` texts
+
+#### Scenario: A license file restricts a license that is not a template
+- **WHEN** a `DESCRIPTION` of the package `ergm` has `License: GPL-3 + file LICENSE`, `License: MIT + file LICENSE`, or `License: GPL-3 | file LICENSE`
+- **THEN** `about.license` is `GPL-3.0-only AND LicenseRef-ergm`, `MIT`, or `GPL-3.0-only`, and the recipe ships `LICENSE` in each case
+
+#### Scenario: A license form without an SPDX mapping fails the run
+- **WHEN** a `DESCRIPTION` has a `License` part that the table does not know, such as `License: Free for academic use`, or an alternative with two licenses, such as `License: GPL-2 + GPL-3`
+- **THEN** the generator fails with exit code `2`, names the package and that text, and writes no recipe
+
 ### Requirement: SystemRequirements map to conda-forge host libraries through the rules
-The generator SHALL match the `patterns` of the vendored rules of `rstudio/r-system-requirements` case-insensitively against `SystemRequirements`, add the mapped `conda-forge` packages of each matched rule to `requirements.host` (and to `build` for the build tools), and list each matched rule that has no counterpart in its report.
+For a noarch package, and for a compiled package with no published recipe, the generator SHALL match the `patterns` of the vendored rules of `rstudio/r-system-requirements` case-insensitively against `SystemRequirements`, add the mapped `conda-forge` packages of each matched rule to `requirements.host` (and to `build` for the build tools), and list each matched rule that has no counterpart in its report. A library counterpart SHALL be the `conda-forge` package that holds its headers and its configuration program, such as `libxml2-devel` for `libxml2`. A library that `conda-forge` publishes in some builds without `run_exports` SHALL be listed in `run` too, such as `imagemagick`, `libglu`, and `udunits2`. A header library, such as `eigen`, SHALL be in `host` alone, and the rule `boost` SHALL map to `libboost-devel`. A test SHALL read a recorded copy of the `conda-forge` `run_exports.json` index (CEP 12) for `linux-64` and `linux-aarch64`, and SHALL fail when a library that a rule or the fixed host set lists in `host` alone is absent from the record or has a build of its latest version without `run_exports`. A live test with `#[ignore]` SHALL write the record from the index and fail when the record changed.
 
 #### Scenario: A matched rule adds its libraries to host
 - **WHEN** a package has `SystemRequirements: libxml2 (>= 2.6.3), GNU make`
-- **THEN** its recipe has `libxml2` in `host` and `make` in `build`
+- **THEN** its recipe has `libxml2-devel` in `host` and `make` in `build`
+
+#### Scenario: A library without run_exports is listed in run
+- **WHEN** a package has `SystemRequirements: ImageMagick++: ImageMagick-c++-devel`
+- **THEN** its recipe has `imagemagick` in `host` and in `run`
+
+#### Scenario: A library in host alone has run_exports in each build
+- **WHEN** a rule maps to a library in `host` alone, and the record shows a build of the latest version of that library without `run_exports`, as for `imagemagick` 7.1.2_31
+- **THEN** the test fails, names the subdir, the library, the version, and the builds, and says that the rule must list the library in `run` too
 
 #### Scenario: The patterns match without regard to case
 - **WHEN** a package has `SystemRequirements: JAGS (>= 5.0.0)` or `CMake (>= 3.5)`
@@ -232,3 +268,122 @@ The tests of the generator SHALL read recorded `PACKAGES` and `DESCRIPTION` fixt
 #### Scenario: The tests pass with no network
 - **WHEN** `cargo test -p inflexa-r-recipes` runs on a machine without network access
 - **THEN** each test passes and the live test is not run
+
+### Requirement: The published recipe gives the build facts of a compiled package
+conda-forge and bioconda keep the recipe of each package in `info/recipe/` of the archive. With `--published <file>`, the generator SHALL take the system packages of `build`, `host`, and `run`, the script with its files, the patches, and the rpaths of a compiled package from its published recipe, and SHALL add only the fixed build set. It SHALL take no R package (`r-*`, `bioconductor-*`) from the published recipe: `DESCRIPTION` SHALL be the only source of the R dependencies. The recipe SHALL run a copied script as `script: {file: build.sh}`. The generator SHALL read the `SystemRequirements` rules for a compiled package only when the package has no published recipe, and `V8`, whose override replaces the published recipe, SHALL take none. The variables of an override SHALL apply to each form of the script: as `export` lines before the commands, or as `env` next to `file`. The override of `arrow` SHALL only add `LIBARROW_BUILD=false` and `LIBARROW_BINARY=false`: the published script does not apply to our source, and without them `configure` builds or downloads its own Arrow C++ library with no error when `libarrow` does not match. A noarch package SHALL never take a published recipe. Without `--published`, the generator SHALL use the rules for each package.
+
+#### Scenario: A published script brings its files and its rpaths
+- **WHEN** the published recipe of `rjags` has `build.sh`, `patches/Makevars`, the rpath `lib/JAGS/modules-5/`, and `jags >=5.0.0,<6` in `host` and `run`
+- **THEN** the recipe directory has `build.sh` and `patches/Makevars`, and the recipe has `script: {file: build.sh}`, the three rpaths, and `jags >=5.0.0,<6` in `host` and `run`
+
+#### Scenario: The R dependencies come from DESCRIPTION
+- **WHEN** the published recipe lists `r-coda >=0.10-1` and `bioconductor-old`, and `DESCRIPTION` has `Depends: coda (>= 0.13)`
+- **THEN** the recipe has `r-coda >=0.13` and no `bioconductor-old`
+
+#### Scenario: arrow takes no other C++ library
+- **WHEN** the published recipe of `arrow` builds the Apache source tree and has `libarrow {{ version }}` in `host`
+- **THEN** the recipe has `libarrow 26.0.1.*` in `host`, and its script is `export LIBARROW_BUILD="false"`, `export LIBARROW_BINARY="false"`, and then `R CMD INSTALL --build .`
+
+#### Scenario: The variables of an override reach a published script
+- **WHEN** the published source of `arrow` is its R source archive, thus its `build.sh` applies
+- **THEN** the recipe has `script: {file: build.sh, env: {LIBARROW_BUILD: "false", LIBARROW_BINARY: "false"}}`
+
+#### Scenario: A noarch package takes no published recipe
+- **WHEN** `r-published.json` has a row for a package without compiled code
+- **THEN** the generator does not read the published archive, and the recipe has `R CMD INSTALL --build .` as its script
+
+#### Scenario: A package without a published recipe uses the rules
+- **WHEN** the row of a compiled package is `null`
+- **THEN** its recipe has the libraries of the `SystemRequirements` rules and `zlib` in `host`
+
+### Requirement: A committed file pins each published recipe
+`r-published.json` SHALL hold one row for each compiled package of the closure except `V8`: the `url` and the `sha256` of the published archive, or `null` when no usable recipe is published. The rows SHALL be in name order, one row for each line. The generator SHALL accept only a `.conda` archive of the subdirs `linux-64` and `noarch` of `https://conda.anaconda.org/conda-forge` and `https://conda.anaconda.org/bioconda`, SHALL read an archive only after its `sha256` agrees, and SHALL refuse an archive that names another package in its `info/index.json`. A compiled package with no row SHALL fail the run and name the package. `generate --update-published` SHALL be the only writer. It SHALL keep each row that exists, also a `null`, SHALL add a row for each compiled package that has none, and SHALL drop the rows of the packages that left the closure. To pin a package again, a person deletes its row and runs the update. A new row SHALL pin the newest published version (`r-<name>` on conda-forge, `bioconductor-<name>` or `r-<name>` on bioconda, and conda-forge for the same version), and SHALL write `null` with a line in the report when that archive has no usable recipe. It SHALL need `--published` and `--sources`, and SHALL refuse `--channel` and each ad hoc root, because each of them changes the set of rows.
+
+#### Scenario: A sha256 that disagrees fails the run
+- **WHEN** the published archive has another `sha256` than its row
+- **THEN** the generator fails with exit code `2`, names the package, and writes no recipe
+
+#### Scenario: An archive of another package is refused
+- **WHEN** the row of `r-any` pins an archive whose `info/index.json` has the name `r-other`
+- **THEN** the generator fails with exit code `2` and names the two packages
+
+#### Scenario: A compiled package without a row fails the run
+- **WHEN** `r-published.json` has no row for a compiled package
+- **THEN** the generator fails with exit code `2`, names the package and `--update-published`, and writes no recipe
+
+#### Scenario: A row that names another host is refused
+- **WHEN** a row has a `url` outside of the two channels, or a `sha256` that is not 64 hexadecimal digits
+- **THEN** the generator fails with exit code `2` before it reads the network
+
+#### Scenario: An update writes the rows of the closure
+- **WHEN** `generate --update-published` runs, the file has a row of a package that left the closure, and the closure has a new compiled package
+- **THEN** the file has a row for the new package, no row for the old package, and no row for a noarch package or for `V8`
+
+#### Scenario: An update keeps each row that exists
+- **WHEN** the file has a row for version `1.0` of a package and a `null` row, conda-forge now has version `2.0` and a usable recipe for the other package, and the closure has a new compiled package
+- **THEN** the update changes neither row and adds only the row of the new package
+
+#### Scenario: The newest version wins
+- **WHEN** a package has no row, bioconda has version `2.0`, and conda-forge has version `1.0`
+- **THEN** the row pins the archive of bioconda, and for the same version on both channels the row pins the archive of conda-forge
+
+#### Scenario: An archive without a usable recipe gives an empty row
+- **WHEN** the newest archive has no `meta.yaml.template`, or its recipe has `outputs`
+- **THEN** the update writes `null` for the package, and the report names the package and the reason
+
+### Requirement: The published recipe renders with a closed format
+The generator SHALL evaluate the line selectors and the Jinja template of `meta.yaml.template` with a closed set of functions, filters, and variables, and the string values of the `conda_build_config.yaml` of the same archive. An unknown name, an unknown key of `build`, `source`, or `requirements`, and a requirement that is not an R package and not a name with a version and a build SHALL fail the run and name the package. The version of an R package SHALL have no check, because it can be an R version (`r-matrix >=1.5-0`) and `DESCRIPTION` decides that requirement. `r_base` SHALL be the series of the `r-base` version that the recipes pin, because the archive can be a build for another R. The generator SHALL render for `linux-64` and `linux-aarch64`, and different facts for the two SHALL fail the run. `build.script_env` is the one exception: the generator SHALL leave it out and name it in the report. `rattler-build` renders each string of a recipe, thus a published requirement SHALL hold no expression other than one call of `compiler` or `pin_compatible` with literal arguments, and an rpath and a patch SHALL be a relative path inside of its root with no expression. A bare version SHALL become a prefix (`26.0.1` becomes `26.0.1.*`), as `conda-build` reads it, and `pin_compatible` SHALL become the pin of `rattler-build`. The render SHALL have a limit on its steps.
+
+#### Scenario: An unknown name in a selector fails the run
+- **WHEN** a line of the template has the selector `# [unknown == "x"]`
+- **THEN** the generator fails with exit code `2` and names the package and `unknown`
+
+#### Scenario: A fact for one platform only fails the run
+- **WHEN** a requirement has the selector `# [aarch64]`
+- **THEN** the generator fails with exit code `2`, names the package, and says that the platforms differ
+
+#### Scenario: A selector sees the R version of our build
+- **WHEN** a requirement has the selector `# [r_base == "4.6"]`, and the `conda_build_config.yaml` of the archive has `r_base: '4.5'`
+- **THEN** the recipe has the requirement
+
+#### Scenario: Published text does not become an expression
+- **WHEN** a requirement, an rpath, or the name of a patch renders to a text with `${{ env.get('TOKEN') }}`, or an rpath is `/tmp/x` or `../../tmp`
+- **THEN** the generator fails with exit code `2`, names the package and the text, and writes no recipe
+
+#### Scenario: The report names build.script_env
+- **WHEN** the published recipe sets `build.script_env` for `linux-aarch64`
+- **THEN** the recipe does not have it, and the report names the package, `build.script_env`, and the platform
+
+#### Scenario: A pin of conda-build becomes a pin of rattler-build
+- **WHEN** `run` has `{{ pin_compatible('imagemagick', exact=True) }}` and `{{ pin_compatible('nng', max_pin='x.x.x') }}`
+- **THEN** the recipe has `${{ pin_compatible('imagemagick', exact=true) }}` and `${{ pin_compatible('nng', upper_bound='x.x.x') }}` in `run`
+
+### Requirement: The script and the patches apply to an R source archive only
+The script, its files, and the patches name paths from the root of the package directory. They SHALL apply only when the published source and our source are both the R source archive of the package (`src/contrib/<Package>_<version>.tar.gz`, where the version is an R version), and the published recipe has no `build.script`, which `conda-build` runs in place of `build.sh`. Else, only the requirements and the rpaths SHALL apply, and the report SHALL name the package. A published recipe of another version SHALL apply whole. The generator SHALL apply each patch to our source with the patcher and the settings of the `rattler-build` that `pixi.lock` pins, and SHALL treat a link of the source archive that leads outside of the source as an absent file. A patch that does not apply SHALL fail the run when the published version is our version. For another version, the generator SHALL leave the patch out and name it in the report.
+
+#### Scenario: Another source tree gives only the requirements
+- **WHEN** the published source of `arrow` is `https://www.apache.org/dyn/closer.lua/arrow/apache-arrow-26.0.1.tar.gz`, the archive of another R package, or `src/contrib/any_native.tar.gz` for the package `any`, the published recipe has a `build.script`, or our source is a git commit
+- **THEN** the recipe has the published requirements, `R CMD INSTALL --build .` as its script, no patch, and no copied file, and the report names the package
+
+#### Scenario: A patch that does not apply to the same version fails the run
+- **WHEN** the published version is our version and a patch does not apply
+- **THEN** the generator fails with exit code `2` and names the package and the patch
+
+#### Scenario: A patch that does not apply to another version is left out
+- **WHEN** the published version is not our version, one patch applies, and one patch does not apply
+- **THEN** the recipe lists the patch that applies, the other patch is not in the recipe directory, and the report names it
+
+### Requirement: The copied files are data for the generator and keep their license
+The generator SHALL copy only regular files of `info/recipe/`, SHALL refuse a link or a path outside of that directory, SHALL never copy a link script of conda (`*-link.sh`, `*-unlink.sh`), and SHALL never copy a YAML file, because `rattler-build` reads a nested `recipe.yaml` and `variants.yaml` with no request of the recipe. A patch with the name of such a file SHALL fail the run. It SHALL run no copied file. The archive, its `info` part, and the recipe directory SHALL have a limit on their size. A recipe directory with a copied file SHALL hold the license text of the file: `recipe-scripts-license.txt` of the conda-forge archive, or the MIT text of `bioconda-recipes` under the same name. A conda-forge archive without that file SHALL fail the run.
+
+#### Scenario: A link script does not reach the recipe
+- **WHEN** the published recipe of a compiled package has `post-link.sh` and `build.sh`
+- **THEN** the recipe directory has `build.sh` and no `post-link.sh`
+
+#### Scenario: A link in the published recipe fails the run
+- **WHEN** `info/recipe/build.sh` is a symbolic link
+- **THEN** the generator fails with exit code `2` and names the package and the path
+
+#### Scenario: A bioconda script gets the license of bioconda-recipes
+- **WHEN** the published recipe comes from bioconda
+- **THEN** the recipe directory has `recipe-scripts-license.txt` with the MIT text of `bioconda-recipes`

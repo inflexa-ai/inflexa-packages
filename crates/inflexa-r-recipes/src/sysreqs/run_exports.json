@@ -1,0 +1,366 @@
+{
+  "linux-64": {
+    "bzip2": {
+      "version": "1.0.8",
+      "builds": 11,
+      "without_run_exports": []
+    },
+    "cairo": {
+      "version": "1.18.6",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "coin-or-clp": {
+      "version": "1.17.11",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "fftw": {
+      "version": "3.3.11",
+      "builds": 9,
+      "without_run_exports": []
+    },
+    "fontconfig": {
+      "version": "2.18.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "freetype": {
+      "version": "2.15.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "fribidi": {
+      "version": "1.0.18",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "geos": {
+      "version": "3.15.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "glpk": {
+      "version": "5.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "gmp": {
+      "version": "6.3.0",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "gsl": {
+      "version": "2.9",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "harfbuzz": {
+      "version": "15.2.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "hdf5": {
+      "version": "2.3.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "icu": {
+      "version": "79.1",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "libarchive": {
+      "version": "3.8.11",
+      "builds": 6,
+      "without_run_exports": []
+    },
+    "libboost-devel": {
+      "version": "1.93.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libcurl": {
+      "version": "8.24.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libgdal-core": {
+      "version": "3.13.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libgit2": {
+      "version": "2.0.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libgl-devel": {
+      "version": "1.7.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libjpeg-turbo": {
+      "version": "3.2.2",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "libnetcdf": {
+      "version": "4.10.1",
+      "builds": 30,
+      "without_run_exports": []
+    },
+    "libpng": {
+      "version": "1.6.59",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libprotobuf": {
+      "version": "7.37.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libtiff": {
+      "version": "4.7.2",
+      "builds": 5,
+      "without_run_exports": []
+    },
+    "libuv": {
+      "version": "1.52.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libxml2-devel": {
+      "version": "2.15.4",
+      "builds": 6,
+      "without_run_exports": []
+    },
+    "mpfr": {
+      "version": "4.2.2",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "openssl": {
+      "version": "4.1.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "pango": {
+      "version": "1.58.3",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "proj": {
+      "version": "9.9.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "sqlite": {
+      "version": "3.55.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "xorg-libx11": {
+      "version": "1.8.14",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "xz": {
+      "version": "5.8.5",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "zlib": {
+      "version": "1.3.2",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "zstd": {
+      "version": "1.6.0",
+      "builds": 1,
+      "without_run_exports": []
+    }
+  },
+  "linux-aarch64": {
+    "bzip2": {
+      "version": "1.0.8",
+      "builds": 11,
+      "without_run_exports": []
+    },
+    "cairo": {
+      "version": "1.18.6",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "coin-or-clp": {
+      "version": "1.17.11",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "fftw": {
+      "version": "3.3.11",
+      "builds": 12,
+      "without_run_exports": []
+    },
+    "fontconfig": {
+      "version": "2.18.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "freetype": {
+      "version": "2.15.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "fribidi": {
+      "version": "1.0.18",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "geos": {
+      "version": "3.15.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "glpk": {
+      "version": "5.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "gmp": {
+      "version": "6.3.0",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "gsl": {
+      "version": "2.9",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "harfbuzz": {
+      "version": "15.2.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "hdf5": {
+      "version": "2.3.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "icu": {
+      "version": "79.1",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "libarchive": {
+      "version": "3.8.11",
+      "builds": 6,
+      "without_run_exports": []
+    },
+    "libboost-devel": {
+      "version": "1.93.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libcurl": {
+      "version": "8.24.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libgdal-core": {
+      "version": "3.13.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libgit2": {
+      "version": "2.0.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libgl-devel": {
+      "version": "1.7.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libjpeg-turbo": {
+      "version": "3.2.2",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "libnetcdf": {
+      "version": "4.10.1",
+      "builds": 30,
+      "without_run_exports": []
+    },
+    "libpng": {
+      "version": "1.6.59",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libprotobuf": {
+      "version": "7.37.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libtiff": {
+      "version": "4.7.2",
+      "builds": 5,
+      "without_run_exports": []
+    },
+    "libuv": {
+      "version": "1.52.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libxml2-devel": {
+      "version": "2.15.4",
+      "builds": 6,
+      "without_run_exports": []
+    },
+    "mpfr": {
+      "version": "4.2.2",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "openssl": {
+      "version": "4.1.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "pango": {
+      "version": "1.58.3",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "proj": {
+      "version": "9.9.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "sqlite": {
+      "version": "3.55.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "xorg-libx11": {
+      "version": "1.8.14",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "xz": {
+      "version": "5.8.5",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "zlib": {
+      "version": "1.3.2",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "zstd": {
+      "version": "1.6.0",
+      "builds": 1,
+      "without_run_exports": []
+    }
+  }
+}

@@ -4,6 +4,7 @@ pub mod dcf;
 pub mod error;
 pub mod fetch;
 pub mod generate;
+pub mod published;
 pub mod recipe;
 pub mod resolve;
 pub mod sysreqs;

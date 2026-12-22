@@ -2,6 +2,8 @@
 //! archives from memory, so that no test reaches CRAN, Bioconductor, or
 //! GitHub. A `[[git]]` URL maps to a local git repository.
 
+#![allow(dead_code, reason = "each test binary uses a part of the helpers")]
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -28,6 +30,35 @@ pub fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(bytes).expect("gzip");
     encoder.finish().expect("gzip finish")
+}
+
+pub fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(bytes), &mut out).expect("gunzip");
+    out
+}
+
+/// A `.tar.gz` source archive with one symbolic link `<name>/<path>` to
+/// `target`.
+pub fn tarball_with_link(name: &str, description: &str, path: &str, target: &Path) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(description.len() as u64);
+    header.set_mode(0o644);
+    builder
+        .append_data(
+            &mut header,
+            format!("{name}/DESCRIPTION"),
+            description.as_bytes(),
+        )
+        .expect("tar entry");
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    builder
+        .append_link(&mut header, format!("{name}/{path}"), target)
+        .expect("tar link");
+    gzip(&builder.into_inner().expect("tar"))
 }
 
 /// A `PACKAGES` text with one record per `(name, version, needs_compilation,
@@ -147,6 +178,13 @@ pub fn md5_hex(bytes: &[u8]) -> String {
     let mut md5 = rattler_digest::Md5::default();
     md5.update(bytes);
     hex::encode(md5.finalize())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use rattler_digest::digest::Digest;
+    let mut sha256 = rattler_digest::Sha256::default();
+    sha256.update(bytes);
+    hex::encode(sha256.finalize())
 }
 
 /// The state of one `PACKAGES` index after the fixtures are loaded.
