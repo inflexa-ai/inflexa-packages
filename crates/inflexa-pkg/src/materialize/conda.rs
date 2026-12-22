@@ -12,8 +12,9 @@ use rattler::install::{
     PythonInfo, link_file, link_package, python_entry_point_template,
 };
 use rattler_conda_types::package::{
-    AboutJson, EntryPoint, Files, HasPrefix, IndexJson, LinkJson, NoArchLinks, NoLink, NoSoftlink,
-    PackageFile, PathType, PathsEntry, PathsJson, PythonEntryPoints,
+    AboutJson, ArchiveIdentifier, CondaArchiveType, DistArchiveIdentifier, EntryPoint, Files,
+    HasPrefix, IndexJson, LinkJson, NoArchLinks, NoLink, NoSoftlink, PackageFile, PathType,
+    PathsEntry, PathsJson, PythonEntryPoints,
 };
 use rattler_conda_types::prefix::Prefix;
 use rattler_conda_types::prefix_record::{self, Link, LinkType};
@@ -21,11 +22,12 @@ use rattler_conda_types::utils::ensure_safe_path_component;
 use rattler_conda_types::{
     PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir, Version,
 };
-use rattler_digest::{Md5, Md5Hash, Sha256, Sha256Hash, compute_bytes_digest, compute_file_digest};
-use rattler_package_streaming::ExtractError;
+use rattler_digest::{Sha256, Sha256Hash, compute_bytes_digest, compute_file_digest};
 use tempfile::{Builder, NamedTempFile};
+use url::Url;
 use uv_install_wheel::reserved_script_name;
 
+use crate::archive::OpenArchive;
 use crate::elf_audit::{ElfHeadError, read_at_most, read_elf_head};
 use crate::error::{
     PkgError, Result, format_error_chain, read_string_bounded, sanitize_single_line,
@@ -83,7 +85,6 @@ pub(crate) type PreflightCondaPackage = CondaPackageDir;
 pub(crate) struct PreflightCustomConda {
     pub(crate) archive_path: PathBuf,
     pub(crate) sha256: Sha256Hash,
-    pub(crate) md5: Option<Md5Hash>,
     pub(crate) entries: Vec<(PathBuf, PathType)>,
     pub(crate) is_noarch_python: bool,
     pub(crate) entry_point_commands: Vec<String>,
@@ -287,118 +288,95 @@ pub(crate) fn preflight_cached_conda(
     )
 }
 
+fn read_info<P: PackageFile>(
+    archive: &mut OpenArchive,
+    max_bytes: usize,
+) -> std::result::Result<Option<P>, String> {
+    let name = P::package_path().to_string_lossy();
+    archive
+        .info_file(&name, max_bytes)?
+        .map(|content| P::from_slice(&content).map_err(|err| err.to_string()))
+        .transpose()
+}
+
 pub(crate) fn preflight_custom_conda_archive(
     archive_path: &Path,
     expected: &PackageRecord,
     cache_key: &str,
 ) -> Result<PreflightCustomConda> {
-    let actual_sha256 =
-        compute_file_digest::<Sha256>(archive_path).map_err(|source| PkgError::Io {
-            path: archive_path.display().to_string(),
-            source,
-        })?;
+    let mut archive = OpenArchive::open(archive_path).map_err(|source| PkgError::Io {
+        path: archive_path.display().to_string(),
+        source,
+    })?;
     if let Some(expected_sha256) = expected.sha256
-        && actual_sha256 != expected_sha256
+        && archive.sha256 != expected_sha256
     {
         return Err(PkgError::Materialize(format!(
             "custom conda package `{cache_key}` (`{}`) sha256 digest mismatch",
             archive_path.display()
         )));
     }
+    if let Some(expected_md5) = expected.md5
+        && archive.md5 != expected_md5
+    {
+        return Err(PkgError::Materialize(format!(
+            "custom conda package `{cache_key}` (`{}`) md5 digest mismatch",
+            archive_path.display()
+        )));
+    }
 
-    let actual_md5 = if let Some(expected_md5) = expected.md5 {
-        let computed = compute_file_digest::<Md5>(archive_path).map_err(|source| PkgError::Io {
-            path: archive_path.display().to_string(),
-            source,
-        })?;
-        if computed != expected_md5 {
-            return Err(PkgError::Materialize(format!(
-                "custom conda package `{cache_key}` (`{}`) md5 digest mismatch",
-                archive_path.display()
-            )));
-        }
-        Some(computed)
-    } else {
-        None
+    let refused = |detail: String| {
+        PkgError::Materialize(format!(
+            "custom conda package `{cache_key}` (`{}`) {detail}",
+            archive_path.display()
+        ))
     };
+    archive
+        .check_conda()
+        .map_err(|err| refused(format!("is not valid: {err}")))?;
 
-    let mut entries = Vec::new();
-    match rattler_package_streaming::seek::read_package_file::<PathsJson>(archive_path) {
-        Ok(paths_json) => {
-            for entry in &paths_json.paths {
-                validate_relative_package_path(&entry.relative_path, cache_key)?;
-                reject_reserved_bin_entry(
-                    &entry.relative_path,
-                    &expected.name,
-                    expected.noarch.is_python(),
-                    cache_key,
-                )?;
-                entries.push((entry.relative_path.clone(), entry.path_type));
-            }
-        }
-        Err(ExtractError::MissingComponent) => {
-            match rattler_package_streaming::seek::read_package_file::<Files>(archive_path) {
-                Ok(files) => {
-                    for path in &files.files {
-                        validate_relative_package_path(path, cache_key)?;
-                        reject_reserved_bin_entry(
-                            path,
-                            &expected.name,
-                            expected.noarch.is_python(),
-                            cache_key,
-                        )?;
-                        entries.push((PathBuf::from(path), PathType::HardLink));
-                    }
-                }
-                Err(ExtractError::MissingComponent) => {
-                    return Err(PkgError::Materialize(format!(
-                        "custom conda package `{cache_key}` (`{}`) is missing `info/paths.json` and `info/files`",
-                        archive_path.display()
-                    )));
-                }
-                Err(err) => {
-                    return Err(PkgError::Materialize(format!(
-                        "custom conda package `{cache_key}` (`{}`) has invalid `info/files`: {}",
-                        archive_path.display(),
-                        format_error_chain(&err)
-                    )));
-                }
-            }
-        }
-        Err(err) => {
-            return Err(PkgError::Materialize(format!(
-                "custom conda package `{cache_key}` (`{}`) has invalid `info/paths.json`: {}",
-                archive_path.display(),
-                format_error_chain(&err)
-            )));
-        }
+    let paths: Vec<(PathBuf, PathType)> = if let Some(paths_json) =
+        read_info::<PathsJson>(&mut archive, MAX_CONDA_PATHS_BYTES)
+            .map_err(|err| refused(format!("has invalid `info/paths.json`: {err}")))?
+    {
+        paths_json
+            .paths
+            .into_iter()
+            .map(|entry| (entry.relative_path, entry.path_type))
+            .collect()
+    } else if let Some(files) = read_info::<Files>(&mut archive, MAX_CONDA_PATHS_BYTES)
+        .map_err(|err| refused(format!("has invalid `info/files`: {err}")))?
+    {
+        files
+            .files
+            .into_iter()
+            .map(|path| (path, PathType::HardLink))
+            .collect()
+    } else {
+        return Err(refused(
+            "is missing `info/paths.json` and `info/files`".to_string(),
+        ));
+    };
+    for (path, _) in &paths {
+        validate_relative_package_path(path, cache_key)?;
+        reject_reserved_bin_entry(path, &expected.name, expected.noarch.is_python(), cache_key)?;
     }
 
     let mut entry_point_commands = Vec::new();
-    if expected.noarch.is_python() {
-        match rattler_package_streaming::seek::read_package_file::<LinkJson>(archive_path) {
-            Ok(link_json) => {
-                for entry_point in noarch_python_entry_points(&link_json) {
-                    validate_entry_point_command(entry_point, cache_key)?;
-                    entry_point_commands.push(entry_point.command.clone());
-                }
-            }
-            Err(ExtractError::MissingComponent) => {}
-            Err(err) => {
-                return Err(PkgError::Materialize(format!(
-                    "custom conda package `{cache_key}` (`{}`) has invalid `info/link.json`: {}",
-                    archive_path.display(),
-                    format_error_chain(&err)
-                )));
-            }
+    if expected.noarch.is_python()
+        && let Some(link_json) = read_info::<LinkJson>(&mut archive, MAX_CONDA_LINK_BYTES)
+            .map_err(|err| refused(format!("has invalid `info/link.json`: {err}")))?
+    {
+        for entry_point in noarch_python_entry_points(&link_json) {
+            validate_entry_point_command(entry_point, cache_key)?;
+            entry_point_commands.push(entry_point.command.clone());
         }
     }
 
     Ok(PreflightCustomConda {
         archive_path: archive_path.to_path_buf(),
-        sha256: actual_sha256,
-        md5: actual_md5,
-        entries,
+        sha256: archive.sha256,
+        entries: paths,
         is_noarch_python: expected.noarch.is_python(),
         entry_point_commands,
     })
@@ -988,35 +966,29 @@ pub(crate) async fn unpack_and_link_custom_conda(
             source,
         })?;
 
-    let archive_for_extract = custom.archive_path.clone();
+    let archive_path = custom.archive_path.clone();
+    let expected_sha256 = custom.sha256;
     let staging_path = staging.path().to_path_buf();
-    let extract_result = tokio::task::spawn_blocking(move || {
-        rattler_package_streaming::fs::extract_conda(&archive_for_extract, &staging_path)
+    tokio::task::spawn_blocking(move || {
+        let archive = OpenArchive::open(&archive_path).map_err(|source| PkgError::Io {
+            path: archive_path.display().to_string(),
+            source,
+        })?;
+        if archive.sha256 != expected_sha256 {
+            return Err(PkgError::Materialize(format!(
+                "custom conda archive `{}` changed sha256 digest between preflight and extraction",
+                archive_path.display()
+            )));
+        }
+        archive.unpack_conda(&staging_path).map_err(|err| {
+            PkgError::Materialize(format!(
+                "failed to extract `{}`: {err}",
+                archive_path.display()
+            ))
+        })
     })
     .await
-    .map_err(|err| PkgError::Materialize(format!("custom package extract task failed: {err}")))?
-    .map_err(|err| {
-        PkgError::Materialize(format!(
-            "failed to extract `{}`: {}",
-            custom.archive_path.display(),
-            format_error_chain(&err)
-        ))
-    })?;
-
-    if extract_result.sha256 != custom.sha256 {
-        return Err(PkgError::Materialize(format!(
-            "custom conda archive `{}` changed sha256 digest between preflight and extraction",
-            custom.archive_path.display()
-        )));
-    }
-    if let Some(expected_md5) = custom.md5
-        && extract_result.md5 != expected_md5
-    {
-        return Err(PkgError::Materialize(format!(
-            "custom conda archive `{}` changed md5 digest between preflight and extraction",
-            custom.archive_path.display()
-        )));
-    }
+    .map_err(|err| PkgError::Materialize(format!("custom package extract task failed: {err}")))??;
 
     let key = cache_dir_name(&record.package_record)?;
     let validated = read_conda_package_dir(
@@ -1798,9 +1770,51 @@ pub(crate) fn validate_symlink_target_within_root(
     Ok(())
 }
 
+/// A `.conda` archive of `--custom-pkgs`.
+pub(crate) struct CustomConda {
+    pub(crate) archive_path: PathBuf,
+    pub(crate) index_json: IndexJson,
+    sha256: Sha256Hash,
+}
+
+impl CustomConda {
+    pub(crate) fn record(&self) -> Result<RepoDataRecord> {
+        let failed = |detail: String| {
+            PkgError::Materialize(format!(
+                "failed to inspect custom conda archive `{}`: {detail}",
+                self.archive_path.display()
+            ))
+        };
+        let index = &self.index_json;
+        let identifier = DistArchiveIdentifier::new(
+            ArchiveIdentifier {
+                name: index.name.as_source().to_string(),
+                version: index.version.to_string(),
+                build_string: index.build.to_string(),
+            },
+            CondaArchiveType::Conda,
+        );
+        let path = fs::canonicalize(&self.archive_path).map_err(|err| failed(err.to_string()))?;
+        let size = fs::metadata(&path)
+            .map_err(|err| failed(err.to_string()))?
+            .len();
+        let url = Url::from_file_path(&path)
+            .map_err(|()| failed("its path is not absolute".to_string()))?;
+        let package_record =
+            PackageRecord::from_index_json(index.clone(), Some(size), Some(self.sha256), None)
+                .map_err(|err| failed(format_error_chain(&err)))?;
+        Ok(RepoDataRecord {
+            package_record,
+            identifier,
+            url,
+            channel: None,
+        })
+    }
+}
+
 pub(crate) fn index_custom_conda_archives(
     custom_dir: &Path,
-) -> Result<BTreeMap<String, (PathBuf, IndexJson)>> {
+) -> Result<BTreeMap<String, CustomConda>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(custom_dir).map_err(|source| PkgError::Io {
         path: custom_dir.display().to_string(),
@@ -1821,21 +1835,27 @@ pub(crate) fn index_custom_conda_archives(
     }
     entries.sort();
 
-    let mut by_key: BTreeMap<String, (PathBuf, IndexJson)> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, CustomConda> = BTreeMap::new();
     for archive_path in entries {
-        let index_json: IndexJson =
-            rattler_package_streaming::seek::read_package_file(&archive_path).map_err(|err| {
+        let mut archive = OpenArchive::open(&archive_path).map_err(|source| PkgError::Io {
+            path: archive_path.display().to_string(),
+            source,
+        })?;
+        let index_json = read_info::<IndexJson>(&mut archive, MAX_CONDA_INDEX_BYTES)
+            .and_then(|index| index.ok_or_else(|| "the file is absent".to_string()))
+            .map_err(|err| {
                 PkgError::Materialize(format!(
-                    "failed to read `info/index.json` from custom package `{}`: {}",
-                    archive_path.display(),
-                    format_error_chain(&err)
+                    "failed to read `info/index.json` from custom package `{}`: {err}",
+                    archive_path.display()
                 ))
             })?;
         let key = cache_dir_name_from_index(&index_json)?;
-        if by_key
-            .insert(key.clone(), (archive_path.clone(), index_json))
-            .is_some()
-        {
+        let custom = CustomConda {
+            archive_path,
+            index_json,
+            sha256: archive.sha256,
+        };
+        if by_key.insert(key.clone(), custom).is_some() {
             return Err(PkgError::Materialize(format!(
                 "duplicate custom conda package `{key}` in `{}`",
                 custom_dir.display()

@@ -2517,6 +2517,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spdx",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2545,6 +2546,7 @@ dependencies = [
  "uv-workspace",
  "walkdir",
  "zip",
+ "zstd",
 ]
 
 [[package]]
@@ -2559,6 +2561,7 @@ dependencies = [
  "futures-util",
  "hex",
  "inflexa-catalog",
+ "inflexa-pkg",
  "minijinja",
  "r-description",
  "rattler_conda_types",

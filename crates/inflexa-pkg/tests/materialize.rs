@@ -2,7 +2,7 @@ mod elf_fixture;
 mod json;
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7850,4 +7850,61 @@ fn a_lock_entry_selects_one_wheel() {
     .filter_map(SelectionCase::gap)
     .collect();
     assert!(gaps.is_empty(), "{}", gaps.join("\n"));
+}
+
+#[test]
+fn a_custom_conda_with_a_long_record_is_refused_at_its_index() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    let custom_pkgs = work.path().join("custom-pkgs");
+    let prefix = work.path().join("prefix");
+    let lock = work.path().join("project.lock");
+    fs::create_dir_all(&custom_pkgs).expect("create custom-pkgs");
+    let python = cached_conda_package(&archives_dir, &pkg_cache, &python_spec(subdir));
+    lock_with(&lock, subdir, vec![python], Vec::new());
+
+    let mut info = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::GNULongName);
+    header.set_size((1 << 20) + 1);
+    header.set_cksum();
+    info.append(&header, std::io::repeat(b'n').take((1 << 20) + 1))
+        .expect("append record");
+    let index = format!(
+        r#"{{"name":"demo","version":"1","build":"0","build_number":0,"subdir":"{subdir}","depends":[]}}"#
+    );
+    for (name, content) in [("info/a", ""), ("info/index.json", index.as_str())] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        info.append_data(&mut header, name, content.as_bytes())
+            .expect("append");
+    }
+    let info = info.into_inner().expect("finish tar");
+    let archive = fs::File::create(custom_pkgs.join("demo-1-0.conda")).expect("create .conda");
+    let mut zip = ZipWriter::new(archive);
+    zip.start_file(
+        "info-demo-1-0.tar.zst",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .expect("start entry");
+    zip.write_all(&zstd::encode_all(&info[..], 1).expect("compress"))
+        .expect("write entry");
+    zip.finish().expect("finish .conda");
+
+    let out = run_materialize(&lock, &pkg_cache, Some(&custom_pkgs), &prefix, work.path());
+    let stderr = stderr_of(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_ERROR)),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("failed to read `info/index.json` from custom package")
+            && stderr.contains("a tar record has more than 1048576 bytes"),
+        "stderr: {stderr}"
+    );
+    assert!(!prefix.exists());
 }

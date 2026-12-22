@@ -21,7 +21,7 @@ use crate::config::{is_forbidden_tools_r_package, is_supported_platform};
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::lockfile::{normalize_lexical_path, read_lockfile, require_env_records};
 use crate::materialize::conda::{
-    CondaIndexExpectation, CondaPackageSource, cache_dir_name, conda_destinations,
+    CondaIndexExpectation, CondaPackageSource, CustomConda, cache_dir_name, conda_destinations,
     index_custom_conda_archives, link_cached_conda_package, preflight_cached_conda,
     preflight_custom_conda_archive, unpack_and_link_custom_conda, validate_conda_index_json,
 };
@@ -169,8 +169,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         &request.pkg_cache_dir,
         &custom_conda_map,
         target_platform,
-    )
-    .await?;
+    )?;
 
     let transaction = Transaction::from_current_and_desired(
         std::iter::empty::<&PrefixRecord>(),
@@ -478,7 +477,7 @@ pub(crate) fn resolve_target_platform(requested: Option<Subdir>) -> Result<Subdi
 fn validate_tools_environment(
     locked_conda: &[RepoDataRecord],
     locked_pypi: &[rattler_lock::PypiPackageData],
-    custom_conda: &BTreeMap<String, (PathBuf, rattler_conda_types::package::IndexJson)>,
+    custom_conda: &BTreeMap<String, CustomConda>,
     custom_wheels: &[(PathBuf, uv_distribution_filename::WheelFilename)],
 ) -> Result<()> {
     if !locked_pypi.is_empty() {
@@ -501,8 +500,8 @@ fn validate_tools_environment(
             )));
         }
     }
-    for (_, index_json) in custom_conda.values() {
-        let name = index_json.name.as_normalized();
+    for custom in custom_conda.values() {
+        let name = custom.index_json.name.as_normalized();
         if is_forbidden_tools_r_package(name) {
             return Err(PkgError::Lock(format!(
                 "custom package `{name}` is forbidden in `tools`; `tools` must contain zero R packages"
@@ -587,10 +586,10 @@ fn first_conda_overlap<'a>(
     None
 }
 
-async fn resolve_conda_packages(
+fn resolve_conda_packages(
     locked_conda: &[RepoDataRecord],
     pkg_cache_dir: &Path,
-    custom_conda_map: &BTreeMap<String, (PathBuf, rattler_conda_types::package::IndexJson)>,
+    custom_conda_map: &BTreeMap<String, CustomConda>,
     target_platform: Subdir,
 ) -> Result<(
     Vec<RepoDataRecord>,
@@ -624,7 +623,12 @@ async fn resolve_conda_packages(
             continue;
         }
 
-        if let Some((archive_path, index_json)) = custom_conda_map.get(&key) {
+        if let Some(CustomConda {
+            archive_path,
+            index_json,
+            ..
+        }) = custom_conda_map.get(&key)
+        {
             validate_conda_index_json(
                 index_json,
                 CondaIndexExpectation::LockedRecord {
@@ -650,7 +654,12 @@ async fn resolve_conda_packages(
     }
 
     let mut seen_unmatched_names: BTreeMap<PackageName, String> = BTreeMap::new();
-    for (key, (archive_path, index_json)) in custom_conda_map {
+    for (key, custom) in custom_conda_map {
+        let CustomConda {
+            archive_path,
+            index_json,
+            ..
+        } = custom;
         if used_custom_keys.contains(key) {
             continue;
         }
@@ -679,16 +688,7 @@ async fn resolve_conda_packages(
             "custom conda package",
         )?;
 
-        let record =
-            rattler_package_streaming::fs::repodata_record_from_package_archive(archive_path)
-                .await
-                .map_err(|err| {
-                    PkgError::Materialize(format!(
-                        "failed to inspect custom conda archive `{}`: {}",
-                        archive_path.display(),
-                        format_error_chain(&err)
-                    ))
-                })?;
+        let record = custom.record()?;
         let preflight = preflight_custom_conda_archive(archive_path, &record.package_record, key)?;
         custom_conda_count += 1;
         sources.insert(key.clone(), CondaPackageSource::CustomArchive(preflight));
