@@ -33,7 +33,7 @@ When `pkg-cache/` resides on a different filesystem or a read-only mount where h
 
 #### Scenario: An executable with a cross-package `$ORIGIN` dependency passes the audits
 - **WHEN** `inflexa-pkg materialize` runs offline in symlink mode from a read-only `pkg-cache/` on another mount, and an `ET_EXEC` file of one package with `DT_RPATH` `$ORIGIN/../lib` needs a library of another package
-- **THEN** each symlink of `--prefix` resolves inside `--prefix` or inside `pkg-cache/`, and `inflexa-pkg elf-audit` and `inflexa-pkg load-check` with `--pkg-cache` exit with code `0`, with no finding and no note
+- **THEN** each symlink of `--prefix` resolves inside `--prefix` or inside `pkg-cache/`, and `inflexa-pkg elf-audit` and `inflexa-pkg load-check` with `--pkg-cache` exit with code `0`, with no finding
 
 ### Requirement: Unpacking per-project custom-pkgs archives into the prefix
 When `--custom-pkgs` is provided, `inflexa-pkg materialize` SHALL unpack `custom-pkgs/*.conda` (and `custom-pkgs/*.whl`) archives into the target prefix so installed files are owned inside the prefix with no dangling temporary links.

@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::str::FromStr;
@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use uv_install_wheel::read_record;
 
 use crate::elf_audit::{Roots, display_rel, resolve_pkg_cache, resolve_prefix_dirs};
 use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
@@ -36,6 +37,21 @@ const MAX_PREFIX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAMESPACE_DEPTH: usize = 2;
 const R_FAIL_PREFIX: &str = "LOAD_CHECK_R_FAIL\t";
 const R_DONE_PREFIX: &str = "LOAD_CHECK_R_DONE\t";
+
+// CPython gives this message only after `dlopen` opened the file and the file has no `PyInit_`
+// symbol. `name` is the module whose file it opened, thus a broken extension in a package fails.
+// The ABI tag in the name of a file, such as `x.abi3.so`, says that the file is an extension.
+const PYTHON_DRIVER_SCRIPT: &str = r#"import importlib, sys
+name = sys.argv[1]
+try:
+    importlib.import_module(name)
+except ImportError as err:
+    last = name.rpartition(".")[2]
+    no_export = "dynamic module does not define module export function (PyInit_%s)"
+    is_library = (err.path or "").rpartition("/")[2] == last + ".so"
+    if err.name != name or str(err) != no_export % last or not is_library:
+        raise
+"#;
 
 const R_DRIVER_SCRIPT: &str = r#"con <- file("stdin", open = "r")
 pkgs <- readLines(con, warn = FALSE)
@@ -541,6 +557,100 @@ impl PrefixReader<'_> {
             }
         })
     }
+
+    fn conda_records(&self, failures: &mut Vec<CheckFailure>) -> Vec<PrefixRecord> {
+        let Ok(Some(conda_meta)) = self
+            .dir(&self.roots.prefix.join("conda-meta"))
+            .map_err(|f| failures.push(f))
+        else {
+            return Vec::new();
+        };
+        let mut json_files = Vec::new();
+        for (path, file_name) in self
+            .list(&conda_meta)
+            .map_err(|f| failures.push(f))
+            .unwrap_or_default()
+        {
+            if !file_name.to_str().is_some_and(|n| n.ends_with(".json")) {
+                continue;
+            }
+            if let Ok(Some(meta)) = self.metadata(&path).map_err(|f| failures.push(f))
+                && meta.is_file()
+            {
+                json_files.push(path);
+            }
+        }
+        json_files.sort();
+
+        let mut records = Vec::new();
+        for json_path in json_files {
+            let Ok(raw) = self
+                .read_to_string(&json_path, MAX_PREFIX_RECORD_BYTES)
+                .map_err(|f| failures.push(f))
+            else {
+                continue;
+            };
+            match PrefixRecord::from_str(&raw) {
+                Ok(record) => records.push(record),
+                Err(err) => {
+                    failures.push(self.failure(&json_path, "parse conda PrefixRecord", err));
+                }
+            }
+        }
+        records
+    }
+
+    fn site_packages(&self, failures: &mut Vec<CheckFailure>) -> Vec<PathBuf> {
+        let Ok(Some(lib_dir)) = self
+            .dir(&self.roots.prefix.join("lib"))
+            .map_err(|f| failures.push(f))
+        else {
+            return Vec::new();
+        };
+        let mut dirs = Vec::new();
+        for (path, name) in self
+            .list(&lib_dir)
+            .map_err(|f| failures.push(f))
+            .unwrap_or_default()
+        {
+            if !name.to_str().is_some_and(|name| name.starts_with("python")) {
+                continue;
+            }
+            if let Ok(Some(canon)) = self
+                .dir(&path.join("site-packages"))
+                .map_err(|f| failures.push(f))
+            {
+                dirs.push(canon);
+            }
+        }
+        dirs.sort();
+        dirs
+    }
+
+    /// The files of a wheel, relative to `site-packages`.
+    fn wheel_files(&self, dist_info: &Path) -> PrefixRead<Vec<String>> {
+        let record = dist_info.join("RECORD");
+        let text = self.read_to_string(&record, MAX_PREFIX_RECORD_BYTES)?;
+        let entries = read_record(text.as_bytes())
+            .map_err(|err| self.failure(&record, "parse wheel RECORD", err))?;
+        Ok(entries.into_iter().map(|entry| entry.path).collect())
+    }
+}
+
+/// The files of a conda package, relative to the prefix, without its directories.
+fn conda_files(record: &PrefixRecord) -> impl Iterator<Item = &Path> {
+    let paths = &record.paths_data.paths;
+    paths
+        .iter()
+        .filter(|entry| entry.path_type != PathType::Directory)
+        .map(|entry| entry.relative_path.as_path())
+        .chain(
+            record
+                .files
+                .iter()
+                .filter(|_| paths.is_empty())
+                .map(PathBuf::as_path),
+        )
 }
 
 fn python_module_stem(file_name: &str) -> Option<&str> {
@@ -558,44 +668,23 @@ fn is_importable_name(name: &str) -> bool {
 }
 
 fn discover_python_modules(roots: Roots<'_>) -> (Vec<String>, Vec<CheckFailure>) {
-    let prefix = roots.prefix;
     let reader = PrefixReader {
         roots,
         category: CheckCategory::Python,
     };
     let mut failures = Vec::new();
-    let Ok(Some(lib_dir)) = reader
-        .dir(&prefix.join("lib"))
-        .map_err(|f| failures.push(f))
-    else {
-        return (Vec::new(), failures);
-    };
-
-    let mut site_packages_dirs = Vec::new();
-    for (path, name) in reader
-        .list(&lib_dir)
-        .map_err(|f| failures.push(f))
-        .unwrap_or_default()
-    {
-        if !name.to_str().is_some_and(|name| name.starts_with("python")) {
-            continue;
-        }
-        if let Ok(Some(canon)) = reader
-            .dir(&path.join("site-packages"))
-            .map_err(|f| failures.push(f))
-        {
-            site_packages_dirs.push(canon);
-        }
-    }
-    site_packages_dirs.sort();
-
     let mut modules = BTreeSet::new();
-    for sp_dir in site_packages_dirs {
-        for (path, file_name) in reader
+    for sp_dir in reader.site_packages(&mut failures) {
+        let entries = reader
             .list(&sp_dir)
             .map_err(|f| failures.push(f))
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let first_name = |path: &str| path.split(['/', '.']).next().map(str::to_string);
+        let installed: HashSet<String> = entries
+            .iter()
+            .filter_map(|(_, name)| first_name(name.to_str()?))
+            .collect();
+        for (path, file_name) in entries {
             let Ok(Some(meta)) = reader.metadata(&path).map_err(|f| failures.push(f)) else {
                 continue;
             };
@@ -611,15 +700,34 @@ fn discover_python_modules(roots: Roots<'_>) -> (Vec<String>, Vec<CheckFailure>)
                         .read_to_string(&top_level, MAX_TOP_LEVEL_BYTES)
                         .map_err(|f| failures.push(f))
                 {
-                    modules.extend(
-                        content
-                            .lines()
-                            .map(|line| line.trim().replace('/', "."))
-                            .filter(|module| {
-                                is_valid_python_module_name(module)
-                                    && !is_skipped_python_module(module)
-                            }),
-                    );
+                    let (present, mut absent): (Vec<String>, Vec<String>) = content
+                        .lines()
+                        .map(|line| line.trim().replace('/', "."))
+                        .filter(|module| {
+                            is_valid_python_module_name(module) && !is_skipped_python_module(module)
+                        })
+                        .partition(|module| {
+                            module
+                                .split('.')
+                                .next()
+                                .is_some_and(|top| installed.contains(top))
+                        });
+                    // `setuptools` also lists directories of the source tree that the wheel does
+                    // not have. A name in `RECORD` is a module that is gone, and a distribution
+                    // with no file for each of its names is broken.
+                    if !present.is_empty() && !absent.is_empty() {
+                        let recorded: HashSet<String> = reader
+                            .wheel_files(&path)
+                            .map_err(|f| failures.push(f))
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|file| first_name(file))
+                            .collect();
+                        absent.retain(|module| {
+                            first_name(module).is_some_and(|top| recorded.contains(&top))
+                        });
+                    }
+                    modules.extend(present.into_iter().chain(absent));
                 }
             } else if meta.is_dir() && is_importable_name(name) {
                 if let Ok(canon_dir) = reader.resolve(&path).map_err(|f| failures.push(f)) {
@@ -851,7 +959,7 @@ async fn check_python_modules(
             // from sys.path[0] while keeping prefix site-packages and `.pth` execution intact).
             cmd.arg("-I")
                 .arg("-c")
-                .arg("import importlib, sys; importlib.import_module(sys.argv[1])")
+                .arg(PYTHON_DRIVER_SCRIPT)
                 .arg(&module_owned)
                 .current_dir(&cwd_owned)
                 .env_clear()
@@ -1198,77 +1306,28 @@ fn parse_r_fail_line(line: &str) -> Option<(String, String)> {
 }
 
 fn discover_cli_binaries(roots: Roots<'_>) -> (BTreeMap<PathBuf, String>, Vec<CheckFailure>) {
-    let prefix = roots.prefix;
     let reader = PrefixReader {
         roots,
         category: CheckCategory::Cli,
     };
     let mut failures = Vec::new();
-    let Ok(Some(conda_meta)) = reader
-        .dir(&prefix.join("conda-meta"))
-        .map_err(|f| failures.push(f))
-    else {
-        return (BTreeMap::new(), failures);
-    };
-
-    let mut json_files = Vec::new();
-    for (path, file_name) in reader
-        .list(&conda_meta)
-        .map_err(|f| failures.push(f))
-        .unwrap_or_default()
-    {
-        if !file_name.to_str().is_some_and(|n| n.ends_with(".json")) {
-            continue;
-        }
-        if let Ok(Some(meta)) = reader.metadata(&path).map_err(|f| failures.push(f))
-            && meta.is_file()
-        {
-            json_files.push(path);
-        }
-    }
-    json_files.sort();
-
     let mut binaries: BTreeMap<PathBuf, String> = BTreeMap::new();
-
-    for json_path in json_files {
-        let Ok(raw) = reader
-            .read_to_string(&json_path, MAX_PREFIX_RECORD_BYTES)
-            .map_err(|f| failures.push(f))
-        else {
-            continue;
-        };
-        let record = match PrefixRecord::from_str(&raw) {
-            Ok(rec) => rec,
-            Err(err) => {
-                failures.push(reader.failure(&json_path, "parse conda PrefixRecord", err));
-                continue;
-            }
-        };
-
-        let pkg_name = record.name().as_normalized().to_string();
-        if !record.paths_data.paths.is_empty() {
-            for entry in &record.paths_data.paths {
-                if entry.path_type == PathType::Directory {
-                    continue;
-                }
-                if is_direct_bin_path(&entry.relative_path) {
-                    binaries
-                        .entry(entry.relative_path.clone())
-                        .or_insert_with(|| pkg_name.clone());
-                }
-            }
-        } else {
-            for rel in &record.files {
-                if is_direct_bin_path(rel) {
-                    binaries
-                        .entry(rel.clone())
-                        .or_insert_with(|| pkg_name.clone());
-                }
-            }
+    for record in reader.conda_records(&mut failures) {
+        for rel in conda_files(&record).filter(|rel| is_direct_bin_path(rel)) {
+            binaries
+                .entry(rel.to_path_buf())
+                .or_insert_with(|| record.name().as_normalized().to_string());
         }
     }
-
     (binaries, failures)
+}
+
+// The kernel starts an ELF file and a file with an interpreter line. conda also gives the execute
+// bit to text files, such as the configuration file of a compiler.
+fn is_program_file(path: &Path) -> std::io::Result<bool> {
+    let mut start = Vec::with_capacity(4);
+    fs::File::open(path)?.take(4).read_to_end(&mut start)?;
+    Ok(start.starts_with(b"\x7fELF") || start.starts_with(b"#!"))
 }
 
 fn is_direct_bin_path(rel: &Path) -> bool {
@@ -1365,8 +1424,24 @@ async fn check_cli_binaries(
                     return CliCheckOutcome::Skipped;
                 }
             }
-            #[cfg(not(unix))]
-            let _ = meta;
+            // `execvp` of glibc starts an empty file with `/bin/sh`, which exits with 0.
+            if meta.len() == 0 {
+                return CliCheckOutcome::PreflightFailed(CheckFailure {
+                    target,
+                    ..reader.finding(&full_path, "installed executable is empty")
+                });
+            }
+
+            match is_program_file(&full_path) {
+                Ok(true) => {}
+                Ok(false) => return CliCheckOutcome::Skipped,
+                Err(err) => {
+                    return CliCheckOutcome::PreflightFailed(CheckFailure {
+                        target,
+                        ..reader.failure(&full_path, "read file", err)
+                    });
+                }
+            }
 
             let scratch = match WorkerScratch::new() {
                 Ok(s) => s,

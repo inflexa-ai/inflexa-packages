@@ -339,6 +339,17 @@ pub(crate) fn display_rel(path: &Path, prefix: &Path) -> String {
     }
 }
 
+// The root directory of the target system of a conda compiler. Only its linker reads it, thus its
+// programs never run, and a search path into it finds no library here.
+fn is_compiler_sysroot(path: &Path, prefix: &Path) -> bool {
+    const SYSROOTS: [&str; 2] = [
+        "x86_64-conda-linux-gnu/sysroot",
+        "aarch64-conda-linux-gnu/sysroot",
+    ];
+    path.strip_prefix(prefix)
+        .is_ok_and(|rel| SYSROOTS.iter().any(|sysroot| rel == Path::new(sysroot)))
+}
+
 // Gives the audited ELF count (`parsed_elfs`), walked prefix ELF entries (including same-dir
 // intra-prefix ELF symlink aliases for `compare-ldd.py`, KF54), and failures.
 fn audit_single_prefix(
@@ -360,6 +371,8 @@ fn audit_single_prefix(
     for entry in WalkDir::new(roots.prefix)
         .follow_links(false)
         .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| !is_compiler_sysroot(entry.path(), roots.prefix))
     {
         let entry = match entry {
             Ok(e) => e,
@@ -629,10 +642,24 @@ impl PrefixAuditor<'_> {
         }
     }
 
+    // `ld.so` searches the `DT_RPATH` of the main program last for each object without a
+    // `DT_RUNPATH`. The main program of a library in `lib/pythonX.Y/site-packages` is
+    // `bin/pythonX.Y`. The main program of each other library is not known. A program has only its
+    // own `DT_RPATH`, also in `site-packages`.
+    fn main_program_rpaths(&self, root: &Path) -> Vec<PathBuf> {
+        if self.parsed_elfs.get(root).is_some_and(|elf| elf.is_program) {
+            return Vec::new();
+        }
+        python_of_site_packages(root, self.roots.prefix)
+            .and_then(|path| self.parsed_elfs.get(self.dir_entries.get(&path)?))
+            .map(|elf| elf.own_rpaths.clone())
+            .unwrap_or_default()
+    }
+
     fn collect_transitive_reachable(&mut self, root: &Path) -> HashSet<PathBuf> {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
-        queue.push_back((root.to_path_buf(), Vec::new()));
+        queue.push_back((root.to_path_buf(), self.main_program_rpaths(root)));
 
         while let Some((elf_path, inherited_rpaths)) = queue.pop_front() {
             if !seen.insert(elf_path.clone()) {
@@ -662,7 +689,7 @@ impl PrefixAuditor<'_> {
         let mut visited_in_root: HashSet<PathBuf> = HashSet::new();
         let mut queue: VecDeque<(PathBuf, Vec<PathBuf>)> = VecDeque::new();
 
-        queue.push_back((root.to_path_buf(), Vec::new()));
+        queue.push_back((root.to_path_buf(), self.main_program_rpaths(root)));
 
         while let Some((elf_path, inherited_rpaths)) = queue.pop_front() {
             if !visited_in_root.insert(elf_path.clone()) {
@@ -838,13 +865,27 @@ impl PrefixAuditor<'_> {
     }
 }
 
+fn python_of_site_packages(library: &Path, prefix: &Path) -> Option<PathBuf> {
+    let mut components = library.strip_prefix(prefix).ok()?.components();
+    let (lib, python, site_packages) = (
+        components.next()?.as_os_str(),
+        components.next()?.as_os_str(),
+        components.next()?.as_os_str(),
+    );
+    (lib == "lib"
+        && python.as_encoded_bytes().starts_with(b"python")
+        && site_packages == "site-packages")
+        .then(|| prefix.join("bin").join(python))
+}
+
 fn effective_search_dirs(
     elf: &ParsedElf,
     inherited_rpaths: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     if elf.has_runpath {
-        // Per ld.so(8), DT_RUNPATH supersedes both own and inherited DT_RPATH and is not inherited.
-        (elf.own_runpaths.clone(), Vec::new(), false)
+        // `DT_RUNPATH` replaces each `DT_RPATH` for this object only. `ld.so` still searches the
+        // `DT_RPATH` of its loaders for a dependency that has no `DT_RUNPATH`.
+        (elf.own_runpaths.clone(), inherited_rpaths.to_vec(), false)
     } else {
         let (combined, exceeded) = merge_unique_paths(&elf.own_rpaths, inherited_rpaths);
         let inherited = combined.clone();
@@ -1360,7 +1401,7 @@ fn collect_search_dirs(
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 if !nearest_existing_ancestor_in_roots(&expanded, roots)
-                    && !is_inert_absent_absolute_rpath(segment, &expanded, other_prefixes)
+                    && !is_inert_absent_rpath(segment, origin_dir, other_prefixes)
                 {
                     errors.push(format!(
                         "unsafe {tag_name} entry `{segment}` points outside prefix"
@@ -1376,98 +1417,86 @@ fn collect_search_dirs(
     }
 }
 
-// Invariant: an absolute RPATH outside the roots whose path does not exist in the image is inert;
-// nothing under our control can create it.
+// Invariant: a search path outside the roots that does not exist is inert when only root can make
+// it. The answer is a fact of the place of the prefix: `$ORIGIN/../../src` is `/opt/src` for
+// `/opt/env`, and a directory that the owner of the environment can make for a project environment.
 //
-// Only a literal absolute path (containing no `$` dynamic string token such as `$ORIGIN`,
-// `$LIB`, or `$PLATFORM` and no `..` traversal) outside managed prefixes (`/opt/env`,
-// `/opt/tools`, `/opt/build`, and every other audited `--prefix`) whose first absent component
-// has a real, non-dangling canonical parent chain where every existing ancestor up to `/` is
-// root-owned with neither group-write nor world-write bits (`mode & 0o022 == 0`) satisfies
-// this predicate.
-fn is_inert_absent_absolute_rpath(
-    raw_segment: &str,
-    expanded: &Path,
-    other_prefixes: &[PathBuf],
-) -> bool {
+// The path is absolute, or it starts with `$ORIGIN` and the `..` components that leave the prefix.
+// It holds no other `$` token (`$LIB`, `$PLATFORM`) and no other `..`. Each directory that the
+// lookup of a name reads is outside the managed prefixes, and it and each of its ancestors belong
+// to root without a group or world write bit.
+fn is_inert_absent_rpath(raw_segment: &str, origin_dir: &Path, other_prefixes: &[PathBuf]) -> bool {
     #[cfg(unix)]
     {
-        is_inert_absent_absolute_rpath_with_dir_policy(
+        is_inert_absent_rpath_with_dir_policy(
             raw_segment,
-            expanded,
+            origin_dir,
             other_prefixes,
             is_root_owned_non_writable_dir,
         )
     }
     #[cfg(not(unix))]
     {
-        let _ = (raw_segment, expanded, other_prefixes);
+        let _ = (raw_segment, origin_dir, other_prefixes);
         false
     }
 }
 
 #[cfg(unix)]
-fn is_inert_absent_absolute_rpath_with_dir_policy<F>(
+fn is_inert_absent_rpath_with_dir_policy<F>(
     raw_segment: &str,
-    expanded: &Path,
+    origin_dir: &Path,
     other_prefixes: &[PathBuf],
     is_safe_dir: F,
 ) -> bool
 where
     F: Fn(&Path) -> bool,
 {
-    if !raw_segment.starts_with('/')
-        || raw_segment.contains('$')
-        || expanded != Path::new(raw_segment)
+    let from_origin = ["$ORIGIN/", "${ORIGIN}/"]
+        .iter()
+        .find_map(|token| raw_segment.strip_prefix(token));
+    let (start, rest) = match (from_origin, raw_segment.strip_prefix('/')) {
+        (Some(rest), _) => (origin_dir, rest),
+        (None, Some(rest)) => (Path::new("/"), rest),
+        (None, None) => return false,
+    };
+    let Ok(mut dir) = fs::canonicalize(start) else {
+        return false;
+    };
+    if rest.contains('$')
+        || (from_origin.is_none()
+            && is_under_managed_prefix(Path::new(raw_segment), other_prefixes))
     {
         return false;
     }
-    let mut normal_parts = Vec::new();
-    for component in expanded.components() {
+
+    let mut names = Vec::new();
+    for component in Path::new(rest).components() {
         match component {
             Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => normal_parts.push(part),
+            Component::ParentDir if from_origin.is_some() && names.is_empty() => {
+                dir.pop();
+            }
+            Component::Normal(name) => names.push(name),
             Component::ParentDir | Component::Prefix(_) => return false,
         }
     }
-    if is_under_managed_prefix(expanded, other_prefixes) {
-        return false;
-    }
 
-    let Ok(mut canonical_ancestor) = fs::canonicalize("/") else {
-        return false;
-    };
-    if !is_safe_ancestor_chain(&canonical_ancestor, other_prefixes, &is_safe_dir) {
-        return false;
-    }
-    let mut cur = PathBuf::from("/");
-    for (idx, part) in normal_parts.iter().enumerate() {
-        cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.file_type().is_dir() {
-                    let Ok(resolved) = fs::canonicalize(&cur) else {
-                        return false;
-                    };
-                    if !resolved.is_dir()
-                        || !is_safe_ancestor_chain(&resolved, other_prefixes, &is_safe_dir)
-                    {
-                        return false;
-                    }
-                    canonical_ancestor = resolved;
-                } else {
-                    return false;
-                }
-            }
+    for (idx, name) in names.iter().enumerate() {
+        if !is_safe_ancestor_chain(&dir, other_prefixes, &is_safe_dir) {
+            return false;
+        }
+        let next = dir.join(name);
+        match fs::symlink_metadata(&next) {
+            Ok(_) => match fs::canonicalize(&next) {
+                Ok(resolved) if resolved.is_dir() => dir = resolved,
+                _ => return false,
+            },
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                let mut canonical_target = canonical_ancestor.clone();
-                for remaining in &normal_parts[idx..] {
-                    canonical_target.push(remaining);
-                }
-                if is_under_managed_prefix(&canonical_target, other_prefixes) {
-                    return false;
-                }
-                return is_safe_ancestor_chain(&canonical_ancestor, other_prefixes, &is_safe_dir);
+                let target: PathBuf = std::iter::once(dir.as_os_str())
+                    .chain(names[idx..].iter().copied())
+                    .collect();
+                return !is_under_managed_prefix(&target, other_prefixes);
             }
             Err(_) => return false,
         }
@@ -1807,14 +1836,14 @@ mod tests {
     #[test]
     fn inert_rpath_predicate_rejects_root_owned_other_prefix_dynamic_tokens_and_files() {
         // `/usr` is root-owned (`uid 0`) and non-group/world-writable on Linux and macOS.
-        let root_absent = Path::new("/usr/inflexa-nonexistent-inert-test/lib");
-        let root_absent_str = root_absent.to_str().expect("utf8");
+        let root_absent = "/usr/inflexa-nonexistent-inert-test/lib";
+        let origin = Path::new("/usr/lib");
         assert!(
-            is_inert_absent_absolute_rpath(root_absent_str, root_absent, &[]),
+            is_inert_absent_rpath(root_absent, origin, &[]),
             "absent path under root-owned /usr must be inert when /usr is not in other_prefixes"
         );
         assert!(
-            !is_inert_absent_absolute_rpath(root_absent_str, root_absent, &[PathBuf::from("/usr")]),
+            !is_inert_absent_rpath(root_absent, origin, &[PathBuf::from("/usr")]),
             "absent path under a root-owned directory listed in other_prefixes must NOT be inert"
         );
 
@@ -1828,15 +1857,15 @@ mod tests {
             "/usr/$ORIGIN/inflexa-nonexistent",
         ] {
             assert!(
-                !is_inert_absent_absolute_rpath(dst, Path::new(dst), &[]),
+                !is_inert_absent_rpath(dst, origin, &[]),
                 "dynamic string token `{dst}` must NOT be treated as an inert literal path"
             );
         }
 
         // An absent path below an existing regular file under a root-owned dir is not a dir chain.
-        let under_file = Path::new("/bin/sh/inflexa-nonexistent");
+        let under_file = "/bin/sh/inflexa-nonexistent";
         assert!(
-            !is_inert_absent_absolute_rpath(under_file.to_str().expect("utf8"), under_file, &[]),
+            !is_inert_absent_rpath(under_file, origin, &[]),
             "path whose existing component is a regular file must NOT be inert"
         );
     }
@@ -1854,12 +1883,7 @@ mod tests {
         let plain_absent = root.join("absent-dir/lib");
         let plain_str = plain_absent.to_str().expect("utf8");
         assert!(
-            is_inert_absent_absolute_rpath_with_dir_policy(
-                plain_str,
-                &plain_absent,
-                &[],
-                accept_existing_dir,
-            ),
+            is_inert_absent_rpath_with_dir_policy(plain_str, &root, &[], accept_existing_dir),
             "positive control under accepted directory must be inert"
         );
 
@@ -1869,9 +1893,9 @@ mod tests {
         let through_dangling = dangling.join("lib");
         let through_dangling_str = through_dangling.to_str().expect("utf8");
         assert!(
-            !is_inert_absent_absolute_rpath_with_dir_policy(
+            !is_inert_absent_rpath_with_dir_policy(
                 through_dangling_str,
-                &through_dangling,
+                &root,
                 &[],
                 accept_existing_dir,
             ),
@@ -1888,22 +1912,68 @@ mod tests {
         let via_alias = alias_parent.join("audited-env/lib");
         let via_alias_str = via_alias.to_str().expect("utf8");
         assert!(
-            is_inert_absent_absolute_rpath_with_dir_policy(
-                via_alias_str,
-                &via_alias,
-                &[],
-                accept_existing_dir,
-            ),
+            is_inert_absent_rpath_with_dir_policy(via_alias_str, &root, &[], accept_existing_dir),
             "same symlinked absent path must pass when target child is NOT in other_prefixes"
         );
         assert!(
-            !is_inert_absent_absolute_rpath_with_dir_policy(
+            !is_inert_absent_rpath_with_dir_policy(
                 via_alias_str,
-                &via_alias,
+                &root,
                 &[managed_child],
                 accept_existing_dir,
             ),
             "symlinked absent path resolving into an audited prefix must NOT be inert (KF30)"
         );
+        assert!(
+            !is_inert_absent_rpath_with_dir_policy(
+                via_alias_str,
+                &root,
+                std::slice::from_ref(&via_alias),
+                accept_existing_dir,
+            ),
+            "the text of the entry names an audited prefix, thus it must NOT be inert"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inert_rpath_predicate_follows_origin_to_the_directory_that_holds_the_absent_path() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let opt = fs::canonicalize(tmp.path())
+            .expect("canonical tempdir")
+            .join("opt");
+        let origin = opt.join("env/lib");
+        fs::create_dir_all(&origin).expect("create the prefix");
+        fs::create_dir_all(opt.join("other/sub")).expect("create a second prefix");
+        let inert = |rpath: &str, writable: &Path| {
+            is_inert_absent_rpath_with_dir_policy(
+                rpath,
+                &origin,
+                &[opt.join("other")],
+                |dir: &Path| dir != writable,
+            )
+        };
+        let nowhere = Path::new("/nowhere");
+
+        assert!(inert("$ORIGIN/../../src", nowhere));
+        assert!(inert("${ORIGIN}/../../src/lib", nowhere));
+        // The owner of the prefix can change the prefix in each case, thus only the directory that
+        // gets `src` counts.
+        assert!(inert("$ORIGIN/../../src", &opt.join("env")));
+        assert!(!inert("$ORIGIN/../../src", &opt));
+        assert!(!inert("$ORIGIN/../../src", Path::new("/")));
+
+        for rpath in [
+            "$ORIGIN/../../other/absent",
+            "$ORIGIN/../../other/sub/../../src",
+            "$ORIGIN/../../src/../lib",
+            "$ORIGIN/../../$LIB",
+            "$ORIGIN/../..",
+            "$ORIGIN_DIR/../../src",
+            "$ORIGIN",
+            "src",
+        ] {
+            assert!(!inert(rpath, nowhere), "{rpath}");
+        }
     }
 }
