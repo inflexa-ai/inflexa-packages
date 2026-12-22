@@ -223,11 +223,6 @@ repo = "Danko-Lab/BayesPrism"
 subdir = "BayesPrism"
 commit = "19052052a6f30833b27e2148294459b0ba2f923e"
 
-# Immune deconvolution
-[[github]]
-repo = "omnideconv/immunedeconv"
-commit = "b3fce49bb27b5ae14127e98d94ec95b75b57f94b"
-
 # CyTOF batch correction
 [[github]]
 repo = "saeyslab/CytoNorm"
@@ -297,6 +292,11 @@ commit = "01924c0999bb660064da8d3e1561615ac6efb76f"
 repo = "kharchenkolab/numbat"
 commit = "b444f3c51f1ed38f400b2b8bc435cd40fabe6f4e"
 
+[[github]]
+# CRAN archived RPMM on 2026-11-30 (ChAMP imports it); CRAN mirror at RPMM 1.25.
+repo = "cran/RPMM"
+commit = "7cae8050edf089b1a4dd5c476ed40820736027c9"
+
 # Pinned non-GitHub git sources
 [[git]]
 # Deprecated and dropped from Bioconductor 3.23; pinned to RELEASE_3_22 (DEP 1.32.0).
@@ -310,3 +310,9 @@ commit = "251eef42dac5d6e648742ab8b79b8322d6218533"
 name = "cosmosR"
 url = "https://git.bioconductor.org/packages/cosmosR"
 commit = "208168d0e76b3e31f108ae38e08775f32cfececb"
+
+[[git]]
+# Absent from Bioconductor 3.24 Linux PACKAGES (cosmosR imports it); pinned to RELEASE_3_24 (decoupleR 2.20.0).
+name = "decoupleR"
+url = "https://git.bioconductor.org/packages/decoupleR"
+commit = "c67f906f6ea1b6feeb4593e7ce15980eca8a5fee"
