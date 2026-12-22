@@ -202,8 +202,7 @@ pub fn map_system_requirements(text: &str) -> Mapped {
 /// An explicit, per-package change on top of the rules, with its reason.
 pub struct Override {
     /// The environment variables of the build, as `(name, value)`. The shell
-    /// expands a value such as `$PWD` only next to our own commands:
-    /// `rattler-build` quotes the variables of a published script.
+    /// expands a value such as `$PWD`.
     pub script_env: Vec<(&'static str, &'static str)>,
     pub sources: Vec<Source>,
     /// The rules of `rstudio/r-system-requirements` that the override

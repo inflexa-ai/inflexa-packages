@@ -65,10 +65,7 @@ pub struct BuildContext {
 fn dedup(items: Vec<String>) -> Vec<String> {
     let constrained: BTreeSet<String> = items
         .iter()
-        .filter_map(|item| {
-            let end = item.find(|c: char| c.is_whitespace() || "<>=!~".contains(c))?;
-            Some(item[..end].to_string())
-        })
+        .filter_map(|item| Some(item.split_once(' ')?.0.to_string()))
         .collect();
     let mut seen = BTreeSet::new();
     items
@@ -79,6 +76,12 @@ fn dedup(items: Vec<String>) -> Vec<String> {
 
 fn archive_name(package: &Package) -> String {
     format!("{}_{}.tar.gz", package.name, package.r_version)
+}
+
+/// The package and the R version of `<Package>_<R version>.tar.gz`.
+pub(crate) fn parse_archive_name(file: &str) -> Option<(&str, r_description::Version)> {
+    let (name, version) = file.strip_suffix(".tar.gz")?.split_once('_')?;
+    Some((name, version.parse().ok()?))
 }
 
 fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
