@@ -51,6 +51,9 @@ pub struct UrlSource {
     pub sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_directory: Option<String>,
+    /// The patches of the recipe directory, in the order to apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,11 +74,19 @@ pub struct Build {
     pub number: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noarch: Option<String>,
-    /// The commands of the build, in order. rattler-build writes a list as a
-    /// script with one command per line.
-    pub script: Vec<String>,
+    pub script: Script,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_linking: Option<DynamicLinking>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Script {
+    /// The commands of the build, in order. rattler-build writes a list as a
+    /// script with one command per line.
+    Commands(Vec<String>),
+    /// A script of the recipe directory.
+    File { file: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -134,6 +145,7 @@ mod tests {
                     ],
                     sha256: Some("abc".to_string()),
                     target_directory: None,
+                    patches: Vec::new(),
                 }),
                 Source::Conditional(Conditional {
                     condition: "linux and x86_64".to_string(),
@@ -143,17 +155,18 @@ mod tests {
                         ],
                         sha256: Some("6b3c".to_string()),
                         target_directory: Some(".deps".to_string()),
+                        patches: Vec::new(),
                     })],
                 }),
             ],
             build: Build {
                 number: 0,
                 noarch: None,
-                script: vec![
+                script: Script::Commands(vec![
                     "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"".to_string(),
                     "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"".to_string(),
                     "R CMD INSTALL --build .".to_string(),
-                ],
+                ]),
                 dynamic_linking: Some(DynamicLinking {
                     rpaths: vec!["lib/R/lib/".to_string(), "lib/".to_string()],
                 }),
@@ -258,7 +271,7 @@ mod tests {
             build: Build {
                 number: 0,
                 noarch: Some("generic".to_string()),
-                script: vec!["R CMD INSTALL --build .".to_string()],
+                script: Script::Commands(vec!["R CMD INSTALL --build .".to_string()]),
                 dynamic_linking: None,
             },
             requirements: Requirements {

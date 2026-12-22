@@ -2,6 +2,8 @@
 //! archives from memory, so that no test reaches CRAN, Bioconductor, or
 //! GitHub. A `[[git]]` URL maps to a local git repository.
 
+#![allow(dead_code, reason = "each test binary uses a part of the helpers")]
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -147,6 +149,13 @@ pub fn md5_hex(bytes: &[u8]) -> String {
     let mut md5 = rattler_digest::Md5::default();
     md5.update(bytes);
     hex::encode(md5.finalize())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use rattler_digest::digest::Digest;
+    let mut sha256 = rattler_digest::Sha256::default();
+    sha256.update(bytes);
+    hex::encode(sha256.finalize())
 }
 
 /// The state of one `PACKAGES` index after the fixtures are loaded.

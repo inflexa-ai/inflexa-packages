@@ -100,13 +100,13 @@ struct PastLimit {
 
 /// A reader that obeys a `Budget`: a file, a gzip stream, an archive, or an
 /// entry of an archive.
-struct Bounded<R> {
+pub(crate) struct Bounded<R> {
     inner: R,
     budget: Budget,
 }
 
 impl<R: Read> Bounded<R> {
-    fn new(inner: R, max_bytes: usize) -> Self {
+    pub(crate) fn new(inner: R, max_bytes: usize) -> Self {
         Self {
             inner,
             budget: Budget::new(max_bytes),
@@ -131,7 +131,7 @@ impl<R: Read> Read for Bounded<R> {
     }
 }
 
-fn from_io(err: io::Error) -> FetchError {
+pub(crate) fn from_io(err: io::Error) -> FetchError {
     match err
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<PastLimit>())
@@ -143,7 +143,7 @@ fn from_io(err: io::Error) -> FetchError {
     }
 }
 
-fn read_bounded(reader: impl Read, max_bytes: usize) -> FetchResult<Vec<u8>> {
+pub(crate) fn read_bounded(reader: impl Read, max_bytes: usize) -> FetchResult<Vec<u8>> {
     let mut out = Vec::new();
     Bounded::new(reader, max_bytes)
         .read_to_end(&mut out)
@@ -623,7 +623,7 @@ fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballF
 }
 
 /// Each gzip member of the archive, through the limit on the expanded size.
-fn expanded(file: &File, max_bytes: usize) -> Bounded<MultiGzDecoder<BufReader<&File>>> {
+pub(crate) fn expanded(file: &File, max_bytes: usize) -> Bounded<MultiGzDecoder<BufReader<&File>>> {
     Bounded::new(MultiGzDecoder::new(BufReader::new(file)), max_bytes)
 }
 

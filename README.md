@@ -11,6 +11,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `ARCHITECTURE.md`: settled architecture decisions, shared interface contracts, and traps.
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
+- `r-published.json`: the pinned conda-forge and bioconda archives whose recipes give the build facts of the compiled R packages. Only `inflexa-r-recipes generate --update-published` writes it.
 - `crates/inflexa-catalog`: CI and repository tools for R source pins (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
@@ -97,11 +98,21 @@ cargo run --locked -p inflexa-pkg -- solve --json-schema
 ```bash
 cargo run --locked -p inflexa-r-recipes -- generate \
   --sources r-sources.toml \
+  --published r-published.json \
   --channel https://packages.inflexa.dev \
   --out recipes
 ```
 
 `--sources` reads the pinned sources of the catalog. Without `--sources`, pass ad hoc roots: repeatable `--cran <name>`, `--bioc <name>`, and `--github owner/repo[/subdir][@ref]`. A `--cran` root that the CRAN index lacks resolves to the newest archive of the CRAN `Archive/` directory. A `--github` tag or branch resolves to a commit, and the recipe pins that commit.
+
+`--published` reads `r-published.json`. For each compiled package, this file pins the archive of conda-forge or bioconda whose recipe gives the system packages, the build script, and the patches. A row with `null` tells that no usable recipe is published. For such a package, and without `--published`, the generator translates the `SystemRequirements` field. If a compiled package has no row, the generator fails with exit code `2` and names the package. To write the file again from the newest published archives, run this command and examine the diff, because each new archive can bring a new build script:
+
+```bash
+cargo run --locked -p inflexa-r-recipes -- generate \
+  --sources r-sources.toml \
+  --published r-published.json \
+  --update-published
+```
 
 `--channel` skips a package whose name and version the channel has. If a channel subdir returns HTTP 404, the generator uses an empty subdir. If a dependency is in no index and no source, the generator fails with exit code `2` and names the dependency and the packages that need it. For a large closure, set `GITHUB_TOKEN` to prevent the anonymous rate limit of the GitHub API. Use a fine-grained token with read-only access to public repositories only. The generator sends the token to `https://api.github.com` only, but the `Remotes:` field of an upstream `DESCRIPTION` selects the repositories that it reads. Run `inflexa-r-recipes --help` to list the exit codes.
 

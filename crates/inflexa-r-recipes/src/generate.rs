@@ -2,27 +2,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use inflexa_catalog::r_sources::{GitSource, GithubSource, RSources};
 use serde_json::Value as Json;
 use url::Url;
 
-use crate::builder::{BuildContext, PackageFacts, build_recipe};
+use crate::builder::{BuildContext, PackageFacts, build_recipe, is_compiled};
 use crate::dcf::{Description, IndexEntry, Remote, parse_index};
-use crate::error::RecipeError;
+use crate::error::{RecipeError, Sanitized};
 use crate::fetch::{
     BIOCONDUCTOR_URL, CRAN_URL, ChannelVersions, Fetch, FetchError, GITHUB_API, GitHubRef,
     MAX_API_BYTES, MAX_DOCUMENT_BYTES, MAX_INDEX_BYTES, MAX_TARBALL_BYTES, TarballFacts,
     channel_versions, gunzip_bounded, is_commit_sha, map_fetch_error, parse_github_ref,
     scan_tarball, url,
 };
+use crate::published::{self, Copied, Pin, Pins, Published, Taken};
 use crate::recipe::Recipe;
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
+use crate::sysreqs::Mapped;
 use inflexa_catalog::r_sources::is_valid_r_name;
 use rattler_conda_types::Version;
+use tempfile::TempPath;
 
 pub const DEFAULT_BIOCONDUCTOR_VERSION: &str = "3.24";
 /// Source archives that download at the same time.
@@ -41,6 +45,10 @@ pub struct GenerateRequest {
     pub github_roots: Vec<String>,
     /// The channel whose packages are skipped, as a URL.
     pub channel: Option<String>,
+    /// `r-published.json`. `None` for the `SystemRequirements` rules only.
+    pub published_path: Option<PathBuf>,
+    /// Write `published_path` from the indexes of conda-forge and bioconda.
+    pub update_published: bool,
     pub out_dir: PathBuf,
 }
 
@@ -60,6 +68,8 @@ pub struct GenerateReport {
     /// The R package and the rules that its `SystemRequirements` matched
     /// without a `conda-forge` counterpart.
     pub unmapped: BTreeMap<String, Vec<String>>,
+    /// The R package and the parts of its published recipe that do not apply.
+    pub published: BTreeMap<String, Vec<String>>,
     /// `owner/repo@ref -> commit` of each GitHub ref that resolved to a commit.
     pub resolved: Vec<String>,
     /// `name -> name_version.tar.gz` of each root that came from the CRAN archive.
@@ -94,6 +104,11 @@ impl fmt::Display for GenerateReport {
                 rules.join(", ")
             )?;
         }
+        for (package, notes) in &self.published {
+            for note in notes {
+                writeln!(f, "note {package}: {}", Sanitized(note))?;
+            }
+        }
         Ok(())
     }
 }
@@ -111,6 +126,21 @@ struct Built {
     recipe: Recipe,
     /// The matched rules without a conda-forge counterpart, by R package.
     unmapped: BTreeMap<String, Vec<String>>,
+    /// The files of the published recipe that the script needs.
+    files: BTreeMap<String, Vec<u8>>,
+    /// The R package and the notes on its published recipe.
+    published: (String, Vec<String>),
+    /// The row of the package in the updated `r-published.json`.
+    row: Option<Option<Pin>>,
+}
+
+/// Where the published recipes of a run come from.
+enum PublishedSource {
+    /// The `SystemRequirements` rules only.
+    Rules,
+    Pinned(Pins),
+    /// The newest archive of each R package, to pin.
+    Newest(BTreeMap<String, Pin>),
 }
 
 /// An explicit source of the catalog or of the command line.
@@ -122,10 +152,31 @@ enum ExplicitSource {
 
 /// The facts of a package that came from the CRAN archive: the generator
 /// downloaded and scanned its archive before the resolution.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ArchiveFacts {
     sha256: String,
     has_src: bool,
+    archive: Arc<TempPath>,
+}
+
+/// The facts of one package from its source.
+struct SourceFacts {
+    sha256: Option<String>,
+    has_src: bool,
+    description: Description,
+    /// The R source archive, which goes with its last user. `None` for a git
+    /// tree.
+    archive: Option<Arc<TempPath>>,
+}
+
+/// What the published recipe gives to one compiled package.
+#[derive(Default)]
+struct FromPublished {
+    taken: Option<Taken>,
+    /// What the report tells about the package.
+    notes: Vec<String>,
+    /// The row of the package in the updated `r-published.json`.
+    row: Option<Option<Pin>>,
 }
 
 /// The state of one run.
@@ -170,9 +221,48 @@ pub struct ValidatedRequest {
     github_roots: Vec<GitHubRef>,
     /// The channel, and the label that names it in an error.
     channel: Option<(Url, String)>,
+    published: PublishedRequest,
     out_dir: PathBuf,
     /// The names of the catalog lists and of the index roots.
     seen: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+enum PublishedRequest {
+    Rules,
+    Pinned(Pins),
+    /// Write the pins to this file.
+    Update(PathBuf),
+}
+
+/// An update writes the rows of the compiled closure of the catalog: a root
+/// next to the catalog would add rows, and a channel would leave rows out.
+fn validate_published(request: &GenerateRequest) -> Result<PublishedRequest> {
+    let Some(path) = &request.published_path else {
+        if request.update_published {
+            return Err(RecipeError::usage("--update-published needs --published"));
+        }
+        return Ok(PublishedRequest::Rules);
+    };
+    if !request.update_published {
+        return Ok(PublishedRequest::Pinned(Pins::read(path)?));
+    }
+    if request.sources_path.is_none() {
+        return Err(RecipeError::usage("--update-published needs --sources"));
+    }
+    for (flag, given) in [
+        ("--channel", request.channel.is_some()),
+        ("--cran", !request.cran_roots.is_empty()),
+        ("--bioc", !request.bioc_roots.is_empty()),
+        ("--github", !request.github_roots.is_empty()),
+    ] {
+        if given {
+            return Err(RecipeError::usage(format!(
+                "--update-published does not go with {flag}: it changes the set of rows"
+            )));
+        }
+    }
+    Ok(PublishedRequest::Update(path.clone()))
 }
 
 /// Check each argument of the request and make the output directory. It
@@ -226,6 +316,7 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
         }
         None => None,
     };
+    let published = validate_published(request)?;
     let mut seen = sources.as_ref().map(catalog_names).unwrap_or_default();
     for (flag, names) in [
         ("--cran", &request.cran_roots),
@@ -243,6 +334,7 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
         bioc_roots: request.bioc_roots.clone(),
         github_roots,
         channel,
+        published,
         out_dir: request.out_dir.clone(),
         seen,
     })
@@ -318,6 +410,18 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
         None => ChannelVersions::default(),
     };
 
+    let published = match &request.published {
+        PublishedRequest::Rules => PublishedSource::Rules,
+        PublishedRequest::Pinned(pins) => PublishedSource::Pinned(pins.clone()),
+        PublishedRequest::Update(_) => {
+            let names = closure
+                .iter()
+                .map(|package| package.name.to_ascii_lowercase())
+                .collect();
+            PublishedSource::Newest(published::newest(fetch, &names).await?)
+        }
+    };
+
     let context = BuildContext {
         bioc_version: run.bioc_version.clone(),
     };
@@ -325,7 +429,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
     // The first error drops the futures in flight, so that no other archive
     // downloads after a failure.
     let outcomes: Vec<Outcome> = stream::iter(packages)
-        .map(|package| generate_package(&run, &context, &channel, package))
+        .map(|package| generate_package(&run, &context, &channel, &published, package))
         .buffer_unordered(MAX_CONCURRENT_DOWNLOADS)
         .try_collect()
         .await?;
@@ -336,15 +440,26 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             Outcome::Skipped(conda_name) => run.report.skipped.push(conda_name),
         }
     }
+    let mut pins = Pins::default();
     for built in built {
-        let path = write_recipe(&run.out_dir, &built.conda_name, &built.recipe)?;
+        let path = write_recipe(&run.out_dir, &built)?;
         run.report.unmapped.extend(built.unmapped);
+        let (package, notes) = built.published;
+        if !notes.is_empty() {
+            run.report.published.insert(package, notes);
+        }
+        if let Some(pin) = built.row {
+            pins.0.insert(built.conda_name.clone(), pin);
+        }
         run.report.written.push(Written {
             conda_name: built.conda_name,
             version: built.version,
             noarch: built.recipe.build.noarch.is_some(),
             path,
         });
+    }
+    if let PublishedRequest::Update(path) = &request.published {
+        write_file(path, pins.to_string().as_bytes())?;
     }
     run.report
         .written
@@ -359,6 +474,7 @@ async fn generate_package(
     run: &Run<'_>,
     context: &BuildContext,
     channel: &ChannelVersions,
+    published: &PublishedSource,
     package: crate::resolve::Package,
 ) -> Result<Outcome> {
     let conda_name = format!("r-{}", package.name.to_ascii_lowercase());
@@ -371,19 +487,37 @@ async fn generate_package(
     if channel.has(&conda_name, &version) {
         return Ok(Outcome::Skipped(conda_name));
     }
-    let (sha256, has_src, description) = package_facts(run, &package).await?;
-    let mapped = description
-        .system_requirements
-        .as_deref()
-        .map(crate::sysreqs::map_system_requirements)
-        .unwrap_or_default();
+    let SourceFacts {
+        sha256,
+        has_src,
+        description,
+        archive,
+    } = package_facts(run, &package).await?;
+    let override_ = crate::sysreqs::override_for(&package.name);
+    let FromPublished { taken, notes, row } =
+        if override_.is_none() && is_compiled(&package, description.needs_compilation, has_src) {
+            let archive = archive.as_deref().map(|path| &**path);
+            take_published(run, published, &conda_name, &package, archive).await?
+        } else {
+            FromPublished::default()
+        };
+    drop(archive);
+    let rules = match &taken {
+        Some(_) => Mapped::default(),
+        None => description
+            .system_requirements
+            .as_deref()
+            .map(crate::sysreqs::map_system_requirements)
+            .unwrap_or_default(),
+    };
     let recipe = build_recipe(
         &PackageFacts {
             package: &package,
             sha256: sha256.as_deref(),
             has_src,
             needs_compilation: description.needs_compilation,
-            mapped: &mapped,
+            mapped: taken.as_ref().map_or(&rules, |taken| &taken.system),
+            published: taken.as_ref(),
             license: &description.license,
             title: &description.title,
             description: &description.description,
@@ -391,10 +525,8 @@ async fn generate_package(
         },
         context,
     )?;
-    let covered = crate::sysreqs::override_for(&package.name)
-        .map(|override_| override_.covers)
-        .unwrap_or(&[]);
-    let unmapped: Vec<String> = mapped
+    let covered = override_.map_or(&[][..], |override_| override_.covers);
+    let unmapped: Vec<String> = rules
         .unmapped
         .into_iter()
         .filter(|rule| !covered.contains(&rule.as_str()))
@@ -409,22 +541,83 @@ async fn generate_package(
         version: package.version,
         recipe,
         unmapped,
+        files: taken
+            .and_then(|taken| taken.copied)
+            .map(|Copied { files, .. }| files)
+            .unwrap_or_default(),
+        published: (package.name, notes),
+        row,
     })))
 }
 
-/// The facts of one package: the sha256 of its archive, whether it has a
-/// `src` entry, and its `DESCRIPTION`.
-async fn package_facts(
+async fn take_published(
     run: &Run<'_>,
+    published: &PublishedSource,
+    conda_name: &str,
     package: &crate::resolve::Package,
-) -> Result<(Option<String>, bool, Description)> {
+    archive: Option<&Path>,
+) -> Result<FromPublished> {
+    let (pin, update) = match published {
+        PublishedSource::Rules => return Ok(FromPublished::default()),
+        PublishedSource::Pinned(pins) => match pins.0.get(conda_name) {
+            Some(Some(pin)) => (pin, false),
+            Some(None) => return Ok(FromPublished::default()),
+            None => {
+                return Err(RecipeError::source(format!(
+                    "{conda_name} has no row in r-published.json: run `inflexa-r-recipes generate --sources r-sources.toml --published r-published.json --update-published`"
+                )));
+            }
+        },
+        PublishedSource::Newest(newest) => match newest.get(&package.name.to_ascii_lowercase()) {
+            Some(pin) => (pin, true),
+            None => {
+                return Ok(FromPublished {
+                    row: Some(None),
+                    ..FromPublished::default()
+                });
+            }
+        },
+    };
+    let path = temp_path(run, &format!("{conda_name}.conda"))?;
+    match published::fetch_recipe(run.fetch, pin, conda_name, &path).await? {
+        Published::Usable(recipe) => {
+            let mut taken = recipe.take(package, archive)?;
+            Ok(FromPublished {
+                notes: std::mem::take(&mut taken.notes),
+                taken: Some(taken),
+                row: update.then(|| Some(pin.clone())),
+            })
+        }
+        Published::Unusable(reason) if update => Ok(FromPublished {
+            taken: None,
+            notes: vec![format!("no published recipe is pinned: {reason}")],
+            row: Some(None),
+        }),
+        Published::Unusable(reason) => Err(RecipeError::source(format!(
+            "{conda_name}: the pinned archive has no usable recipe: {reason}"
+        ))),
+    }
+}
+
+/// A file of the download directory that goes with the returned value.
+fn temp_path(run: &Run<'_>, file: &str) -> Result<TempPath> {
+    let path = run.download_dir.join(file);
+    TempPath::try_from_path(&path).map_err(|err| RecipeError::io(path.display(), err))
+}
+
+async fn package_facts(run: &Run<'_>, package: &crate::resolve::Package) -> Result<SourceFacts> {
     let key = package.name.to_ascii_lowercase();
     match &package.origin {
         Origin::GitHub { .. } | Origin::Git { .. } => {
             let explicit = run.explicit.get(&key).ok_or_else(|| {
                 RecipeError::source(format!("no DESCRIPTION for {}", package.name))
             })?;
-            Ok((None, explicit.has_src, explicit.description.clone()))
+            Ok(SourceFacts {
+                sha256: None,
+                has_src: explicit.has_src,
+                description: explicit.description.clone(),
+                archive: None,
+            })
         }
         Origin::CranArchive { .. } => {
             let explicit = run.explicit.get(&key).ok_or_else(|| {
@@ -434,11 +627,12 @@ async fn package_facts(
                 .archive_facts
                 .get(&key)
                 .ok_or_else(|| RecipeError::source(format!("no archive for {}", package.name)))?;
-            Ok((
-                Some(facts.sha256.clone()),
-                facts.has_src,
-                explicit.description.clone(),
-            ))
+            Ok(SourceFacts {
+                sha256: Some(facts.sha256.clone()),
+                has_src: facts.has_src,
+                description: explicit.description.clone(),
+                archive: Some(Arc::clone(&facts.archive)),
+            })
         }
         Origin::Cran | Origin::Bioc(_) => {
             let repo = if let Origin::Bioc(repo) = &package.origin {
@@ -447,7 +641,7 @@ async fn package_facts(
                 None
             };
             let urls = archive_urls(&package.name, &package.r_version, repo, &run.bioc_version);
-            let tarball = run.download_dir.join(format!("{key}.tar.gz"));
+            let tarball = temp_path(run, &format!("{key}.tar.gz"))?;
             let mut fetched = None;
             for url in &urls {
                 match run.fetch.download(url, MAX_TARBALL_BYTES, &tarball).await {
@@ -469,23 +663,26 @@ async fn package_facts(
                         .join(" or ")
                 )));
             };
-            let facts = scan_and_remove(&tarball, fetched.as_str(), &package.name)?;
+            let facts = scan(&tarball, fetched.as_str(), &package.name)?;
             let file = format!("{fetched}/DESCRIPTION");
             let description =
                 Description::parse(&text_to_string(&facts.description, &file)?, &file)?;
             verify_archive(package, &description, &facts)?;
-            Ok((Some(facts.sha256), facts.has_src, description))
+            Ok(SourceFacts {
+                sha256: Some(facts.sha256),
+                has_src: facts.has_src,
+                description,
+                archive: Some(Arc::new(tarball)),
+            })
         }
     }
 }
 
-/// Scan a downloaded archive, then remove it. A file of the archive that the
-/// scan cannot read is a parse error of that file, under `url`; each other
-/// error of the scan is a source error of `label`.
-fn scan_and_remove(tarball: &Path, url: &str, label: &str) -> Result<TarballFacts> {
-    let scanned = scan_tarball(tarball);
-    std::fs::remove_file(tarball).map_err(|err| RecipeError::io(tarball.display(), err))?;
-    scanned.map_err(|err| {
+/// Scan a downloaded archive. A file of the archive that the scan cannot read
+/// is a parse error of that file, under `url`; each other error of the scan is
+/// a source error of `label`.
+fn scan(tarball: &Path, url: &str, label: &str) -> Result<TarballFacts> {
+    scan_tarball(tarball).map_err(|err| {
         if let FetchError::Invalid { path, detail } = err {
             return RecipeError::Parse {
                 file: format!("{url}/{path}"),
@@ -804,12 +1001,12 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<bool> {
         return Ok(false);
     };
     let url = url(format!("{base}{file}"));
-    let tarball = run.download_dir.join(format!("archive-{file}"));
+    let tarball = temp_path(run, &format!("archive-{file}"))?;
     run.fetch
         .download(&url, MAX_TARBALL_BYTES, &tarball)
         .await
         .map_err(|err| map_fetch_error(url.as_str(), err))?;
-    let facts = scan_and_remove(&tarball, url.as_str(), &file)?;
+    let facts = scan(&tarball, url.as_str(), &file)?;
     let file_label = format!("Archive/{name}/{file}/DESCRIPTION");
     let description = Description::parse(
         &text_to_string(&facts.description, &file_label)?,
@@ -828,6 +1025,7 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<bool> {
         ArchiveFacts {
             sha256: facts.sha256,
             has_src: facts.has_src,
+            archive: Arc::new(tarball),
         },
     );
     run.explicit.insert(
@@ -1009,20 +1207,30 @@ fn parse_channel(channel: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn write_recipe(out_dir: &Path, conda_name: &str, recipe: &Recipe) -> Result<PathBuf> {
-    let dir = out_dir.join(conda_name);
-    std::fs::create_dir_all(&dir).map_err(|err| RecipeError::io(dir.display(), err))?;
+/// Write the files of the published recipe, then `recipe.yaml`.
+fn write_recipe(out_dir: &Path, built: &Built) -> Result<PathBuf> {
+    let dir = out_dir.join(&built.conda_name);
+    for (file, contents) in &built.files {
+        write_file(&dir.join(file), contents)?;
+    }
     let path = dir.join("recipe.yaml");
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(&dir).map_err(|err| RecipeError::io(dir.display(), err))?;
-    std::io::Write::write_all(tmp.as_file_mut(), recipe.to_string().as_bytes())
-        .map_err(|err| RecipeError::io(path.display(), err))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|err| RecipeError::io(path.display(), err))?;
-    tmp.persist(&path)
-        .map_err(|err| RecipeError::io(path.display(), err.error))?;
+    write_file(&path, built.recipe.to_string().as_bytes())?;
     Ok(path)
+}
+
+/// Write a file, so that a reader sees the old contents or the new ones.
+fn write_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let failed = |err| RecipeError::io(path.display(), err);
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        Some(_) | None => Path::new("."),
+    };
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+    std::io::Write::write_all(tmp.as_file_mut(), contents).map_err(failed)?;
+    tmp.as_file().sync_all().map_err(failed)?;
+    tmp.persist(path).map_err(|err| failed(err.error))?;
+    Ok(())
 }
 
 #[cfg(test)]

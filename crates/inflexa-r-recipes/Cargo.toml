@@ -12,25 +12,28 @@ async-trait.workspace = true
 clap.workspace = true
 deb822-fast.workspace = true
 flate2.workspace = true
+flickzeug.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 inflexa-catalog = { path = "../inflexa-catalog" }
+minijinja.workspace = true
 r-description.workspace = true
 rattler_conda_types.workspace = true
 rattler_digest.workspace = true
+rattler_package_streaming.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr.workspace = true
+serde-saphyr = { workspace = true, features = ["deserialize"] }
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "time"] }
 url.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
-serde-saphyr = { workspace = true, features = ["deserialize"] }
 spdx.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "process"] }
 

@@ -37,6 +37,7 @@ on:
       - "crates/inflexa-catalog/**"
       - "crates/inflexa-r-recipes/**"
       - "r-sources.toml"
+      - "r-published.json"
       - "images/Dockerfile"
   workflow_dispatch:
     inputs:
@@ -301,6 +302,7 @@ jobs:
           "${catalog_bin}" check-lock --path pixi.lock
           "${recipes_bin}" generate \
             --sources r-sources.toml \
+            --published r-published.json \
             --channel "${channel_url}" \
             --out "${RUNNER_TEMP}/recipes"
 

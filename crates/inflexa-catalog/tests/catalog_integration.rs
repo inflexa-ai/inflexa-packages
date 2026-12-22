@@ -2089,6 +2089,13 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "unexpected jobs in packages.yml"
     );
 
+    // Without `--published`, `generate` guesses the build facts from `SystemRequirements` (B13).
+    let plan = jobs.get("plan").expect("plan job");
+    assert!(
+        plan.contains("--published r-published.json"),
+        "the plan job must take the build facts from the published recipes"
+    );
+
     // Every container image reference across `scripts/dag-ci/` must be pinned by `@sha256:` (TF5, KF8, KF14),
     // ZERO `chmod 0777` may appear in any DAG CI script (TF9), ZERO `yaml`/`ctypes`/`tarfile`/`zipfile`
     // imports may appear in `scripts/dag-ci/` (C293 Rule 1, C294 Rule 5), and ZERO `built-wheels`/`built-conda`

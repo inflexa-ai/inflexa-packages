@@ -13,7 +13,7 @@ use inflexa_r_recipes::resolve::Origin;
 /// An empty output directory that outlives the run, so that a test can count
 /// what the run wrote.
 /// The build requirements of each compiled package, as a recipe writes them.
-const FIXED_BUILD: &str = "  build:\n  - ${{ compiler('c') }}\n  - ${{ compiler('cxx') }}\n  - ${{ compiler('fortran') }}\n  - make\n  - pkg-config\n";
+const FIXED_BUILD: &str = "  build:\n  - ${{ compiler('c') }}\n  - ${{ compiler('cxx') }}\n  - ${{ compiler('fortran') }}\n  - make\n  - pkg-config\n  - patch\n";
 
 fn out_dir() -> PathBuf {
     tempfile::tempdir().expect("tempdir").keep()
@@ -26,6 +26,8 @@ fn request() -> GenerateRequest {
         bioc_roots: Vec::new(),
         github_roots: Vec::new(),
         channel: None,
+        published_path: None,
+        update_published: false,
         out_dir: out_dir(),
     }
 }

@@ -1,9 +1,10 @@
 use crate::dcf::{Dependency, is_base_package};
 use crate::error::{RecipeError, Result};
 use crate::fetch::{BIOCONDUCTOR_URL, CRAN_URL};
+use crate::published::{Copied, SCRIPT, Taken};
 use crate::recipe::{
     About, Build, DynamicLinking, GitSource, PackageHeader, R_BASE_SPEC, Recipe, Requirements,
-    Source, Test, UrlSource,
+    Script, Source, Test, UrlSource,
 };
 use crate::resolve::{Origin, Package, bioc_path};
 use crate::sysreqs::{Mapped, override_for};
@@ -16,17 +17,20 @@ const R_LICENSE_DIR: &str = "${{ PREFIX }}/lib/R/share/licenses/";
 /// predict the languages, the BLAS link, or the libraries of a package from
 /// its files, because `configure` writes files at build time
 /// (`src/Makevars`). `r-base` brings `libblas` and `liblapack` into the host
-/// and run environments, so they are no requirement of their own.
-const COMPILED_BUILD: [&str; 5] = [
+/// and run environments, so they are no requirement of their own. A published
+/// recipe does not name `patch`: the build environment of conda-forge has it,
+/// and the `provisioner` image does not (`r-hdf5r`).
+const COMPILED_BUILD: [&str; 6] = [
     "${{ compiler('c') }}",
     "${{ compiler('cxx') }}",
     "${{ compiler('fortran') }}",
     "make",
     "pkg-config",
+    "patch",
 ];
 
-/// The host requirements of each compiled package. `r-base` brings only the
-/// runtime `libzlib`, and packages include `zlib.h` or link `-lz` with no
+/// The host requirements of each compiled package without a published recipe.
+/// `r-base` brings only the runtime `libzlib`, and packages include `zlib.h` or link `-lz` with no
 /// `SystemRequirements` entry.
 pub(crate) const COMPILED_HOST: [&str; 1] = ["zlib"];
 
@@ -39,8 +43,10 @@ pub struct PackageFacts<'a> {
     /// Whether the package directory has a `src` entry, of any type.
     pub has_src: bool,
     pub needs_compilation: Option<bool>,
-    /// The conda packages that `SystemRequirements` maps to.
+    /// The conda packages that are not R packages: from the published recipe
+    /// when there is one, else from `SystemRequirements`.
     pub mapped: &'a Mapped,
+    pub published: Option<&'a Taken>,
     pub license: &'a str,
     pub title: &'a str,
     pub description: &'a str,
@@ -78,6 +84,7 @@ fn archive_name(package: &Package) -> String {
 
 fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
     let package = facts.package;
+    let patches = copied(facts).map_or_else(Vec::new, |copied| copied.patches.clone());
     let mut sources = Vec::new();
     match &package.origin {
         Origin::Cran => {
@@ -90,6 +97,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                     ],
                     sha256: facts.sha256.map(str::to_string),
                     target_directory: None,
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -105,6 +113,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                     )],
                     sha256: facts.sha256.map(str::to_string),
                     target_directory: None,
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -118,6 +127,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                     )],
                     sha256: facts.sha256.map(str::to_string),
                     target_directory: None,
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -145,6 +155,10 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
         sources.extend(override_.sources);
     }
     sources
+}
+
+fn copied<'a>(facts: &PackageFacts<'a>) -> Option<&'a Copied> {
+    facts.published.and_then(|taken| taken.copied.as_ref())
 }
 
 fn subdir_of(origin: &Origin) -> Option<&str> {
@@ -378,21 +392,23 @@ fn dependency_specs(package: &Package, include_linking_to: bool) -> Vec<String> 
     specs
 }
 
+/// A `src` entry of any type makes a package compiled: `configure` can write
+/// the sources.
+pub fn is_compiled(package: &Package, needs_compilation: Option<bool>, has_src: bool) -> bool {
+    needs_compilation == Some(true) || !package.linking_to.is_empty() || has_src
+}
+
 pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Recipe> {
     let package = facts.package;
     let mapped = facts.mapped;
     let override_ = override_for(&package.name);
 
-    let compiled =
-        facts.needs_compilation == Some(true) || !package.linking_to.is_empty() || facts.has_src;
+    let compiled = is_compiled(package, facts.needs_compilation, facts.has_src);
 
     let mut host = vec![R_BASE_SPEC.to_string()];
     host.extend(dependency_specs(package, true));
     host.extend(mapped.host.iter().cloned());
-    if let Some(override_) = &override_ {
-        host.extend(override_.host.iter().cloned());
-    }
-    if compiled {
+    if compiled && facts.published.is_none() {
         host.extend(COMPILED_HOST.map(String::from));
     }
     let host = dedup(host);
@@ -408,13 +424,13 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
     if compiled {
         build.extend(COMPILED_BUILD.map(String::from));
         dynamic_linking = Some(DynamicLinking {
-            rpaths: vec!["lib/R/lib/".to_string(), "lib/".to_string()],
+            rpaths: match facts.published {
+                Some(taken) => taken.rpaths.clone(),
+                None => vec!["lib/R/lib/".to_string(), "lib/".to_string()],
+            },
         });
     }
     build.extend(mapped.build.iter().cloned());
-    if let Some(override_) = &override_ {
-        build.extend(override_.build.iter().cloned());
-    }
     let build = dedup(build);
 
     let (license, license_file) = map_license(facts.license, &package.name)?;
@@ -428,7 +444,12 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
         build: Build {
             number: 0,
             noarch,
-            script: build_script(&package.origin, override_.as_ref()),
+            script: match copied(facts) {
+                Some(_) => Script::File {
+                    file: SCRIPT.to_string(),
+                },
+                None => Script::Commands(build_script(&package.origin, override_.as_ref())),
+            },
             dynamic_linking,
         },
         requirements: Requirements { build, host, run },
@@ -492,6 +513,7 @@ mod tests {
             has_src: false,
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
+            published: None,
             license: "MIT + file LICENSE",
             title: "Implementation of a gluing operator",
             description: "An implementation of glue.\n",
@@ -546,6 +568,7 @@ mod tests {
                 has_src: false,
                 needs_compilation: Some(false),
                 mapped: &Mapped::default(),
+                published: None,
                 license: "MIT + file LICENSE",
                 title: "T",
                 description: "D.",
@@ -570,6 +593,7 @@ mod tests {
             has_src: true,
             needs_compilation: Some(true),
             mapped: &map_system_requirements("GNU make, C++17"),
+            published: None,
             license: "LGPL (>= 3)",
             title: "Differential gene expression analysis",
             description: "Estimate variance-mean dependence.",
@@ -586,6 +610,7 @@ mod tests {
                 "${{ compiler('fortran') }}",
                 "make",
                 "pkg-config",
+                "patch",
             ]
         );
         assert_eq!(
@@ -636,6 +661,7 @@ mod tests {
             has_src: true,
             needs_compilation: Some(true),
             mapped: &Mapped::default(),
+            published: None,
             license: "GPL (>= 2)",
             title: "t",
             description: "d",
@@ -657,6 +683,7 @@ mod tests {
             mapped: &map_system_requirements(
                 "cmake (>= 3.2.0) which is used only on Linux, nlopt (>= 2.7.0), pandoc",
             ),
+            published: None,
             license: "LGPL-3",
             title: "t",
             description: "d",
@@ -671,6 +698,7 @@ mod tests {
                 "${{ compiler('fortran') }}",
                 "make",
                 "pkg-config",
+                "patch",
                 "cmake",
             ],
             "make of the fixed set is listed once"
@@ -683,35 +711,6 @@ mod tests {
             recipe.requirements.run,
             ["r-base ==4.6.2", "nlopt", "pandoc"]
         );
-    }
-
-    #[test]
-    fn a_package_whose_build_runs_patch_gets_patch_in_build() {
-        let package = package("hdf5r", "1.3.16", Origin::Cran);
-        let facts = PackageFacts {
-            package: &package,
-            sha256: None,
-            has_src: true,
-            needs_compilation: Some(true),
-            mapped: &map_system_requirements("HDF5 (>= 1.8.13)"),
-            license: "MIT + file LICENSE",
-            title: "t",
-            description: "d",
-            url: None,
-        };
-        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
-        assert_eq!(
-            recipe.requirements.build,
-            [
-                "${{ compiler('c') }}",
-                "${{ compiler('cxx') }}",
-                "${{ compiler('fortran') }}",
-                "make",
-                "pkg-config",
-                "patch",
-            ]
-        );
-        assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "hdf5", "zlib"]);
     }
 
     #[test]
@@ -731,6 +730,7 @@ mod tests {
             has_src: false,
             needs_compilation: None,
             mapped: &Mapped::default(),
+            published: None,
             license: "GPL-2 | GPL-3",
             title: "t",
             description: "d",
@@ -746,7 +746,7 @@ mod tests {
         );
         assert_eq!(
             recipe.build.script,
-            ["cd BayesPrism && R CMD INSTALL --build ."]
+            Script::Commands(vec!["cd BayesPrism && R CMD INSTALL --build .".to_string()])
         );
         let v8 = build_recipe(
             &PackageFacts {
@@ -755,6 +755,7 @@ mod tests {
                 has_src: true,
                 needs_compilation: Some(true),
                 mapped: &Mapped::default(),
+                published: None,
                 license: "MIT",
                 title: "t",
                 description: "d",
@@ -765,11 +766,11 @@ mod tests {
         .expect("the recipe builds");
         assert_eq!(
             v8.build.script,
-            [
-                "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"",
-                "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"",
-                "R CMD INSTALL --build .",
-            ]
+            Script::Commands(vec![
+                "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"".to_string(),
+                "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"".to_string(),
+                "R CMD INSTALL --build .".to_string(),
+            ])
         );
         assert!(recipe.build.noarch.as_deref() == Some("generic"));
         assert_eq!(
@@ -791,6 +792,7 @@ mod tests {
             has_src: false,
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
+            published: None,
             license: "GPL (>= 3)",
             title: "t",
             description: "d",
@@ -818,6 +820,7 @@ mod tests {
             has_src: true,
             needs_compilation: Some(true),
             mapped: &map_system_requirements("libv8-dev (Debian) or v8-devel (Fedora)"),
+            published: None,
             license: "MIT",
             title: "t",
             description: "d",
@@ -846,6 +849,7 @@ mod tests {
             has_src: false,
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
+            published: None,
             license: "MIT",
             title: "t",
             description: "d",

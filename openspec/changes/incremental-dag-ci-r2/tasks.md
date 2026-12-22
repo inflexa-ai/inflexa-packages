@@ -28,3 +28,12 @@
 - [x] 4.1 Run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, and `scripts/dag-ci/test.sh` via `bell-labs permit --`.
 - [ ] 4.2 Open draft PR, verify hosted CI green, run full review panel, and resolve all findings.
 - [ ] 4.3 Pause at `waiting-user: the builder machines` when only self-hosted builder runs remain; after builders are registered, run `test-prefix` cold bootstrap and real-catalog gate, record acceptance metrics, and finalize proof.
+
+## 5. Published recipes as the source of the build facts (Decision 9, B11-B20)
+
+- [x] 5.1 Write the tests of B11-B19 first in `crates/inflexa-r-recipes/tests/published.rs`, with a `.conda` that the test makes in memory.
+- [x] 5.2 Add `crates/inflexa-r-recipes/src/published.rs` (pins, archive, render, patch check), `generate --published` and `--update-published`, and the file script and the patches of `recipe.rs`.
+- [x] 5.3 Delete the overrides of `arrow`, `systemfonts`, and `hdf5r`, and add `patch` to the fixed build set.
+- [x] 5.4 Read a pin of `run` in `crates/inflexa-catalog/src/precheck.rs`, with a pin in the fixture of `scripts/dag-ci/test.sh`.
+- [x] 5.5 Write `r-published.json` with `--update-published`, pass `--published` in `packages.yml`, and add the guard test.
+- [x] 5.6 Compare the requirements with the prototype, build `r-glmmtmb`, `r-signac`, `r-azimuth`, and `r-diffbind` on `linux-aarch64`, and run the pre-check of the closure on both arches.

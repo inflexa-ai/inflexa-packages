@@ -21,10 +21,12 @@ cyclonedx-bom = "0.9"
 deb822-fast = "0.2"
 filetime = "0.2"
 flate2 = "1"
+flickzeug = "=0.6.0"
 fs-err = "3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
+minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "fuel", "serde"] }
 jsonschema = { version = "=0.63.2", default-features = false }
 pep440_rs = "0.7"
 pep508_rs = "0.9"
@@ -76,6 +78,7 @@ uv-resolver-types = "=0.0.107"
 uv-static = "=0.0.107"
 uv-types = "=0.0.107"
 uv-workspace = "=0.0.107"
+zstd = "0.14"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]

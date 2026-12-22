@@ -1687,6 +1687,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "flickzeug"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "193f9e0d733b59a9db196a6443d654c0ced3986faf000da429538998f2eecb7a"
+dependencies = [
+ "memchr",
+ "nu-ansi-term",
+ "strsim",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "float-cmp"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2552,12 +2564,15 @@ dependencies = [
  "clap",
  "deb822-fast",
  "flate2",
+ "flickzeug",
  "futures-util",
  "hex",
  "inflexa-catalog",
+ "minijinja",
  "r-description",
  "rattler_conda_types",
  "rattler_digest",
+ "rattler_package_streaming",
  "regex",
  "reqwest",
  "serde",
@@ -2569,6 +2584,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "zstd",
 ]
 
 [[package]]
@@ -3081,6 +3097,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3189,6 +3214,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

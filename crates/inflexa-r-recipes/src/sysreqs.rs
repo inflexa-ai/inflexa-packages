@@ -203,8 +203,6 @@ pub fn map_system_requirements(text: &str) -> Mapped {
 pub struct Override {
     /// The environment variables of the build, as `(name, value)`.
     pub script_env: Vec<(&'static str, &'static str)>,
-    pub host: Vec<String>,
-    pub build: Vec<String>,
     pub sources: Vec<Source>,
     /// The rules of `rstudio/r-system-requirements` that the override
     /// resolves, so that they are not reported as unmapped.
@@ -225,6 +223,7 @@ fn v8_override() -> Override {
             url: vec![format!("{V8_RELEASE}/{file}")],
             sha256: Some(sha256.to_string()),
             target_directory: Some(".deps".to_string()),
+            patches: Vec::new(),
         })
     };
     Override {
@@ -232,8 +231,6 @@ fn v8_override() -> Override {
             ("V8_PKG_CFLAGS", "-I$PWD/.deps/include"),
             ("V8_PKG_LIBS", "-L$PWD/.deps/lib -lv8_monolith"),
         ],
-        host: Vec::new(),
-        build: Vec::new(),
         covers: &["v8"],
         sources: vec![
             Source::Conditional(crate::recipe::Conditional {
@@ -254,49 +251,10 @@ fn v8_override() -> Override {
     }
 }
 
-/// `arrow` links the prebuilt `conda-forge` `libarrow` instead of a slow C++
-/// source build (`ARCHITECTURE.md`).
-fn arrow_override() -> Override {
-    Override {
-        script_env: vec![("ARROW_HOME", "$PREFIX"), ("LIBARROW_BUILD", "false")],
-        host: vec!["libarrow".to_string()],
-        build: Vec::new(),
-        sources: Vec::new(),
-        covers: &[],
-    }
-}
-
-/// `systemfonts` includes `<freetype2/ft2build.h>`, which the conda-forge
-/// `freetype` keeps outside the default include path.
-fn systemfonts_override() -> Override {
-    Override {
-        script_env: vec![("PKG_CXXFLAGS", "-I${PREFIX}/include/freetype2")],
-        host: Vec::new(),
-        build: Vec::new(),
-        sources: Vec::new(),
-        covers: &[],
-    }
-}
-
-/// For HDF5 2.x, `configure` of `hdf5r` names a patch that `src/Makevars`
-/// applies with `patch`. The `provisioner` image has no `patch`.
-fn hdf5r_override() -> Override {
-    Override {
-        script_env: Vec::new(),
-        host: Vec::new(),
-        build: vec!["patch".to_string()],
-        sources: Vec::new(),
-        covers: &[],
-    }
-}
-
 /// The override of an R package, in any case.
 pub fn override_for(r_package: &str) -> Option<Override> {
     match r_package.to_ascii_lowercase().as_str() {
         "v8" => Some(v8_override()),
-        "arrow" => Some(arrow_override()),
-        "systemfonts" => Some(systemfonts_override()),
-        "hdf5r" => Some(hdf5r_override()),
         _ => None,
     }
 }
@@ -532,7 +490,6 @@ mod tests {
                 ("V8_PKG_LIBS", "-L$PWD/.deps/lib -lv8_monolith"),
             ]
         );
-        assert!(override_.host.is_empty());
         let yaml = serde_saphyr::to_string(&override_.sources).expect("serializes");
         assert!(yaml.contains("v8-debian-11-amd64.tar.gz"), "{yaml}");
         assert!(
@@ -552,20 +509,5 @@ mod tests {
             "the override keys on the lowercase name"
         );
         assert!(override_for("Rcpp").is_none());
-    }
-
-    #[test]
-    fn the_arrow_and_systemfonts_overrides() {
-        let arrow = override_for("arrow").expect("arrow has an override");
-        assert_eq!(arrow.host, ["libarrow"]);
-        assert_eq!(
-            arrow.script_env,
-            [("ARROW_HOME", "$PREFIX"), ("LIBARROW_BUILD", "false")]
-        );
-        let systemfonts = override_for("systemfonts").expect("systemfonts has an override");
-        assert_eq!(
-            systemfonts.script_env,
-            [("PKG_CXXFLAGS", "-I${PREFIX}/include/freetype2")]
-        );
     }
 }
