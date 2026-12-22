@@ -20,7 +20,7 @@ SPEC.loader.exec_module(compare_ldd)
 
 
 class CompareLddTests(unittest.TestCase):
-    def test_agreement_clean_and_transitive_broken_library(self) -> None:
+    def test_a_clean_and_a_broken_library_agree_and_a_file_that_links_it_does_not(self) -> None:
         ea = {
             "schema": 1,
             "outcome": "failed",
@@ -71,10 +71,12 @@ class CompareLddTests(unittest.TestCase):
             },
         ]
         report = compare_ldd.compare_audit_and_ldd(ea, ldd_records, pkg_cache="/pkg-cache")
-        self.assertTrue(report["ok"], report)
         self.assertEqual(report["libraries_compared"], 3)
         self.assertEqual(report["differences"], [])
-        self.assertEqual(report["divergences"], [])
+        self.assertEqual(
+            [(d["kind"], d["file"], d["soname"]) for d in report["divergences"]],
+            [("elf-audit-miss", "lib/python3.12/lib-dynload/_tkinter.so", "libX11.so.6")],
+        )
 
     def test_executable_inherited_rpath_is_not_an_elf_audit_miss_q6(self) -> None:
         # `lib/libmid.so.1` has no DT_RPATH and needs `libpriv.so.1` in `lib/private/`.
@@ -665,11 +667,9 @@ class CompareLddTests(unittest.TestCase):
         self.assertIn("libmissing_dual.so.9", sonames, report)
         self.assertEqual(len(report["divergences"]), 2, report)
 
-    def test_intra_prefix_symlink_to_regular_library_transitive_and_inherited_rpath_kf54(
-        self,
-    ) -> None:
-        """KF54: intra-prefix SONAME symlinks to placeholder-copied regular prefix libraries
-        resolve transitive elf-audit owners and inherited-rpath loaders."""
+    def test_intra_prefix_symlink_to_regular_library_and_inherited_rpath_kf54(self) -> None:
+        """KF54: a SONAME symlink to a regular library of the same directory is the same file for a
+        finding of elf-audit and for the loader of an inherited DT_RPATH."""
         ea = {
             "schema": 1,
             "outcome": "failed",
@@ -732,8 +732,10 @@ class CompareLddTests(unittest.TestCase):
             },
         ]
         report = compare_ldd.compare_audit_and_ldd(ea, ldd_records, pkg_cache="/pkg-cache")
-        self.assertTrue(report["ok"], report)
-        self.assertEqual(report["divergences"], [])
+        self.assertEqual(
+            [(d["kind"], d["file"], d["soname"]) for d in report["divergences"]],
+            [("elf-audit-miss", "bin/app", "libmissing.so.9")],
+        )
         inherited = sorted(
             d["file"] for d in report["differences"] if d["kind"] == "inherited-rpath"
         )
@@ -814,6 +816,160 @@ class CompareLddTests(unittest.TestCase):
             ["rpath-hygiene"],
             rep2,
         )
+
+    def test_an_accepted_failure_of_the_audit_is_a_finding(self) -> None:
+        failure = {
+            "prefix": "/opt/env",
+            "file": "lib/libplugin.so",
+            "detail": "unresolved DT_NEEDED `libcuda.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)",
+        }
+        ldd = [
+            {
+                "prefix": "/opt/env",
+                "rel": "lib/libplugin.so",
+                "kind": "lib",
+                "returncode": 0,
+                "output": "\tlibcuda.so.1 => not found\n",
+            }
+        ]
+        for accepted, kinds in (([failure], []), ([], ["elf-audit-miss"])):
+            ea = {
+                "schema": 1,
+                "outcome": "passed",
+                "prefixes": [{"prefix": "/opt/env", "elf_files": [], "accepted": accepted}],
+            }
+            report = compare_ldd.compare_audit_and_ldd(ea, ldd, pkg_cache="/pkg-cache")
+            self.assertEqual([d["kind"] for d in report["divergences"]], kinds, report)
+
+    def test_a_finding_of_the_audit_covers_one_library_of_one_file(self) -> None:
+        plugin = "lib/libplugin.so"
+        absent = "unresolved DT_NEEDED `libghost.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
+        corrupt = "DT_NEEDED `libghost.so.1` matched non-ELF or corrupt file"
+        not_found = "\tlibghost.so.1 => not found\n"
+        not_preloaded = (
+            "ERROR: ld.so: object '/opt/env/lib/libplugin.so' from LD_PRELOAD cannot be preloaded "
+            "(ELF load command address/offset not page-aligned): ignored.\n"
+        )
+        cases = (
+            ("the library of the finding", absent, {plugin: (0, not_found)}, []),
+            (
+                "another error of the file",
+                absent,
+                {plugin: (1, "\tnot a dynamic executable\n")},
+                [(plugin, "")],
+            ),
+            (
+                "another error beside the library of the finding",
+                absent,
+                {plugin: (0, not_preloaded + not_found)},
+                [(plugin, "")],
+            ),
+            (
+                "a second file that links the file of the finding",
+                absent,
+                {
+                    plugin: (0, not_found),
+                    "lib/libuser.so": (
+                        0,
+                        "\tlibplugin.so => /opt/env/lib/libplugin.so (0x0001)\n" + not_found,
+                    ),
+                },
+                [("lib/libuser.so", "libghost.so.1")],
+            ),
+            (
+                "a second absent library of the file",
+                absent,
+                {plugin: (0, not_found + "\tlibother.so.1 => not found\n")},
+                [(plugin, "libother.so.1")],
+            ),
+            (
+                "an exit code beside the library of the finding",
+                absent,
+                {plugin: (139, not_found)},
+                [(plugin, "")],
+            ),
+            (
+                "a corrupt library",
+                corrupt,
+                {
+                    plugin: (
+                        1,
+                        "error while loading shared libraries: libghost.so.1: file too short\n",
+                    )
+                },
+                [(plugin, "")],
+            ),
+        )
+        for name, detail, outputs, divergences in cases:
+            finding = {"prefix": "/opt/env", "file": plugin, "detail": detail}
+            ldd = [
+                {
+                    "prefix": "/opt/env",
+                    "rel": rel,
+                    "kind": "lib",
+                    "returncode": returncode,
+                    "output": output,
+                }
+                for rel, (returncode, output) in outputs.items()
+            ]
+            for ea in (
+                {"failures": [], "prefixes": [{"prefix": "/opt/env", "accepted": [finding]}]},
+                {"failures": [finding], "prefixes": [{"prefix": "/opt/env", "accepted": []}]},
+            ):
+                with self.subTest(name, accepted=not ea["failures"]):
+                    report = compare_ldd.compare_audit_and_ldd(ea, ldd, pkg_cache="/pkg-cache")
+                    self.assertEqual(
+                        [(d["file"], d["soname"]) for d in report["divergences"]], divergences
+                    )
+                    self.assertEqual(
+                        {d["kind"] for d in report["divergences"]},
+                        {"elf-audit-miss"} if divergences else set(),
+                    )
+
+    def test_a_finding_on_a_file_without_a_record_of_ldd_is_a_divergence(self) -> None:
+        finding = {
+            "prefix": "/opt/env",
+            "file": "lib/libplugin.so",
+            "detail": "ELF PT_DYNAMIC segment (2097152 bytes) exceeds limit of 1048576 bytes",
+        }
+        other = {
+            "prefix": "/opt/env",
+            "rel": "lib/libother.so",
+            "kind": "lib",
+            "returncode": 0,
+            "output": "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0001)\n",
+        }
+        for failures, accepted in (([], [finding]), ([finding], [])):
+            with self.subTest(accepted=bool(accepted)):
+                ea = {
+                    "failures": failures,
+                    "prefixes": [{"prefix": "/opt/env", "accepted": accepted}],
+                }
+                report = compare_ldd.compare_audit_and_ldd(ea, [other], pkg_cache="/pkg-cache")
+                self.assertEqual(
+                    [(d["kind"], d["file"]) for d in report["divergences"]],
+                    [("no-ldd-record", "lib/libplugin.so")],
+                )
+                self.assertIn("PT_DYNAMIC", report["divergences"][0]["detail"])
+
+    def test_a_library_that_the_loader_does_not_preload_is_a_divergence(self) -> None:
+        ea = {"schema": 1, "outcome": "passed", "prefixes": []}
+        ldd = [
+            {
+                "prefix": "/opt/env",
+                "rel": "lib/python3.12/site-packages/m/_x.so",
+                "kind": "lib",
+                "returncode": 0,
+                "output": (
+                    "ERROR: ld.so: object '/opt/env/lib/python3.12/site-packages/m/_x.so' from "
+                    "LD_PRELOAD cannot be preloaded (invalid ELF header): ignored.\n"
+                    "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0001)\n"
+                ),
+            }
+        ]
+        report = compare_ldd.compare_audit_and_ldd(ea, ldd, pkg_cache="/pkg-cache")
+        self.assertEqual([d["kind"] for d in report["divergences"]], ["elf-audit-miss"], report)
+        self.assertIn("cannot be preloaded", report["divergences"][0]["detail"])
 
 
 if __name__ == "__main__":

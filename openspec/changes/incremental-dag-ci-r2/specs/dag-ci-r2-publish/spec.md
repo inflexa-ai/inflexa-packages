@@ -92,6 +92,13 @@ Defines the incremental DAG CI pipeline and Cloudflare R2 public `.conda` channe
 - **THEN** `inflexa-pkg extract` fails before it reads more than the limit
 - **AND** `inflexa-pkg materialize --custom-pkgs` applies the same limits to its first read of the archive
 
+### Requirement: A container that compiles permits a compiler stack of 64 MiB
+GCC raises its own stack limit to 64 MiB, but not past the hard limit of the container. With a hard limit of 8 MiB, the compiler crashes on a large initializer. `scripts/dag-ci/build.sh` and the build of Python source archives in `scripts/dag-ci/gate.sh catalog` SHALL start their containers with a soft limit of 8 MiB and a hard limit of 64 MiB, and SHALL NOT depend on the default of the Docker daemon.
+
+#### Scenario: Each container that compiles has the hard limit
+- **WHEN** the fixture recipe `dag-base` and the fixture source archive `fixcsdist` read the hard limit of the stack during their build
+- **THEN** each of them reads 64 MiB, and with another value the build fails
+
 ### Requirement: A dry run keeps its outputs for the next dry run
 `build.sh --kept-outputs <dir>` SHALL take the output of an earlier dry run of the branch only when each input is the same: the files of the recipe, the image digest, the platforms, the number of jobs, `build.sh`, `common.sh`, and the `sha256` of each package of the build and host environments. It SHALL keep a new output only when its archive gives the same key as the render before the build. It SHALL apply each output check to a kept output, and SHALL delete a kept output that fails a check and build its recipe. It SHALL delete the kept outputs of all branches that no dry run used for 14 days, and the oldest ones over a total size, at the start of the run and after each wave. It SHALL reject a directory inside `--cache-dir`. `packages.yml` SHALL pass `--kept-outputs` only when `publish_mode` is `dry-run`.
 
@@ -141,20 +148,51 @@ Defines the incremental DAG CI pipeline and Cloudflare R2 public `.conda` channe
 - **WHEN** a newly built `.conda` archive contains a module or binary that fails `inflexa-pkg load-check`
 - **THEN** `gate.sh packages` exits non-zero inside `runtime`, names the failing package/target, and prevents publication
 
+### Requirement: One run of a gate shows the failures of all checks
+`gate.sh packages` and `gate.sh catalog` SHALL require `--exceptions <file>` (the committed `check-exceptions.toml`, specification `pkg-elf-audit`) and SHALL give it to `elf-audit` and `load-check`. When `elf-audit`, `load-check`, or the comparison with `ldd` fails, the gate SHALL run the other checks and then exit non-zero. A failure of `check-links.py` SHALL stop the gate, because each later check opens the files of the prefix. `load-check` SHALL run before `ldd`, because `ldd` needs the list of files of `elf-audit`: when the audit gives no list, the gate stops after `load-check`. At its end, the gate SHALL print the names of the checks that failed and the names of the checks that have no result.
+
+`load-check` SHALL run with 4 jobs, because each job loads 48 R packages and the default is one job for each CPU. On all R packages of the catalog, 3 jobs used 4.1 GB at most, and 12 jobs were too many for a machine with 7.8 GB. At its start, the gate SHALL print the CPUs and the memory that the Docker daemon has.
+
+#### Scenario: Two checks fail in one run
+- **WHEN** `gate.sh packages` runs on a package that needs an absent library and on a package whose program does not start, with an exceptions file that has a row for each of them
+- **THEN** the gate exits non-zero, prints the two failures, refuses the two rows because we build the packages, and names `elf-audit` and `load-check` as failed
+
+#### Scenario: A bad link stops the gate
+- **WHEN** a prefix of `gate.sh packages` or `gate.sh catalog` has a link to nothing
+- **THEN** the gate exits non-zero, runs no later check, and names these checks as checks without a result
+
+#### Scenario: The audit gives no list of files
+- **WHEN** the container of `elf-audit` stops without a result in `gate.sh catalog`
+- **THEN** the gate exits non-zero, `load-check` has its result, and the gate names `ldd` as a check without a result
+
+#### Scenario: An examined failure of a package that others build passes
+- **WHEN** the exceptions file of `gate.sh catalog` has a row for a library of a wheel that needs an absent library, and a row for a Python module that does not import
+- **THEN** the gate exits `0`, and the comparison with `ldd` agrees with the accepted failure of the library
+
+#### Scenario: A finding covers one library of one file
+- **WHEN** the audit has a finding, failed or accepted, for an absent library of a file, and `ldd` reports another error of this file, an exit code that is not 0, or the absent library for a second file that links this file
+- **THEN** the comparison reports an `elf-audit-miss` for each of them and fails
+
+#### Scenario: A finding on a file that ldd did not examine
+- **WHEN** the audit accepts a failure on a file whose dynamic section it cannot read
+- **THEN** the comparison reports a `no-ldd-record` for the file and fails
+
 ### Requirement: Real-catalog gate runs materialize, <= 10% copied-share check, link policy, elf-audit, ldd comparison, and load-check
 `scripts/dag-ci/gate.sh catalog` SHALL obey C288, C293, C294, and C295: parse `pixi.lock` via `inflexa-catalog fetch-cache` (`rattler_lock`, resolving Python version per environment), accept verified built `.conda` artifacts from `build-*` so unpublished `planned_locked_archives` resolve without hitting live R2 (`CF16`), download and verify every locked conda archive, PyPI `.whl`, and PyPI sdist `.tar.gz`/`.zip` on the host against `pixi.lock` SHA-256 into branch-scoped content-addressed `--cache-dir/{conda,pypi}/` (compressed downloaded archives only; zero extracted trees and zero persistent `built-wheels/` build outputs, `C295`), rebuild every locked PyPI sdist fresh (including native C/C++/Cython extensions) inside an ephemeral throwaway digest-pinned `provisioner` container (`--cache-dir` mounted `:ro`, fresh `/out:rw`, `/tmp/cc-bin` target-prefix GCC wrappers + `/opt/build/bin` + system paths + `${prefix}/bin` at the end of `PATH` for `R` and `curl-config`, per-env materialized conda Python, Linux `--network host`), validate each emitted `.whl` filename, version, and PEP 425 tags via `inflexa-catalog verify-built-wheel` (delegating to `inflexa-pkg::materialize::pypi`, `KF36`) and archive contents via `inflexa-pkg extract --archive`, extract every verified conda archive and fresh wheel per run into `<tmp_work>/pkg-cache/<env>/` solely through `inflexa-pkg extract` (zero `yaml`, `ctypes`, `tarfile`, `zipfile`, or symlink policy in `scripts/dag-ci/`; isolated per-env staging so cross-env built-wheel stems never collide), mount that `pkg-cache/` read-only into digest-pinned `ghcr.io/inflexa-ai/runtime` (hardened stage `PATH`, zero `chmod 0777`, literal `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--read-only`, zero `/gate-out:rw` mount, capturing every verdict's stdout and exit code on the host), and run:
 1. `inflexa-pkg materialize --json` into empty `/opt/env` (`default`) and `/opt/tools` (`tools`) prefixes on separate writable mounts, asserting `mode == "symlink"` via `inflexa-catalog check-gate-json` strictly from the JSON document (never from human text).
 2. The `#33` copied-share check on each materialized prefix, asserted strictly from the unsigned integer `copied_executable_bytes` and `prefix_bytes` fields (`u64`, rejecting booleans and `prefix_bytes == 0`) of the `materialize --json` output (never from human text): fail when `copied_executable_bytes * 10 > prefix_bytes` (strictly more than `10%`), where `copied_executable_bytes` counts only programs and scripts copied by the `#33` rule and excludes prefix-placeholder copies.
 3. `scripts/dag-ci/check-links.py` on `/opt/env` and `/opt/tools` (with `/pkg-cache` mounted `:ro` at its contract path in the offline read-only `base-catalog` stage, `--user 1000:1000`) to enforce all prefix symlink containment (including multi-hop relative chains, dangling links, symlink loops, and special/setuid files) directly against the Linux kernel (`C293` Rule 4, `KF33`). If `check-links.py` fails, `gate.sh catalog` SHALL exit non-zero immediately before opening or executing any prefix files in subsequent phases (`KF48`).
 4. `inflexa-pkg elf-audit --json --prefix /opt/env --prefix /opt/tools --pkg-cache /pkg-cache` in a `--user 1000:1000 --read-only` container invocation, which owns all ELF walking and header parsing on `goblin` and emits `prefixes[].elf_files` (`C301` Point 4, `KF48`).
-5. `ldd` (with `LD_LIBRARY_PATH` and `LD_PRELOAD` unset, byte-framed stdout captured on the host and parsed by `compare-ldd.py parse-stream`) inside the exact same pinned `runtime` image as `elf-audit` (`--user 1000:1000 --read-only`, with the prefix and `--pkg-cache` as the only extra roots) on every dynamic ELF shared library and executable listed in `elf-audit --json`'s `prefixes[].elf_files` (`compare-ldd.py targets` reads `elf-audit.json` and parses zero ELF headers, `C301` Point 4), compared against the `elf-audit --json` output by `scripts/dag-ci/compare-ldd.py` (resolving symlink aliases strictly within the same parent directory to preserve `$ORIGIN` scoping, treating `"not a dynamic executable"` on `PT_DYNAMIC` ELFs and glibc symbol-version failures (`version '...' not found`, regardless of exit status, `CF50`) as `ldd` errors that are never masked by non-fatal `rpath-hygiene` findings):
+5. `inflexa-pkg load-check --json --prefix /opt/env --prefix /opt/tools --pkg-cache /pkg-cache` in a separate read-only container invocation.
+6. `ldd` (with `LD_LIBRARY_PATH` and `LD_PRELOAD` unset, byte-framed stdout captured on the host and parsed by `compare-ldd.py parse-stream`) inside the exact same pinned `runtime` image as `elf-audit` (`--user 1000:1000 --read-only`, with the prefix and `--pkg-cache` as the only extra roots) on every dynamic ELF shared library and executable listed in `elf-audit --json`'s `prefixes[].elf_files` (`compare-ldd.py targets` reads `elf-audit.json` and parses zero ELF headers, `C301` Point 4), compared against the `elf-audit --json` output by `scripts/dag-ci/compare-ldd.py` (resolving symlink aliases strictly within the same parent directory to preserve `$ORIGIN` scoping, treating `"not a dynamic executable"` on `PT_DYNAMIC` ELFs and glibc symbol-version failures (`version '...' not found`, regardless of exit status, `CF50`) as `ldd` errors that are never masked by non-fatal `rpath-hygiene` findings):
    - Every difference is reported.
+   - `ldd` does not know that `python` loads a library of `lib/pythonX.Y/site-packages`, thus it does not use the `DT_RPATH` of `python`, and `elf-audit` does. When `ldd` reports `not found` for such a library, the loader SHALL trace `<prefix>/bin/pythonX.Y` with the library as its only preload (`LD_TRACE_LOADED_OBJECTS=1`, no code runs), and this output SHALL replace the output of `ldd`. `cannot be preloaded` SHALL be an `ldd` error.
+   - A finding of `elf-audit` is an entry of `failures` or of `prefixes[].accepted`. A finding SHALL cover one library of one file: `ldd` reports `<library> => not found` for the same file. It SHALL NOT cover another `ldd` error of that file, or an error of another file that links it. A row for a corrupt library thus cannot pass this comparison, because `ldd` reports an error and not `not found`.
+   - `elf-audit` does not list a file that it cannot read, thus `ldd` does not examine it. A finding, failed or accepted, on a file without a record of `ldd` SHALL be a divergence.
    - A SONAME refused by `elf-audit` under the glibc floor that `ldd` resolves in a system directory outside `--prefix` and `--pkg-cache` is reported as a `system-dir-floor` difference and does NOT fail the comparison step (`elf-audit` itself remains the gate).
    - An `unsafe DT_RPATH` / `DT_RUNPATH` finding from `elf-audit` on a library or executable whose `DT_NEEDED` entries all resolve in `ldd` is reported as an `rpath-hygiene` difference and does NOT fail the comparison step (`elf-audit` itself remains the gate).
-   - A transitive missing SONAME in `ldd` whose direct owner is loaded in `ldd`'s output for that target and already reported as unresolved by `elf-audit` agrees with `elf-audit`.
    - A shared library whose `DT_NEEDED` fails standalone `ldd` with `not found` ONLY because it relies on the inherited `DT_RPATH` of a distinct executable (or loader) in the same prefix (confirmed by `ldd` on that loader resolving both the library/alias and the SONAME inside `--prefix` or `--pkg-cache`) is reported as `inherited-rpath` and SHALL NOT count as an `elf-audit` miss.
-   - Any other difference (`elf-audit` passing a library or executable where `ldd` reports `not found` or fails with an error with no matching `elf-audit` owner and, for libraries, no distinct executable/loader in the same prefix resolving it via inherited `DT_RPATH`, or `elf-audit` reporting an unresolved SONAME that `ldd` resolves inside `--prefix` or `--pkg-cache` or omits from missing) SHALL fail the gate.
-6. `inflexa-pkg load-check --json --prefix /opt/env --prefix /opt/tools --pkg-cache /pkg-cache` in a separate read-only container invocation.
+   - Any other difference (`elf-audit` passing a library or executable where `ldd` fails with an error, or where `ldd` reports `not found` with no finding of `elf-audit` for the same file and library and, for libraries, no distinct executable/loader in the same prefix resolving it via inherited `DT_RPATH`, or `elf-audit` reporting an unresolved SONAME that `ldd` resolves inside `--prefix` or `--pkg-cache` or omits from missing) SHALL fail the gate.
 
 The real-catalog job SHALL be a required `needs:` gate before `publish`.
 
@@ -166,9 +204,13 @@ The real-catalog job SHALL be a required `needs:` gate before `publish`.
 - **WHEN** a symlink-mode prefix has `copied_executable_bytes > 10%` of `prefix_bytes`
 - **THEN** the copied-share check fails and exits non-zero; AND when a prefix has placeholder copies `> 10%` of `prefix_bytes` while `copied_executable_bytes <= 10%` of `prefix_bytes`, the copied-share check passes
 
+#### Scenario: A library of site-packages that only python resolves agrees with the audit
+- **WHEN** a Python extension without a search path needs a library of `<prefix>/lib`, `elf-audit` passes it through the `DT_RPATH` of `python`, and `ldd` of the file alone reports `not found`
+- **THEN** the comparison has no divergence for the file, and `load-check` imports the module
+
 #### Scenario: ldd comparison classifies agreement, inherited-rpath, system-dir floor, rpath hygiene, and divergences
-- **WHEN** `compare-ldd.py` compares `elf-audit --json` output against `ldd` output across: (a) matching clean libraries, (b) matching broken library plus transitive dependent, (c) library resolving a `DT_NEEDED` only through the inherited `DT_RPATH` of an executable in the same prefix (standalone `ldd` on the library says `not found`, while `ldd` on the executable resolves both the library and the SONAME inside `--prefix`), (d) non-floor system library (`libz.so.1`) refused by `elf-audit` and resolved by `ldd` in `/usr/lib`, (e) unsafe existing outside `DT_RPATH` refused by `elf-audit` with clean `ldd`, (f) `elf-audit` pass with `ldd` `not found` and no resolving executable, and (g) `elf-audit` unresolved with `ldd` resolving inside `--prefix`
-- **THEN** cases (a)-(b) produce zero divergences, cases (c)-(e) are reported as non-failing differences (`inherited-rpath`, `system-dir-floor`, `rpath-hygiene`), and cases (f)-(g) fail `compare-ldd.py` with non-zero exit code naming the library and SONAME
+- **WHEN** `compare-ldd.py` compares `elf-audit --json` output against `ldd` output across: (a) matching clean libraries, (b) a broken library that `elf-audit` and `ldd` report, (c) library resolving a `DT_NEEDED` only through the inherited `DT_RPATH` of an executable in the same prefix (standalone `ldd` on the library says `not found`, while `ldd` on the executable resolves both the library and the SONAME inside `--prefix`), (d) non-floor system library (`libz.so.1`) refused by `elf-audit` and resolved by `ldd` in `/usr/lib`, (e) unsafe existing outside `DT_RPATH` refused by `elf-audit` with clean `ldd`, (f) `elf-audit` pass with `ldd` `not found` and no resolving executable, (g) `elf-audit` unresolved with `ldd` resolving inside `--prefix`, and (h) a file without a finding that links the broken library of (b)
+- **THEN** cases (a)-(b) produce zero divergences, cases (c)-(e) are reported as non-failing differences (`inherited-rpath`, `system-dir-floor`, `rpath-hygiene`), and cases (f)-(h) fail `compare-ldd.py` with non-zero exit code naming the library and SONAME
 
 ### Requirement: Two-phase digest-verified R2 publication with conditional ETag checks and test-prefix isolation
 `scripts/dag-ci/publish.sh` SHALL execute in two strict phases:

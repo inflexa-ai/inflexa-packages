@@ -478,6 +478,7 @@ jobs:
               --manifest "${full_manifest_sha}:${out_dir}/manifest.sha256" \
               --platform linux-64 \
               --lock pixi.lock \
+              --exceptions check-exceptions.toml \
               --cache-dir "${cache_root}" \
               --branch-slug "${branch_slug}" \
               --channel "${CHANNEL_URL}" \
@@ -662,6 +663,7 @@ jobs:
               "${gate_manifests[@]}" \
               --platform linux-aarch64 \
               --lock pixi.lock \
+              --exceptions check-exceptions.toml \
               --cache-dir "${cache_root}" \
               --branch-slug "${branch_slug}" \
               --channel "${CHANNEL_URL}" \
@@ -780,6 +782,7 @@ jobs:
           mkdir -p "${cache_root}" "${RUNNER_TEMP}/catalog-gate"
           bash scripts/dag-ci/gate.sh catalog \
             --lock pixi.lock \
+            --exceptions check-exceptions.toml \
             --platform "${PLATFORM}" \
             --cache-dir "${cache_root}" \
             --branch-slug "${branch_slug}" \

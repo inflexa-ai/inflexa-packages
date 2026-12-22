@@ -223,6 +223,7 @@ build:
     missing_dso_allowlist:
     - "*"
   script:
+  - test "$(ulimit -Hs)" = 65536 || { echo "hard stack limit $(ulimit -Hs) KiB, expected 65536"; exit 1; }
   - mkdir -p "$PREFIX/lib" "$PREFIX/include" "$PREFIX/bin" "$PREFIX/share/dag-base"
   - |
     cat > dagbase.c <<'EOF'
@@ -992,6 +993,7 @@ build1_manifest_sha="$(sha256_of "${build1_out}/manifest.sha256")"
 
 bash "${SCRIPT_DIR}/gate.sh" packages \
   --lock "${REPO_ROOT}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
   --packages-dir "${build1_out}" \
   --manifest "${build1_manifest_sha}:${build1_out}/manifest.sha256" \
   --platform "${native_platform}" \
@@ -1000,6 +1002,21 @@ bash "${SCRIPT_DIR}/gate.sh" packages \
   --rattler-index "${rattler_index_bin}" \
   ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
   --out-dir "${tmp_root}/gate-pkg-ok"
+
+# An absent exceptions file stops the gate at its start, not after hours of builds.
+if bash "${SCRIPT_DIR}/gate.sh" packages \
+  --lock "${REPO_ROOT}/pixi.lock" \
+  --exceptions "${tmp_root}/absent-rows.toml" \
+  --packages-dir "${build1_out}" \
+  --manifest "${build1_manifest_sha}:${build1_out}/manifest.sha256" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/absent-rows.log" 2>&1; then
+  echo "error: gate.sh passed without its exceptions file" >&2
+  exit 1
+fi
+grep -q "absent-rows.toml.*No such file" "${tmp_root}/absent-rows.log"
+grep -qF "gate.sh packages: these checks have no result: check-links elf-audit load-check" "${tmp_root}/absent-rows.log"
 
 # CF44 / C301 Point 2 proof: local built `.conda` archives MUST stage only in ephemeral
 # run-archives, NEVER inside persistent `${pixi_cache}/conda/`.
@@ -1065,6 +1082,7 @@ compiled_only_sha="$(sha256_of "${compiled_only_dir}/manifest.sha256")"
 test ! -d "${compiled_only_dir}/noarch"
 bash "${SCRIPT_DIR}/gate.sh" packages \
   --lock "${REPO_ROOT}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
   --packages-dir "${compiled_only_dir}" \
   --manifest "${compiled_only_sha}:${compiled_only_dir}/manifest.sha256" \
   --platform "${native_platform}" \
@@ -1083,6 +1101,7 @@ kg_build "$(stage_recipes "${run_conflict_recipes}")" "${run_conflict_out}" "${t
   --noarch-build-platform "${native_platform}" || { cat "${tmp_root}/run-conflict-build.log" >&2; exit 1; }
 if bash "${SCRIPT_DIR}/gate.sh" packages \
   --lock "${REPO_ROOT}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
   --packages-dir "${run_conflict_out}" \
   --manifest "$(sha256_of "${run_conflict_out}/manifest.sha256"):${run_conflict_out}/manifest.sha256" \
   --platform "${native_platform}" \
@@ -1134,11 +1153,13 @@ if docker run --rm \
 fi
 grep -q "symlink-escape" "${tmp_root}/kf33.err"
 
-# Negative SONAME test: package linking absent SONAME `libabsent_gate.so.9` must fail gate before upload.
-bad_soname_recipes="${tmp_root}/bad-soname-recipes"
-bad_soname_out="${tmp_root}/bad-soname-out"
-mkdir -p "${bad_soname_recipes}/dag-bad-soname"
-cat > "${bad_soname_recipes}/dag-bad-soname/recipe.yaml" <<'YAML'
+# Negative checks: `bin/bad-soname` needs the absent `libabsent_gate.so.9`, and `bin/badload` prints an error of
+# the loader. One run must show the failures of the two checks, and must not accept a row for a package
+# that we build.
+bad_checks_recipes="${tmp_root}/bad-checks-recipes"
+bad_checks_out="${tmp_root}/bad-checks-out"
+mkdir -p "${bad_checks_recipes}/dag-bad-soname" "${bad_checks_recipes}/dag-bad-load"
+cat > "${bad_checks_recipes}/dag-bad-soname/recipe.yaml" <<'YAML'
 package:
   name: dag-bad-soname
   version: "1.0.0"
@@ -1163,41 +1184,7 @@ about:
   license: Apache-2.0
   summary: Fixture broken SONAME package
 YAML
-
-bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "$(stage_recipes "${bad_soname_recipes}")" \
-  --target-platform "${native_platform}" \
-  --noarch-build-platform "${native_platform}" \
-  --output-dir "${bad_soname_out}" \
-  --cache-dir "${rattler_cache}" \
-  --channel "file://${empty_chan}" \
-  --lock "${REPO_ROOT}/pixi.lock" \
-  --provisioner-image "${provisioner_image}" \
-  --runtime-image "${runtime_image}" \
-  --rattler-index "${rattler_index_bin}" \
-  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
-  --parallel-builds 1:2
-
-bad_soname_sha="$(sha256_of "${bad_soname_out}/manifest.sha256")"
-if bash "${SCRIPT_DIR}/gate.sh" packages \
-  --lock "${REPO_ROOT}/pixi.lock" \
-  --packages-dir "${bad_soname_out}" \
-  --manifest "${bad_soname_sha}:${bad_soname_out}/manifest.sha256" \
-  --platform "${native_platform}" \
-  --cache-dir "${pixi_cache}" \
-  --runtime-image "${runtime_image}" \
-  --rattler-index "${rattler_index_bin}" \
-  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/bad-soname.log" 2>&1; then
-  echo "error: broken SONAME package unexpectedly passed gate.sh packages" >&2
-  exit 1
-fi
-grep -q "libabsent_gate.so.9" "${tmp_root}/bad-soname.log"
-
-# Negative load-check test: package whose CLI binary emits dynamic loader error must fail gate.
-bad_load_recipes="${tmp_root}/bad-load-recipes"
-bad_load_out="${tmp_root}/bad-load-out"
-mkdir -p "${bad_load_recipes}/dag-bad-load"
-cat > "${bad_load_recipes}/dag-bad-load/recipe.yaml" <<'YAML'
+cat > "${bad_checks_recipes}/dag-bad-load/recipe.yaml" <<'YAML'
 package:
   name: dag-bad-load
   version: "1.0.0"
@@ -1220,34 +1207,67 @@ about:
   summary: Fixture broken load-check package
 YAML
 
-bash "${SCRIPT_DIR}/build.sh" \
-  --recipes-dir "$(stage_recipes "${bad_load_recipes}")" \
-  --target-platform "${native_platform}" \
-  --noarch-build-platform "${native_platform}" \
-  --output-dir "${bad_load_out}" \
-  --cache-dir "${rattler_cache}" \
-  --channel "file://${empty_chan}" \
-  --lock "${REPO_ROOT}/pixi.lock" \
-  --provisioner-image "${provisioner_image}" \
-  --runtime-image "${runtime_image}" \
-  --rattler-index "${rattler_index_bin}" \
-  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
-  --parallel-builds 1:2
+kg_build "$(stage_recipes "${bad_checks_recipes}")" "${bad_checks_out}" "${tmp_root}/bad-checks-build.log" \
+  --noarch-build-platform "${native_platform}" || { cat "${tmp_root}/bad-checks-build.log" >&2; exit 1; }
 
-bad_load_sha="$(sha256_of "${bad_load_out}/manifest.sha256")"
-if bash "${SCRIPT_DIR}/gate.sh" packages \
+bad_checks_rows="${tmp_root}/bad-checks-rows.toml"
+cat > "${bad_checks_rows}" <<EOF
+[[exception]]
+check = "elf-audit"
+platform = "${native_platform}"
+prefix = "/opt/env"
+package = "dag-bad-soname"
+file = "bin/bad-soname"
+failure = "unresolved DT_NEEDED \`libabsent_gate.so.9\` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "Fixture"
+
+[[exception]]
+check = "load-check"
+platform = "${native_platform}"
+prefix = "/opt/env"
+package = "dag-bad-load"
+file = "bin/badload"
+failure = "Fixture"
+reason = "Fixture"
+EOF
+docker_log_dir="${tmp_root}/docker-log"
+mkdir -p "${docker_log_dir}"
+cat > "${docker_log_dir}/docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${docker_log_dir}/args"
+exec "$(command -v docker)" "\$@"
+EOF
+chmod 0755 "${docker_log_dir}/docker"
+if PATH="${docker_log_dir}:${PATH}" bash "${SCRIPT_DIR}/gate.sh" packages \
   --lock "${REPO_ROOT}/pixi.lock" \
-  --packages-dir "${bad_load_out}" \
-  --manifest "${bad_load_sha}:${bad_load_out}/manifest.sha256" \
+  --exceptions "${bad_checks_rows}" \
+  --packages-dir "${bad_checks_out}" \
+  --manifest "$(sha256_of "${bad_checks_out}/manifest.sha256"):${bad_checks_out}/manifest.sha256" \
   --platform "${native_platform}" \
   --cache-dir "${pixi_cache}" \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
-  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/bad-load.log" 2>&1; then
-  echo "error: broken load-check package unexpectedly passed gate.sh packages" >&2
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/bad-checks.log" 2>&1; then
+  echo "error: two broken packages unexpectedly passed gate.sh packages" >&2
   exit 1
 fi
-grep -q "libbroken_load.so.1" "${tmp_root}/bad-load.log"
+for text in \
+  "libabsent_gate.so.9" \
+  "libbroken_load.so.1" \
+  "the exception for \`dag-bad-soname\` is refused: we build the package of this file" \
+  "the exception for \`dag-bad-load\` is refused: we build the package of this file" \
+  "gate.sh packages: FAILED (${native_platform}, branch=local): elf-audit load-check"; do
+  grep -qF -- "${text}" "${tmp_root}/bad-checks.log" || {
+    cat "${tmp_root}/bad-checks.log" >&2
+    echo "error: the gate did not print: ${text}" >&2
+    exit 1
+  }
+done
+if grep -q "these checks have no result" "${tmp_root}/bad-checks.log"; then
+  cat "${tmp_root}/bad-checks.log" >&2
+  exit 1
+fi
+grep -q -- "load-check --json --jobs 4 " "${docker_log_dir}/args"
 
 echo "=== [4/7] Offline runtime catalog gate: conda + PyPI wheel + pure & native C-extension sdists + ldd Q6 + #33 10% bound (D4, D5, Q1, Q5, Q6, KF25, C288) ==="
 # Create a local PyPI PEP 503 index serving:
@@ -1306,10 +1326,12 @@ whl_path = files_dir / "fixwheel-1.0.0-py3-none-any.whl"
 meta = "Metadata-Version: 2.1\nName: fixwheel\nVersion: 1.0.0\n"
 wheel_txt = "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
 mod_py = "VALUE = 123\n"
+broken_py = "raise SystemExit('fixbroken: fixture')\n"
 pack_wheel_from_entries(
     whl_path,
     [
         ("fixwheel/__init__.py", mod_py.encode(), 0o644),
+        ("fixbroken.py", broken_py.encode(), 0o644),
         ("fixwheel-1.0.0.dist-info/METADATA", meta.encode(), 0o644),
         ("fixwheel-1.0.0.dist-info/WHEEL", wheel_txt.encode(), 0o644),
     ],
@@ -1377,12 +1399,14 @@ c_src = '''\
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+extern int dag_base_value(void);
+
 static PyObject *add_one(PyObject *self, PyObject *args) {
     long x = 0;
     if (!PyArg_ParseTuple(args, "l", &x)) {
         return NULL;
     }
-    return PyLong_FromLong(x + 1);
+    return PyLong_FromLong(x + dag_base_value() - 41);
 }
 
 static PyMethodDef Methods[] = {
@@ -1399,10 +1423,12 @@ PyMODINIT_FUNC PyInit__native(void) {
 }
 '''
 c_backend_py = '''
-import base64, hashlib, os, platform, shutil, subprocess, sys, sysconfig, tempfile
+import base64, hashlib, os, platform, resource, shutil, subprocess, sys, sysconfig, tempfile
 from pathlib import Path
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    hard_stack = resource.getrlimit(resource.RLIMIT_STACK)[1]
+    assert hard_stack == 64 * 1024 * 1024, f"hard stack limit {hard_stack}"
     # KF35: Verify target-prefix `${prefix}/bin` tool is callable on PATH during sdist builds!
     tool_out = subprocess.check_output(["dag-prefix-tool"], text=True).strip()
     assert tool_out == "prefix-tool-ok", f"unexpected dag-prefix-tool output: {tool_out!r}"
@@ -1422,7 +1448,16 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     subprocess.check_call([
         cc, "-shared", "-fPIC", f"-I{inc}", "native.c", "-o", str(so_path),
     ])
+    # Without a search path of its own, the library finds `libdagbase.so.1` only through the `DT_RPATH`
+    # of `python`. The plugin has a row in the exceptions file.
+    subprocess.check_call([
+        "/opt/build/bin/patchelf", "--remove-rpath", "--add-needed", "libdagbase.so.1", str(so_path),
+    ])
     so_bytes = so_path.read_bytes()
+    subprocess.check_call([
+        "/opt/build/bin/patchelf", "--replace-needed", "libdagbase.so.1", "libabsent_plugin.so.1", str(so_path),
+    ])
+    plugin_bytes = so_path.read_bytes()
     so_path.unlink()
 
     fname = f"fixcsdist-1.0.0-{tag}.whl"
@@ -1435,6 +1470,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     entries = [
         ("fixcsdist/__init__.py", init, 0o644),
         (f"fixcsdist/{so_name}", so_bytes, 0o755),
+        ("fixcsdist/plugins/libfixplugin.so", plugin_bytes, 0o755),
         ("fixcsdist-1.0.0.dist-info/METADATA", meta, 0o644),
         ("fixcsdist-1.0.0.dist-info/WHEEL", whl, 0o644),
     ]
@@ -1585,12 +1621,34 @@ while IFS= read -r line; do
   rm -f -- "${pixi_cache}/conda/$(awk '{print $1}' <<<"${line}").conda"
 done < "${build1_out}/manifest.sha256"
 
+catalog_rows="${tmp_root}/catalog-rows.toml"
+cat > "${catalog_rows}" <<EOF
+[[exception]]
+check = "elf-audit"
+platform = "${native_platform}"
+prefix = "/opt/env"
+package = "fixcsdist"
+file = "lib/python3.12/site-packages/fixcsdist/plugins/libfixplugin.so"
+failure = "unresolved DT_NEEDED \`libabsent_plugin.so.1\` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "Fixture"
+
+[[exception]]
+check = "load-check"
+platform = "${native_platform}"
+prefix = "/opt/env"
+package = "fixwheel"
+file = "lib/python3.12/site-packages/fixbroken.py"
+failure = "exited with status 1: fixbroken: fixture"
+reason = "Fixture"
+EOF
+
 # Run 1: compiles local `file://` pure `fixsdist` (from `/run-archives:ro`, KF56/CF54) AND HTTP
 # native C-extension `fixcsdist` (from `/cache:ro`, calling `dag-prefix-tool` from `${prefix}/bin`,
 # KF35) fresh in throwaway `provisioner`, validates via `verify-built-wheel` and `inflexa-pkg extract`,
 # and checks links/ELF/ldd/load-check (zero `built-wheels/`, C295)!
 bash "${SCRIPT_DIR}/gate.sh" catalog \
   --lock "${cat_work}/pixi.lock" \
+  --exceptions "${catalog_rows}" \
   --platform "${native_platform}" \
   --cache-dir "${pixi_cache}" \
   --packages-dir "${build1_out}" \
@@ -1705,8 +1763,18 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   mv "${big_cat}/pixi.lock.host" "${big_cat}/pixi.lock"
 fi
 
-if bash "${SCRIPT_DIR}/gate.sh" catalog \
+# The container of `elf-audit` stops in this run. `load-check` does not need its result, and `ldd` does.
+killed_audit_dir="${tmp_root}/killed-audit"
+mkdir -p "${killed_audit_dir}"
+cat > "${killed_audit_dir}/docker" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" elf-audit --json "* ]]; then exit 137; fi
+exec "$(command -v docker)" "\$@"
+EOF
+chmod 0755 "${killed_audit_dir}/docker"
+if PATH="${killed_audit_dir}:${PATH}" bash "${SCRIPT_DIR}/gate.sh" catalog \
   --lock "${big_cat}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
   --platform "${native_platform}" \
   --cache-dir "${pixi_cache}" \
   --env default \
@@ -1716,7 +1784,17 @@ if bash "${SCRIPT_DIR}/gate.sh" catalog \
   echo "error: >10% #33 copied executable share unexpectedly passed gate.sh catalog" >&2
   exit 1
 fi
-grep -q "exceeds 10%" "${tmp_root}/big-exe.log"
+for text in \
+  "exceeds 10%" \
+  "gate.sh catalog: FAILED (${native_platform}, branch=local): materialize-default elf-audit" \
+  "gate.sh catalog: these checks have no result: ldd"; do
+  grep -qF -- "${text}" "${tmp_root}/big-exe.log" || {
+    cat "${tmp_root}/big-exe.log" >&2
+    echo "error: the gate did not print: ${text}" >&2
+    exit 1
+  }
+done
+"${inflexa_catalog_bin}" check-gate-json --kind load-check --path "${tmp_root}/gate-big-exe/load-check.json"
 
 # KF48 / KF59 negative test: `gate.sh catalog` MUST exit immediately when `check-links.py` fails,
 # BEFORE running `elf-audit`, `ldd`, or `load-check` (none of their JSON reports may be created).
@@ -1797,6 +1875,7 @@ fi
 bad_link_gate_out="${tmp_root}/gate-bad-link"
 if bash "${SCRIPT_DIR}/gate.sh" catalog \
   --lock "${bad_link_cat}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
   --platform "${native_platform}" \
   --cache-dir "${pixi_cache}" \
   --env default \
@@ -1811,6 +1890,25 @@ grep -q '"ok": false' "${bad_link_gate_out}/check-links.json"
 test ! -e "${bad_link_gate_out}/elf-audit.json"
 test ! -e "${bad_link_gate_out}/compare-ldd.json"
 test ! -e "${bad_link_gate_out}/load-check.json"
+grep -qF "gate.sh catalog: FAILED (${native_platform}, branch=local): check-links" "${tmp_root}/bad-link-gate.log"
+grep -qF "gate.sh catalog: these checks have no result: elf-audit load-check ldd" "${tmp_root}/bad-link-gate.log"
+
+if bash "${SCRIPT_DIR}/gate.sh" packages \
+  --lock "${REPO_ROOT}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
+  --packages-dir "${bad_link_out}" \
+  --manifest "$(sha256_of "${bad_link_out}/manifest.sha256"):${bad_link_out}/manifest.sha256" \
+  --platform "${native_platform}" \
+  --cache-dir "${pixi_cache}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/bad-link-packages.log" 2>&1; then
+  echo "error: dangling symlink unexpectedly passed gate.sh packages" >&2
+  exit 1
+fi
+grep -qF "gate.sh packages: FAILED (${native_platform}, branch=local): check-links" "${tmp_root}/bad-link-packages.log" \
+  && grep -qF "gate.sh packages: these checks have no result: elf-audit load-check" "${tmp_root}/bad-link-packages.log" \
+  || { cat "${tmp_root}/bad-link-packages.log" >&2; exit 1; }
 
 kill "${pypi_srv_pid}" 2>/dev/null || true
 wait "${pypi_srv_pid}" 2>/dev/null || true
@@ -1841,6 +1939,9 @@ assert cl_doc["ok"] is True and cl_doc["symlinks_checked"] > 0, cl_doc
 
 ea_doc = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
 assert ea_doc["schema"] == 1 and ea_doc["outcome"] == "passed", ea_doc
+assert [f["file"] for p in ea_doc["prefixes"] for f in p["accepted"]] == [
+    "lib/python3.12/site-packages/fixcsdist/plugins/libfixplugin.so"
+], ea_doc
 assert all(isinstance(p.get("elf_files"), list) and len(p["elf_files"]) >= p["elf_files_audited"] for p in ea_doc["prefixes"]), ea_doc
 assert any(ef["file"] == "bin/dag-top" and ef["kind"] == "executable" and ef["dynamic"] is True for p in ea_doc["prefixes"] for ef in p["elf_files"]), ea_doc
 
@@ -2268,6 +2369,7 @@ bash "${SCRIPT_DIR}/build.sh" \
 inc_manifest_sha="$(sha256_of "${inc_build_out}/manifest.sha256")"
 bash "${SCRIPT_DIR}/gate.sh" packages \
   --lock "${REPO_ROOT}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
   --packages-dir "${inc_build_out}" \
   --manifest "${inc_manifest_sha}:${inc_build_out}/manifest.sha256" \
   --platform "${native_platform}" \

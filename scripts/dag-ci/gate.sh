@@ -29,6 +29,7 @@ usage:
     --platform <linux-64|linux-aarch64> \
     --lock <pixi.lock> \
     --cache-dir <dir> \
+    --exceptions <check-exceptions.toml> \
     [--branch-slug <slug>] \
     [--runtime-image <image>] \
     [--inflexa-pkg-bin <abs-path>] \
@@ -41,6 +42,7 @@ usage:
     --lock <pixi.lock> \
     --platform <linux-64|linux-aarch64> \
     --cache-dir <dir> \
+    --exceptions <check-exceptions.toml> \
     [--branch-slug <slug>] \
     [--packages-dir <dir> --built-channel <url> --manifest <sha256>:<path> ...] \
     [--env <name> ...] \
@@ -59,6 +61,41 @@ for pfx in R2_ S3_ AWS_; do
     [[ -n "${var}" ]] && unset "${var}"
   done < <(compgen -v "${pfx}" || true)
 done
+
+# One job of `load-check` loads 48 R packages. On all R packages of the catalog, 3 jobs used 4.1 GB at
+# most, and signal 9 stopped one of 12 jobs on a machine with 7.8 GB. The default is one job for each CPU.
+readonly LOAD_CHECK_JOBS=4
+
+# The checks of the prefixes, each with a space after it, that have no result yet, and those that failed.
+checks_left=""
+failed_checks=""
+
+start_gate() {
+  checks_left="$1"
+  tmp_work="$(mktemp_dir)"
+  trap finish_gate EXIT
+  # The user of the image must read the file, and Docker makes a directory for an absent file of a mount.
+  install -m 0644 -- "${exceptions}" "${tmp_work}/check-exceptions.toml"
+  docker info --format "gate.sh ${subcmd}: the containers have {{.NCPU}} CPUs and {{.MemTotal}} bytes of memory"
+}
+
+finish_gate() {
+  if [[ -n "${failed_checks}" ]]; then
+    echo "gate.sh ${subcmd}: FAILED (${platform}, branch=${branch_slug}):${failed_checks}" >&2
+  fi
+  if [[ -n "${checks_left}" ]]; then
+    echo "gate.sh ${subcmd}: these checks have no result: ${checks_left% }" >&2
+  fi
+  rm -rf -- "${tmp_work}"
+}
+
+record_check() {
+  local check="$1" rc="$2"
+  checks_left="${checks_left/${check} /}"
+  if [[ "${rc}" != "0" ]]; then
+    failed_checks+=" ${check}"
+  fi
+}
 
 # Run `pixi lock` ONLY (zero package code executed, ephemeral cache inside tmp_work).
 run_pixi_lock_only() {
@@ -203,6 +240,7 @@ run_check_links() {
     esac
   done
 
+  local rc=0
   ensure_base_catalog_image "${DEFAULT_BASE_CATALOG_IMAGE}"
   docker run --rm \
     --network none \
@@ -219,7 +257,38 @@ run_check_links() {
       export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       exec python3 -I /gate-in/check-links.py --json "$@"
     ' -- "${pref_flags[@]}" --pkg-cache /pkg-cache \
-    > "${out_json}"
+    > "${out_json}" || rc=$?
+  record_check check-links "${rc}"
+  # No other check opens a file of a prefix that has a bad link (KF48).
+  [[ "${rc}" == "0" ]] || exit 1
+}
+
+# Run `elf-audit` or `load-check` on the prefixes `audit_mounts` and `prefix_args`, in a read-only
+# container as the user of the image (TF1). The gate goes on after a failure, because one run must
+# show the failures of all checks.
+run_inflexa_pkg_check() {
+  local check="$1" rc=0
+  shift
+  docker run --rm \
+    --network none \
+    --user 1000:1000 \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --read-only \
+    --tmpfs /tmp:rw,nosuid,nodev \
+    -v "${staged_cache}:/pkg-cache:ro" \
+    -v "${tmp_work}/check-exceptions.toml:/gate-in/check-exceptions.toml:ro" \
+    "${audit_mounts[@]}" \
+    ${bin_mount[@]+"${bin_mount[@]}"} \
+    "${runtime_image}" \
+    /bin/sh -eu -c '
+      export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      exec /usr/local/bin/inflexa-pkg "$@"
+    ' -- "${check}" --json "$@" "${prefix_args[@]}" --pkg-cache /pkg-cache \
+      --exceptions /gate-in/check-exceptions.toml \
+    > "${gate_out}/${check}.json" || rc=$?
+  "${catalog_bin}" check-gate-json --kind "${check}" --path "${gate_out}/${check}.json" || rc=1
+  record_check "${check}" "${rc}"
 }
 
 [[ $# -ge 1 ]] || usage
@@ -239,6 +308,7 @@ case "${subcmd}" in
     rattler_index_arg=""
     extra_channels=()
     lock=""
+    exceptions=""
     out_dir=""
 
     while [[ $# -gt 0 ]]; do
@@ -254,13 +324,14 @@ case "${subcmd}" in
         --rattler-index) rattler_index_arg="${2:-}"; shift 2 ;;
         --channel) extra_channels+=("${2:-}"); shift 2 ;;
         --lock) lock="${2:-}"; shift 2 ;;
+        --exceptions) exceptions="${2:-}"; shift 2 ;;
         --out-dir) out_dir="${2:-}"; shift 2 ;;
         -h|--help) usage ;;
         *) echo "error: unknown flag: $1" >&2; usage ;;
       esac
     done
 
-    if [[ -z "${packages_dir}" || "${#manifests[@]}" -eq 0 || -z "${platform}" || -z "${lock}" || -z "${cache_dir}" ]]; then
+    if [[ -z "${packages_dir}" || "${#manifests[@]}" -eq 0 || -z "${platform}" || -z "${lock}" || -z "${cache_dir}" || -z "${exceptions}" ]]; then
       usage
     fi
     if [[ "${platform}" != "linux-64" && "${platform}" != "linux-aarch64" ]]; then
@@ -274,9 +345,7 @@ case "${subcmd}" in
     mkdir -p -- "${cache_dir}"
     cache_abs="$(real_dir "${cache_dir}")"
 
-    tmp_work="$(mktemp_dir)"
-    cleanup_pkg() { rm -rf -- "${tmp_work}"; }
-    trap cleanup_pkg EXIT
+    start_gate "check-links elf-audit load-check "
 
     if [[ -n "${out_dir}" ]]; then
       mkdir -p -- "${out_dir}"
@@ -300,6 +369,7 @@ case "${subcmd}" in
 
     if [[ ! -s "${verified_specs_file}" ]]; then
       echo "gate.sh packages: zero newly built packages for ${platform}; skipping gate"
+      checks_left=""
       exit 0
     fi
 
@@ -419,48 +489,15 @@ case "${subcmd}" in
       --mount "${prefix_env}:/opt/env:ro" \
       --prefix /opt/env
 
-    # TF1 & C288(4): hardened stage PATH, literal `--user 1000:1000 --read-only`, zero `/gate-out:rw`.
-    docker run --rm \
-      --network none \
-      --user 1000:1000 \
-      --cap-drop ALL \
-      --security-opt no-new-privileges \
-      --read-only \
-      --tmpfs /tmp:rw,nosuid,nodev \
-      -v "${staged_cache}:/pkg-cache:ro" \
-      -v "${prefix_env}:/opt/env:ro" \
-      ${bin_mount[@]+"${bin_mount[@]}"} \
-      "${runtime_image}" \
-      /bin/sh -eu -c '
-        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-        exec /usr/local/bin/inflexa-pkg "$@"
-      ' -- elf-audit --json --prefix /opt/env --pkg-cache /pkg-cache \
-      > "${gate_out}/elf-audit.json"
-    "${catalog_bin}" check-gate-json --kind elf-audit --path "${gate_out}/elf-audit.json"
-
-    docker run --rm \
-      --network none \
-      --user 1000:1000 \
-      --cap-drop ALL \
-      --security-opt no-new-privileges \
-      --read-only \
-      --tmpfs /tmp:rw,nosuid,nodev \
-      -v "${staged_cache}:/pkg-cache:ro" \
-      -v "${prefix_env}:/opt/env:ro" \
-      ${bin_mount[@]+"${bin_mount[@]}"} \
-      "${runtime_image}" \
-      /bin/sh -eu -c '
-        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-        exec /usr/local/bin/inflexa-pkg "$@"
-      ' -- load-check --json --prefix /opt/env --pkg-cache /pkg-cache \
-      > "${gate_out}/load-check.json"
-    "${catalog_bin}" check-gate-json --kind load-check --path "${gate_out}/load-check.json"
-
-    echo "gate.sh packages: PASSED (${platform}, branch=${branch_slug})"
+    audit_mounts=(-v "${prefix_env}:/opt/env:ro")
+    prefix_args=(--prefix /opt/env)
+    run_inflexa_pkg_check elf-audit
+    run_inflexa_pkg_check load-check --jobs "${LOAD_CHECK_JOBS}"
     ;;
 
   catalog)
     lock_path=""
+    exceptions=""
     platform=""
     cache_dir=""
     branch_slug="local"
@@ -477,6 +514,7 @@ case "${subcmd}" in
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --lock) lock_path="${2:-}"; shift 2 ;;
+        --exceptions) exceptions="${2:-}"; shift 2 ;;
         --platform) platform="${2:-}"; shift 2 ;;
         --cache-dir) cache_dir="${2:-}"; shift 2 ;;
         --branch-slug) branch_slug="${2:-}"; shift 2 ;;
@@ -494,7 +532,7 @@ case "${subcmd}" in
       esac
     done
 
-    if [[ -z "${lock_path}" || -z "${platform}" || -z "${cache_dir}" ]]; then
+    if [[ -z "${lock_path}" || -z "${platform}" || -z "${cache_dir}" || -z "${exceptions}" ]]; then
       usage
     fi
     if [[ "${platform}" != "linux-64" && "${platform}" != "linux-aarch64" ]]; then
@@ -519,9 +557,7 @@ case "${subcmd}" in
     mkdir -p -- "${cache_dir}"
     cache_abs="$(real_dir "${cache_dir}")"
 
-    tmp_work="$(mktemp_dir)"
-    cleanup_cat() { rm -rf -- "${tmp_work}"; }
-    trap cleanup_cat EXIT
+    start_gate "check-links elf-audit load-check ldd "
 
     if [[ -n "${out_dir}" ]]; then
       mkdir -p -- "${out_dir}"
@@ -644,6 +680,7 @@ case "${subcmd}" in
           --user "${uid_gid}" \
           --cap-drop ALL \
           --security-opt no-new-privileges \
+          "${COMPILER_DOCKER_ARGS[@]}" \
           "${DOCKER_LOOPBACK_ARGS[@]}" \
           -e HOME=/tmp/home \
           -e TMPDIR=/tmp/work \
@@ -779,7 +816,6 @@ WRAP
 
     # Phase A: Materialize each environment offline in symlink mode inside `runtime`
     # as caller UID:GID with zero `chmod 0777` and NO `/gate-out:rw` mount (TF1, TF9).
-    gate_failed=0
     for triple in "${env_host_pairs[@]}"; do
       env_name="${triple%%=*}"
       rest="${triple#*=}"
@@ -792,41 +828,22 @@ WRAP
 
       if ! "${catalog_bin}" check-gate-json --kind materialize --enforce-share \
         --path "${gate_out}/materialize-${env_name}.json"; then
-        gate_failed=1
+        record_check "materialize-${env_name}" 1
       fi
     done
 
     # Phase B0: Single-place kernel link-policy check on materialized prefixes + `/pkg-cache` (Rule 4, KF33, KF48).
-    # Exit immediately on failure before any other check opens or executes prefix files.
-    if ! run_check_links "${staged_cache}" "${gate_out}/check-links.json" "${check_links_args[@]}"; then
-      echo "error: check-links failed on materialized catalog prefixes; aborting before elf-audit/ldd/load-check" >&2
-      exit 1
-    fi
+    run_check_links "${staged_cache}" "${gate_out}/check-links.json" "${check_links_args[@]}"
 
     prefix_args=()
     for p in "${container_prefixes[@]}"; do
       prefix_args+=(--prefix "${p}")
     done
 
-    # Phase C1: Run `elf-audit --json` (single ELF reader on `goblin`, C301 Point 4, KF48) in a
-    # read-only `runtime` container (`--user 1000:1000`, TF1).
-    ea_rc=0
-    docker run --rm \
-      --network none \
-      --user 1000:1000 \
-      --cap-drop ALL \
-      --security-opt no-new-privileges \
-      --read-only \
-      --tmpfs /tmp:rw,nosuid,nodev \
-      -v "${staged_cache}:/pkg-cache:ro" \
-      "${audit_mounts[@]}" \
-      ${bin_mount[@]+"${bin_mount[@]}"} \
-      "${runtime_image}" \
-      /bin/sh -eu -c '
-        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-        exec /usr/local/bin/inflexa-pkg "$@"
-      ' -- elf-audit --json "${prefix_args[@]}" --pkg-cache /pkg-cache \
-      > "${gate_out}/elf-audit.json" || ea_rc=$?
+    # Phase C1: The two checks of `inflexa-pkg`. `load-check` runs before `ldd`, because `ldd` needs
+    # the list of files of a complete `elf-audit`, and without it the gate stops.
+    run_inflexa_pkg_check elf-audit
+    run_inflexa_pkg_check load-check --jobs "${LOAD_CHECK_JOBS}"
 
     # Phase C1b: Extract dynamic ELF targets directly from `elf-audit.json` (zero Python ELF parsing, KF48).
     python3 -I "${SCRIPT_DIR}/compare-ldd.py" targets \
@@ -836,6 +853,8 @@ WRAP
 
     # Phase C2: Run `/usr/bin/ldd` (`LD_LIBRARY_PATH` / `LD_PRELOAD` unset via `env -i`) inside
     # the exact same pinned `runtime` image with read-only mounts and NO `/gate-out:rw` mount (Q6, TF1).
+    # `ldd` does not know that `python` loads a library of `site-packages`, thus it does not use the
+    # `DT_RPATH` of `python`. When it misses a library there, the loader traces `python` with the file.
     ldd_stream="${tmp_work}/ldd.stream"
     docker run --rm \
       --network none \
@@ -856,6 +875,12 @@ WRAP
           idx=$((idx + 1))
           ldd_rc=0
           env -i PATH=/usr/bin:/bin /usr/bin/ldd "${pref}/${rel}" > /tmp/ldd.out 2>&1 || ldd_rc=$?
+          if [[ "${kind}" == lib && "${rel}" =~ ^lib/(python[^/]+)/site-packages/ ]] \
+            && /usr/bin/grep -q "=> not found" /tmp/ldd.out; then
+            ldd_rc=0
+            env -i LD_TRACE_LOADED_OBJECTS=1 LD_PRELOAD="${pref}/${rel}" \
+              "${pref}/bin/${BASH_REMATCH[1]}" > /tmp/ldd.out 2>&1 || ldd_rc=$?
+          fi
           sz="$(/usr/bin/wc -c < /tmp/ldd.out | /usr/bin/tr -d " ")"
           printf "LDD_REC %d %d %d\n" "${idx}" "${ldd_rc}" "${sz}"
           /bin/cat /tmp/ldd.out
@@ -864,61 +889,27 @@ WRAP
         done < /gate-in/elf-targets.tsv
       ' > "${ldd_stream}"
 
-    # Phase C3: Run `load-check --json` in a separate read-only `runtime` container (`--user 1000:1000`, TF1).
-    lc_rc=0
-    docker run --rm \
-      --network none \
-      --user 1000:1000 \
-      --cap-drop ALL \
-      --security-opt no-new-privileges \
-      --read-only \
-      --tmpfs /tmp:rw,nosuid,nodev \
-      -v "${staged_cache}:/pkg-cache:ro" \
-      "${audit_mounts[@]}" \
-      ${bin_mount[@]+"${bin_mount[@]}"} \
-      "${runtime_image}" \
-      /bin/sh -eu -c '
-        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-        exec /usr/local/bin/inflexa-pkg "$@"
-      ' -- load-check --json "${prefix_args[@]}" --pkg-cache /pkg-cache \
-      > "${gate_out}/load-check.json" || lc_rc=$?
-
     # Phase D: Parse byte-framed ldd stream via `compare-ldd.py parse-stream` and compare against elf-audit JSON.
     python3 -I "${SCRIPT_DIR}/compare-ldd.py" parse-stream \
       --targets "${gate_out}/elf-targets.tsv" \
       --stream "${ldd_stream}" \
       --out "${gate_out}/ldd.jsonl"
 
-    if ! python3 -I "${SCRIPT_DIR}/compare-ldd.py" compare \
+    ldd_failed=0
+    python3 -I "${SCRIPT_DIR}/compare-ldd.py" compare \
       --elf-audit-json "${gate_out}/elf-audit.json" \
       --ldd-jsonl "${gate_out}/ldd.jsonl" \
       --pkg-cache /pkg-cache \
-      --out "${gate_out}/compare-ldd.json"; then
-      gate_failed=1
-    fi
-
-    if [[ "${ea_rc}" != "0" ]]; then
-      echo "error: elf-audit failed with exit code ${ea_rc}" >&2
-      gate_failed=1
-    elif ! "${catalog_bin}" check-gate-json --kind elf-audit --path "${gate_out}/elf-audit.json"; then
-      gate_failed=1
-    fi
-
-    if [[ "${lc_rc}" != "0" ]]; then
-      echo "error: load-check failed with exit code ${lc_rc}" >&2
-      gate_failed=1
-    elif ! "${catalog_bin}" check-gate-json --kind load-check --path "${gate_out}/load-check.json"; then
-      gate_failed=1
-    fi
-
-    if [[ "${gate_failed}" != "0" ]]; then
-      echo "gate.sh catalog: FAILED (${platform}, branch=${branch_slug})" >&2
-      exit 1
-    fi
-    echo "gate.sh catalog: PASSED (${platform}, branch=${branch_slug})"
+      --out "${gate_out}/compare-ldd.json" || ldd_failed=1
+    record_check ldd "${ldd_failed}"
     ;;
 
   *)
     usage
     ;;
 esac
+
+if [[ -n "${failed_checks}" ]]; then
+  exit 1
+fi
+echo "gate.sh ${subcmd}: PASSED (${platform}, branch=${branch_slug})"

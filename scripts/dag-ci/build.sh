@@ -28,6 +28,7 @@ set_rattler_build_args() {
     --user "${DAG_UID_GID}"
     --cap-drop ALL
     --security-opt no-new-privileges
+    "${COMPILER_DOCKER_ARGS[@]}"
     "${DOCKER_LOOPBACK_ARGS[@]}"
     -e HOME=/tmp/home
     -e RATTLER_CACHE_DIR=/tmp/rattler-cache

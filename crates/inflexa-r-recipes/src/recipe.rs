@@ -86,6 +86,8 @@ pub struct Build {
     pub script: Script,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_linking: Option<DynamicLinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<PackageFiles>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -105,6 +107,12 @@ pub enum Script {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DynamicLinking {
     pub rpaths: Vec<String>,
+}
+
+/// The globs of the new files of the prefix that stay out of the package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackageFiles {
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -183,6 +191,7 @@ mod tests {
                 dynamic_linking: Some(DynamicLinking {
                     rpaths: vec!["lib/R/lib/".to_string(), "lib/".to_string()],
                 }),
+                files: None,
             },
             requirements: Requirements {
                 build: vec![
@@ -286,6 +295,7 @@ mod tests {
                 noarch: Some("generic".to_string()),
                 script: Script::Commands(vec!["R CMD INSTALL --build .".to_string()]),
                 dynamic_linking: None,
+                files: None,
             },
             requirements: Requirements {
                 build: Vec::new(),

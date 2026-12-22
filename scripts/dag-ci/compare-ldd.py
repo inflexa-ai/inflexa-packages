@@ -10,12 +10,14 @@ parses ZERO ELF headers and provides three subcommands:
      into JSONL records.
   3. `compare`: compares `elf-audit --json` output against `ldd` outputs captured
      inside the exact same `runtime` container (`LD_LIBRARY_PATH` and `LD_PRELOAD`
-     unset, prefix and `--pkg-cache` as the only extra roots).
+     unset, prefix and `--pkg-cache` as the only extra roots). For a library of
+     `site-packages` that `ldd` alone does not resolve, the output is the trace of
+     `python` with the library as its preload.
 
 Classification for each shared library or executable `T`:
-  - Agreement: both pass, or every `ldd` missing SONAME `S` was reported by
-    `elf-audit` on `T` (or its canonical target / sibling alias) or on an
-    in-root dependency loaded by `ldd` for `T`.
+  - Agreement: both pass, or `elf-audit` reported every `ldd` missing SONAME `S`
+    on `T` (or on an alias of `T` in the same directory). A finding, failed or
+    accepted, covers one SONAME of one file, and nothing else.
   - Non-failing reported differences:
     * `inherited-rpath` (shared libraries only): standalone `ldd T` reports
       `S => not found` while `elf-audit` passed `T` via inherited `DT_RPATH`
@@ -27,10 +29,11 @@ Classification for each shared library or executable `T`:
     * `rpath-hygiene`: `elf-audit` reports `unsafe DT_RPATH`/`DT_RUNPATH` on `T`
       while `ldd T` resolves all libraries cleanly (`elf-audit` remains the gate).
   - Failing divergences (non-zero exit):
-    * `elf-audit-miss`: `ldd T` reports `S => not found` or an error with no
-      matching `elf-audit` finding on `T`/its loaded deps and (for shared
-      libraries) no distinct loader in the same prefix resolving `S` via
-      inherited `DT_RPATH`.
+    * `elf-audit-miss`: `ldd T` reports an error, or `S => not found` with no
+      `elf-audit` finding for `S` on `T` and (for shared libraries) no distinct
+      loader in the same prefix resolving `S` via inherited `DT_RPATH`.
+    * `no-ldd-record`: `elf-audit` has a finding on `T`, and `ldd` did not
+      examine `T`.
     * `elf-audit-false-positive`: `elf-audit` reports unresolved `DT_NEEDED S`
       on `T` while `ldd T` resolves `S` inside prefix or `--pkg-cache` (or
       does not report `S` as missing).
@@ -56,13 +59,9 @@ EA_RPATH_RE = re.compile(
 LDD_ARROW_RE = re.compile(r"^\s*(\S+)\s*=>\s*(.+?)\s*$")
 LDD_ABS_RE = re.compile(r"^\s*(/\S+)\s+\(0x[0-9a-fA-F]+\)\s*$")
 LDD_ADDR_SUFFIX_RE = re.compile(r"\s+\(0x[0-9a-fA-F]+\)\s*$")
-LDD_ALWAYS_MISS_DIAG_RE = re.compile(
-    r"(?:version\s+[`'][^`']+'\s+not found\b|undefined symbol:)",
-    re.IGNORECASE,
-)
 LDD_LOADER_DIAG_RE = re.compile(
     r"(?:error while loading shared libraries|symbol lookup error|"
-    r"undefined symbol:|cannot open shared object file|"
+    r"undefined symbol:|cannot open shared object file|cannot be preloaded|"
     r"version\s+[`'][^`']+'\s+not found\b)",
     re.IGNORECASE,
 )
@@ -171,7 +170,7 @@ def parse_ldd_output(text: str, returncode: int) -> dict[str, Any]:
     error: str | None = None
     if diag_lines:
         error = "; ".join(diag_lines)
-    elif returncode != 0 and not statically_linked and not missing:
+    elif returncode != 0 and not statically_linked:
         error = text.strip() or f"ldd exited with status {returncode}"
 
     return {
@@ -211,14 +210,32 @@ def compare_audit_and_ldd(
     """
     ea_unresolved: dict[tuple[str, str], set[str]] = {}
     ea_rpath: dict[tuple[str, str], list[str]] = {}
-    ea_any_by_prefix_file: dict[tuple[str, str], list[str]] = {}
+    differences: list[dict[str, str]] = []
+    divergences: list[dict[str, str]] = []
+    recorded = {(posixpath.normpath(str(r["prefix"])), str(r["rel"])) for r in ldd_records}
 
-    for failure in elf_audit_doc.get("failures") or []:
+    # A finding covers one library of one file, and nothing else. The audit passes with a failure that
+    # a row of `check-exceptions.toml` accepts, thus a broader excuse lets a wrong file pass.
+    findings = list(elf_audit_doc.get("failures") or [])
+    for p_entry in elf_audit_doc.get("prefixes") or []:
+        findings.extend(p_entry.get("accepted") or [])
+
+    for failure in findings:
         prefix = posixpath.normpath(str(failure.get("prefix", "")))
         rel = str(failure.get("file", ""))
         detail = str(failure.get("detail", ""))
         key = (prefix, rel)
-        ea_any_by_prefix_file.setdefault(key, []).append(detail)
+        # The audit does not list a file that it cannot read, thus `ldd` did not examine it.
+        if key not in recorded:
+            divergences.append(
+                {
+                    "kind": "no-ldd-record",
+                    "prefix": prefix,
+                    "file": rel,
+                    "soname": "",
+                    "detail": f"ldd did not examine the file of the finding: {detail}",
+                }
+            )
         m_unres = EA_UNRESOLVED_RE.search(detail)
         if m_unres:
             ea_unresolved.setdefault(key, set()).add(m_unres.group(1))
@@ -309,37 +326,6 @@ def compare_audit_and_ldd(
                 return loader["rel"]
         return None
 
-    def ea_keys_for_path(
-        prefix: str, path_or_rel: str, real_path: str | None = None
-    ) -> set[tuple[str, str]]:
-        rel = (
-            path_or_rel[len(prefix) + 1 :]
-            if path_or_rel.startswith(prefix + "/")
-            else path_or_rel
-        )
-        parent_dir = posixpath.dirname(rel)
-        keys: set[tuple[str, str]] = {(prefix, rel), (prefix, path_or_rel)}
-        canon = full_to_real.get((prefix, path_or_rel), real_path or path_or_rel)
-        if canon.startswith(prefix + "/"):
-            c_rel = canon[len(prefix) + 1 :]
-            if posixpath.dirname(c_rel) == parent_dir:
-                keys.add((prefix, c_rel))
-                keys.add((prefix, canon))
-        for sib_rel in real_to_rel.get((prefix, canon), ()):
-            if posixpath.dirname(sib_rel) == parent_dir:
-                keys.add((prefix, sib_rel))
-        return keys
-
-    def ea_unresolved_for_target(
-        prefix: str, target_path: str, real_path: str | None = None
-    ) -> set[str]:
-        out: set[str] = set()
-        for key in ea_keys_for_path(prefix, target_path, real_path):
-            out |= ea_unresolved.get(key, set())
-        return out
-
-    differences: list[dict[str, str]] = []
-    divergences: list[dict[str, str]] = []
     libraries_compared = 0
     executables_compared = 0
 
@@ -350,51 +336,30 @@ def compare_audit_and_ldd(
             else:
                 executables_compared += 1
             rel = item["rel"]
-            item_keys = ea_keys_for_path(prefix, item["full_path"], item["real_path"]) | {
-                (prefix, rel)
-            }
             ea_unres: set[str] = set()
-            ea_any: list[str] = []
             ea_rp: list[str] = []
-            for k in sorted(item_keys):
-                ea_unres |= ea_unresolved.get(k, set())
-                ea_any.extend(ea_any_by_prefix_file.get(k, []))
-                ea_rp.extend(ea_rpath.get(k, []))
+            for alias in sorted(real_to_rel[(prefix, item["real_path"])]):
+                # An alias in a different directory has a different `$ORIGIN`.
+                if posixpath.dirname(alias) == posixpath.dirname(rel):
+                    ea_unres |= ea_unresolved.get((prefix, alias), set())
+                    ea_rp.extend(ea_rpath.get((prefix, alias), []))
 
             if item["error"] is not None:
-                # Non-fatal `rpath-hygiene` findings must NEVER mask an `ldd` error (TF10),
-                # and `elf-audit` does not check ELF symbol versions or undefined symbols so
-                # those diagnostics are always an `elf-audit-miss` divergence (CF50, KF65).
-                is_always_miss = bool(LDD_ALWAYS_MISS_DIAG_RE.search(item["error"]))
-                ea_non_rpath = [d for d in ea_any if not EA_RPATH_RE.search(d)]
-                if is_always_miss or (not ea_unres and not ea_non_rpath):
-                    divergences.append(
-                        {
-                            "kind": "elf-audit-miss",
-                            "prefix": prefix,
-                            "file": rel,
-                            "soname": "",
-                            "detail": f"ldd failed ({item['error']}) while elf-audit reported no dynamic-link error",
-                        }
-                    )
+                divergences.append(
+                    {
+                        "kind": "elf-audit-miss",
+                        "prefix": prefix,
+                        "file": rel,
+                        "soname": "",
+                        "detail": f"ldd failed: {item['error']}",
+                    }
+                )
 
             # 1) Check every SONAME that `ldd` marked `not found` (CF56: always compare even
             #    when `item["error"]` also carries a loader/symbol-version diagnostic).
             for soname in item["missing"]:
                 if soname in ea_unres:
                     continue
-                # Transitive ldd report: check if an in-root loaded dependency already owns this
-                # unresolved SONAME in elf-audit.
-                transitive_owner: str | None = None
-                for dep_target in item["resolved"].values():
-                    if is_in_roots(dep_target, prefix, pkg_cache) and soname in ea_unresolved_for_target(
-                        prefix, dep_target
-                    ):
-                        transitive_owner = dep_target
-                        break
-                if transitive_owner is not None:
-                    continue
-
                 # Executable/loader inherited DT_RPATH (elf_audit.rs:475-495, Q6; libraries only).
                 loader_rel = find_inherited_rpath_loader(prefix, item, soname)
                 if loader_rel is not None:

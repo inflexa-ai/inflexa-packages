@@ -373,6 +373,56 @@ async fn a_published_script_brings_its_files_and_its_rpaths() {
     );
 }
 
+/// Spec: "A backup file of a published script stays out of the package". The
+/// recipe of `r-symengine`: `sed -i.bak` edits a header of the host environment.
+#[tokio::test]
+async fn a_backup_file_of_a_published_script_stays_out_of_the_package() {
+    let world = any(
+        &cran_template(ANY_URL, "1.0"),
+        &[
+            (
+                "build.sh",
+                "sed -i.bak \"s/a/b/g\" $PREFIX/include/any/any.h\n${R} CMD INSTALL --build .\n",
+            ),
+            LICENSE,
+        ],
+    );
+    world.run(&["any"]).await.expect("generates");
+
+    assert_eq!(
+        world.recipe("r-any")["build"]["files"],
+        serde_json::json!({ "exclude": ["**/*.bak"] })
+    );
+}
+
+/// Spec: "A link to TBB that cannot load stays out of the package". The recipe
+/// of `r-rcppparallel`: with `TBB_LIB`, the package links each TBB library into
+/// its own folder.
+#[tokio::test]
+async fn a_link_to_tbb_that_cannot_load_stays_out_of_the_package() {
+    for (script, files) in [
+        (
+            "export TBB_LIB=\"${PREFIX}/lib\"\n${R} CMD INSTALL --build .\n",
+            serde_json::json!({ "exclude": [
+                "**/library/*/lib/libtbbbind*",
+                "**/library/*/lib/libtbbmalloc_proxy*",
+            ] }),
+        ),
+        (
+            "export TBB_FLAG=1\n${R} CMD INSTALL --build .\n",
+            serde_json::Value::Null,
+        ),
+    ] {
+        let world = any(
+            &cran_template(ANY_URL, "1.0"),
+            &[("build.sh", script), LICENSE],
+        );
+        world.run(&["any"]).await.expect("generates");
+
+        assert_eq!(world.recipe("r-any")["build"]["files"], files, "{script}");
+    }
+}
+
 /// Spec: "A bioconda script gets the license of bioconda-recipes". The recipe
 /// of `Rsamtools`: no field of `DESCRIPTION` names `liblzma`.
 #[tokio::test]

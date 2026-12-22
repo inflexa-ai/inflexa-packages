@@ -2238,6 +2238,20 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         );
     }
 
+    let gate_calls: Vec<&str> = workflow
+        .split("bash scripts/dag-ci/gate.sh ")
+        .skip(1)
+        .collect();
+    assert!(!gate_calls.is_empty(), "packages.yml runs no gate");
+    for call in gate_calls {
+        let end = call.find("\n\n").unwrap_or(call.len());
+        assert!(
+            call[..end].contains(" --exceptions check-exceptions.toml "),
+            "each gate must accept only the examined failures: gate.sh {}",
+            &call[..end]
+        );
+    }
+
     // Every container image reference across `scripts/dag-ci/` must be pinned by `@sha256:` (TF5, KF8, KF14),
     // ZERO `chmod 0777` may appear in any DAG CI script (TF9), ZERO `yaml`/`ctypes`/`tarfile`/`zipfile`
     // imports may appear in `scripts/dag-ci/` (C293 Rule 1, C294 Rule 5), and ZERO `built-wheels`/`built-conda`
