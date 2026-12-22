@@ -255,6 +255,10 @@ pub fn is_commit_sha(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn is_valid_https_url(url: &str) -> bool {
     let Some(after) = url.strip_prefix("https://") else {
         return false;

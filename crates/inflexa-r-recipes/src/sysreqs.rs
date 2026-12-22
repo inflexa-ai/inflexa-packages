@@ -29,6 +29,10 @@ struct Counterpart {
     host: &'static [&'static str],
     run: &'static [&'static str],
     build: &'static [&'static str],
+    /// The `host` packages pin themselves in `run` through their
+    /// `run_exports`. A test checks each build of `conda-forge` for it.
+    #[cfg(test)]
+    exports_run: bool,
 }
 
 const fn lib(host: &'static [&'static str]) -> Counterpart {
@@ -36,6 +40,19 @@ const fn lib(host: &'static [&'static str]) -> Counterpart {
         host,
         run: &[],
         build: &[],
+        #[cfg(test)]
+        exports_run: true,
+    }
+}
+
+/// A header library: the package compiles it in, thus nothing goes in `run`.
+const fn headers(host: &'static [&'static str]) -> Counterpart {
+    Counterpart {
+        host,
+        run: &[],
+        build: &[],
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
@@ -45,6 +62,8 @@ const fn runtime_tool(run: &'static [&'static str]) -> Counterpart {
         host: &[],
         run,
         build: &[],
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
@@ -53,6 +72,8 @@ const fn tool(build: &'static [&'static str]) -> Counterpart {
         host: &[],
         run: &[],
         build,
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
@@ -61,12 +82,14 @@ const fn host_and_run(names: &'static [&'static str]) -> Counterpart {
         host: names,
         run: names,
         build: &[],
+        #[cfg(test)]
+        exports_run: false,
     }
 }
 
 static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("zlib", lib(&["zlib"])),
-    ("libxml2", lib(&["libxml2"])),
+    ("libxml2", lib(&["libxml2-devel"])),
     ("libcurl", lib(&["libcurl"])),
     ("openssl", lib(&["openssl"])),
     ("hdf5", lib(&["hdf5"])),
@@ -78,7 +101,7 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("fontconfig", lib(&["fontconfig"])),
     ("harfbuzz", lib(&["harfbuzz"])),
     ("fribidi", lib(&["fribidi"])),
-    ("imagemagick", lib(&["imagemagick"])),
+    ("imagemagick", host_and_run(&["imagemagick"])),
     ("glpk", lib(&["glpk"])),
     ("gsl", lib(&["gsl"])),
     ("gmp", lib(&["gmp"])),
@@ -92,7 +115,7 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("liblzma", lib(&["xz"])),
     ("libzstd", lib(&["zstd"])),
     ("opengl", lib(&["libgl-devel"])),
-    ("glu", lib(&["libglu"])),
+    ("glu", host_and_run(&["libglu"])),
     ("x11", lib(&["xorg-libx11"])),
     ("pandoc", runtime_tool(&["pandoc"])),
     ("python", runtime_tool(&["python"])),
@@ -103,13 +126,13 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("pango", lib(&["pango"])),
     ("libtiff", lib(&["libtiff"])),
     ("fftw3", lib(&["fftw"])),
-    ("eigen", lib(&["eigen"])),
-    ("boost", lib(&["boost"])),
+    ("eigen", headers(&["eigen"])),
+    ("boost", lib(&["libboost-devel"])),
     ("libarchive", lib(&["libarchive"])),
     ("sqlite3", lib(&["sqlite"])),
     ("libgit2", lib(&["libgit2"])),
     ("coin-or-clp", lib(&["coin-or-clp"])),
-    ("udunits2", lib(&["udunits2"])),
+    ("udunits2", host_and_run(&["udunits2"])),
     ("gnumake", tool(&["make"])),
     ("cmake", tool(&["cmake"])),
     ("pkg-config", tool(&["pkg-config"])),
@@ -178,13 +201,16 @@ pub fn map_system_requirements(text: &str) -> Mapped {
 
 /// An explicit, per-package change on top of the rules, with its reason.
 pub struct Override {
-    /// The environment variables of the build, as `(name, value)`.
+    /// The environment variables of the build, as `(name, value)`. The shell
+    /// expands a value such as `$PWD` only next to our own commands:
+    /// `rattler-build` quotes the variables of a published script.
     pub script_env: Vec<(&'static str, &'static str)>,
-    pub host: Vec<String>,
     pub sources: Vec<Source>,
     /// The rules of `rstudio/r-system-requirements` that the override
     /// resolves, so that they are not reported as unmapped.
     pub covers: &'static [&'static str],
+    /// Whether the override replaces the published recipe of the package.
+    pub replaces_published: bool,
 }
 
 const V8_RELEASE: &str = "https://github.com/jeroen/build-v8-static/releases/download/12.4.254.21";
@@ -201,6 +227,7 @@ fn v8_override() -> Override {
             url: vec![format!("{V8_RELEASE}/{file}")],
             sha256: Some(sha256.to_string()),
             target_directory: Some(".deps".to_string()),
+            patches: Vec::new(),
         })
     };
     Override {
@@ -208,8 +235,8 @@ fn v8_override() -> Override {
             ("V8_PKG_CFLAGS", "-I$PWD/.deps/include"),
             ("V8_PKG_LIBS", "-L$PWD/.deps/lib -lv8_monolith"),
         ],
-        host: Vec::new(),
         covers: &["v8"],
+        replaces_published: true,
         sources: vec![
             Source::Conditional(crate::recipe::Conditional {
                 condition: "linux and x86_64".to_string(),
@@ -229,25 +256,18 @@ fn v8_override() -> Override {
     }
 }
 
-/// `arrow` links the prebuilt `conda-forge` `libarrow` instead of a slow C++
-/// source build (`ARCHITECTURE.md`).
+/// The published recipe of `arrow` gives its libraries. Its script does not
+/// apply, because it builds the Apache source tree. When `libarrow` has another
+/// major version, `configure` runs `tools/nixlibs.R`, which gets its own Arrow
+/// C++ and does not fail: it downloads a binary for the systems that a list on
+/// the `main` branch of apache/arrow names (`LIBARROW_BINARY`), and else it
+/// builds the library (`LIBARROW_BUILD`).
 fn arrow_override() -> Override {
     Override {
-        script_env: vec![("ARROW_HOME", "$PREFIX"), ("LIBARROW_BUILD", "false")],
-        host: vec!["libarrow".to_string()],
+        script_env: vec![("LIBARROW_BUILD", "false"), ("LIBARROW_BINARY", "false")],
         sources: Vec::new(),
         covers: &[],
-    }
-}
-
-/// `systemfonts` includes `<freetype2/ft2build.h>`, which the conda-forge
-/// `freetype` keeps outside the default include path.
-fn systemfonts_override() -> Override {
-    Override {
-        script_env: vec![("PKG_CXXFLAGS", "-I${PREFIX}/include/freetype2")],
-        host: Vec::new(),
-        sources: Vec::new(),
-        covers: &[],
+        replaces_published: false,
     }
 }
 
@@ -256,7 +276,6 @@ pub fn override_for(r_package: &str) -> Option<Override> {
     match r_package.to_ascii_lowercase().as_str() {
         "v8" => Some(v8_override()),
         "arrow" => Some(arrow_override()),
-        "systemfonts" => Some(systemfonts_override()),
         _ => None,
     }
 }
@@ -264,6 +283,158 @@ pub fn override_for(r_package: &str) -> Option<Override> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::COMPILED_HOST;
+    use crate::fetch::{Fetch, HttpFetch};
+    use rattler_conda_types::Version;
+    use serde::Serialize;
+    use std::str::FromStr;
+
+    /// The `conda-forge` subdirs that the recipes build for.
+    const SUBDIRS: [&str; 2] = ["linux-64", "linux-aarch64"];
+
+    /// The record of `run_exports` for the latest version of each library
+    /// that `host` alone lists, by subdir and package. The live test
+    /// `the_record_of_run_exports_matches_conda_forge` writes it.
+    const RECORD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/sysreqs/run_exports.json");
+    static RECORD_JSON: &str = include_str!("sysreqs/run_exports.json");
+
+    type Record = BTreeMap<String, BTreeMap<String, Latest>>;
+
+    #[derive(Debug, Deserialize, Serialize, PartialEq)]
+    struct Latest {
+        version: String,
+        builds: usize,
+        without_run_exports: Vec<String>,
+    }
+
+    /// The libraries that trust their `run_exports` for `run`: the rules
+    /// built with `lib()` and the fixed host set of a compiled recipe.
+    fn libraries_in_host_alone() -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = COUNTERPARTS
+            .iter()
+            .filter(|(_, counterpart)| counterpart.exports_run)
+            .flat_map(|(_, counterpart)| counterpart.host.iter().copied())
+            .chain(COMPILED_HOST)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// A build without `run_exports` leaves its library out of `run`, and the
+    /// package then fails to load, as `r-magick` did. The record holds the latest version of each library, which a solve takes
+    /// unless a pin of another package holds it back.
+    #[test]
+    fn each_library_in_host_alone_has_run_exports_in_each_build() {
+        let record: Record = serde_json::from_str(RECORD_JSON).expect("the record is JSON");
+        for subdir in SUBDIRS {
+            for name in libraries_in_host_alone() {
+                let latest = record.get(subdir).and_then(|packages| packages.get(name));
+                let Some(latest) = latest else {
+                    panic!(
+                        "{subdir}/{name} is not in src/sysreqs/run_exports.json: run `cargo test -p inflexa-r-recipes --lib the_record_of_run_exports_matches_conda_forge -- --ignored`"
+                    );
+                };
+                assert!(
+                    latest.without_run_exports.is_empty(),
+                    "{subdir}/{name} {}: the builds {:?} have no run_exports, thus the rule must use host_and_run",
+                    latest.version,
+                    latest.without_run_exports
+                );
+            }
+        }
+    }
+
+    /// The `run_exports.json` index of `conda-forge` (CEP 12), by file name.
+    #[derive(Deserialize)]
+    struct Index {
+        #[serde(default)]
+        packages: BTreeMap<String, IndexEntry>,
+        #[serde(default, rename = "packages.conda")]
+        packages_conda: BTreeMap<String, IndexEntry>,
+    }
+
+    #[derive(Deserialize)]
+    struct IndexEntry {
+        #[serde(default)]
+        run_exports: BTreeMap<String, Vec<String>>,
+    }
+
+    fn latest(index: &Index, name: &str) -> Option<Latest> {
+        let mut builds: BTreeMap<(Version, String), bool> = BTreeMap::new();
+        for (file, entry) in index.packages.iter().chain(&index.packages_conda) {
+            let stem = file
+                .strip_suffix(".conda")
+                .or_else(|| file.strip_suffix(".tar.bz2"))
+                .unwrap_or(file);
+            let mut parts = stem.rsplitn(3, '-');
+            let (Some(build), Some(version), Some(package)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if package != name {
+                continue;
+            }
+            let Ok(version) = Version::from_str(version) else {
+                continue;
+            };
+            let exports = ["weak", "strong"].iter().any(|kind| {
+                entry
+                    .run_exports
+                    .get(*kind)
+                    .is_some_and(|pins| !pins.is_empty())
+            });
+            let has = builds.entry((version, build.to_string())).or_insert(true);
+            *has &= exports;
+        }
+        let top = builds.keys().map(|(version, _)| version).max()?.clone();
+        let of_top: Vec<(&String, &bool)> = builds
+            .iter()
+            .filter(|((version, _), _)| *version == top)
+            .map(|((_, build), has)| (build, has))
+            .collect();
+        Some(Latest {
+            version: top.to_string(),
+            builds: of_top.len(),
+            without_run_exports: of_top
+                .iter()
+                .filter(|(_, has)| !**has)
+                .map(|(build, _)| (*build).clone())
+                .collect(),
+        })
+    }
+
+    /// Writes the record from the live index and fails when it changed, so
+    /// that the diff of `src/sysreqs/run_exports.json` is reviewed.
+    #[tokio::test]
+    #[ignore = "reaches conda-forge"]
+    async fn the_record_of_run_exports_matches_conda_forge() {
+        let fetch = HttpFetch::new().expect("the HTTP client builds");
+        let mut record = Record::new();
+        for subdir in SUBDIRS {
+            let url = url::Url::parse(&format!(
+                "https://conda.anaconda.org/conda-forge/{subdir}/run_exports.json"
+            ))
+            .expect("a valid URL");
+            let bytes = fetch
+                .get(&url, 512 << 20)
+                .await
+                .expect("the index downloads");
+            let index: Index = serde_json::from_slice(&bytes).expect("the index is JSON");
+            let packages = record.entry(subdir.to_string()).or_default();
+            for name in libraries_in_host_alone() {
+                if let Some(latest) = latest(&index, name) {
+                    packages.insert(name.to_string(), latest);
+                }
+            }
+        }
+        let json = serde_json::to_string_pretty(&record).expect("the record serializes") + "\n";
+        if json != RECORD_JSON {
+            std::fs::write(RECORD_PATH, &json).expect("the record is written");
+            panic!("src/sysreqs/run_exports.json changed: review its diff");
+        }
+    }
 
     #[test]
     fn every_vendored_rule_compiles() {
@@ -280,6 +451,34 @@ mod tests {
         assert_eq!(mapped.run, ["jags"]);
         assert_eq!(mapped.build, ["cmake"]);
         assert!(mapped.unmapped.is_empty(), "{mapped:?}");
+    }
+
+    /// conda-forge `libxml2` 2.14 and later keeps `xml2-config`, the headers,
+    /// and `libxml-2.0.pc` in the output `libxml2-devel`.
+    #[test]
+    fn the_libxml2_rule_maps_to_its_development_files() {
+        let mapped = map_system_requirements("libxml2 (>= 2.6.3)");
+        assert_eq!(mapped.host, ["libxml2-devel"]);
+        assert!(
+            mapped.run.is_empty() && mapped.build.is_empty(),
+            "{mapped:?}"
+        );
+    }
+
+    /// conda-forge publishes builds of these libraries with no `run_exports`,
+    /// thus the recipe lists each in `run` too: `r-magick` did not load
+    /// without `imagemagick` in its test environment.
+    #[test]
+    fn a_library_without_run_exports_is_listed_in_run() {
+        for (text, package) in [
+            ("ImageMagick++: ImageMagick-c++-devel", "imagemagick"),
+            ("GLU", "libglu"),
+            ("udunits-2", "udunits2"),
+        ] {
+            let mapped = map_system_requirements(text);
+            assert_eq!(mapped.host, [package], "{text}");
+            assert_eq!(mapped.run, [package], "{text}");
+        }
     }
 
     #[test]
@@ -311,7 +510,6 @@ mod tests {
                 ("V8_PKG_LIBS", "-L$PWD/.deps/lib -lv8_monolith"),
             ]
         );
-        assert!(override_.host.is_empty());
         let yaml = serde_saphyr::to_string(&override_.sources).expect("serializes");
         assert!(yaml.contains("v8-debian-11-amd64.tar.gz"), "{yaml}");
         assert!(
@@ -331,20 +529,5 @@ mod tests {
             "the override keys on the lowercase name"
         );
         assert!(override_for("Rcpp").is_none());
-    }
-
-    #[test]
-    fn the_arrow_and_systemfonts_overrides() {
-        let arrow = override_for("arrow").expect("arrow has an override");
-        assert_eq!(arrow.host, ["libarrow"]);
-        assert_eq!(
-            arrow.script_env,
-            [("ARROW_HOME", "$PREFIX"), ("LIBARROW_BUILD", "false")]
-        );
-        let systemfonts = override_for("systemfonts").expect("systemfonts has an override");
-        assert_eq!(
-            systemfonts.script_env,
-            [("PKG_CXXFLAGS", "-I${PREFIX}/include/freetype2")]
-        );
     }
 }

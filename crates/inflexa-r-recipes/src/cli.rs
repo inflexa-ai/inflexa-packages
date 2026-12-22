@@ -51,6 +51,16 @@ pub struct GenerateArgs {
     #[arg(long)]
     pub channel: Option<String>,
 
+    /// The pinned archives of conda-forge and bioconda whose recipes give the
+    /// build facts of the compiled packages, such as `r-published.json`
+    #[arg(long)]
+    pub published: Option<PathBuf>,
+
+    /// Pin the newest published archive of each compiled package of the
+    /// catalog, and write the file of `--published`
+    #[arg(long)]
+    pub update_published: bool,
+
     /// The directory that receives `r-<name>/recipe.yaml`
     #[arg(long, default_value = "recipes")]
     pub out: PathBuf,
@@ -88,6 +98,8 @@ async fn execute_generate(args: GenerateArgs) -> Result<GenerateReport> {
         bioc_roots: args.bioc,
         github_roots: args.github,
         channel: args.channel,
+        published_path: args.published,
+        update_published: args.update_published,
         out_dir: args.out,
     })?;
     generate(&request, &HttpFetch::new()?).await
