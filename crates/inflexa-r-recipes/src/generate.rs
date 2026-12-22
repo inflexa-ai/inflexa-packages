@@ -9,7 +9,7 @@ use inflexa_catalog::r_sources::{GitSource, GithubSource, RSources};
 use serde_json::Value as Json;
 use url::Url;
 
-use crate::builder::{BuildContext, PackageFacts, build_recipe, is_compiled};
+use crate::builder::{BuildContext, PackageFacts, build_recipe, is_compiled, parse_archive_name};
 use crate::dcf::{Dependency, Description, IndexEntry, Remote, parse_index};
 use crate::error::{RecipeError, Sanitized};
 use crate::fetch::{
@@ -1078,20 +1078,13 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<bool> {
 /// The newest `name_<version>.tar.gz` of the HTML listing of a CRAN archive
 /// directory.
 pub fn newest_archive(listing: &str, name: &str) -> Option<String> {
-    let prefix = format!("{name}_");
     let mut versions: Vec<(r_description::Version, String)> = Vec::new();
-    for (start, _) in listing.match_indices(&format!("href=\"{prefix}")) {
+    for (start, _) in listing.match_indices(&format!("href=\"{name}_")) {
         let rest = &listing[start + "href=\"".len()..];
         let end = rest.find('"')?;
         let file = &rest[..end];
-        let Some(version) = file
-            .strip_prefix(&prefix)
-            .and_then(|file| file.strip_suffix(".tar.gz"))
-        else {
-            continue;
-        };
-        if let Ok(parsed) = version.parse::<r_description::Version>() {
-            versions.push((parsed, file.to_string()));
+        if let Some((_, version)) = parse_archive_name(file) {
+            versions.push((version, file.to_string()));
         }
     }
     versions.sort_by(|(a, _), (b, _)| a.cmp(b));

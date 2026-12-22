@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -484,7 +484,7 @@ async fn an_empty_row_uses_the_rules_of_system_requirements() {
 #[tokio::test]
 async fn each_published_constraint_stays() {
     let world = any_with_requirements(
-        "  build:\n    - {{ posix }}make >=4.4\n    - pkg-config\n  host:\n    - r-base\n    - zlib\n    - zlib >=1.2\n    - zlib <2\n    - zlib >=1.2\n  run:\n    - r-base\n",
+        "  build:\n    - {{ posix }}make >=4.4\n    - pkg-config\n  host:\n    - r-base\n    - zlib\n    - zlib >=1.2\n    - zlib <2\n    - zlib>=1.2\n  run:\n    - r-base\n",
     );
     world.run(&["any"]).await.expect("generates");
     let requirements = &world.recipe("r-any")["requirements"];
@@ -854,6 +854,8 @@ async fn a_script_that_is_not_the_one_of_our_source_is_left_out() {
         archive_of("{{ cran_mirror }}/src/contrib/other_1.0.tar.gz"),
         archive_of("{{ cran_mirror }}/src/contrib/any_native.tar.gz"),
         archive_of("{{ cran_mirror }}/src/contrib/any_1.0_native.tar.gz"),
+        archive_of("https://example.org/other.tar.gz?from=/src/contrib/any_1.0.tar.gz"),
+        archive_of("https://example.org/other.tar.gz#/src/contrib/any_1.0.tar.gz"),
         any(&inline(), &[SCRIPT, LICENSE]),
         any(&inline(), &[LICENSE]),
     ] {
@@ -898,6 +900,20 @@ async fn the_report_names_a_script_env_that_is_left_out() {
         world.recipe("r-any")["build"]["script"],
         serde_json::json!({ "file": "build.sh" })
     );
+}
+
+/// A recipe that builds against another R than the one of the lockfile has no solution.
+#[test]
+fn the_recipes_build_against_the_locked_r() {
+    let lock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../pixi.lock");
+    let lock = std::fs::read_to_string(lock).expect("pixi.lock");
+    let locked: BTreeSet<&str> = lock
+        .lines()
+        .filter_map(|line| line.split_once("/r-base-"))
+        .filter_map(|(_, rest)| rest.split('-').next())
+        .collect();
+    let ours = R_BASE_SPEC.strip_prefix("r-base ==").expect("an exact pin");
+    assert_eq!(Vec::from_iter(locked), [ours]);
 }
 
 /// Spec: "A selector sees the R version of our build": the

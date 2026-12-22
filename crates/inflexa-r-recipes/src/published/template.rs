@@ -12,8 +12,10 @@ use minijinja::{Environment, UndefinedBehavior, Value};
 use rattler_conda_types::{MatchSpec, ParseStrictness};
 use regex::Regex;
 use serde_json::{Map, Value as Json};
+use url::Url;
 
 use super::{is_inside, is_r_package};
+use crate::builder::parse_archive_name;
 use crate::recipe::r_base_series;
 use crate::sysreqs::Mapped;
 
@@ -274,15 +276,14 @@ fn paths(map: Option<&Map<String, Json>>, key: &str) -> Result<Vec<String>> {
 
 /// Whether `url` is `src/contrib/<Package>_<R version>.tar.gz` of the package.
 fn is_r_archive(url: &str, r_name: &str) -> bool {
-    let file = url.rsplit('/').next().unwrap_or(url);
-    url.contains("/src/contrib/")
-        && file
-            .strip_suffix(".tar.gz")
-            .and_then(|stem| stem.split_once('_'))
-            .is_some_and(|(name, version)| {
-                name.eq_ignore_ascii_case(r_name)
-                    && version.parse::<r_description::Version>().is_ok()
-            })
+    Url::parse(url).is_ok_and(|url| {
+        url.path().contains("/src/contrib/")
+            && url
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .and_then(parse_archive_name)
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(r_name))
+    })
 }
 
 /// The facts of a rendered recipe, and whether it sets `build.script_env`.
@@ -326,25 +327,30 @@ fn facts(doc: &Json, r_name: &str) -> Result<(Declared, bool)> {
     Ok((declared, script_env))
 }
 
-/// A requirement in the syntax of rattler-build. `None` for an R package,
-/// which `DESCRIPTION` decides, and for `stdlib`, which needs the variants of
-/// conda-forge.
+/// A requirement in the syntax of rattler-build, with one space between the
+/// name and the constraint. `None` for an R package, which `DESCRIPTION`
+/// decides, and for `stdlib`, which needs the variants of conda-forge.
 fn requirement(text: &str) -> Result<Option<String>> {
     let text = text.trim();
     if let Some(call) = CALL.captures(text) {
         let left_out = &call[1] == "stdlib" || is_r_package(&call[2]);
         return Ok((!left_out).then(|| text.to_string()));
     }
-    let words: Vec<&str> = text.split_whitespace().collect();
+    let end = text
+        .find(|c: char| c.is_whitespace() || "<>=!~".contains(c))
+        .unwrap_or(text.len());
+    let (name, constraint) = text.split_at(end);
     // An R version, such as `1.5-0`, is not a conda version, thus the name
     // decides before the spec parses.
-    if words.first().is_some_and(|name| is_r_package(name)) {
+    if is_r_package(name) {
         return Ok(None);
     }
+    let words: Vec<&str> = constraint.split_whitespace().collect();
     let spec = match words[..] {
+        [] => name.to_string(),
         // conda-build reads a bare version as a prefix, and rattler-build as
         // the exact version.
-        [name, version]
+        [version]
             if version.starts_with(|c: char| c.is_ascii_digit())
                 && version
                     .bytes()
@@ -352,7 +358,7 @@ fn requirement(text: &str) -> Result<Option<String>> {
         {
             format!("{name} {version}.*")
         }
-        _ => words.join(" "),
+        _ => format!("{name} {}", words.join(" ")),
     };
     let refuse = |detail: String| {
         format!("the requirement {text:?} is not a name with a version and a build{detail}")
