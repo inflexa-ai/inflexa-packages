@@ -5,8 +5,8 @@ use crate::error::{RecipeError, Result};
 use crate::fetch::{BIOCONDUCTOR_URL, CRAN_URL};
 use crate::published::{Copied, SCRIPT, Taken};
 use crate::recipe::{
-    About, Build, DynamicLinking, GitSource, PackageHeader, R_BASE_SPEC, Recipe, Requirements,
-    Script, Source, Test, UrlSource,
+    About, Build, DynamicLinking, GitSource, PackageFiles, PackageHeader, R_BASE_SPEC, Recipe,
+    Requirements, Script, Source, Test, UrlSource,
 };
 use crate::resolve::{Origin, Package, bioc_path};
 use crate::sysreqs::{Mapped, override_for};
@@ -157,6 +157,33 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
         sources.extend(override_.sources);
     }
     sources
+}
+
+/// The files that a published script leaves in the prefix and that are not
+/// files of the package, by the text of the script that makes them.
+/// rattler-build packs each new file of the prefix.
+const LEFT_BY_SCRIPT: [(&str, &[&str]); 2] = [
+    // A copy of a header of the host environment.
+    ("sed -i.bak", &["**/*.bak"]),
+    // RcppParallel links each TBB library of `TBB_LIB` into its own folder. From there, the loader
+    // does not find the libraries that these two need. `StanHeaders` needs the folder.
+    (
+        "TBB_LIB=",
+        &[
+            "**/library/*/lib/libtbbbind*",
+            "**/library/*/lib/libtbbmalloc_proxy*",
+        ],
+    ),
+];
+
+fn package_files(copied: &Copied) -> Option<PackageFiles> {
+    let script = String::from_utf8_lossy(copied.files.get(SCRIPT)?);
+    let exclude: Vec<String> = LEFT_BY_SCRIPT
+        .iter()
+        .filter(|(text, _)| script.contains(text))
+        .flat_map(|(_, globs)| globs.iter().map(ToString::to_string))
+        .collect();
+    (!exclude.is_empty()).then_some(PackageFiles { exclude })
 }
 
 fn copied<'a>(facts: &PackageFacts<'a>) -> Option<&'a Copied> {
@@ -454,6 +481,7 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
                 None => Script::Commands(build_script(&package.origin, &env)),
             },
             dynamic_linking,
+            files: copied(facts).and_then(package_files),
         },
         requirements: Requirements { build, host, run },
         tests: vec![Test {

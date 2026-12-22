@@ -13,7 +13,7 @@
 
 - [x] 2.1 Delete `plan.py`, `verify_manifest.py`, `stage_pkg_cache.py`, `dag_common.py`, `probe_channel.py`, and their Python tests; delete `run_yaml_python` from `common.sh`; drop persistent `built-wheels/` and `built-conda/` build-output caches unconditionally (`C294`, `C295`).
 - [x] 2.2 Refactor `scripts/dag-ci/build.sh` as thin bash glue over `inflexa-catalog`, `inflexa-pkg extract`, `scripts/index-channel.sh fs`, and per-recipe ephemeral `provisioner` containers in topological waves (private `/out:rw`, archive-only `:ro` cache, `C295` reproducibility finding without overwrite).
-- [x] 2.3 Implement `scripts/dag-ci/compare-ldd.py` (including `parse-stream`) and unit test suite `scripts/dag-ci/test_compare_ldd.py` covering agreement, transitive `ldd` reports, executable-inherited `DT_RPATH` (`inherited-rpath`), `system-dir-floor`, `rpath-hygiene`, `elf-audit` misses, in-prefix false positives, and `CF18` unreadable-ELF failure.
+- [x] 2.3 Implement `scripts/dag-ci/compare-ldd.py` (including `parse-stream`) and unit test suite `scripts/dag-ci/test_compare_ldd.py` covering agreement, executable-inherited `DT_RPATH` (`inherited-rpath`), `system-dir-floor`, `rpath-hygiene`, `elf-audit` misses, in-prefix false positives, and `CF18` unreadable-ELF failure.
 - [x] 2.4 Refactor `scripts/dag-ci/gate.sh`, `publish.sh`, and `smoke-install.sh` as thin bash glue over `inflexa-catalog`, `inflexa-pkg extract`, `scripts/dag-ci/check-links.py`, and `scripts/dag-ci/compare-ldd.py` (fresh throwaway sdist builds with zero `built-wheels/`, `CF16` built `.conda` handoff, `KF35` `${prefix}/bin` on sdist `PATH`, `KF37` Linux `--network host`, `KF39` no dead `--manifest-path`, `C295` reproducibility reconciliation in `publish.sh --channel`).
 - [x] 2.5 Update `scripts/dag-ci/test.sh` end-to-end fixture suite (fixing `tf12`, asserting archive-only cache with zero `built-conda/`/`built-wheels/`, proving `C295` reproducibility finding + non-overwrite on both `build.sh` and `publish.sh --channel`, plus existing positive/negative gates and strict S3 tests).
 
@@ -37,3 +37,8 @@
 - [x] 5.4 Read a pin of `run` in `crates/inflexa-catalog/src/precheck.rs`, with a pin in the fixture of `scripts/dag-ci/test.sh`.
 - [x] 5.5 Write `r-published.json` with `--update-published`, pass `--published` in `packages.yml`, and add the guard test.
 - [x] 5.6 Compare the requirements with the prototype, build `r-glmmtmb`, `r-signac`, `r-azimuth`, and `r-diffbind` on `linux-aarch64`, and run the pre-check of the closure on both arches.
+
+## 6. Failures of the first dry run on the builders
+
+- [x] 6.1 Give each container that compiles a hard stack limit of 64 MiB (`COMPILER_DOCKER_ARGS`), with a check in the fixtures `dag-base` and `fixcsdist` (B23).
+- [x] 6.2 Exclude `*.bak` from the package of a recipe whose copied script uses `sed -i.bak`, with a generator test that fails first (B24).
