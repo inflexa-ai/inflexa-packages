@@ -53,6 +53,7 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 toml = "1.0"
 url = "2"
 walkdir = "2.5"
+yaml_serde = "0.10"
 # Exact-pinned internal uv resolver crates: upgrade all uv-* crates together in one PR.
 uv-cache = "=0.0.107"
 uv-client = "=0.0.107"

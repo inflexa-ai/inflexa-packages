@@ -1,19 +1,40 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rattler_lock::{LockFile, UrlOrPath};
+use serde::Deserialize;
 
 use crate::{CatalogError, Result, read_file_bounded};
 
 pub const MAX_LOCK_BYTES: usize = 32 * 1024 * 1024;
 
-// Held inactive until #7 publishes R packages on Cloudflare R2 and activates it
-// in the `default` conda allowlist.
 pub const R2_CHANNEL_URL: &str = "https://packages.inflexa.dev";
 
 const CONDA_HOST: &str = "conda.anaconda.org";
 const CONDA_FORGE_PREFIX: &str = "/conda-forge/";
 const BIOCONDA_PREFIX: &str = "/bioconda/";
+const R2_HOST: &str = "packages.inflexa.dev";
 const PYPI_HOST: &str = "files.pythonhosted.org";
+
+#[derive(Deserialize)]
+struct RawLockFile {
+    #[serde(default)]
+    environments: BTreeMap<String, RawEnvironment>,
+    #[serde(default)]
+    packages: Vec<RawPackageEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawEnvironment {
+    #[serde(default)]
+    packages: BTreeMap<String, Vec<RawPackageEntry>>,
+}
+
+#[derive(Deserialize)]
+struct RawPackageEntry {
+    conda: Option<String>,
+    pypi: Option<String>,
+}
 
 pub fn verify_lock_file(path: &Path) -> Result<()> {
     let lock_yaml = read_file_bounded(path, MAX_LOCK_BYTES)?;
@@ -23,31 +44,75 @@ pub fn verify_lock_file(path: &Path) -> Result<()> {
 pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
     let lock = LockFile::from_str_with_base_directory(lock_yaml, None)
         .map_err(|err| CatalogError::Lock(err.to_string()))?;
+    // Parse original YAML URL strings BEFORE `url::Url` normalizes away `:443`, `..`, or `.` (CF14).
+    let raw_lock: RawLockFile =
+        yaml_serde::from_str(lock_yaml).map_err(|err| CatalogError::Lock(err.to_string()))?;
 
-    let mut errors = Vec::new();
+    let mut errors = BTreeSet::new();
     for required in ["default", "tools"] {
         if lock.environment(required).is_none() {
-            errors.push(format!(
+            errors.insert(format!(
                 "pixi.lock is missing required environment `{required}`"
+            ));
+        }
+    }
+
+    for (env_name, env) in &raw_lock.environments {
+        let allow_bioconda = env_name == "tools";
+        let allow_r2 = env_name == "default";
+        for (platform, entries) in &env.packages {
+            for entry in entries {
+                if let Some(raw_conda) = &entry.conda
+                    && !is_allowed_raw_conda_url(raw_conda, allow_bioconda, allow_r2)
+                {
+                    errors.insert(format!(
+                        "environment `{env_name}` ({platform}) has disallowed conda URL {raw_conda:?}"
+                    ));
+                }
+                if let Some(raw_pypi) = &entry.pypi
+                    && !is_allowed_raw_pypi_url(raw_pypi)
+                {
+                    errors.insert(format!(
+                        "environment `{env_name}` ({platform}) has disallowed PyPI URL {raw_pypi:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    for entry in &raw_lock.packages {
+        if let Some(raw_conda) = &entry.conda
+            && !is_allowed_raw_conda_url(raw_conda, true, true)
+        {
+            errors.insert(format!(
+                "packages section has disallowed conda URL {raw_conda:?}"
+            ));
+        }
+        if let Some(raw_pypi) = &entry.pypi
+            && !is_allowed_raw_pypi_url(raw_pypi)
+        {
+            errors.insert(format!(
+                "packages section has disallowed PyPI URL {raw_pypi:?}"
             ));
         }
     }
 
     for (env_name, env) in lock.environments() {
         let allow_bioconda = env_name == "tools";
+        let allow_r2 = env_name == "default";
 
         for (platform, packages) in env.conda_packages_by_platform() {
             for conda in packages {
                 let name = conda.name().as_normalized();
                 if allow_bioconda && is_forbidden_tools_r_package(name) {
-                    errors.push(format!(
+                    errors.insert(format!(
                         "environment `tools` ({}) must not contain R package {name:?}",
                         platform.name()
                     ));
                 }
 
-                if !is_allowed_conda_location(conda.location(), allow_bioconda) {
-                    errors.push(format!(
+                if !is_allowed_conda_location(conda.location(), allow_bioconda, allow_r2) {
+                    errors.insert(format!(
                         "environment `{env_name}` ({}) has disallowed conda URL {:?}",
                         platform.name(),
                         conda.location().as_str()
@@ -60,7 +125,7 @@ pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
             for pypi in packages {
                 let location = pypi.location().inner();
                 if !is_allowed_pypi_location(location) {
-                    errors.push(format!(
+                    errors.insert(format!(
                         "environment `{env_name}` ({}) has disallowed PyPI URL {:?}",
                         platform.name(),
                         location.as_str()
@@ -73,9 +138,61 @@ pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
     if errors.is_empty() {
         Ok(())
     } else {
-        errors.sort();
-        Err(CatalogError::Validation(errors))
+        Err(CatalogError::Validation(errors.into_iter().collect()))
     }
+}
+
+fn has_raw_path_smuggling(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains('\\')
+        || path.contains('%')
+        || path.contains('?')
+        || path.contains('#')
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return true;
+    }
+    path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+}
+
+fn is_allowed_raw_conda_url(raw: &str, allow_bioconda: bool, allow_r2: bool) -> bool {
+    if let Some(rest) = raw.strip_prefix("https://conda.anaconda.org/") {
+        if has_raw_path_smuggling(rest) {
+            return false;
+        }
+        return rest.starts_with("conda-forge/")
+            || (allow_bioconda && rest.starts_with("bioconda/"));
+    }
+    if allow_r2 && let Some(rest) = raw.strip_prefix("https://packages.inflexa.dev/") {
+        if has_raw_path_smuggling(rest) {
+            return false;
+        }
+        let segments: Vec<&str> = rest.split('/').collect();
+        if segments.len() != 2 {
+            return false;
+        }
+        if !matches!(segments[0], "noarch" | "linux-64" | "linux-aarch64") {
+            return false;
+        }
+        let filename = segments[1];
+        return filename.ends_with(".conda")
+            && filename.len() > ".conda".len()
+            && !filename.starts_with('.')
+            && !filename.contains("..")
+            && filename
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'));
+    }
+    false
+}
+
+fn is_allowed_raw_pypi_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://files.pythonhosted.org/") else {
+        return false;
+    };
+    !has_raw_path_smuggling(rest)
 }
 
 fn is_forbidden_tools_r_package(name: &str) -> bool {
@@ -85,7 +202,7 @@ fn is_forbidden_tools_r_package(name: &str) -> bool {
         || name.starts_with("bioconductor-")
 }
 
-fn is_allowed_conda_location(location: &UrlOrPath, allow_bioconda: bool) -> bool {
+fn is_allowed_conda_location(location: &UrlOrPath, allow_bioconda: bool, allow_r2: bool) -> bool {
     let UrlOrPath::Url(url) = location else {
         return false;
     };
@@ -96,11 +213,15 @@ fn is_allowed_conda_location(location: &UrlOrPath, allow_bioconda: bool) -> bool
     {
         return false;
     }
-    if url.host_str() != Some(CONDA_HOST) {
-        return false;
+    if url.host_str() == Some(CONDA_HOST) {
+        let path = url.path();
+        return path.starts_with(CONDA_FORGE_PREFIX)
+            || (allow_bioconda && path.starts_with(BIOCONDA_PREFIX));
     }
-    let path = url.path();
-    path.starts_with(CONDA_FORGE_PREFIX) || (allow_bioconda && path.starts_with(BIOCONDA_PREFIX))
+    if allow_r2 && url.host_str() == Some(R2_HOST) {
+        return is_allowed_raw_conda_url(url.as_str(), false, true);
+    }
+    false
 }
 
 fn is_allowed_pypi_location(location: &UrlOrPath) -> bool {

@@ -2470,6 +2470,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+ "yaml_serde",
 ]
 
 [[package]]
