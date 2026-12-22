@@ -385,7 +385,7 @@ fn scenario_transitive_rpath_inherited_while_runpath_is_not() {
 }
 
 #[test]
-fn scenario_runpath_object_stops_the_loader_rpath_chain() {
+fn scenario_runpath_object_ignores_the_loader_rpath_chain() {
     let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
     let tmp = TempDir::new().expect("tempdir");
     let prefix = tmp.path().join("chain_stop_env");
@@ -2334,6 +2334,8 @@ fn scenario_a_position_independent_executable_in_the_cache_searches_its_own_cach
 #[cfg(unix)]
 #[test]
 fn scenario_inert_absent_build_host_absolute_rpath_is_skipped_while_writable_or_managed_fail() {
+    use std::os::unix::fs::PermissionsExt;
+
     let tmp = TempDir::new().expect("tempdir");
 
     // 1) Inert absent build-host absolute DT_RPATH (conda-forge perl shape) alongside valid
@@ -2388,11 +2390,42 @@ fn scenario_inert_absent_build_host_absolute_rpath_is_skipped_while_writable_or_
         String::from_utf8_lossy(&ok_rp_out.stderr)
     );
 
+    // 1c) A path below a directory that this user cannot search is not inert, whoever owns the
+    // directory.
+    if !running_as_root() {
+        let hidden = tmp.path().join("hidden");
+        fs::create_dir(&hidden).expect("create hidden dir");
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let _restore = RestoreMode(vec![hidden.clone()]);
+        let root_home = Path::new(if cfg!(target_os = "macos") {
+            "/private/var/root"
+        } else {
+            "/root"
+        });
+        for (name, dir) in [("root-home", root_home), ("user-hidden", hidden.as_path())] {
+            let entry = dir.join("inflexa-nonexistent/lib");
+            let prefix = tmp.path().join(name);
+            let rpath = format!("{}:$ORIGIN", entry.display());
+            write_file(
+                &prefix.join("lib/libperl.so"),
+                x86_64_elf(header::ET_DYN, &["libc.so.6"], &[&rpath]),
+            );
+            let out = run_elf_audit(&[&prefix], None);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{name}");
+            let reason = format!(
+                "failed to resolve DT_RPATH entry `{}`: Permission denied",
+                entry.display()
+            );
+            assert!(stderr.contains(&reason), "{name}: {stderr}");
+        }
+    }
+
     // 2) Negative cases that MUST still fail:
     // - absent path under world-writable `/tmp`
     // - absent path under a user-owned writable directory (`tmp.path()`)
     // - absent path under managed prefixes (`/opt/env`, `/opt/tools`, `/opt/build`)
-    // - `$ORIGIN` traversal escaping outside prefix to a nonexistent path
+    // - `$ORIGIN` traversal to an absent path that the owner of the prefix can make
     // - glibc dynamic string tokens (`$LIB`, `${LIB}`, `$PLATFORM`, `${PLATFORM}`) (CF06)
     // - `..` traversal in an absolute path
     // - existing outside path (`/usr/lib`)
@@ -2428,9 +2461,27 @@ fn scenario_inert_absent_build_host_absolute_rpath_is_skipped_while_writable_or_
             "/opt/build/inflexa-nonexistent-lib:$ORIGIN".to_string(),
         ),
         (
-            "origin_escape_absent",
+            "origin_escape_into_a_writable_dir",
             false,
-            "$ORIGIN/../../../../../../../../home/conda/nonexistent:$ORIGIN".to_string(),
+            "$ORIGIN/../../inflexa-nonexistent-src:$ORIGIN".to_string(),
+        ),
+        (
+            "origin_not_at_the_start",
+            false,
+            "/home/$ORIGIN/nonexistent:$ORIGIN".to_string(),
+        ),
+        (
+            "origin_escape_dst_lib",
+            false,
+            format!("$ORIGIN{}/home/conda/$LIB:$ORIGIN", "/..".repeat(40)),
+        ),
+        (
+            "origin_escape_dotdot_after_a_name",
+            false,
+            format!(
+                "$ORIGIN{}/home/conda/../nonexistent:$ORIGIN",
+                "/..".repeat(40)
+            ),
         ),
         (
             "dst_dollar_lib",
@@ -2853,4 +2904,287 @@ fn scenario_cross_dir_intra_prefix_symlink_without_origin_is_audited_separately_
         "KF64: unreferenced cross-dir symlink lib/sub/libmid.so.1 must be audited standalone: {:?}",
         failures
     );
+}
+
+// `cairo` of conda-forge has `$ORIGIN/../../src`. In `/opt/env` that is `/opt/src`, which only root
+// can make. In a project environment it is next to the environment, where its owner can make it.
+#[cfg(unix)]
+#[test]
+fn scenario_an_absent_path_above_origin_passes_only_where_root_alone_can_make_it() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cairo = |name: &str, rpath: &str| {
+        let prefix = tmp.path().join(name);
+        write_file(
+            &prefix.join("lib/libdep.so.1"),
+            x86_64_elf(header::ET_DYN, &["libc.so.6"], &[]),
+        );
+        write_file(
+            &prefix.join("lib/libcairo-gobject.so.2"),
+            x86_64_elf(header::ET_DYN, &["libdep.so.1"], &["$ORIGIN", rpath]),
+        );
+        run_elf_audit(&[&prefix], None)
+    };
+
+    for origin in ["$ORIGIN", "${ORIGIN}"] {
+        let root_owned = format!("{origin}{}/usr/inflexa-nonexistent-src", "/..".repeat(40));
+        let out = cairo(&format!("root-owned-{}", origin.len()), &root_owned);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_OK)),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let out = cairo("project", "$ORIGIN/../../src");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let root = fs::canonicalize(tmp.path().join("project")).expect("canonical prefix");
+    assert_eq!(
+        findings(&stderr),
+        [format!(
+            "  lib/libcairo-gobject.so.2 [{}]: unsafe DT_RPATH entry `$ORIGIN/../../src` points outside prefix",
+            root.display()
+        )]
+    );
+}
+
+fn elf(e_type: u16, needed: &[&str], rpaths: &[&str], runpaths: &[&str]) -> Vec<u8> {
+    build_elf64_le(&Elf64Spec {
+        e_type,
+        e_machine: header::EM_X86_64,
+        needed,
+        rpaths,
+        runpaths,
+        interp: (e_type == header::ET_EXEC).then_some("/lib64/ld-linux-x86-64.so.2"),
+    })
+}
+
+// Each result is the one of glibc 2.41 for a `dlopen` of the library in the program.
+#[test]
+fn scenario_a_library_of_site_packages_searches_the_rpath_of_its_python() {
+    let tmp = TempDir::new().expect("tempdir");
+    let site_packages = "lib/python3.12/site-packages";
+    let audit = |name: &str, python: Option<Vec<u8>>, files: &[(&str, Vec<u8>)]| {
+        let prefix = tmp.path().join(name);
+        write_file(
+            &prefix.join("lib/libz.so.1"),
+            elf(header::ET_DYN, &["libc.so.6"], &[], &[]),
+        );
+        if let Some(python) = python {
+            write_file(&prefix.join("bin/python3.12"), python);
+        }
+        for (path, bytes) in files {
+            write_file(&prefix.join(path), bytes);
+        }
+        let out = run_elf_audit(&[&prefix], None);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let failed: Vec<String> = findings(&stderr)
+            .iter()
+            .map(|line| {
+                line.trim()
+                    .split(' ')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(if failed.is_empty() {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            })),
+            "{name}: {stderr}"
+        );
+        assert!(
+            findings(&stderr)
+                .iter()
+                .all(|line| line.contains("unresolved DT_NEEDED `libz.so.1`")),
+            "{name}: {stderr}"
+        );
+        failed
+    };
+    let python = || {
+        Some(elf(
+            header::ET_EXEC,
+            &["libc.so.6"],
+            &["$ORIGIN/../lib"],
+            &[],
+        ))
+    };
+    let plain = || elf(header::ET_DYN, &["libz.so.1"], &[], &[]);
+    let ext = format!("{site_packages}/pkg/_ext.so");
+    let low = format!("{site_packages}/pkg.libs/liblow.so.1");
+
+    assert!(audit("no-search-path", python(), &[(&ext, plain())]).is_empty());
+    assert!(
+        audit(
+            "own-rpath",
+            python(),
+            &[(&ext, elf(header::ET_DYN, &["libz.so.1"], &["$ORIGIN"], &[]))]
+        )
+        .is_empty()
+    );
+    // `liblow.so.1` has no `DT_RUNPATH`, and the one of its loader is not its own.
+    assert!(
+        audit(
+            "below-a-runpath-object",
+            python(),
+            &[
+                (
+                    &ext,
+                    elf(
+                        header::ET_DYN,
+                        &["liblow.so.1"],
+                        &[],
+                        &["$ORIGIN/../pkg.libs"]
+                    )
+                ),
+                (&low, plain()),
+            ]
+        )
+        .is_empty()
+    );
+
+    assert_eq!(
+        audit(
+            "own-runpath",
+            python(),
+            &[(&ext, elf(header::ET_DYN, &["libz.so.1"], &[], &["$ORIGIN"]))]
+        ),
+        [ext.as_str()]
+    );
+    assert_eq!(
+        audit(
+            "python-with-runpath",
+            Some(elf(
+                header::ET_EXEC,
+                &["libc.so.6"],
+                &[],
+                &["$ORIGIN/../lib"]
+            )),
+            &[(&ext, plain())]
+        ),
+        [ext.as_str()]
+    );
+    assert_eq!(audit("no-python", None, &[(&ext, plain())]), [ext.as_str()]);
+    let other = "lib/python3.11/site-packages/_ext.so";
+    assert_eq!(
+        audit("other-python", python(), &[(other, plain())]),
+        [other]
+    );
+    let program = format!("{site_packages}/pkg/bin/manager");
+    assert_eq!(
+        audit(
+            "program-in-site-packages",
+            python(),
+            &[(&program, elf(header::ET_EXEC, &["libz.so.1"], &[], &[]))]
+        ),
+        [program.as_str()]
+    );
+    let outside = "lib/plugins/libplugin.so";
+    assert_eq!(
+        audit("outside-site-packages", python(), &[(outside, plain())]),
+        [outside]
+    );
+}
+
+// The result is the one of glibc 2.41.
+#[test]
+fn scenario_a_runpath_object_does_not_hide_the_loader_rpath_from_its_dependency() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let rpath = &["$ORIGIN/../lib"];
+    let files = [
+        (
+            "bin/tool",
+            elf(header::ET_EXEC, &["libmid.so.1"], rpath, &[]),
+        ),
+        (
+            "lib/libmid.so.1",
+            elf(header::ET_DYN, &["liblow.so.1"], &[], &["$ORIGIN/run"]),
+        ),
+        (
+            "lib/run/liblow.so.1",
+            elf(header::ET_DYN, &["libleaf.so.1"], &[], &[]),
+        ),
+        (
+            "lib/libleaf.so.1",
+            elf(header::ET_DYN, &["libc.so.6"], &[], &[]),
+        ),
+    ];
+    for (path, bytes) in files {
+        write_file(&prefix.join(path), bytes);
+    }
+    let out = run_elf_audit(&[&prefix], None);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn scenario_the_sysroot_of_a_compiler_is_not_audited_and_resolves_nothing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    for triple in ["x86_64-conda-linux-gnu", "aarch64-conda-linux-gnu"] {
+        write_file(
+            &prefix.join(triple).join("sysroot/usr/bin/makedb"),
+            elf(header::ET_EXEC, &["libselinux.so.1"], &[], &[]),
+        );
+        write_file(
+            &prefix.join(triple).join("sysroot/lib64/libsys.so.1"),
+            elf(header::ET_DYN, &["libc.so.6"], &[], &[]),
+        );
+    }
+    write_file(
+        &prefix.join("lib/libok.so.1"),
+        elf(header::ET_DYN, &["libc.so.6"], &[], &[]),
+    );
+    let out = run_elf_audit(&[&prefix], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("1 ELF files audited"), "stdout: {stdout}");
+
+    let user = elf(
+        header::ET_EXEC,
+        &["libsys.so.1"],
+        &["$ORIGIN/../x86_64-conda-linux-gnu/sysroot/lib64"],
+        &[],
+    );
+    write_file(&prefix.join("bin/tool"), user);
+    // Only the two directories of the triples are a sysroot.
+    for other in ["sysroot", "lib/sysroot", "x86_64-conda-linux-gnu/lib"] {
+        write_file(
+            &prefix.join(other).join("libbroken.so"),
+            elf(header::ET_DYN, &["libmissing.so.9"], &[], &[]),
+        );
+    }
+    let out = run_elf_audit(&[&prefix], None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    let failed: Vec<&str> = findings(&stderr)
+        .iter()
+        .map(|line| line.trim().split(' ').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "bin/tool",
+            "lib/sysroot/libbroken.so",
+            "sysroot/libbroken.so",
+            "x86_64-conda-linux-gnu/lib/libbroken.so"
+        ],
+        "{stderr}"
+    );
+    assert!(stderr.contains("`libsys.so.1`"), "{stderr}");
 }

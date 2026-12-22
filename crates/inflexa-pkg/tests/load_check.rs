@@ -1802,3 +1802,204 @@ fn scenario_cli_failed_spawn_is_not_counted_in_cli_binaries_checked_cf51() {
         run.doc
     );
 }
+
+// The interpreter of the machine, with the `site-packages` of the prefix: the check reads the
+// attributes of the exception of CPython, thus a shell script cannot take its place.
+#[cfg(unix)]
+fn write_real_python(prefix: &Path) {
+    write_executable(
+        &prefix.join("bin/python"),
+        &format!(
+            r#"#!/bin/sh
+exec python3 -I -c 'import sys
+sys.path.insert(0, "{}")
+code, sys.argv = sys.argv[3], ["-c", *sys.argv[4:]]
+exec(code)' "$@"
+"#,
+            prefix.join("lib/python3.12/site-packages").display()
+        ),
+    );
+}
+
+// `cargo test` needs the C compiler as its linker, thus each machine of these tests has it.
+#[cfg(unix)]
+fn write_c_library(path: &Path) {
+    let source = path.with_extension("c");
+    write_file(&source, "int inflexa_library;\n");
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(path)
+        .arg(&source)
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc {}", path.display());
+}
+
+#[cfg(unix)]
+fn failed_targets(prefix: &Path) -> (serde_json::Value, Vec<String>) {
+    let run = json::run_json("load-check", ["--prefix".as_ref(), prefix.as_os_str()]);
+    let targets = run.doc["failures"]
+        .as_array()
+        .map(|failures| {
+            failures
+                .iter()
+                .map(|failure| failure["target"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    (run.doc, targets)
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_library_that_is_no_python_module_passes_after_the_loader_opened_it() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let sp = prefix.join("lib/python3.12/site-packages");
+    write_real_python(&prefix);
+    let raise = |message: &str, name: &str| {
+        format!("raise ImportError({message:?}, name={name:?}, path='/opt/env/{name}.so')\n")
+    };
+    let no_export = "dynamic module does not define module export function";
+    write_c_library(&sp.join("nvidia/lib/libcheckpoint.so"));
+    write_file(&sp.join("healthy.py"), "");
+    let (doc, failed) = failed_targets(&prefix);
+    assert_eq!(doc["outcome"], "passed", "{doc}");
+    assert_eq!(failed, [""; 0]);
+    assert_eq!(doc["prefixes"][0]["python_modules_checked"], 2, "{doc}");
+
+    // The module that the check asks for is a package, and its extension is broken.
+    write_file(
+        &sp.join("broken/__init__.py"),
+        "from broken import broken\n",
+    );
+    write_c_library(&sp.join("broken/broken.so"));
+    // The ABI tag says that this file is an extension.
+    write_c_library(&sp.join("tagged.abi3.so"));
+    write_file(
+        &sp.join("longer.py"),
+        raise(&format!("{no_export} (PyInit_longer) of x"), "longer"),
+    );
+    write_file(
+        &sp.join("not_opened.py"),
+        raise(
+            "libmissing.so.9: cannot open shared object file: No such file or directory",
+            "not_opened",
+        ),
+    );
+    write_file(
+        &sp.join("other_type.py"),
+        format!("raise RuntimeError('{no_export} (PyInit_other_type)')\n"),
+    );
+    let (doc, failed) = failed_targets(&prefix);
+    assert_eq!(
+        failed,
+        ["broken", "longer", "not_opened", "other_type", "tagged"],
+        "{doc}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_a_top_level_name_without_a_file_is_no_module_unless_no_name_has_one() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let sp = prefix.join("lib/python3.12/site-packages");
+    write_real_python(&prefix);
+    write_file(&sp.join("biom/__init__.py"), "");
+    write_file(&sp.join("_single.py"), "");
+    write_file(
+        &sp.join("biom_format-2.1.18.dist-info/top_level.txt"),
+        "_single\nbiom\nbuild\nci\nwheelhouse/x\n",
+    );
+    write_file(
+        &sp.join("biom_format-2.1.18.dist-info/RECORD"),
+        "biom/__init__.py,,\n_single.py,,\n",
+    );
+    let (doc, failed) = failed_targets(&prefix);
+    assert_eq!(doc["outcome"], "passed", "{doc}");
+    assert_eq!(failed, [""; 0]);
+    assert_eq!(doc["prefixes"][0]["python_modules_checked"], 2, "{doc}");
+
+    write_file(
+        &sp.join("empty-1.0.dist-info/top_level.txt"),
+        "gone\ngone_too\n",
+    );
+    // The first component has a file, thus a part that is gone is a failure.
+    write_file(
+        &sp.join("part-1.0.dist-info/top_level.txt"),
+        "biom/gone_part\n",
+    );
+    // `RECORD` has the file of the name, thus the module is gone.
+    write_file(
+        &sp.join("cffi-2.0.dist-info/top_level.txt"),
+        "_inflexa_gone\nbiom\nci\n",
+    );
+    write_file(
+        &sp.join("cffi-2.0.dist-info/RECORD"),
+        "biom/__init__.py,,\n_inflexa_gone.cpython-312-x86_64-linux-gnu.so,,\n",
+    );
+    write_file(
+        &sp.join("no_record-1.0.dist-info/top_level.txt"),
+        "biom\nci\n",
+    );
+    let (doc, failed) = failed_targets(&prefix);
+    assert_eq!(
+        failed,
+        [
+            "_inflexa_gone",
+            "biom.gone_part",
+            "gone",
+            "gone_too",
+            "lib/python3.12/site-packages/no_record-1.0.dist-info/RECORD",
+        ],
+        "{doc}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scenario_an_executable_text_file_without_an_interpreter_line_is_no_program() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    write_prefix_record(
+        &prefix,
+        "sysroot_linux-aarch64",
+        "2.28",
+        "0",
+        &[
+            "bin/aarch64-conda-linux-gnu.cfg",
+            "bin/empty",
+            "bin/tool",
+            "bin/bad_elf",
+            "bin/bad_script",
+        ],
+    );
+    write_executable(
+        &prefix.join("bin/aarch64-conda-linux-gnu.cfg"),
+        "--sysroot=<CFGDIR>/../aarch64-conda-linux-gnu/sysroot\n",
+    );
+    write_executable(&prefix.join("bin/empty"), "");
+    write_executable(&prefix.join("bin/tool"), "#!/bin/sh\nexit 0\n");
+    // Each of these two has the mark of a program, thus it must start.
+    write_executable(&prefix.join("bin/bad_elf"), "\u{7f}ELF is not enough");
+    write_executable(
+        &prefix.join("bin/bad_script"),
+        "#!/nonexistent/inflexa-missing-interp\n",
+    );
+    let (doc, failed) = failed_targets(&prefix);
+    assert!(
+        failed.contains(&"bin/bad_script (package `sysroot_linux-aarch64`)".to_string()),
+        "{doc}"
+    );
+    assert!(
+        failed.contains(&"bin/empty (package `sysroot_linux-aarch64`)".to_string()),
+        "the content of the program is gone: {doc}"
+    );
+    // `execvp` of some systems gives a file with a bad format to `/bin/sh`, thus `bad_elf` is a
+    // failure or a started program. It is never skipped.
+    let started = doc["prefixes"][0]["cli_binaries_checked"].as_u64();
+    let not_skipped =
+        started.map(|started| usize::try_from(started).expect("small") + failed.len());
+    assert_eq!(not_skipped, Some(4), "{doc}");
+}
