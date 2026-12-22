@@ -1076,7 +1076,8 @@ fn file_io_errors_expose_source_and_enforce_size_limits() {
         other @ (CatalogError::Toml(_)
         | CatalogError::Lock(_)
         | CatalogError::Validation(_)
-        | CatalogError::Usage(_)) => {
+        | CatalogError::Usage(_)
+        | CatalogError::Dag(_)) => {
             panic!("expected CatalogError::Io(InvalidData), got: {other}");
         }
     }
@@ -2055,6 +2056,663 @@ fn scenario_tools_environment_supplies_libx11_for_tk() {
     }
 
     verify_lock_file(&root.join("pixi.lock")).expect("committed pixi.lock must pass check-lock");
+}
+
+#[test]
+fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditions() {
+    let root = repo_root();
+
+    // 1. Validate SHA-256-locked `scripts/dag-ci/tools/pixi.lock` (`rattler-build` + `rattler-index`).
+    let tools_lock_path = root.join("scripts/dag-ci/tools/pixi.lock");
+    let tools_lock = rattler_lock::LockFile::from_path(&tools_lock_path)
+        .expect("parse scripts/dag-ci/tools/pixi.lock");
+    let default_env = tools_lock
+        .environment("default")
+        .expect("dag-ci tools lockfile must define default environment");
+    for (platform, pypi_pkgs) in default_env.pypi_packages_by_platform() {
+        assert_eq!(
+            pypi_pkgs.count(),
+            0,
+            "dag-ci tools lockfile ({}) must contain zero PyPI packages",
+            platform.name()
+        );
+    }
+    let mut saw_rb = Vec::new();
+    let mut saw_ri = Vec::new();
+    for (platform, conda_pkgs) in default_env.conda_packages_by_platform() {
+        for pkg in conda_pkgs {
+            let bin = pkg
+                .as_binary()
+                .expect("dag-ci tools lockfile must contain only binary conda packages");
+            assert!(
+                bin.package_record.sha256.is_some(),
+                "locked tool package {} must carry a sha256 digest",
+                bin.package_record.name.as_normalized()
+            );
+            let url = bin
+                .location
+                .as_url()
+                .expect("locked tool package location must be a URL");
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some("conda.anaconda.org"));
+            assert!(
+                url.path().starts_with("/conda-forge/")
+                    && !url.as_str().contains("..")
+                    && !url.as_str().contains('%'),
+                "locked tool package URL must be under conda-forge: {}",
+                url.as_str()
+            );
+            match bin.package_record.name.as_normalized() {
+                "rattler-build" => {
+                    assert_eq!(bin.package_record.version.to_string(), "0.81.0");
+                    saw_rb.push(platform.name().to_string());
+                }
+                "rattler-index" => {
+                    assert_eq!(bin.package_record.version.to_string(), "0.34.12");
+                    saw_ri.push(platform.name().to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    saw_rb.sort();
+    saw_ri.sort();
+    assert_eq!(saw_rb, vec!["linux-64", "linux-aarch64"]);
+    assert_eq!(saw_ri, vec!["linux-64", "linux-aarch64"]);
+
+    // 2. Forbid --disable-precondition-checks, pixi exec, and rattler-build --force across scripts & workflow.
+    for rel in [
+        ".github/workflows/packages.yml",
+        "scripts/dag-ci/install-publish-tools.sh",
+        "scripts/dag-ci/build.sh",
+        "scripts/dag-ci/gate.sh",
+        "scripts/dag-ci/publish.sh",
+        "scripts/dag-ci/smoke-install.sh",
+    ] {
+        let content = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
+        let stripped = if rel.ends_with(".yml") {
+            strip_yaml_comments(&content)
+        } else {
+            content
+                .lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            !stripped.contains("--disable-precondition-checks"),
+            "{rel} must not pass --disable-precondition-checks"
+        );
+        assert!(
+            !stripped.contains("pixi exec"),
+            "{rel} must not invoke unpinned pixi exec"
+        );
+        assert!(
+            !stripped.contains("publish --force") && !stripped.contains("--force"),
+            "{rel} must not pass --force to rattler-build publish or rattler-index"
+        );
+    }
+
+    // 3. Static security & isolation invariants on `.github/workflows/packages.yml` (D10).
+    let workflow_raw =
+        fs::read_to_string(root.join(".github/workflows/packages.yml")).expect("read packages.yml");
+    let workflow = strip_yaml_comments(&workflow_raw);
+    let workflow_lower = workflow.to_ascii_lowercase();
+    assert!(
+        !workflow_lower.contains("vars.") && !workflow_lower.contains("vars["),
+        "packages.yml must not read non-secret vars into public logs"
+    );
+    assert!(
+        !workflow_lower.contains("::add-mask::"),
+        "packages.yml must rely on GitHub secrets.* masking instead of ::add-mask::"
+    );
+    assert!(
+        workflow.contains("permissions:\n  contents: read\n"),
+        "packages.yml must set top-level permissions: contents: read"
+    );
+
+    let mut uses_count = 0usize;
+    for line in workflow.lines() {
+        let trimmed = line.trim();
+        let after_uses = trimmed
+            .strip_prefix("- uses:")
+            .or_else(|| trimmed.strip_prefix("uses:"));
+        if let Some(after) = after_uses {
+            uses_count += 1;
+            let spec = after.trim();
+            let (_repo, sha) = spec
+                .split_once('@')
+                .unwrap_or_else(|| panic!("action uses without @SHA pin: {spec}"));
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "action {spec} must be pinned to a 40-character lowercase hex SHA"
+            );
+        }
+    }
+    assert!(
+        uses_count > 0,
+        "expected SHA-pinned actions in packages.yml"
+    );
+
+    let jobs = parse_workflow_jobs(&workflow);
+    let job_names: Vec<&str> = jobs.keys().map(String::as_str).collect();
+    assert_eq!(
+        job_names,
+        vec![
+            "build-amd64",
+            "build-arm64",
+            "build-inflexa-pkg-amd64",
+            "build-inflexa-pkg-arm64",
+            "catalog-gate",
+            "plan",
+            "precheck",
+            "publish",
+            "smoke-live",
+            "test",
+        ],
+        "unexpected jobs in packages.yml"
+    );
+
+    // Without `--published`, `generate` guesses the build facts from `SystemRequirements` (B13).
+    let plan = jobs.get("plan").expect("plan job");
+    assert!(
+        plan.contains("--published r-published.json"),
+        "the plan job must take the build facts from the published recipes"
+    );
+    let generate = plan
+        .split_once(" generate \\\n")
+        .and_then(|(_, rest)| rest.split_once("--out "))
+        .expect("the generate command of the plan job")
+        .0;
+    assert!(
+        !generate.contains("--channel"),
+        "dag-plan alone decides what the channel has, and needs the recipe of each package (B1)"
+    );
+    for job in ["build-amd64", "build-arm64"] {
+        let job = jobs.get(job).expect("builder job");
+        assert_eq!(
+            job.matches("--lock pixi.lock").count(),
+            2,
+            "build.sh and gate.sh packages solve against the runtime lock (B2, B5)"
+        );
+    }
+
+    // Every container image reference across `scripts/dag-ci/` must be pinned by `@sha256:` (TF5, KF8, KF14),
+    // ZERO `chmod 0777` may appear in any DAG CI script (TF9), ZERO `yaml`/`ctypes`/`tarfile`/`zipfile`
+    // imports may appear in `scripts/dag-ci/` (C293 Rule 1, C294 Rule 5), and ZERO `built-wheels`/`built-conda`
+    // persistent build-output caches may appear in DAG CI production scripts (C295).
+    assert!(
+        !workflow.contains("python3-yaml"),
+        "packages.yml must not install python3-yaml (C294 Rule 5)"
+    );
+    for rel in [
+        "scripts/dag-ci/common.sh",
+        "scripts/dag-ci/build.sh",
+        "scripts/dag-ci/gate.sh",
+        "scripts/dag-ci/publish.sh",
+        "scripts/dag-ci/smoke-install.sh",
+        "scripts/dag-ci/test.sh",
+        "scripts/dag-ci/check-links.py",
+        "scripts/dag-ci/compare-ldd.py",
+        "scripts/dag-ci/strict_s3_proxy.py",
+        "scripts/check-python-imports.py",
+    ] {
+        let content = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            assert!(
+                !trimmed.contains("chmod 0777") && !trimmed.contains("chmod 777"),
+                "{rel} must never use chmod 0777 (TF9): {trimmed}"
+            );
+            assert!(
+                !trimmed.contains("import ctypes")
+                    && !trimmed.contains("import tarfile")
+                    && !trimmed.contains("import zipfile")
+                    && !trimmed.contains("import yaml")
+                    && !trimmed.contains("import struct"),
+                "{rel} must not import yaml, ctypes, tarfile, zipfile, or struct (C293/C294/KF48): {trimmed}"
+            );
+            if rel != "scripts/dag-ci/test.sh" {
+                assert!(
+                    !trimmed.contains("built-wheels/")
+                        && !trimmed.contains("/built-wheels")
+                        && !trimmed.contains("built-conda/")
+                        && !trimmed.contains("/built-conda"),
+                    "{rel} must not reference deleted persistent build-output caches (C295): {trimmed}"
+                );
+            }
+            if trimmed.contains("ghcr.io/")
+                || trimmed.contains("cgr.dev/")
+                || trimmed.contains("python:3.12-slim")
+            {
+                assert!(
+                    trimmed.contains("@sha256:"),
+                    "{rel} contains unpinned container image reference: {trimmed}"
+                );
+            }
+        }
+    }
+
+    for (name, body) in &jobs {
+        let steps = parse_job_steps(body);
+        let checkout_steps: Vec<&String> = steps
+            .iter()
+            .filter(|s| s.contains("actions/checkout@"))
+            .collect();
+        assert_eq!(
+            checkout_steps.len(),
+            1,
+            "job `{name}` must have one actions/checkout step"
+        );
+        assert!(
+            checkout_steps[0].contains("persist-credentials: false"),
+            "job `{name}` checkout must set persist-credentials: false"
+        );
+        assert!(
+            body.lines()
+                .any(|l| l.trim().starts_with("timeout-minutes:")),
+            "job `{name}` must declare timeout-minutes"
+        );
+        assert!(
+            !body
+                .lines()
+                .any(|l| l.trim_start().starts_with("permissions:")),
+            "job `{name}` must not override top-level permissions"
+        );
+    }
+
+    // Secret-free jobs: test, plan, precheck, build-inflexa-pkg-*, build-amd64, build-arm64, catalog-gate, smoke-live.
+    for secret_free in [
+        "test",
+        "plan",
+        "precheck",
+        "build-inflexa-pkg-amd64",
+        "build-inflexa-pkg-arm64",
+        "build-amd64",
+        "build-arm64",
+        "catalog-gate",
+        "smoke-live",
+    ] {
+        let body = jobs.get(secret_free).expect("secret-free job");
+        assert!(
+            !body.lines().any(|l| l.trim().starts_with("environment:")),
+            "job `{secret_free}` must not bind an environment"
+        );
+        assert!(
+            !contains_secret_reference(body),
+            "job `{secret_free}` must not reference secrets"
+        );
+    }
+
+    // PR `test` job must run ONLY on GitHub-hosted runners (never self-hosted).
+    let test_job = jobs.get("test").expect("test job");
+    assert!(
+        !test_job.contains("self-hosted"),
+        "PR test job must never target self-hosted runners"
+    );
+    assert!(
+        test_job
+            .lines()
+            .any(|l| l
+                == "    if: github.event_name == 'pull_request' || github.event_name == 'push'"),
+        "test job must run only on pull_request and push"
+    );
+
+    // Self-hosted builder jobs must run ONLY on workflow_dispatch, share per-builder non-canceling
+    // concurrency groups, and verify SHA-256 of hosted static musl `inflexa-pkg` artifacts (KF8).
+    for builder_job in ["build-amd64", "build-arm64", "catalog-gate"] {
+        let body = jobs.get(builder_job).expect("builder job");
+        // build-arm64 also runs after recipe failures of a dry run on build-amd64 (`--keep-going`).
+        let dispatch_only = if builder_job == "build-arm64" {
+            "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.build-amd64.outputs.has_noarch != '' }}"
+        } else {
+            "    if: github.event_name == 'workflow_dispatch'"
+        };
+        assert!(
+            body.lines().any(|l| l == dispatch_only),
+            "builder job `{builder_job}` must be gated strictly on workflow_dispatch"
+        );
+        assert!(
+            body.contains("inflexa-builder-") && body.contains("cancel-in-progress: false"),
+            "builder job `{builder_job}` must use shared per-builder non-canceling concurrency"
+        );
+        assert!(
+            body.contains("sha256sum --check") && !body.contains("cargo build"),
+            "builder job `{builder_job}` must verify hosted inflexa-pkg & inflexa-catalog artifact digests without building rust locally"
+        );
+        assert!(
+            body.contains("bash scripts/dag-ci/gate.sh ")
+                && !body.contains("--target base-catalog"),
+            "builder job `{builder_job}` must get the base-catalog image for offline check-links.py through gate.sh, not build it itself (Rule 4)"
+        );
+        assert!(
+            body.contains("branch-slug") && body.contains("--branch-slug"),
+            "builder job `{builder_job}` must use branch-scoped builder cache directories (C293 Rule 3 / TF13)"
+        );
+    }
+    // `ensure_base_catalog_image` is the one builder of the base-catalog image. The self-hosted
+    // builders leave the predefined TARGETARCH empty at a FROM interpolation.
+    let common_sh = fs::read_to_string(root.join("scripts/dag-ci/common.sh")).expect("common.sh");
+    let gate_sh = fs::read_to_string(root.join("scripts/dag-ci/gate.sh")).expect("gate.sh");
+    assert!(
+        common_sh.contains("--target base-catalog")
+            && common_sh.contains(
+                r#"--build-arg "TARGETARCH=$(docker version --format '{{.Server.Arch}}')""#
+            ),
+        "ensure_base_catalog_image must build the base-catalog stage with the arch of the docker server"
+    );
+    assert!(
+        gate_sh.contains(
+            "  ensure_base_catalog_image \"${DEFAULT_BASE_CATALOG_IMAGE}\"\n  docker run --rm \\\n"
+        ),
+        "run_check_links must build the base-catalog image before it runs check-links.py"
+    );
+    let precheck_job = jobs.get("precheck").expect("precheck job");
+    assert!(
+        precheck_job.contains("    runs-on: ubuntu-24.04")
+            && precheck_job.contains("scripts/dag-ci/precheck.sh"),
+        "the pre-check must run on a hosted runner"
+    );
+    assert!(
+        jobs.get("build-amd64")
+            .expect("build-amd64")
+            .lines()
+            .any(|l| l == "    needs: [plan, precheck, build-inflexa-pkg-amd64]"),
+        "build-amd64 must wait for the pre-check"
+    );
+    for bjob in ["build-amd64", "build-arm64"] {
+        let body = jobs.get(bjob).expect("build job");
+        assert!(
+            body.contains("--lock pixi.lock"),
+            "{bjob} must resolve the packages of the runtime from pixi.lock"
+        );
+        let kept: Vec<(&str, &str)> = body
+            .lines()
+            .zip(body.lines().skip(1))
+            .filter(|(_, line)| line.contains("--kept-outputs"))
+            .collect();
+        assert!(
+            matches!(
+                kept.as_slice(),
+                [(condition, _)]
+                    if condition.trim() == r#"if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then"#
+            ),
+            "{bjob} must read kept outputs in a dry run only: {kept:?}"
+        );
+        assert!(
+            body.contains("reconciled_manifest_sha256")
+                && body.contains("manifest-reconciled.sha256"),
+            "{bjob} must export manifest-reconciled.sha256 and its digest (CF55)"
+        );
+    }
+    let publish_job = jobs.get("publish").expect("publish job");
+    assert!(
+        publish_job.contains("--reconciled-manifest")
+            && publish_job.contains("AMD64_RECONCILED_SHA256")
+            && publish_job.contains("ARM64_RECONCILED_SHA256"),
+        "publish must forward verified --reconciled-manifest specs from both builders (CF55)"
+    );
+    let cat_gate_job = jobs.get("catalog-gate").expect("catalog-gate");
+    assert!(
+        cat_gate_job.contains("packages-noarch")
+            && cat_gate_job.contains("--packages-dir")
+            && cat_gate_job.contains("--built-channel")
+            && cat_gate_job.contains("--manifest"),
+        "catalog-gate must receive verified built .conda artifacts with --built-channel (CF16, CF47)"
+    );
+    assert!(
+        !cat_gate_job.contains("--manifest-path"),
+        "catalog-gate must not pass removed dead --manifest-path flag (KF39)"
+    );
+    let arm64_job = jobs.get("build-arm64").expect("build-arm64");
+    assert!(
+        arm64_job
+            .lines()
+            .any(|l| l == "    needs: [plan, build-amd64, build-inflexa-pkg-arm64]"),
+        "build-arm64 must wait for plan, build-amd64, and build-inflexa-pkg-arm64"
+    );
+    assert!(
+        arm64_job.contains("--noarch-manifest"),
+        "build-arm64 must verify noarch handoff via --noarch-manifest"
+    );
+    assert!(
+        arm64_job.contains("--plan"),
+        "build-arm64 must validate recipes against plan.json (CF02)"
+    );
+
+    // `smoke-live` must run on both amd64 and arm64 using the reconciled effective manifest artifact
+    // uploaded by `publish` (verified by SHA-256) and skip empty test-prefix (CF07, KF11, KF45, CF49).
+    let smoke_job = jobs.get("smoke-live").expect("smoke-live");
+    assert!(
+        smoke_job.contains("linux-64") && smoke_job.contains("linux-aarch64"),
+        "smoke-live must run on both linux-64 and linux-aarch64"
+    );
+    assert!(
+        smoke_job.contains("manifest-effective")
+            && smoke_job.contains("EFFECTIVE_MANIFEST_SHA256")
+            && !smoke_job.contains("packages-noarch")
+            && !smoke_job.contains("packages-linux-64"),
+        "smoke-live must download reconciled manifest-effective artifact only, never multi-GB .conda payloads"
+    );
+    assert!(
+        smoke_job.contains("needs.plan.outputs.has_work == 'true'"),
+        "smoke-live must skip empty test-prefix dispatches when has_work != true"
+    );
+
+    // `publish` job checks: main-only, non-dry-run, r2-publish env, needs catalog-gate, non-canceling, tools before secrets, mv staging.
+    let publish_job = jobs.get("publish").expect("publish job");
+    assert!(
+        publish_job.contains("--effective-manifest-out")
+            && publish_job.contains("manifest-effective"),
+        "publish must emit and upload reconciled manifest-effective for smoke-live (KF45, CF49)"
+    );
+    assert!(
+        publish_job.contains("mv -- \"${src_sd}\"/*.conda"),
+        "publish must move (not copy) downloaded .conda archives into staging"
+    );
+    assert!(
+        publish_job.contains("-print -quit") && !publish_job.contains("| grep -q"),
+        "publish must use `find -print -quit` instead of `find | grep -q` under pipefail (CF11)"
+    );
+    assert!(
+        publish_job.contains("--plan \"${RUNNER_TEMP}/plan/plan.json\""),
+        "publish must pass --plan to verify planned_locked_archives in Phase 1 (CF12)"
+    );
+    assert!(
+        publish_job
+            .lines()
+            .any(|l| l == "    needs: [plan, build-amd64, build-arm64, catalog-gate, build-inflexa-pkg-amd64]"),
+        "publish must require plan, build-amd64, build-arm64, catalog-gate, and build-inflexa-pkg-amd64"
+    );
+    assert!(
+        publish_job.lines().any(|l| {
+            l == "    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_mode != 'dry-run'"
+        }),
+        "publish must be gated on main workflow_dispatch with publish_mode != dry-run"
+    );
+    assert!(
+        publish_job
+            .lines()
+            .any(|l| l == "    environment: r2-publish"),
+        "publish must bind environment: r2-publish"
+    );
+    assert!(
+        publish_job.contains("cancel-in-progress: false"),
+        "publish concurrency must be non-canceling"
+    );
+    let pub_steps = parse_job_steps(publish_job);
+    let tools_idx = pub_steps
+        .iter()
+        .position(|s| s.contains("scripts/dag-ci/install-publish-tools.sh"))
+        .expect("publish must install locked publish tools");
+    let first_secret_idx = pub_steps
+        .iter()
+        .position(|s| contains_secret_reference(s))
+        .expect("publish must have a credentialed step");
+    assert!(
+        tools_idx < first_secret_idx,
+        "locked publish tools must be installed before any step referencing secrets"
+    );
+    for secret in [
+        "secrets.R2_BUCKET",
+        "secrets.R2_ACCOUNT_ID",
+        "secrets.R2_ACCESS_KEY_ID",
+        "secrets.R2_SECRET_ACCESS_KEY",
+    ] {
+        assert!(
+            pub_steps[first_secret_idx].contains(secret),
+            "publish step must read {secret}"
+        );
+    }
+
+    // 4. Negative R2 input validation tests on `scripts/dag-ci/publish.sh r2` (no secret leakage, C2).
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_bin = tmp.path().join("fake-tool");
+    let inv_log = tmp.path().join("inv.log");
+    fs::write(
+        &fake_bin,
+        format!("#!/usr/bin/env bash\necho \"$*\" >> {:?}\n", inv_log),
+    )
+    .expect("write fake bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
+    }
+    let pkg_dir = tmp.path().join("pkgs");
+    fs::create_dir_all(&pkg_dir).expect("create pkgs dir");
+    let empty_manifest = tmp.path().join("manifest.sha256");
+    fs::write(&empty_manifest, "").expect("write empty manifest");
+    let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let manifest_arg = format!("{empty_sha}:{}", empty_manifest.display());
+
+    let pub_script = root.join("scripts/dag-ci/publish.sh");
+    let catalog_bin = env!("CARGO_BIN_EXE_inflexa-catalog");
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let base_env = [
+        ("R2_BUCKET", "secret-bucket-name"),
+        ("R2_ACCOUNT_ID", "0123456789abcdef0123456789abcdef"),
+        ("S3_ACCESS_KEY_ID", "secretkeyid"),
+        ("S3_SECRET_ACCESS_KEY", "supersecretvalue"),
+    ];
+
+    for (label, extra_args, extra_env, needle) in [
+        (
+            "ambient S3_ENDPOINT_URL rejected in r2 mode",
+            vec!["--publish-mode", "production"],
+            vec![("S3_ENDPOINT_URL", "https://attacker.example")],
+            "S3_ENDPOINT_URL must not be set",
+        ),
+        (
+            "invalid account ID rejected",
+            vec!["--publish-mode", "production"],
+            vec![("R2_ACCOUNT_ID", "NOT_HEX_ACCOUNT_ID")],
+            "32-character lowercase hex",
+        ),
+        (
+            "invalid bucket rejected",
+            vec!["--publish-mode", "production"],
+            vec![("R2_BUCKET", "Bad_Bucket!")],
+            "not a valid bucket name",
+        ),
+        (
+            "whitespace secret rejected",
+            vec!["--publish-mode", "production"],
+            vec![("S3_SECRET_ACCESS_KEY", "bad\nsecret")],
+            "without whitespace or control characters",
+        ),
+        (
+            "test-prefix missing --prefix rejected (C2)",
+            vec!["--publish-mode", "test-prefix"],
+            vec![],
+            "--prefix is required",
+        ),
+        (
+            "production with --prefix rejected (C2)",
+            vec!["--publish-mode", "production", "--prefix", "ci/test"],
+            vec![],
+            "--prefix must be empty",
+        ),
+        (
+            "reserved prefix segment rejected",
+            vec!["--publish-mode", "test-prefix", "--prefix", "noarch/sub"],
+            vec![],
+            "reserved channel segment",
+        ),
+        (
+            "traversal prefix rejected",
+            vec!["--publish-mode", "test-prefix", "--prefix", "ci/../escape"],
+            vec![],
+            "invalid format",
+        ),
+        (
+            "single-dot trailing prefix rejected (KF27)",
+            vec!["--publish-mode", "test-prefix", "--prefix", "ci/."],
+            vec![],
+            "invalid format",
+        ),
+        (
+            "single-dot interior prefix rejected (KF27)",
+            vec!["--publish-mode", "test-prefix", "--prefix", "ci/./run1"],
+            vec![],
+            "invalid format",
+        ),
+    ] {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&pub_script)
+            .arg("r2")
+            .args(&extra_args)
+            .args(["--packages-dir"])
+            .arg(&pkg_dir)
+            .args([
+                "--manifest",
+                &manifest_arg,
+                "--inflexa-catalog",
+                catalog_bin,
+                "--rattler-build",
+            ])
+            .arg(&fake_bin)
+            .args(["--rattler-index"])
+            .arg(&fake_bin)
+            .env_clear()
+            .env("PATH", &path_env);
+        for (k, v) in base_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run publish.sh r2 negative case");
+        assert!(!out.status.success(), "case `{label}` must fail");
+        assert!(
+            !inv_log.exists(),
+            "case `{label}` must not invoke rattler-build or rattler-index"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle),
+            "case `{label}` stderr `{stderr}` missing `{needle}`"
+        );
+        for secret_val in [
+            "secret-bucket-name",
+            "0123456789abcdef0123456789abcdef",
+            "secretkeyid",
+            "supersecretvalue",
+            "NOT_HEX_ACCOUNT_ID",
+            "Bad_Bucket!",
+            "bad\nsecret",
+        ] {
+            assert!(
+                !stderr.contains(secret_val),
+                "case `{label}` leaked sensitive value {secret_val:?}: {stderr}"
+            );
+        }
+    }
 }
 
 #[test]

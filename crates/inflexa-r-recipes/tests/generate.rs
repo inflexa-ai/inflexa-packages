@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use common::{FakeFetch, INDEX_URLS, SEEDMATCHR_COMMIT};
+use inflexa_catalog::dag_plan::{compute_plan, read_build_order, write_plan_outputs};
 use inflexa_r_recipes::error::{EXIT_ERROR, EXIT_NETWORK, EXIT_USAGE, RecipeError};
 use inflexa_r_recipes::fetch::MAX_DOCUMENT_BYTES;
 use inflexa_r_recipes::generate::{GenerateReport, GenerateRequest, generate, validate_request};
@@ -911,6 +912,70 @@ async fn the_channel_skips_the_packages_it_has() {
             .contains(&"https://packages.example.test/linux-aarch64/repodata.json".to_string()),
         "{:?}",
         fake.requests()
+    );
+}
+
+/// The plan of the DAG CI reads the output of this command: `rtop` (compiled) needs `rmid` (noarch,
+/// live in the channel), and `rmid` needs `rlow` (compiled). Only the recipe of `rmid` has the
+/// second edge.
+#[tokio::test]
+async fn the_build_order_keeps_an_edge_through_a_package_that_the_channel_has() {
+    let mut fake = FakeFetch::empty();
+    let mut index = String::new();
+    for (name, imports, compiled) in [
+        ("rlow", "stats", true),
+        ("rmid", "rlow", false),
+        ("rtop", "rmid", true),
+    ] {
+        let needs_compilation = if compiled { "yes" } else { "no" };
+        let record = format!(
+            "Package: {name}\nVersion: 1.0\nImports: {imports}\nLicense: MIT\nNeedsCompilation: {needs_compilation}\n"
+        );
+        let files: &[(&str, &str)] = if compiled {
+            &[("src/x.c", "int x(void) { return 0; }\n")]
+        } else {
+            &[]
+        };
+        let description = format!("{record}Title: T\nDescription: D.\n");
+        let bytes = common::tarball_gz(name, &description, files);
+        index.push_str(&format!("{record}MD5sum: {}\n\n", common::md5_hex(&bytes)));
+        fake.documents.insert(
+            format!("https://cran.r-project.org/src/contrib/{name}_1.0.tar.gz"),
+            bytes,
+        );
+    }
+    fake.documents
+        .insert(INDEX_URLS[0].to_string(), common::gzip(index.as_bytes()));
+    let request = GenerateRequest {
+        cran_roots: vec!["rtop".to_string()],
+        ..request()
+    };
+    run(&request, &fake).await.expect("generates");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let noarch = tmp.path().join("channel/noarch");
+    std::fs::create_dir_all(&noarch).expect("mkdir");
+    let repodata = serde_json::json!({
+        "info": {"subdir": "noarch"},
+        "packages": {},
+        "packages.conda": {"r-rmid-1.0-r46_0.conda": {
+            "name": "r-rmid", "version": "1.0", "build": "r46_0", "build_number": 0,
+            "depends": ["r-rlow"], "subdir": "noarch", "sha256": "0".repeat(64)
+        }},
+        "repodata_version": 1
+    });
+    std::fs::write(noarch.join("repodata.json"), repodata.to_string()).expect("repodata");
+    let channel = format!("file://{}", tmp.path().join("channel").display());
+    let (plan, recipes) = compute_plan(&request.out_dir, &channel, None)
+        .await
+        .expect("plan");
+    let plan_dir = tmp.path().join("plan");
+    write_plan_outputs(&plan_dir, &plan, &recipes).expect("plan outputs");
+    let order = read_build_order(&plan_dir.join("recipes-linux-64")).expect("build order");
+    assert_eq!(
+        order.waves,
+        [["r-rlow".to_string()], ["r-rtop".to_string()]],
+        "r-rmid is live, thus it is not in the plan, and its need stays"
     );
 }
 

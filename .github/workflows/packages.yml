@@ -1,0 +1,1018 @@
+name: Packages DAG CI & R2 Publish
+
+# Incremental absent-package DAG CI and Cloudflare R2 public channel publisher
+# (issue #7, openspec spec `dag-ci-r2-publish`, C293-C295).
+#
+# - `test` runs on pull requests and pushes to `main` on GitHub-hosted runners
+#   with zero secrets, zero access to self-hosted builders, and zero live
+#   CRAN/Bioconductor/GitHub/R2 network coupling (Q3).
+# - `precheck` solves the environments of each planned recipe on a GitHub-hosted runner, for both
+#   arches. No builder starts before it passes. It reports each failure in one run.
+# - `plan`, `precheck`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `catalog-gate`,
+#   `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
+#   per-builder non-canceling concurrency groups, verify SHA-256 digests of the
+#   hosted static musl `inflexa-pkg` and `inflexa-catalog` artifacts, keep
+#   archive-only branch-scoped caches (a run that publishes has zero build-output caches, C295), and
+#   never receive R2 credentials. `publish` runs on a fresh GitHub-hosted runner
+#   in `environment: r2-publish` on `refs/heads/main` only when `publish_mode`
+#   is `test-prefix` or `production`, verifying independent manifest SHA-256 job
+#   outputs before writing any byte to R2.
+# - In `dry-run` mode, a builder takes the output of an earlier dry run when no
+#   input of the recipe changed (`build.sh --kept-outputs`). The outputs of all
+#   branches stand in one directory with an age limit and a size limit. A run that
+#   publishes never reads them.
+# - In `dry-run` mode, each builder builds each recipe that does not need a
+#   failed recipe (`build.sh --keep-going`), skips its package gate when a
+#   recipe failed, and fails at the end with the list in the job summary.
+#   `build-arm64` runs after recipe failures of `build-amd64` and skips the
+#   recipes that need a failed noarch recipe.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/packages.yml"
+      - "scripts/dag-ci/**"
+      - "crates/inflexa-pkg/**"
+      - "crates/inflexa-catalog/**"
+      - "crates/inflexa-r-recipes/**"
+      - "r-sources.toml"
+      - "r-published.json"
+      - "images/Dockerfile"
+  workflow_dispatch:
+    inputs:
+      publish_mode:
+        description: "Publication target: dry-run (no R2 writes), test-prefix, or production"
+        type: choice
+        default: "dry-run"
+        options:
+          - "dry-run"
+          - "test-prefix"
+          - "production"
+      test_prefix:
+        description: "Non-empty R2 bucket prefix for test-prefix mode (must be empty for production)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Fixture DAG CI & R2 publish tests (${{ matrix.arch }})
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            cc_env: CC_x86_64_unknown_linux_musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            cc_env: CC_aarch64_unknown_linux_musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    concurrency:
+      group: packages-test-${{ github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux musl build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools cmake
+
+      - name: Build static commit inflexa-pkg and inflexa-catalog binaries
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_ENV: ${{ matrix.cc_env }}
+          LINKER_ENV: ${{ matrix.linker_env }}
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          export "${CC_ENV}=musl-gcc"
+          export "${LINKER_ENV}=musl-gcc"
+          cargo build --locked --release -p inflexa-pkg -p inflexa-catalog --target "${TARGET}"
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.86.0
+          run-install: false
+          cache: false
+
+      - name: Install SHA-256-locked rattler-build and rattler-index
+        run: bash scripts/dag-ci/install-publish-tools.sh "${RUNNER_TEMP}/publish-tools"
+
+      - name: Run end-to-end fixture DAG CI and strict S3 publish suite
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash scripts/dag-ci/test.sh \
+            --inflexa-pkg-bin "${GITHUB_WORKSPACE}/target/${TARGET}/release/inflexa-pkg" \
+            --inflexa-catalog-bin "${GITHUB_WORKSPACE}/target/${TARGET}/release/inflexa-catalog" \
+            --publish-tools-dir "${RUNNER_TEMP}/publish-tools"
+
+  build-inflexa-pkg-amd64:
+    name: Build static inflexa-pkg & inflexa-catalog (linux-64)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
+      catalog_sha256: ${{ steps.pkg.outputs.catalog_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux musl build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools cmake
+
+      - name: Build static commit inflexa-pkg and inflexa-catalog (linux-64)
+        id: pkg
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p inflexa-pkg -p inflexa-catalog --target x86_64-unknown-linux-musl
+          mkdir -p "${RUNNER_TEMP}/bin"
+          cp "${GITHUB_WORKSPACE}/target/x86_64-unknown-linux-musl/release/inflexa-pkg" "${RUNNER_TEMP}/bin/inflexa-pkg"
+          cp "${GITHUB_WORKSPACE}/target/x86_64-unknown-linux-musl/release/inflexa-catalog" "${RUNNER_TEMP}/bin/inflexa-catalog"
+          chmod 0755 "${RUNNER_TEMP}/bin/inflexa-pkg" "${RUNNER_TEMP}/bin/inflexa-catalog"
+          sha="$(sha256sum "${RUNNER_TEMP}/bin/inflexa-pkg" | awk '{print $1}')"
+          cat_sha="$(sha256sum "${RUNNER_TEMP}/bin/inflexa-catalog" | awk '{print $1}')"
+          {
+            echo "sha256=${sha}"
+            echo "catalog_sha256=${cat_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inflexa-pkg-linux-64
+          path: |
+            ${{ runner.temp }}/bin/inflexa-pkg
+            ${{ runner.temp }}/bin/inflexa-catalog
+          if-no-files-found: error
+          retention-days: 1
+
+  build-inflexa-pkg-arm64:
+    name: Build static inflexa-pkg & inflexa-catalog (linux-aarch64)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
+      catalog_sha256: ${{ steps.pkg.outputs.catalog_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux musl build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools cmake
+
+      - name: Build static commit inflexa-pkg and inflexa-catalog (linux-aarch64)
+        id: pkg
+        env:
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p inflexa-pkg -p inflexa-catalog --target aarch64-unknown-linux-musl
+          mkdir -p "${RUNNER_TEMP}/bin"
+          cp "${GITHUB_WORKSPACE}/target/aarch64-unknown-linux-musl/release/inflexa-pkg" "${RUNNER_TEMP}/bin/inflexa-pkg"
+          cp "${GITHUB_WORKSPACE}/target/aarch64-unknown-linux-musl/release/inflexa-catalog" "${RUNNER_TEMP}/bin/inflexa-catalog"
+          chmod 0755 "${RUNNER_TEMP}/bin/inflexa-pkg" "${RUNNER_TEMP}/bin/inflexa-catalog"
+          sha="$(sha256sum "${RUNNER_TEMP}/bin/inflexa-pkg" | awk '{print $1}')"
+          cat_sha="$(sha256sum "${RUNNER_TEMP}/bin/inflexa-catalog" | awk '{print $1}')"
+          {
+            echo "sha256=${sha}"
+            echo "catalog_sha256=${cat_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inflexa-pkg-linux-aarch64
+          path: |
+            ${{ runner.temp }}/bin/inflexa-pkg
+            ${{ runner.temp }}/bin/inflexa-catalog
+          if-no-files-found: error
+          retention-days: 1
+
+  plan:
+    name: Plan absent R package DAG against R2 repodata
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      channel_url: ${{ steps.plan.outputs.channel_url }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Validate dispatch parameters and plan absent DAG
+        id: plan
+        env:
+          PUBLISH_MODE: ${{ inputs.publish_mode }}
+          TEST_PREFIX: ${{ inputs.test_prefix }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p inflexa-catalog -p inflexa-r-recipes
+          catalog_bin="${GITHUB_WORKSPACE}/target/release/inflexa-catalog"
+          recipes_bin="${GITHUB_WORKSPACE}/target/release/inflexa-r-recipes"
+
+          if [[ "${PUBLISH_MODE}" == "test-prefix" ]]; then
+            if [[ -z "${TEST_PREFIX}" ]]; then
+              echo "::error::publish_mode=test-prefix requires a non-empty test_prefix"
+              exit 1
+            fi
+            "${catalog_bin}" validate-prefix "${TEST_PREFIX}" >/dev/null
+            channel_url="https://packages.inflexa.dev/${TEST_PREFIX}"
+          elif [[ "${PUBLISH_MODE}" == "production" ]]; then
+            if [[ -n "${TEST_PREFIX}" ]]; then
+              echo "::error::test_prefix must be empty when publish_mode=production"
+              exit 1
+            fi
+            channel_url="https://packages.inflexa.dev"
+          elif [[ "${PUBLISH_MODE}" == "dry-run" ]]; then
+            if [[ -n "${TEST_PREFIX}" ]]; then
+              "${catalog_bin}" validate-prefix "${TEST_PREFIX}" >/dev/null
+              channel_url="https://packages.inflexa.dev/${TEST_PREFIX}"
+            else
+              channel_url="https://packages.inflexa.dev"
+            fi
+          else
+            echo "::error::unknown publish_mode: ${PUBLISH_MODE}"
+            exit 1
+          fi
+
+          "${catalog_bin}" check-r-sources --path r-sources.toml
+          "${catalog_bin}" check-lock --path pixi.lock
+          # No --channel: dag-plan alone decides which packages the channel has, and it needs the
+          # recipe of each package for the build order.
+          "${recipes_bin}" generate \
+            --sources r-sources.toml \
+            --published r-published.json \
+            --out "${RUNNER_TEMP}/recipes"
+
+          "${catalog_bin}" dag-plan \
+            --recipes-dir "${RUNNER_TEMP}/recipes" \
+            --channel "${channel_url}" \
+            --lock pixi.lock \
+            --out-dir "${RUNNER_TEMP}/plan"
+
+          has_work="$(jq -r '.has_work' "${RUNNER_TEMP}/plan/plan.json")"
+          {
+            echo "channel_url=${channel_url}"
+            echo "has_work=${has_work}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "### DAG CI Plan (${PUBLISH_MODE})"
+            echo '```json'
+            cat "${RUNNER_TEMP}/plan/plan.json"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dag-plan
+          path: ${{ runner.temp }}/plan/
+          if-no-files-found: error
+          retention-days: 1
+
+  precheck:
+    name: Solve each planned recipe without a compiler
+    needs: [plan, build-inflexa-pkg-amd64]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dag-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-linux-64
+          path: ${{ runner.temp }}/bin
+
+      - name: Solve the build, host, and runtime environments of linux-64 and linux-aarch64
+        env:
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          catalog_bin="${RUNNER_TEMP}/bin/inflexa-catalog"
+          printf '%s  %s\n' "${INFLEXA_CATALOG_SHA256}" "${catalog_bin}" | sha256sum --check --quiet
+          chmod 0755 "${catalog_bin}"
+          bash scripts/dag-ci/precheck.sh \
+            --plan-dir "${RUNNER_TEMP}/plan" \
+            --lock pixi.lock \
+            --channel "${CHANNEL_URL}" \
+            --inflexa-catalog-bin "${catalog_bin}" \
+            --failures-out "${RUNNER_TEMP}/precheck-failures.json"
+
+      - name: Report the failures of the pre-check
+        if: failure()
+        run: |
+          set -euo pipefail
+          failures="${RUNNER_TEMP}/precheck-failures.json"
+          [[ -f "${failures}" ]] || exit 0
+          {
+            echo "### Failures of the pre-check"
+            echo '```json'
+            cat "${failures}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  build-amd64:
+    name: Build & gate noarch + linux-64 packages
+    needs: [plan, precheck, build-inflexa-pkg-amd64]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ["self-hosted", "inflexa-builder"]
+    timeout-minutes: 360
+    concurrency:
+      group: inflexa-builder-amd64
+      cancel-in-progress: false
+    outputs:
+      noarch_manifest_sha256: ${{ steps.build.outputs.noarch_manifest_sha256 }}
+      linux_64_manifest_sha256: ${{ steps.build.outputs.linux_64_manifest_sha256 }}
+      reconciled_manifest_sha256: ${{ steps.build.outputs.reconciled_manifest_sha256 }}
+      has_noarch: ${{ steps.build.outputs.has_noarch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dag-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-linux-64
+          path: ${{ runner.temp }}/bin
+
+      - name: Build noarch + linux-64 DAG and run offline runtime package gate
+        id: build
+        env:
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          PUBLISH_MODE: ${{ inputs.publish_mode }}
+          INFLEXA_PKG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.sha256 }}
+          INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          pkg_bin="${RUNNER_TEMP}/bin/inflexa-pkg"
+          catalog_bin="${RUNNER_TEMP}/bin/inflexa-catalog"
+          printf '%s  %s\n' "${INFLEXA_PKG_SHA256}" "${pkg_bin}" | sha256sum --check --quiet
+          printf '%s  %s\n' "${INFLEXA_CATALOG_SHA256}" "${catalog_bin}" | sha256sum --check --quiet
+          chmod 0755 "${pkg_bin}" "${catalog_bin}"
+
+          out_dir="${RUNNER_TEMP}/build-amd64"
+          branch_slug="$("${catalog_bin}" branch-slug "${GITHUB_REF}")"
+          cache_root="${INFLEXA_BUILDER_CACHE:-/var/cache/inflexa-builder}/${branch_slug}/archives"
+          mkdir -p "${out_dir}" "${cache_root}"
+
+          keep_going=()
+          if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then
+            keep_going=(--keep-going --kept-outputs "${INFLEXA_BUILDER_CACHE:-/var/cache/inflexa-builder}/dry-run-outputs")
+          fi
+          # With --keep-going, build.sh writes a non-empty build-failures.json only after each wave and each manifest.
+          recipes_failed="false"
+          if ! bash scripts/dag-ci/build.sh \
+            --plan "${RUNNER_TEMP}/plan/plan.json" \
+            --branch-slug "${branch_slug}" \
+            --recipes-dir "${RUNNER_TEMP}/plan/recipes-linux-64" \
+            --target-platform linux-64 \
+            --noarch-build-platform linux-64 \
+            --output-dir "${out_dir}" \
+            --cache-dir "${cache_root}" \
+            --channel "${CHANNEL_URL}" \
+            --lock pixi.lock \
+            --inflexa-pkg-bin "${pkg_bin}" \
+            --inflexa-catalog-bin "${catalog_bin}" \
+            --parallel-builds 4:4 \
+            "${keep_going[@]}"; then
+            if [[ "${#keep_going[@]}" -eq 0 || "$(jq 'length' "${out_dir}/build-failures.json" 2>/dev/null || echo 0)" -eq 0 ]]; then
+              exit 1
+            fi
+            recipes_failed="true"
+          fi
+
+          if [[ -f "${out_dir}/reproducibility-findings.json" ]] && [[ "$(jq 'length' "${out_dir}/reproducibility-findings.json")" -gt 0 ]]; then
+            {
+              echo "### Reproducibility Findings (amd64)"
+              echo '```json'
+              cat "${out_dir}/reproducibility-findings.json"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          full_manifest_sha="$(sha256sum "${out_dir}/manifest.sha256" | awk '{print $1}')"
+          noarch_manifest_sha="$(sha256sum "${out_dir}/manifest-noarch.sha256" | awk '{print $1}')"
+          x64_manifest_sha="$(sha256sum "${out_dir}/manifest-linux-64.sha256" | awk '{print $1}')"
+          reconciled_manifest_sha="$(sha256sum "${out_dir}/manifest-reconciled.sha256" | awk '{print $1}')"
+
+          if [[ "${recipes_failed}" == "false" ]]; then
+            bash scripts/dag-ci/gate.sh packages \
+              --packages-dir "${out_dir}" \
+              --manifest "${full_manifest_sha}:${out_dir}/manifest.sha256" \
+              --platform linux-64 \
+              --lock pixi.lock \
+              --cache-dir "${cache_root}" \
+              --branch-slug "${branch_slug}" \
+              --channel "${CHANNEL_URL}" \
+              --inflexa-pkg-bin "${pkg_bin}" \
+              --inflexa-catalog-bin "${catalog_bin}"
+          fi
+
+          mkdir -p "${RUNNER_TEMP}/art-noarch" "${RUNNER_TEMP}/art-linux-64" "${RUNNER_TEMP}/art-failures-linux-64"
+          cp "${out_dir}/build-failures.json" "${RUNNER_TEMP}/art-failures-linux-64/build-failures-linux-64.json"
+          cp "${out_dir}/manifest-noarch.sha256" "${RUNNER_TEMP}/art-noarch/manifest-noarch.sha256"
+          cp "${out_dir}/manifest-linux-64.sha256" "${RUNNER_TEMP}/art-linux-64/manifest-linux-64.sha256"
+          cp "${out_dir}/manifest-reconciled.sha256" "${RUNNER_TEMP}/art-linux-64/manifest-reconciled-amd64.sha256"
+          has_noarch="false"
+          if [[ -s "${out_dir}/manifest-noarch.sha256" ]]; then
+            has_noarch="true"
+            mkdir -p "${RUNNER_TEMP}/art-noarch/noarch"
+            cp "${out_dir}"/noarch/*.conda "${out_dir}/noarch/repodata.json" "${RUNNER_TEMP}/art-noarch/noarch/"
+          fi
+          if [[ -s "${out_dir}/manifest-linux-64.sha256" ]]; then
+            mkdir -p "${RUNNER_TEMP}/art-linux-64/linux-64"
+            cp "${out_dir}"/linux-64/*.conda "${RUNNER_TEMP}/art-linux-64/linux-64/"
+          fi
+
+          {
+            echo "noarch_manifest_sha256=${noarch_manifest_sha}"
+            echo "linux_64_manifest_sha256=${x64_manifest_sha}"
+            echo "reconciled_manifest_sha256=${reconciled_manifest_sha}"
+            echo "has_noarch=${has_noarch}"
+            echo "recipes_failed=${recipes_failed}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-noarch
+          path: ${{ runner.temp }}/art-noarch/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux-64
+          path: ${{ runner.temp }}/art-linux-64/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-failures-linux-64
+          path: ${{ runner.temp }}/art-failures-linux-64/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Fail on failed or skipped recipes
+        if: steps.build.outputs.recipes_failed == 'true'
+        run: bash scripts/dag-ci/report-failures.sh linux-64 "${RUNNER_TEMP}/build-amd64/build-failures.json"
+
+  build-arm64:
+    name: Build & gate linux-aarch64 packages
+    needs: [plan, build-amd64, build-inflexa-pkg-arm64]
+    # `has_noarch` is set only when the build step of build-amd64 completed, also after recipe failures in a dry run.
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.build-amd64.outputs.has_noarch != '' }}
+    runs-on: ["self-hosted", "inflexa-builder-arm64"]
+    timeout-minutes: 360
+    concurrency:
+      group: inflexa-builder-arm64
+      cancel-in-progress: false
+    outputs:
+      linux_aarch64_manifest_sha256: ${{ steps.build.outputs.linux_aarch64_manifest_sha256 }}
+      reconciled_manifest_sha256: ${{ steps.build.outputs.reconciled_manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dag-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-noarch
+          path: ${{ runner.temp }}/noarch-handoff
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-failures-linux-64
+          path: ${{ runner.temp }}/amd64-failures
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-linux-aarch64
+          path: ${{ runner.temp }}/bin
+
+      - name: Verify noarch handoff, build linux-aarch64 DAG, and run offline runtime gate
+        id: build
+        env:
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          PUBLISH_MODE: ${{ inputs.publish_mode }}
+          HAS_NOARCH: ${{ needs.build-amd64.outputs.has_noarch }}
+          NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
+          INFLEXA_PKG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.sha256 }}
+          INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          pkg_bin="${RUNNER_TEMP}/bin/inflexa-pkg"
+          catalog_bin="${RUNNER_TEMP}/bin/inflexa-catalog"
+          printf '%s  %s\n' "${INFLEXA_PKG_SHA256}" "${pkg_bin}" | sha256sum --check --quiet
+          printf '%s  %s\n' "${INFLEXA_CATALOG_SHA256}" "${catalog_bin}" | sha256sum --check --quiet
+          chmod 0755 "${pkg_bin}" "${catalog_bin}"
+
+          out_dir="${RUNNER_TEMP}/build-arm64"
+          branch_slug="$("${catalog_bin}" branch-slug "${GITHUB_REF}")"
+          cache_root="${INFLEXA_BUILDER_CACHE:-/var/cache/inflexa-builder}/${branch_slug}/archives"
+          mkdir -p "${out_dir}" "${cache_root}"
+
+          noarch_args=()
+          if [[ "${HAS_NOARCH}" == "true" ]]; then
+            noarch_args=(
+              --noarch-channel "${RUNNER_TEMP}/noarch-handoff"
+              --noarch-manifest "${NOARCH_MANIFEST_SHA256}:${RUNNER_TEMP}/noarch-handoff/manifest-noarch.sha256"
+            )
+          fi
+
+          keep_going=()
+          if [[ "${PUBLISH_MODE}" == "dry-run" ]]; then
+            keep_going=(--keep-going --kept-outputs "${INFLEXA_BUILDER_CACHE:-/var/cache/inflexa-builder}/dry-run-outputs")
+          fi
+          recipes_failed="false"
+          if ! bash scripts/dag-ci/build.sh \
+            --plan "${RUNNER_TEMP}/plan/plan.json" \
+            --branch-slug "${branch_slug}" \
+            --recipes-dir "${RUNNER_TEMP}/plan/recipes-linux-aarch64" \
+            --target-platform linux-aarch64 \
+            --noarch-build-platform linux-64 \
+            --output-dir "${out_dir}" \
+            --cache-dir "${cache_root}" \
+            --channel "${CHANNEL_URL}" \
+            --lock pixi.lock \
+            --inflexa-pkg-bin "${pkg_bin}" \
+            --inflexa-catalog-bin "${catalog_bin}" \
+            --parallel-builds 4:4 \
+            --upstream-failures "${RUNNER_TEMP}/amd64-failures/build-failures-linux-64.json" \
+            "${noarch_args[@]}" \
+            "${keep_going[@]}"; then
+            if [[ "${#keep_going[@]}" -eq 0 || "$(jq 'length' "${out_dir}/build-failures.json" 2>/dev/null || echo 0)" -eq 0 ]]; then
+              exit 1
+            fi
+            recipes_failed="true"
+          fi
+
+          if [[ -f "${out_dir}/reproducibility-findings.json" ]] && [[ "$(jq 'length' "${out_dir}/reproducibility-findings.json")" -gt 0 ]]; then
+            {
+              echo "### Reproducibility Findings (arm64)"
+              echo '```json'
+              cat "${out_dir}/reproducibility-findings.json"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          arm64_manifest_sha="$(sha256sum "${out_dir}/manifest.sha256" | awk '{print $1}')"
+          arm64_reconciled_sha="$(sha256sum "${out_dir}/manifest-reconciled.sha256" | awk '{print $1}')"
+
+          # Gate newly built linux-aarch64 packages together with newly built noarch on arm64.
+          # `gate.sh packages` indexes the isolated local channel via `scripts/index-channel.sh fs` (KF1).
+          gate_dir="${RUNNER_TEMP}/gate-arm64-pkgs"
+          mkdir -p "${gate_dir}"
+          gate_manifests=(--manifest "${arm64_manifest_sha}:${out_dir}/manifest.sha256")
+          if [[ -d "${out_dir}/linux-aarch64" ]]; then
+            cp -R "${out_dir}/linux-aarch64" "${gate_dir}/"
+          fi
+          if [[ "${HAS_NOARCH}" == "true" ]]; then
+            cp -R "${RUNNER_TEMP}/noarch-handoff/noarch" "${gate_dir}/"
+            gate_manifests+=(--manifest "${NOARCH_MANIFEST_SHA256}:${RUNNER_TEMP}/noarch-handoff/manifest-noarch.sha256")
+          fi
+
+          if [[ "${recipes_failed}" == "false" ]]; then
+            bash scripts/dag-ci/gate.sh packages \
+              --packages-dir "${gate_dir}" \
+              "${gate_manifests[@]}" \
+              --platform linux-aarch64 \
+              --lock pixi.lock \
+              --cache-dir "${cache_root}" \
+              --branch-slug "${branch_slug}" \
+              --channel "${CHANNEL_URL}" \
+              --inflexa-pkg-bin "${pkg_bin}" \
+              --inflexa-catalog-bin "${catalog_bin}"
+          fi
+
+          mkdir -p "${RUNNER_TEMP}/art-linux-aarch64"
+          cp "${out_dir}/manifest.sha256" "${RUNNER_TEMP}/art-linux-aarch64/manifest-linux-aarch64.sha256"
+          cp "${out_dir}/manifest-reconciled.sha256" "${RUNNER_TEMP}/art-linux-aarch64/manifest-reconciled-arm64.sha256"
+          if [[ -s "${out_dir}/manifest.sha256" ]]; then
+            mkdir -p "${RUNNER_TEMP}/art-linux-aarch64/linux-aarch64"
+            cp "${out_dir}"/linux-aarch64/*.conda "${RUNNER_TEMP}/art-linux-aarch64/linux-aarch64/"
+          fi
+
+          {
+            echo "linux_aarch64_manifest_sha256=${arm64_manifest_sha}"
+            echo "reconciled_manifest_sha256=${arm64_reconciled_sha}"
+            echo "recipes_failed=${recipes_failed}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux-aarch64
+          path: ${{ runner.temp }}/art-linux-aarch64/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Fail on failed or skipped recipes
+        if: steps.build.outputs.recipes_failed == 'true'
+        run: bash scripts/dag-ci/report-failures.sh linux-aarch64 "${RUNNER_TEMP}/build-arm64/build-failures.json"
+
+  catalog-gate:
+    name: Real-catalog runtime gate (${{ matrix.platform }})
+    needs: [plan, build-amd64, build-arm64, build-inflexa-pkg-amd64, build-inflexa-pkg-arm64]
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux-64
+            runner: '["self-hosted", "inflexa-builder"]'
+          - arch: arm64
+            platform: linux-aarch64
+            runner: '["self-hosted", "inflexa-builder-arm64"]'
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 120
+    concurrency:
+      group: inflexa-builder-${{ matrix.arch }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-${{ matrix.platform }}
+          path: ${{ runner.temp }}/bin
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-noarch
+          path: ${{ runner.temp }}/built/noarch-art
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ matrix.platform }}
+          path: ${{ runner.temp }}/built/arch-art
+
+      - name: Run offline real-catalog gate (materialize, <=10% share, check-links, elf-audit, ldd, load-check)
+        env:
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          PLATFORM: ${{ matrix.platform }}
+          SHA256_AMD64: ${{ needs.build-inflexa-pkg-amd64.outputs.sha256 }}
+          SHA256_ARM64: ${{ needs.build-inflexa-pkg-arm64.outputs.sha256 }}
+          CAT_SHA256_AMD64: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+          CAT_SHA256_ARM64: ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
+          NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
+          X64_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.linux_64_manifest_sha256 }}
+          ARM64_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          pkg_bin="${RUNNER_TEMP}/bin/inflexa-pkg"
+          catalog_bin="${RUNNER_TEMP}/bin/inflexa-catalog"
+          if [[ "${PLATFORM}" == "linux-64" ]]; then
+            expected_sha="${SHA256_AMD64}"
+            expected_cat_sha="${CAT_SHA256_AMD64}"
+            arch_manifest_sha="${X64_MANIFEST_SHA256}"
+          else
+            expected_sha="${SHA256_ARM64}"
+            expected_cat_sha="${CAT_SHA256_ARM64}"
+            arch_manifest_sha="${ARM64_MANIFEST_SHA256}"
+          fi
+          printf '%s  %s\n' "${expected_sha}" "${pkg_bin}" | sha256sum --check --quiet
+          printf '%s  %s\n' "${expected_cat_sha}" "${catalog_bin}" | sha256sum --check --quiet
+          chmod 0755 "${pkg_bin}" "${catalog_bin}"
+
+          # CF16: Stage verified built `.conda` artifacts so unpublished `planned_locked_archives`
+          # in `pixi.lock` resolve from this run's verified outputs without hitting live R2.
+          built_stage="${RUNNER_TEMP}/built-pkgs"
+          mkdir -p "${built_stage}"
+          if [[ -d "${RUNNER_TEMP}/built/noarch-art/noarch" && -n "$(find "${RUNNER_TEMP}/built/noarch-art/noarch" -maxdepth 1 -type f -name '*.conda' -print -quit)" ]]; then
+            mkdir -p "${built_stage}/noarch"
+            mv -- "${RUNNER_TEMP}/built/noarch-art/noarch"/*.conda "${built_stage}/noarch/"
+          fi
+          if [[ -d "${RUNNER_TEMP}/built/arch-art/${PLATFORM}" && -n "$(find "${RUNNER_TEMP}/built/arch-art/${PLATFORM}" -maxdepth 1 -type f -name '*.conda' -print -quit)" ]]; then
+            mkdir -p "${built_stage}/${PLATFORM}"
+            mv -- "${RUNNER_TEMP}/built/arch-art/${PLATFORM}"/*.conda "${built_stage}/${PLATFORM}/"
+          fi
+
+          branch_slug="$("${catalog_bin}" branch-slug "${GITHUB_REF}")"
+          cache_root="${INFLEXA_BUILDER_CACHE:-/var/cache/inflexa-builder}/${branch_slug}/archives"
+          mkdir -p "${cache_root}" "${RUNNER_TEMP}/catalog-gate"
+          bash scripts/dag-ci/gate.sh catalog \
+            --lock pixi.lock \
+            --platform "${PLATFORM}" \
+            --cache-dir "${cache_root}" \
+            --branch-slug "${branch_slug}" \
+            --packages-dir "${built_stage}" \
+            --built-channel "${CHANNEL_URL}" \
+            --manifest "${NOARCH_MANIFEST_SHA256}:${RUNNER_TEMP}/built/noarch-art/manifest-noarch.sha256" \
+            --manifest "${arch_manifest_sha}:${RUNNER_TEMP}/built/arch-art/manifest-${PLATFORM}.sha256" \
+            --inflexa-pkg-bin "${pkg_bin}" \
+            --inflexa-catalog-bin "${catalog_bin}" \
+            --out-dir "${RUNNER_TEMP}/catalog-gate"
+
+      - name: Summarize catalog gate metrics
+        if: always()
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Real-Catalog Gate (${PLATFORM})"
+            for f in materialize-default.json materialize-tools.json compare-ldd.json; do
+              if [[ -f "${RUNNER_TEMP}/catalog-gate/${f}" ]]; then
+                echo "#### ${f}"
+                echo '```json'
+                cat "${RUNNER_TEMP}/catalog-gate/${f}"
+                echo '```'
+              fi
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: catalog-gate-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/catalog-gate/materialize-*.json
+            ${{ runner.temp }}/catalog-gate/check-links.json
+            ${{ runner.temp }}/catalog-gate/elf-audit.json
+            ${{ runner.temp }}/catalog-gate/compare-ldd.json
+            ${{ runner.temp }}/catalog-gate/load-check.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    name: Publish verified .conda archives to R2
+    needs: [plan, build-amd64, build-arm64, catalog-gate, build-inflexa-pkg-amd64]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_mode != 'dry-run'
+    environment: r2-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: packages-r2-publish
+      cancel-in-progress: false
+    outputs:
+      effective_manifest_sha256: ${{ steps.publish.outputs.effective_manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.86.0
+          run-install: false
+          cache: false
+
+      - name: Install SHA-256-locked rattler-build and rattler-index without credentials
+        run: bash scripts/dag-ci/install-publish-tools.sh "${RUNNER_TEMP}/publish-tools"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-linux-64
+          path: ${{ runner.temp }}/bin
+
+      - name: Verify hosted static inflexa-catalog binary digest without credentials
+        env:
+          INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "${INFLEXA_CATALOG_SHA256}" "${RUNNER_TEMP}/bin/inflexa-catalog" | sha256sum --check --quiet
+          chmod 0755 "${RUNNER_TEMP}/bin/inflexa-catalog"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dag-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-noarch
+          path: ${{ runner.temp }}/stage/noarch-art
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-linux-64
+          path: ${{ runner.temp }}/stage/linux-64-art
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-linux-aarch64
+          path: ${{ runner.temp }}/stage/linux-aarch64-art
+
+      - name: Verify manifests & publish write-once archives to R2
+        id: publish
+        env:
+          PUBLISH_MODE: ${{ inputs.publish_mode }}
+          TEST_PREFIX: ${{ inputs.test_prefix }}
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
+          X64_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.linux_64_manifest_sha256 }}
+          ARM64_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 }}
+          AMD64_RECONCILED_SHA256: ${{ needs.build-amd64.outputs.reconciled_manifest_sha256 }}
+          ARM64_RECONCILED_SHA256: ${{ needs.build-arm64.outputs.reconciled_manifest_sha256 }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          S3_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          unset S3_ENDPOINT_URL
+          pkg_stage="${RUNNER_TEMP}/packages"
+          mkdir -p "${pkg_stage}"
+          for sd in noarch linux-64 linux-aarch64; do
+            src_sd="${RUNNER_TEMP}/stage/${sd}-art/${sd}"
+            if [[ -d "${src_sd}" && -n "$(find "${src_sd}" -maxdepth 1 -type f -name '*.conda' -print -quit)" ]]; then
+              mkdir -p "${pkg_stage}/${sd}"
+              mv -- "${src_sd}"/*.conda "${pkg_stage}/${sd}/"
+            fi
+          done
+
+          prefix_args=()
+          if [[ "${PUBLISH_MODE}" == "test-prefix" ]]; then
+            prefix_args=(--prefix "${TEST_PREFIX}")
+          fi
+
+          mkdir -p "${RUNNER_TEMP}/manifest-effective"
+          eff_manifest="${RUNNER_TEMP}/manifest-effective/manifest-effective.sha256"
+
+          bash scripts/dag-ci/publish.sh r2 \
+            --publish-mode "${PUBLISH_MODE}" \
+            "${prefix_args[@]}" \
+            --channel "${CHANNEL_URL}" \
+            --reproducibility-out "${RUNNER_TEMP}/publish-reproducibility.json" \
+            --effective-manifest-out "${eff_manifest}" \
+            --plan "${RUNNER_TEMP}/plan/plan.json" \
+            --packages-dir "${pkg_stage}" \
+            --manifest "${NOARCH_MANIFEST_SHA256}:${RUNNER_TEMP}/stage/noarch-art/manifest-noarch.sha256" \
+            --manifest "${X64_MANIFEST_SHA256}:${RUNNER_TEMP}/stage/linux-64-art/manifest-linux-64.sha256" \
+            --manifest "${ARM64_MANIFEST_SHA256}:${RUNNER_TEMP}/stage/linux-aarch64-art/manifest-linux-aarch64.sha256" \
+            --reconciled-manifest "${AMD64_RECONCILED_SHA256}:${RUNNER_TEMP}/stage/linux-64-art/manifest-reconciled-amd64.sha256" \
+            --reconciled-manifest "${ARM64_RECONCILED_SHA256}:${RUNNER_TEMP}/stage/linux-aarch64-art/manifest-reconciled-arm64.sha256" \
+            --inflexa-catalog "${RUNNER_TEMP}/bin/inflexa-catalog" \
+            --rattler-build "${RUNNER_TEMP}/publish-tools/.pixi/envs/default/bin/rattler-build" \
+            --rattler-index "${RUNNER_TEMP}/publish-tools/.pixi/envs/default/bin/rattler-index"
+
+          eff_manifest_sha="$(sha256sum "${eff_manifest}" | awk '{print $1}')"
+          echo "effective_manifest_sha256=${eff_manifest_sha}" >> "${GITHUB_OUTPUT}"
+
+          if [[ -f "${RUNNER_TEMP}/publish-reproducibility.json" ]] && [[ "$(jq 'length' "${RUNNER_TEMP}/publish-reproducibility.json")" -gt 0 ]]; then
+            {
+              echo "### Publish Reproducibility Findings (C295)"
+              echo '```json'
+              cat "${RUNNER_TEMP}/publish-reproducibility.json"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manifest-effective
+          path: ${{ runner.temp }}/manifest-effective/
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke-live:
+    name: Smoke-test published public channel anonymously (${{ matrix.arch }})
+    needs: [plan, publish, build-inflexa-pkg-amd64, build-inflexa-pkg-arm64]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_mode != 'dry-run' && (inputs.publish_mode == 'production' || needs.plan.outputs.has_work == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux-64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.86.0
+          run-install: false
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-${{ matrix.platform }}
+          path: ${{ runner.temp }}/bin
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: manifest-effective
+          path: ${{ runner.temp }}/smoke/manifests
+
+      - name: Run anonymous pixi smoke install against published channel
+        env:
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          PLATFORM: ${{ matrix.platform }}
+          EFFECTIVE_MANIFEST_SHA256: ${{ needs.publish.outputs.effective_manifest_sha256 }}
+          CAT_SHA256_AMD64: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+          CAT_SHA256_ARM64: ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          catalog_bin="${RUNNER_TEMP}/bin/inflexa-catalog"
+          eff_manifest="${RUNNER_TEMP}/smoke/manifests/manifest-effective.sha256"
+          if [[ "${PLATFORM}" == "linux-64" ]]; then
+            expected_cat_sha="${CAT_SHA256_AMD64}"
+          else
+            expected_cat_sha="${CAT_SHA256_ARM64}"
+          fi
+          printf '%s  %s\n' "${expected_cat_sha}" "${catalog_bin}" | sha256sum --check --quiet
+          printf '%s  %s\n' "${EFFECTIVE_MANIFEST_SHA256}" "${eff_manifest}" | sha256sum --check --quiet
+          chmod 0755 "${catalog_bin}"
+
+          bash scripts/dag-ci/smoke-install.sh "${CHANNEL_URL}" \
+            --check-write-reject \
+            --platform "${PLATFORM}" \
+            --inflexa-catalog-bin "${catalog_bin}" \
+            --manifest "${eff_manifest}" \
+            --retry-seconds 90
