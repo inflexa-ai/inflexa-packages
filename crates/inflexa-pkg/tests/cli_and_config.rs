@@ -34,6 +34,7 @@ fn scenario_version_and_help_succeed() {
         "load-check",
         "elf-audit",
         "sbom",
+        "install",
         "Exit codes:",
     ] {
         assert!(
@@ -410,7 +411,7 @@ numpy = "<2.2"
     assert_eq!(PkgError::Solve("boom".to_string()).code(), EXIT_ERROR);
 }
 
-const SUBCOMMANDS: [&str; 7] = [
+const SUBCOMMANDS: [&str; 12] = [
     "solve",
     "fetch",
     "materialize",
@@ -418,6 +419,11 @@ const SUBCOMMANDS: [&str; 7] = [
     "load-check",
     "elf-audit",
     "sbom",
+    "install plan",
+    "install build",
+    "install lock",
+    "install check",
+    "install activate",
 ];
 
 #[test]
@@ -426,7 +432,7 @@ fn scenario_schema_without_the_required_arguments() {
     for subcommand in SUBCOMMANDS {
         // No required argument and no input file: `--project` names a path that does not exist.
         let mut cmd = Command::new(bin);
-        cmd.args([subcommand, "--json-schema"]);
+        cmd.args(subcommand.split(' ')).arg("--json-schema");
         if subcommand == "solve" {
             cmd.args(["--project", "/nonexistent/project.toml"]);
         }
@@ -446,7 +452,10 @@ fn scenario_schema_without_the_required_arguments() {
         jsonschema::validator_for(&schema).expect("schema compiles");
         assert_eq!(
             schema["title"].as_str().map(str::to_lowercase),
-            Some(subcommand.replace('-', "") + "result"),
+            subcommand
+                .split(' ')
+                .next()
+                .map(|command| command.replace('-', "") + "result"),
             "{subcommand}: the schema title names the result type"
         );
         let outcomes: Vec<&str> = schema["oneOf"]
@@ -508,6 +517,8 @@ fn scenario_usage_error_as_a_result() {
         (vec!["materialize", "--json"], "--pkg-cache"),
         (vec!["extract", "--json"], "--out"),
         (vec!["fetch", "--json"], "--out"),
+        (vec!["install", "plan", "--json"], "--project"),
+        (vec!["install", "activate", "--json"], "--check"),
         (vec!["solve", "--json", "--json-schema"], "--json-schema"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))

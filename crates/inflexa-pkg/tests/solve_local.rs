@@ -3953,6 +3953,7 @@ packages:
         manifest,
         platforms: None,
         cache_dir: Some(tmp.path().join("cache-marker")),
+        installed: inflexa_pkg::solve::InstalledProject::default(),
     })
     .await
     .expect("marker solve must succeed");

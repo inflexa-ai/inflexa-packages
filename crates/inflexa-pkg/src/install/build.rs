@@ -1,0 +1,130 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use rattler_conda_types::Subdir;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use super::{read_json, write_json};
+use crate::error::{PkgError, Result, canonical_dir};
+use crate::output::Report;
+
+const BUILD_FILE: &str = "build.json";
+pub(super) const RECIPES_DIR: &str = "recipes";
+const BUILDER: &str = "rattler-build";
+
+/// What the build reads. `plan` writes it only when a package needs a build.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BuildInput {
+    pub(super) platform: Subdir,
+    /// A URL, or the path of a channel in the input folder. The first one has the highest
+    /// priority.
+    pub(super) channels: Vec<String>,
+}
+
+impl BuildInput {
+    pub(super) fn write(&self, dir: &Path) -> Result<()> {
+        write_json(&dir.join(BUILD_FILE), self)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct BuildSummary {
+    pub archives: Vec<String>,
+}
+
+impl Report for BuildSummary {
+    fn format_report(&self) -> String {
+        format!("built {} packages\n", self.archives.len())
+    }
+}
+
+/// Build each recipe of `input`, and write only the archives to `out`. The build scripts are code
+/// of strangers, thus the container of this step mounts these two folders only.
+pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
+    let input = canonical_dir(input, "`--in`")?;
+    let out = canonical_dir(out, "`--out`")?;
+    if !input.join(BUILD_FILE).exists() {
+        return Ok(BuildSummary {
+            archives: Vec::new(),
+        });
+    }
+    let BuildInput { platform, channels } = read_json(&input.join(BUILD_FILE))?;
+    let work = tempfile::tempdir().map_err(|source| PkgError::Io {
+        path: std::env::temp_dir().display().to_string(),
+        source,
+    })?;
+    let mut command = Command::new(BUILDER);
+    command
+        .args(["build", "--no-config", "--recipe-dir"])
+        .arg(input.join(RECIPES_DIR))
+        .args(["--target-platform", platform.as_str()])
+        .args(["--noarch-build-platform", platform.as_str()])
+        .args(["--package-format", "conda"])
+        .args(["--channel-priority", "strict"])
+        .args(["--color", "never", "--log-style", "plain"])
+        .arg("--error-overlapping-files")
+        .arg("--output-dir")
+        .arg(work.path());
+    for channel in channels {
+        let channel = if channel.contains("://") {
+            channel
+        } else {
+            format!("file://{}", input.join(channel).display())
+        };
+        command.arg("--channel").arg(channel);
+    }
+    let status = command
+        .stdin(Stdio::null())
+        // `stdout` of this step holds its own result.
+        .stdout(std::io::stderr())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .map_err(|source| PkgError::Io {
+            path: BUILDER.to_string(),
+            source,
+        })?;
+    if !status.success() {
+        return Err(PkgError::Install(format!(
+            "`{BUILDER}` failed ({status}): its log is above"
+        )));
+    }
+    let mut archives = Vec::new();
+    for subdir in [Subdir::NoArch, platform] {
+        for archive in conda_archives(&work.path().join(subdir.as_str()))? {
+            let name = archive
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            fs::copy(&archive, out.join(&name)).map_err(|source| PkgError::Io {
+                path: out.join(&name).display().to_string(),
+                source,
+            })?;
+            archives.push(name);
+        }
+    }
+    archives.sort();
+    Ok(BuildSummary { archives })
+}
+
+fn conda_archives(dir: &Path) -> Result<Vec<PathBuf>> {
+    let io_error = |source| PkgError::Io {
+        path: dir.display().to_string(),
+        source,
+    };
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut archives = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        let path = entry.map_err(io_error)?.path();
+        if path.extension().is_some_and(|ext| ext == "conda") {
+            archives.push(path);
+        }
+    }
+    Ok(archives)
+}

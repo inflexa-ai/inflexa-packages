@@ -1,0 +1,133 @@
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    InstallDir, Plan, active_generation, content_of, digest_of, generation_name, read_json,
+};
+use crate::error::{PkgError, Result};
+use crate::output::{Report, serialize_path};
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ActivateSummary {
+    pub generation: u64,
+    #[serde(serialize_with = "serialize_path")]
+    #[schemars(with = "String")]
+    pub path: PathBuf,
+}
+
+impl Report for ActivateSummary {
+    fn format_report(&self) -> String {
+        format!(
+            "activated generation {}: {}\n",
+            self.generation,
+            self.path.display()
+        )
+    }
+}
+
+/// The part of the result of `check` that decides.
+#[derive(Deserialize)]
+struct CheckResult {
+    outcome: String,
+    content: Option<String>,
+}
+
+/// Make the new generation active with one rename. The rename also refuses a second install from
+/// the same generation, because the first one already made a folder with that name.
+pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> {
+    let plan = Plan::read(dir)?;
+    let active = active_generation(&dir.project)?;
+    if active + 1 != plan.generation {
+        return Err(other_install(active));
+    }
+    let result: CheckResult = read_json(check_file)?;
+    let generation = dir.generation();
+    let content = content_of(&generation)?;
+    if result.outcome != "passed" || result.content != Some(digest_of(&generation, &content.files)?)
+    {
+        return Err(PkgError::Install(format!(
+            "`{}` is not a passed check of these files",
+            check_file.display()
+        )));
+    }
+
+    for file in &content.files {
+        sync(&generation.join(file))?;
+    }
+    for folder in &content.folders {
+        sync(folder)?;
+    }
+    let path = dir.project.join(generation_name(plan.generation));
+    make_active(&generation, &path, plan.generation)?;
+    // The generation is active from here on, thus no failure is a failure of the install.
+    if let Err(err) = sync(&dir.project) {
+        eprintln!("warning: a loss of power can remove the new generation: {err}");
+    }
+    // A rest of the folder is not read again.
+    fs::remove_dir_all(dir.root()).ok();
+    Ok(ActivateSummary {
+        generation: plan.generation,
+        path,
+    })
+}
+
+/// The rename fails when another install made `path`, because a generation is never empty.
+fn make_active(generation: &Path, path: &Path, number: u64) -> Result<()> {
+    fs::rename(generation, path).map_err(|source| {
+        if matches!(
+            source.kind(),
+            ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+        ) {
+            other_install(number)
+        } else {
+            PkgError::Io {
+                path: path.display().to_string(),
+                source,
+            }
+        }
+    })
+}
+
+fn other_install(active: u64) -> PkgError {
+    PkgError::Install(format!(
+        "another install changed the project, and generation {active} is active: run this install again"
+    ))
+}
+
+fn sync(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| PkgError::Io {
+            path: path.display().to_string(),
+            source,
+        })
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test code")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rename_refuses_a_generation_that_another_install_made() {
+        let project = tempfile::tempdir().expect("tempdir");
+        let of = |folder: &str, content: &str| {
+            let folder = project.path().join(folder);
+            fs::create_dir(&folder).expect("create folder");
+            fs::write(folder.join("project.toml"), content).expect("write file");
+            folder
+        };
+        let winner = of("gen-1", "winner");
+        let second = of("second", "second");
+        let err = make_active(&second, &winner, 1).expect_err("the second install");
+        assert!(err.to_string().contains("run this install again"), "{err}");
+        for (folder, content) in [(winner, "winner"), (second, "second")] {
+            let found = fs::read_to_string(folder.join("project.toml")).expect("read file");
+            assert_eq!(found, content);
+        }
+    }
+}

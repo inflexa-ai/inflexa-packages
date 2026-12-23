@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use rattler_conda_types::{RepoDataRecord, Subdir};
+use rattler_digest::Sha256Hash;
 use rattler_lock::{CondaPackageData, LockFile, PypiPackageData, UrlOrPath};
 use url::Url;
 use uv_platform_tags::{Arch, Os, Platform as UvPlatform, Tags, TagsOptions};
@@ -172,6 +173,15 @@ pub(crate) fn extract_env_records(
     extract_records_for_platform(env, platform, env_name, subdir)
 }
 
+pub(crate) fn pypi_sha256(package: &PypiPackageData) -> Option<Sha256Hash> {
+    match package {
+        PypiPackageData::Distribution(dist) => {
+            dist.hash.as_ref().and_then(|hash| hash.sha256()).copied()
+        }
+        PypiPackageData::Source(_) => None,
+    }
+}
+
 pub fn require_env_records(
     lock: &LockFile,
     env_name: &str,
@@ -181,12 +191,6 @@ pub fn require_env_records(
         PkgError::Lock(format!("environment `{env_name}` is absent from lockfile"))
     })?;
     let Some(platform) = env.platforms().find(|platform| platform.subdir() == subdir) else {
-        let has_subdir_in_lock = lock.platforms().any(|platform| platform.subdir() == subdir);
-        if has_subdir_in_lock {
-            return Err(PkgError::Lock(format!(
-                "platform `{subdir}` is absent from environment `{env_name}` in lockfile"
-            )));
-        }
         return Err(PkgError::Lock(format!(
             "platform `{subdir}` of environment `{env_name}` is absent from lockfile"
         )));

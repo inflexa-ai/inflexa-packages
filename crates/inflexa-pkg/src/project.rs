@@ -3,7 +3,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use rattler_conda_types::{MatchSpec, NamelessMatchSpec, PackageName, ParseStrictness, Subdir};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{is_forbidden_tools_r_package, parse_supported_platform};
 use crate::error::{PkgError, Result, read_file_bounded};
@@ -32,10 +32,11 @@ impl ProjectManifest {
     }
 
     pub fn from_toml_str(content: &str) -> Result<Self> {
-        let raw: RawProjectManifest =
-            toml::from_str(content).map_err(|err| PkgError::Project(err.to_string()))?;
+        Self::from_raw(&parse_raw(content)?)
+    }
 
-        let platforms = match raw.platforms {
+    fn from_raw(raw: &RawProjectManifest) -> Result<Self> {
+        let platforms = match &raw.platforms {
             None => None,
             Some(list) => {
                 if list.is_empty() {
@@ -45,7 +46,7 @@ impl ProjectManifest {
                 }
                 let mut parsed = Vec::with_capacity(list.len());
                 for item in list {
-                    let platform = parse_supported_platform(&item)
+                    let platform = parse_supported_platform(item)
                         .map_err(|err| PkgError::Project(format!("invalid platform {err}")))?;
                     if !parsed.contains(&platform) {
                         parsed.push(platform);
@@ -61,8 +62,8 @@ impl ProjectManifest {
 
         let mut envs = BTreeMap::new();
         let mut seen_lower = BTreeSet::new();
-        for (name, env) in raw.envs {
-            validate_env_name(&name)?;
+        for (name, env) in &raw.envs {
+            validate_env_name(name)?;
             let lower = name.to_ascii_lowercase();
             if !seen_lower.insert(lower) {
                 return Err(PkgError::Project(format!(
@@ -78,7 +79,7 @@ impl ProjectManifest {
                 &env.pypi_dependencies,
                 &format!("envs.{name}.pypi-dependencies"),
             )?;
-            envs.insert(name, NamedEnvManifest { conda, pypi });
+            envs.insert(name.clone(), NamedEnvManifest { conda, pypi });
         }
 
         Ok(Self {
@@ -89,6 +90,108 @@ impl ProjectManifest {
             envs,
         })
     }
+}
+
+fn parse_raw(content: &str) -> Result<RawProjectManifest> {
+    toml::from_str(content).map_err(|err| PkgError::Project(err.to_string()))
+}
+
+/// The text of a `project.toml` that an install changes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectFile(RawProjectManifest);
+
+impl ProjectFile {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        parse_raw(&read_file_bounded(path, MAX_PROJECT_BYTES)?).map(Self)
+    }
+
+    pub(crate) fn manifest(&self) -> Result<ProjectManifest> {
+        ProjectManifest::from_raw(&self.0)
+    }
+
+    pub(crate) fn to_toml(&self) -> Result<String> {
+        toml::to_string(&self.0).map_err(|err| PkgError::Project(err.to_string()))
+    }
+
+    /// The result of each request is the normalized name of its package.
+    pub(crate) fn request_conda(
+        &mut self,
+        environment: Option<&str>,
+        spec: &str,
+    ) -> Result<String> {
+        let (name, version) = split_conda_request("--conda", spec)?;
+        let section = match environment {
+            Some(name) => &mut self.environment(name).dependencies,
+            None => &mut self.0.dependencies,
+        };
+        section.insert(name.clone(), version);
+        Ok(name)
+    }
+
+    pub(crate) fn request_tool(&mut self, spec: &str) -> Result<String> {
+        let (name, version) = split_conda_request("--tool", spec)?;
+        self.0.tools.dependencies.insert(name.clone(), version);
+        Ok(name)
+    }
+
+    pub(crate) fn request_r(&mut self, conda_name: &str, version: &str) {
+        self.0
+            .dependencies
+            .insert(conda_name.to_string(), version.to_string());
+    }
+
+    pub(crate) fn remove_conda(&mut self, conda_name: &str) {
+        self.0.dependencies.remove(conda_name);
+    }
+
+    pub(crate) fn request_pypi(&mut self, environment: Option<&str>, spec: &str) -> Result<String> {
+        let refused = |detail: &str| PkgError::Usage(format!("`--pypi` {spec:?}: {detail}"));
+        let requirement = pep508_rs::Requirement::<url::Url>::from_str(spec)
+            .map_err(|err| refused(&err.to_string()))?;
+        if !requirement.marker.is_true() {
+            return Err(refused("a marker is not possible"));
+        }
+        let version = match &requirement.version_or_url {
+            None => "*".to_string(),
+            Some(pep508_rs::VersionOrUrl::VersionSpecifier(version)) => version.to_string(),
+            Some(pep508_rs::VersionOrUrl::Url(_)) => return Err(refused("a URL is not possible")),
+        };
+        let extras: Vec<String> = requirement.extras.iter().map(ToString::to_string).collect();
+        let value = if extras.is_empty() {
+            RawPypiSpec::Version(version)
+        } else {
+            RawPypiSpec::Detailed(RawDetailedPypiSpec {
+                version: Some(version),
+                extras,
+            })
+        };
+        let section = match environment {
+            Some(name) => &mut self.environment(name).pypi_dependencies,
+            None => &mut self.0.pypi_dependencies,
+        };
+        let name = requirement.name.to_string();
+        section.insert(name.clone(), value);
+        Ok(name)
+    }
+
+    fn environment(&mut self, name: &str) -> &mut RawNamedEnv {
+        self.0.envs.entry(name.to_string()).or_default()
+    }
+}
+
+/// `<name>` or `<name><version>`, such as `numpy >=2.5`. The parser of `project.toml` examines the
+/// version.
+fn split_conda_request(flag: &str, spec: &str) -> Result<(String, String)> {
+    let spec = spec.trim();
+    let end = spec
+        .find(|ch: char| ch.is_whitespace() || "<>=!~".contains(ch))
+        .unwrap_or(spec.len());
+    let (name, version) = spec.split_at(end);
+    let name = PackageName::try_from(name)
+        .map_err(|err| PkgError::Usage(format!("`{flag}` {spec:?}: {err}")))?;
+    let version = version.trim();
+    let version = if version.is_empty() { "*" } else { version };
+    Ok((name.as_normalized().to_string(), version.to_string()))
 }
 
 fn validate_env_name(name: &str) -> Result<()> {
@@ -211,7 +314,7 @@ fn parse_pypi_specs(
     Ok(reqs)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawProjectManifest {
     #[serde(default)]
@@ -226,14 +329,14 @@ struct RawProjectManifest {
     envs: BTreeMap<String, RawNamedEnv>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawToolsSection {
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNamedEnv {
     #[serde(default)]
@@ -242,14 +345,14 @@ struct RawNamedEnv {
     pypi_dependencies: BTreeMap<String, RawPypiSpec>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum RawPypiSpec {
     Version(String),
     Detailed(RawDetailedPypiSpec),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDetailedPypiSpec {
     #[serde(default)]

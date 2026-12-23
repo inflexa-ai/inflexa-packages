@@ -1,19 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use inflexa_pkg::config::parse_supported_platform;
-use inflexa_pkg::error::create_dir_all_with_mode;
 use inflexa_pkg::lockfile::{read_lockfile, require_env_records};
+use inflexa_pkg::repodata::write_repodata;
 use rattler_lock::{LockFile, UrlOrPath};
 use serde::Deserialize;
 
-use crate::dag_common::set_mode_0644;
 use crate::{CatalogError, Result, read_file_bounded};
 
 pub const MAX_LOCK_BYTES: usize = 32 * 1024 * 1024;
 
-pub const R2_CHANNEL_URL: &str = "https://packages.inflexa.dev";
+pub use inflexa_pkg::config::INFLEXA_CHANNEL as R2_CHANNEL_URL;
 
 const CONDA_HOST: &str = "conda.anaconda.org";
 const CONDA_FORGE_PREFIX: &str = "/conda-forge/";
@@ -208,36 +206,6 @@ pub fn write_lock_channel(
         write_repodata(out_dir, subdir, Some(&base_url), records)?;
     }
     Ok(runtime)
-}
-
-/// Write `<channel_dir>/<subdir>/repodata.json` with `records`, keyed by archive file name.
-pub fn write_repodata(
-    channel_dir: &Path,
-    subdir: &str,
-    base_url: Option<&str>,
-    records: serde_json::Map<String, serde_json::Value>,
-) -> Result<()> {
-    let mut info = serde_json::json!({ "subdir": subdir });
-    if let Some(base_url) = base_url {
-        info["base_url"] = base_url.into();
-    }
-    let (conda, tar_bz2): (serde_json::Map<_, _>, serde_json::Map<_, _>) = records
-        .into_iter()
-        .partition(|(file, _)| file.ends_with(".conda"));
-    let doc = serde_json::json!({
-        "info": info,
-        "packages": tar_bz2,
-        "packages.conda": conda,
-        "repodata_version": 2,
-    });
-    let dir = channel_dir.join(subdir);
-    create_dir_all_with_mode(&dir, 0o755)?;
-    let path = dir.join("repodata.json");
-    fs::write(&path, doc.to_string()).map_err(|source| CatalogError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    set_mode_0644(&path)
 }
 
 fn has_raw_path_smuggling(path: &str) -> bool {

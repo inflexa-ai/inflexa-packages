@@ -11,6 +11,7 @@ pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 pub const DEFAULT_CONDA_FORGE_CHANNEL: &str = "https://conda.anaconda.org/conda-forge";
 pub const DEFAULT_BIOCONDA_CHANNEL: &str = "https://conda.anaconda.org/bioconda";
+pub const INFLEXA_CHANNEL: &str = "https://packages.inflexa.dev";
 pub const DEFAULT_PYPI_INDEX: &str = "https://pypi.org/simple";
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,14 @@ impl ChannelConfig {
     pub fn from_toml_str(content: &str) -> Result<Self> {
         let raw: RawChannelConfig =
             toml::from_str(content).map_err(|err| toml_error(content, &err))?;
+        Self::from_raw(raw)
+    }
+
+    /// The default channels with the public channel of Inflexa, which has the R packages of the
+    /// catalog.
+    pub(crate) fn with_inflexa_channel() -> Result<Self> {
+        let mut raw = RawChannelConfig::default();
+        raw.default.r2_channel = Some(INFLEXA_CHANNEL.to_string());
         Self::from_raw(raw)
     }
 

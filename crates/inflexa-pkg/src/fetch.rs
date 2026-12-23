@@ -10,7 +10,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use percent_encoding::percent_decode_str;
 use rattler_conda_types::Subdir;
 use rattler_conda_types::package::CondaArchiveType;
-use rattler_digest::{HashingWriter, Sha256, Sha256Hash};
+use rattler_digest::{HashingWriter, Sha256, Sha256Hash, compute_file_digest};
 use rattler_lock::{LockFile, PypiPackageData, UrlOrPath};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -20,7 +20,7 @@ use url::Url;
 use crate::error::{PkgError, Result, create_dir_all_with_mode, format_error_chain};
 use crate::extract::{refuse_non_empty_out_dir, resolve_out_dir, sha256_hex};
 use crate::lockfile::{
-    extract_env_records, read_lockfile, redact_url_or_path, require_env_records,
+    extract_env_records, pypi_sha256, read_lockfile, redact_url_or_path, require_env_records,
     strip_url_credentials,
 };
 use crate::materialize::resolve_target_platform;
@@ -30,7 +30,7 @@ use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const COPY_CHUNK_BYTES: usize = 128 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
 
 /// The environments whose packages are in `pkg-cache/` of the base image. `base.lock` also has
 /// `build`, whose packages are not there.
@@ -43,6 +43,8 @@ pub struct FetchRequest {
     pub environment: String,
     pub platform: Option<Subdir>,
     pub out_dir: PathBuf,
+    /// Folders that can have an archive already. The sha256 decides, as for a download.
+    pub local_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -215,7 +217,7 @@ pub async fn fetch_archives(request: FetchRequest) -> Result<FetchSummary> {
         .map_err(io_error)?;
     let client = http_client()?;
     let bytes = stream::iter(&archives)
-        .map(|archive| fetch_archive(&client, archive, staging.path()))
+        .map(|archive| fetch_archive(&client, archive, &request.local_dirs, staging.path()))
         .buffer_unordered(DOWNLOAD_CONCURRENCY_LIMIT)
         .try_fold(0u64, async |total, size| Ok(total.saturating_add(size)))
         .await?;
@@ -251,8 +253,15 @@ fn http_client() -> Result<reqwest::Client> {
 async fn fetch_archive(
     client: &reqwest::Client,
     archive: &LockedArchive,
+    local_dirs: &[PathBuf],
     dir: &Path,
 ) -> Result<u64> {
+    for local in local_dirs {
+        let path = local.join(&archive.file_name);
+        if let Some(size) = link_verified(&path, &archive.sha256, &dir.join(&archive.file_name))? {
+            return Ok(size);
+        }
+    }
     let label = redact_url_for_error(&archive.url);
     let local;
     let source = if archive.url.scheme() == "file" {
@@ -276,6 +285,46 @@ async fn fetch_archive(
     let size = tmp.as_file().metadata().map_err(io_error)?.len();
     tmp.persist(&dest).map_err(|err| io_error(err.error))?;
     Ok(size)
+}
+
+/// Link `from` to `dest` when it is a file with the digest `expected`. The result is its size.
+fn link_verified(from: &Path, expected: &Sha256Hash, dest: &Path) -> Result<Option<u64>> {
+    let io_error = |source| PkgError::Io {
+        path: from.display().to_string(),
+        source,
+    };
+    let size = match fs::symlink_metadata(from) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(io_error(err)),
+    };
+    if compute_file_digest::<Sha256>(from).map_err(io_error)? != *expected {
+        return Ok(None);
+    }
+    link_or_copy(from, dest)?;
+    Ok(Some(size))
+}
+
+/// A hard link, or a copy when the two paths are on different filesystems. Two generations of a
+/// project can then have one file, thus no step may change the content, the mode, or the time of a
+/// file in `custom-pkgs/`.
+pub(crate) fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to)
+        .map(|_| ())
+        .map_err(|source| PkgError::Io {
+            path: to.display().to_string(),
+            source,
+        })
+}
+
+/// The file name of the archive of a PyPI package, as `fetch` writes it.
+pub(crate) fn pypi_file_name(package: &PypiPackageData) -> Option<String> {
+    let url = package.location().inner().try_into_url().ok()?;
+    archive_file_name(package.name().as_ref(), &url).ok()
 }
 
 fn archives_to_fetch(
@@ -364,15 +413,6 @@ fn archives_to_fetch(
         add(&name, url, pypi_sha256(package), true)?;
     }
     Ok(by_name.into_values().collect())
-}
-
-fn pypi_sha256(package: &PypiPackageData) -> Option<Sha256Hash> {
-    match package {
-        PypiPackageData::Distribution(dist) => {
-            dist.hash.as_ref().and_then(|hash| hash.sha256()).copied()
-        }
-        PypiPackageData::Source(_) => None,
-    }
 }
 
 fn archive_file_name(package: &str, url: &Url) -> Result<String> {

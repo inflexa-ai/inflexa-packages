@@ -7,11 +7,13 @@ pub mod error;
 pub mod exceptions;
 pub mod extract;
 pub mod fetch;
+pub mod install;
 pub mod load_check;
 pub mod lockfile;
 pub mod materialize;
 pub mod output;
 pub mod project;
+pub mod repodata;
 pub mod sbom;
 pub mod solve;
 
@@ -150,10 +152,11 @@ where
             }
             emit(output.json, execute_sbom(args).await, SbomResult::from_run)
         }
+        Commands::Install(step) => install::cli::run(step).await,
     }
 }
 
-fn schema_output<T: schemars::JsonSchema>() -> CliOutput {
+pub(crate) fn schema_output<T: schemars::JsonSchema>() -> CliOutput {
     CliOutput {
         stdout: render_schema::<T>(),
         stderr: String::new(),
@@ -161,7 +164,7 @@ fn schema_output<T: schemars::JsonSchema>() -> CliOutput {
     }
 }
 
-fn parse_cli_platform(raw: Option<&str>) -> Result<Option<rattler_conda_types::Subdir>> {
+pub(crate) fn parse_cli_platform(raw: Option<&str>) -> Result<Option<rattler_conda_types::Subdir>> {
     raw.map(parse_supported_platform)
         .transpose()
         .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))
@@ -252,6 +255,7 @@ async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
         manifest,
         platforms,
         cache_dir: args.cache_dir,
+        installed: solve::InstalledProject::default(),
     };
 
     solve::solve_project(request).await
@@ -268,6 +272,7 @@ async fn execute_fetch(args: FetchArgs) -> Result<FetchSummary> {
         environment: args.env,
         platform,
         out_dir,
+        local_dirs: Vec::new(),
     })
     .await
 }
