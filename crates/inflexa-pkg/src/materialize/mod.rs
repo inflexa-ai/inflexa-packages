@@ -614,15 +614,8 @@ fn resolve_conda_packages(
             )));
         }
 
-        let cached_dir = pkg_cache_dir.join(&key);
-        if cached_dir.is_dir() {
-            let preflight =
-                preflight_cached_conda(&cached_dir, &record.package_record, &key, target_platform)?;
-            sources.insert(key, CondaPackageSource::CachedDir(Box::new(preflight)));
-            desired.push(record.clone());
-            continue;
-        }
-
+        // A project can lock an archive that has the name, version, and build of a cached package,
+        // but other bytes. The cache has no digest that shows it, thus the archive comes first.
         if let Some(CustomConda {
             archive_path,
             index_json,
@@ -647,6 +640,15 @@ fn resolve_conda_packages(
             continue;
         }
 
+        let cached_dir = pkg_cache_dir.join(&key);
+        if cached_dir.is_dir() {
+            let preflight =
+                preflight_cached_conda(&cached_dir, &record.package_record, &key, target_platform)?;
+            sources.insert(key, CondaPackageSource::CachedDir(Box::new(preflight)));
+            desired.push(record.clone());
+            continue;
+        }
+
         return Err(PkgError::Materialize(format!(
             "conda package `{key}` is absent from `pkg-cache` (`{}`) and `custom-pkgs` (offline mode never downloads)",
             pkg_cache_dir.display()
@@ -664,13 +666,10 @@ fn resolve_conda_packages(
             continue;
         }
         if let Some(locked_key) = locked_by_name.get(&index_json.name) {
-            if locked_key != key {
-                return Err(PkgError::Materialize(format!(
-                    "custom conda package `{key}` (`{}`) conflicts with locked package `{locked_key}`",
-                    archive_path.display()
-                )));
-            }
-            continue;
+            return Err(PkgError::Materialize(format!(
+                "custom conda package `{key}` (`{}`) conflicts with locked package `{locked_key}`",
+                archive_path.display()
+            )));
         }
         if let Some(prev_key) = seen_unmatched_names.insert(index_json.name.clone(), key.clone()) {
             return Err(PkgError::Materialize(format!(

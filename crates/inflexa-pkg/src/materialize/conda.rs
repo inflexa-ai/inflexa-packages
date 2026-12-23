@@ -1770,7 +1770,7 @@ pub(crate) fn validate_symlink_target_within_root(
     Ok(())
 }
 
-/// A `.conda` archive of `--custom-pkgs`.
+/// A conda archive of `--custom-pkgs`.
 pub(crate) struct CustomConda {
     pub(crate) archive_path: PathBuf,
     pub(crate) index_json: IndexJson,
@@ -1786,13 +1786,15 @@ impl CustomConda {
             ))
         };
         let index = &self.index_json;
+        let archive_type = CondaArchiveType::try_from(self.archive_path.as_path())
+            .ok_or_else(|| failed("it is not a conda archive".to_string()))?;
         let identifier = DistArchiveIdentifier::new(
             ArchiveIdentifier {
                 name: index.name.as_source().to_string(),
                 version: index.version.to_string(),
                 build_string: index.build.to_string(),
             },
-            CondaArchiveType::Conda,
+            archive_type,
         );
         let path = fs::canonicalize(&self.archive_path).map_err(|err| failed(err.to_string()))?;
         let size = fs::metadata(&path)
@@ -1825,11 +1827,7 @@ pub(crate) fn index_custom_conda_archives(
             source,
         })?;
         let path = entry.path();
-        let is_conda = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("conda"));
-        if is_conda && path.is_file() {
+        if CondaArchiveType::try_from(path.as_path()).is_some() && path.is_file() {
             entries.push(path);
         }
     }
