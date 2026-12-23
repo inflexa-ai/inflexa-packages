@@ -113,6 +113,16 @@ The check SHALL compare the `detail` of the failure and the `failure` of the row
 
 The `detail` SHALL have each fact that a row must compare. It SHALL keep the indent of the first line of the output, because an indented traceback has its exception in an indented line. When `load-check` does not keep the complete output (a timeout, a read error, or an output longer than the head and the tail), the `detail` SHALL have the first dynamic-loader error of each stream, from `error while loading shared libraries` or `symbol lookup error` to the end of its line (4096 bytes at most). No other line of the part that is not kept counts, such as a second loader error or an error of `dlopen` (`ImportError: libx.so.1: cannot open shared object file`). A timeout SHALL give no other line of the output, because a program that waits for input can print the same prompt until the timeout.
 
+A row whose `failure` is the complete text of the time limit of the check (`process timed out after 30s` for a program) SHALL not need its failure, because the time of a program depends on the machine. A program or a module that reaches the time limit without such a row SHALL be a failure, because nobody examined it.
+
+#### Scenario: A row for the time limit does not need its failure
+- **WHEN** a program has a row `process timed out after 30s` and ends before the limit
+- **THEN** the check exits with code `0` and accepts no failure; AND when the program stops with a signal, the check reports that failure
+
+#### Scenario: Each other row needs its failure, and each other timeout is a failure
+- **WHEN** a program that ends correctly has a row with a different text, such as a signal or another time than the limit of the check, or a program without a row reaches the limit
+- **THEN** the check exits with code `1` and reports the row or the timeout
+
 #### Scenario: A copy of the detail is the failure of a row
 - **WHEN** the `failure` of a row is the complete `detail` that `load-check --json` printed for a program that stops with a signal, or for a module that stops with a traceback
 - **THEN** the row accepts the failure

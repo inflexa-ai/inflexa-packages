@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::write_file;
 use elf_fixture::x86_64_elf;
 use goblin::elf::header;
-use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
+use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE, PkgError};
 use inflexa_pkg::exceptions::read_exceptions;
 use inflexa_pkg::load_check::{LoadCheckRequest, run_load_check};
 use serde_json::{Value, json};
@@ -324,6 +324,64 @@ async fn scenario_a_loader_error_before_the_time_limit_is_a_changed_failure() {
             let text = err.to_string();
             assert!(text.contains(&format!("{failure}: {line}")), "{text}");
         }
+    }
+}
+
+#[tokio::test]
+async fn scenario_a_row_for_the_time_limit_does_not_need_its_failure() {
+    let env = env();
+    executable(&env.prefix.join("bin/python"), "#!/bin/sh\nexit 0\n");
+    let limit = "process timed out after 2s";
+    let module_limit = "process timed out after 3s";
+    let crash = "terminated by signal 6";
+    let zone = |failure| Some(env.row("load-check", "orc", "bin/zone", failure));
+    let conf = format!("{SITE_PACKAGES}/docs/conf.py");
+    let module = |failure| Some(env.row("load-check", "nv-wheel", &conf, failure));
+    for (row, program, expected) in [
+        (zone(limit), "exit 0", None),
+        (zone(limit), "kill -6 $$", Some(crash)),
+        (zone(crash), "exit 0", Some("has no failure `terminated by")),
+        (
+            zone(module_limit),
+            "exit 0",
+            Some("has no failure `process"),
+        ),
+        (module(module_limit), "exit 0", None),
+        (module(limit), "exit 0", Some("has no failure `process")),
+        (None, "exec sleep 60", Some(limit)),
+    ] {
+        executable(
+            &env.prefix.join("bin/zone"),
+            &format!("#!/bin/sh\n{program}\n"),
+        );
+        let rows = Vec::from_iter(&row);
+        write_file(
+            &env.rows,
+            toml::to_string(&json!({ "exception": rows })).expect("rows as TOML"),
+        );
+        let mut request =
+            LoadCheckRequest::new(vec![env.prefix.clone()], None, 48, Some(1)).expect("request");
+        request.cli_timeout = Duration::from_secs(2);
+        request.module_timeout = Duration::from_secs(3);
+        request.exceptions = read_exceptions(&env.rows).expect("the row is valid");
+        let found = match run_load_check(request).await {
+            Ok(report) => {
+                assert_eq!(report.prefixes[0].accepted, [], "{row:?}, {program}");
+                Vec::new()
+            }
+            Err(PkgError::LoadCheck(failed)) => failed.failures,
+            Err(err) => panic!("{row:?}, {program}: {err}"),
+        };
+        let details: Vec<&str> = found.iter().map(|f| f.detail.as_str()).collect();
+        assert_eq!(
+            details.len(),
+            usize::from(expected.is_some()),
+            "{row:?}, {program}: {details:?}"
+        );
+        assert!(
+            details.iter().zip(expected).all(|(d, e)| d.contains(e)),
+            "{row:?}, {program}: {details:?}"
+        );
     }
 }
 

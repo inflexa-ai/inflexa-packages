@@ -209,11 +209,13 @@ impl PrefixExceptions {
     }
 
     /// Takes the failures that have a row out of `failures`. Puts a failure there for each row that
-    /// has none, and for each record of a package that the check cannot read.
+    /// has none, except a row that `can_pass`, and for each record of a package that the check cannot
+    /// read.
     pub(crate) fn accept<F: Ord + Clone>(
         self,
         failures: &mut BTreeSet<F>,
         is_failure_of: impl Fn(&Exception, &F) -> bool,
+        can_pass: impl Fn(&Exception) -> bool,
         unmet: impl Fn(&Exception, String) -> F,
         unread: impl Fn(CheckFailure) -> F,
     ) -> Vec<F> {
@@ -233,7 +235,7 @@ impl PrefixExceptions {
             if let Some(failure) = found.cloned() {
                 failures.remove(&failure);
                 accepted.push(failure);
-            } else {
+            } else if !can_pass(row) {
                 added.push(unmet(
                     row,
                     format!(
