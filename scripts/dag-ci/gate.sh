@@ -77,6 +77,7 @@ start_gate() {
   # The user of the image must read the file, and Docker makes a directory for an absent file of a mount.
   install -m 0644 -- "${exceptions}" "${tmp_work}/check-exceptions.toml"
   docker info --format "gate.sh ${subcmd}: the containers have {{.NCPU}} CPUs and {{.MemTotal}} bytes of memory"
+  df -h -- "${tmp_work}" "${cache_abs}"
 }
 
 finish_gate() {

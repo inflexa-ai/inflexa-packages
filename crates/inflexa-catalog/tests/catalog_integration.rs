@@ -2195,6 +2195,17 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "expected SHA-pinned actions in packages.yml"
     );
 
+    // The second catalog gate takes the steps of the first one through a YAML alias.
+    let (_, gate_steps) = workflow
+        .split_once("    steps: &catalog_gate_steps\n")
+        .expect("the steps of the catalog gate");
+    let (gate_steps, _) = gate_steps
+        .split_once("  catalog-gate-arm64:\n")
+        .expect("the second catalog gate");
+    let gate_steps = format!("    steps:\n{gate_steps}");
+    let workflow = workflow
+        .replace("steps: &catalog_gate_steps", "steps:")
+        .replace("    steps: *catalog_gate_steps\n", &gate_steps);
     let jobs = parse_workflow_jobs(&workflow);
     let job_names: Vec<&str> = jobs.keys().map(String::as_str).collect();
     assert_eq!(
@@ -2204,7 +2215,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             "build-arm64",
             "build-inflexa-pkg-amd64",
             "build-inflexa-pkg-arm64",
-            "catalog-gate",
+            "catalog-gate-amd64",
+            "catalog-gate-arm64",
             "plan",
             "precheck",
             "publish",
@@ -2332,15 +2344,21 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
                 .any(|l| l.trim().starts_with("timeout-minutes:")),
             "job `{name}` must declare timeout-minutes"
         );
+        // `plan` reads the artifact of an earlier run.
+        let permissions = body.replace(
+            "    permissions:\n      contents: read\n      actions: read\n",
+            "",
+        );
+        assert_eq!(permissions.len() < body.len(), name == "plan", "{name}");
         assert!(
-            !body
+            !permissions
                 .lines()
                 .any(|l| l.trim_start().starts_with("permissions:")),
             "job `{name}` must not override top-level permissions"
         );
     }
 
-    // Secret-free jobs: test, plan, precheck, build-inflexa-pkg-*, build-amd64, build-arm64, catalog-gate, smoke-live.
+    // Secret-free jobs: each job except `publish`.
     for secret_free in [
         "test",
         "plan",
@@ -2349,7 +2367,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "build-inflexa-pkg-arm64",
         "build-amd64",
         "build-arm64",
-        "catalog-gate",
+        "catalog-gate-amd64",
+        "catalog-gate-arm64",
         "smoke-live",
     ] {
         let body = jobs.get(secret_free).expect("secret-free job");
@@ -2379,14 +2398,26 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
 
     // Self-hosted builder jobs must run ONLY on workflow_dispatch, share per-builder non-canceling
     // concurrency groups, and verify SHA-256 of hosted static musl `inflexa-pkg` artifacts (KF8).
-    for builder_job in ["build-amd64", "build-arm64", "catalog-gate"] {
+    // The jobs after build-amd64 also run after a failed recipe or a failed package gate of a dry run.
+    for (builder_job, dispatch_only) in [
+        (
+            "build-amd64",
+            "    if: github.event_name == 'workflow_dispatch'",
+        ),
+        (
+            "build-arm64",
+            "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.build-amd64.outputs.has_noarch != '' }}",
+        ),
+        (
+            "catalog-gate-amd64",
+            "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.build-amd64.outputs.has_noarch != '' }}",
+        ),
+        (
+            "catalog-gate-arm64",
+            "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.build-arm64.outputs.linux_aarch64_manifest_sha256 != '' }}",
+        ),
+    ] {
         let body = jobs.get(builder_job).expect("builder job");
-        // build-arm64 also runs after recipe failures of a dry run on build-amd64 (`--keep-going`).
-        let dispatch_only = if builder_job == "build-arm64" {
-            "    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.build-amd64.outputs.has_noarch != '' }}"
-        } else {
-            "    if: github.event_name == 'workflow_dispatch'"
-        };
         assert!(
             body.lines().any(|l| l == dispatch_only),
             "builder job `{builder_job}` must be gated strictly on workflow_dispatch"
@@ -2471,17 +2502,17 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             && publish_job.contains("ARM64_RECONCILED_SHA256"),
         "publish must forward verified --reconciled-manifest specs from both builders (CF55)"
     );
-    let cat_gate_job = jobs.get("catalog-gate").expect("catalog-gate");
+    let cat_gate_job = jobs.get("catalog-gate-amd64").expect("catalog-gate-amd64");
     assert!(
         cat_gate_job.contains("packages-noarch")
             && cat_gate_job.contains("--packages-dir")
             && cat_gate_job.contains("--built-channel")
             && cat_gate_job.contains("--manifest"),
-        "catalog-gate must receive verified built .conda artifacts with --built-channel (CF16, CF47)"
+        "catalog-gate-* must receive verified built .conda artifacts with --built-channel (CF16, CF47)"
     );
     assert!(
         !cat_gate_job.contains("--manifest-path"),
-        "catalog-gate must not pass removed dead --manifest-path flag (KF39)"
+        "catalog-gate-* must not pass removed dead --manifest-path flag (KF39)"
     );
     let arm64_job = jobs.get("build-arm64").expect("build-arm64");
     assert!(
@@ -2518,7 +2549,7 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "smoke-live must skip empty test-prefix dispatches when has_work != true"
     );
 
-    // `publish` job checks: main-only, non-dry-run, r2-publish env, needs catalog-gate, non-canceling, tools before secrets, mv staging.
+    // `publish` job checks: main-only, non-dry-run, r2-publish env, needs catalog-gate-*, non-canceling, tools before secrets, mv staging.
     let publish_job = jobs.get("publish").expect("publish job");
     assert!(
         publish_job.contains("--effective-manifest-out")
@@ -2540,8 +2571,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
     assert!(
         publish_job
             .lines()
-            .any(|l| l == "    needs: [plan, build-amd64, build-arm64, catalog-gate, build-inflexa-pkg-amd64]"),
-        "publish must require plan, build-amd64, build-arm64, catalog-gate, and build-inflexa-pkg-amd64"
+            .any(|l| l == "    needs: [plan, build-amd64, build-arm64, catalog-gate-amd64, catalog-gate-arm64, build-inflexa-pkg-amd64]"),
+        "publish must require plan, each build job, each catalog gate, and build-inflexa-pkg-amd64"
     );
     assert!(
         publish_job.lines().any(|l| {

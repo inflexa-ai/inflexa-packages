@@ -2,7 +2,8 @@
 #
 # One row is one failure of one file on one platform. A row has no wildcard. The two checks read this file
 # with `--exceptions`. A failure without a row fails the check, and a row without its failure fails it too,
-# except a row for the time limit (`process timed out after 30s`), because the time depends on the machine.
+# except a row of `load-check` for the time limit (`process timed out after 30s`), because the time depends on
+# the machine.
 # A package of our channel never has a row: correct the package. A wheel that we build from an unchanged
 # source archive can have a row of `load-check`, but not of `elf-audit`, because we compile its libraries.
 # `failure` is a copy of the `detail` that the check prints with `--json`. Of the frames of a Python traceback,
