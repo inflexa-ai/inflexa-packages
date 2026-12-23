@@ -10,6 +10,7 @@ use flate2::read::{GzDecoder, MultiGzDecoder};
 use inflexa_pkg::bounded::{Bounded, Budget, PastLimit, TarRefusal, refuse_records};
 use rattler_conda_types::Version;
 use rattler_digest::{Md5, Sha256};
+use reqwest::StatusCode;
 use tar::Archive;
 use url::Url;
 
@@ -48,7 +49,7 @@ pub enum FetchError {
     #[error("HTTP 404")]
     NotFound,
     #[error("unexpected HTTP status {0}")]
-    Status(reqwest::StatusCode),
+    Status(StatusCode),
     #[error("response exceeds the limit of {max_bytes} bytes")]
     TooLarge { max_bytes: usize },
     #[error("{0}")]
@@ -181,6 +182,19 @@ fn is_github_api(url: &Url) -> bool {
     url.scheme() == "https" && url.host_str() == Some("api.github.com")
 }
 
+fn check_status(url: &Url, status: StatusCode) -> FetchResult<()> {
+    match status {
+        StatusCode::NOT_FOUND => Err(FetchError::NotFound),
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS if is_github_api(url) => {
+            Err(FetchError::Api(format!(
+                "unexpected HTTP status {status} from the GitHub API: its rate limit is a possible cause, and a token in `GITHUB_TOKEN` gives a higher one"
+            )))
+        }
+        _ if status.is_success() => Ok(()),
+        _ => Err(FetchError::Status(status)),
+    }
+}
+
 const GITHUB_RAW: &str = "application/vnd.github.raw";
 
 impl HttpFetch {
@@ -221,13 +235,7 @@ impl HttpFetch {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
         let mut response = request.send().await.map_err(transport)?;
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(FetchError::NotFound);
-        }
-        if !status.is_success() {
-            return Err(FetchError::Status(status));
-        }
+        check_status(url, response.status())?;
         if let Some(len) = response.content_length()
             && len > max_bytes as u64
         {
@@ -702,6 +710,18 @@ mod tests {
         assert!(!is_github_api(&url(
             "https://packages.example.test/noarch/repodata.json"
         )));
+    }
+
+    #[test]
+    fn a_refusal_of_the_github_api_names_the_token() {
+        let github = Url::parse("https://api.github.com/repos/o/r").expect("a test URL");
+        let other = Url::parse("https://packages.example.test/x").expect("a test URL");
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let err = check_status(&github, status).expect_err("a refusal");
+            assert!(err.to_string().contains("`GITHUB_TOKEN`"), "{err}");
+            let err = check_status(&other, status).expect_err("a refusal");
+            assert!(!err.to_string().contains("GITHUB_TOKEN"), "{err}");
+        }
     }
 
     /// The scan stops at the limit on the expanded size.
