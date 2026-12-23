@@ -1,7 +1,8 @@
 # The failures of `elf-audit` and `load-check` on the packages of `pixi.lock` that a person examined and accepted.
 #
 # One row is one failure of one file on one platform. A row has no wildcard. The two checks read this file
-# with `--exceptions`. A failure without a row fails the check, and a row without its failure fails it too.
+# with `--exceptions`. A failure without a row fails the check, and a row without its failure fails it too,
+# except a row for the time limit (`process timed out after 30s`), because the time depends on the machine.
 # A package of our channel never has a row: correct the package. A wheel that we build from an unchanged
 # source archive can have a row of `load-check`, but not of `elf-audit`, because we compile its libraries.
 # `failure` is a copy of the `detail` that the check prints with `--json`. Of the frames of a Python traceback,
@@ -609,6 +610,24 @@ package = "triton"
 file = "lib/python3.12/site-packages/triton/plugins/libTritonPluginsTestLib.so"
 failure = "unresolved DT_NEEDED `libtriton.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
 reason = "A plugin for the tests of `triton`. No import of the catalog loads it."
+
+[[exception]]
+check = "load-check"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "aws-checksums"
+file = "bin/checksum-profile"
+failure = "process timed out after 30s"
+reason = "A benchmark. It ignores `--help` and calculates checksums on buffers of up to 1 GiB, which takes 25 s to more than 30 s."
+
+[[exception]]
+check = "load-check"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "aws-checksums"
+file = "bin/checksum-profile"
+failure = "process timed out after 30s"
+reason = "A benchmark. It ignores `--help` and calculates checksums on buffers of up to 1 GiB, which takes 25 s to more than 30 s."
 
 [[exception]]
 check = "load-check"

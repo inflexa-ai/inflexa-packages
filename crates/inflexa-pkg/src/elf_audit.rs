@@ -297,6 +297,7 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
             .accept(
                 &mut failures,
                 |row, failure| failure.file == row.file && failure.detail == row.failure,
+                |_| false,
                 |row, detail| audit_failure(row.file.clone(), detail),
                 |failure| audit_failure(failure.target, failure.detail),
             );

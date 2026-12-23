@@ -397,6 +397,14 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
                     (failure.category, failure.target.clone()) == row_target(row)
                         && failure_text(&failure.detail) == row.failure
                 },
+                // The time of a program depends on the machine.
+                |row| {
+                    let limit = match row_target(row).0 {
+                        CheckCategory::Cli => request.cli_timeout,
+                        CheckCategory::Python | CheckCategory::R => request.module_timeout,
+                    };
+                    row.failure == time_limit_detail(limit)
+                },
                 |row, detail| {
                     let (category, target) = row_target(row);
                     CheckFailure {
@@ -1728,7 +1736,7 @@ async fn run_command_bounded(
             // Best-effort cleanup on timeout; kill fails only if the child already exited.
             child.kill().await.ok();
             child.wait().await.ok();
-            format!("process timed out after {timeout:?}")
+            time_limit_detail(timeout)
         }
     };
     // This detail has no other output of the process.
@@ -1743,6 +1751,10 @@ async fn run_command_bounded(
         );
     }
     Err(CommandError::RuntimeFailed(detail))
+}
+
+fn time_limit_detail(timeout: Duration) -> String {
+    format!("process timed out after {timeout:?}")
 }
 
 async fn read_stream_bounded<R: AsyncRead + Unpin>(
