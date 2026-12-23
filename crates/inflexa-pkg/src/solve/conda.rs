@@ -21,7 +21,9 @@ use crate::error::{PkgError, Result, format_error_chain};
 use crate::solve::explain::{
     MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain, explain_conflict, settle,
 };
-use crate::solve::result::{ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Requirement};
+use crate::solve::result::{
+    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Requirement, SolveConflict,
+};
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 const MAX_CONCURRENT_REQUESTS: usize = 16;
@@ -152,6 +154,7 @@ pub async fn solve_conda(
         .map_err(|err| map_gateway_error(err, input.environment))?
         .repodata;
     let root = CondaRoot {
+        selected: BTreeMap::new(),
         gateway,
         sources: &sources,
         input,
@@ -204,14 +207,7 @@ pub async fn solve_conda(
 
     // Check whether the requested specs alone are satisfiable. If not, report Tier 4 conflict.
     if solve(&project).await?.is_some() {
-        return Err(explain_conflict(
-            conda_root(input.environment, input.subdir, input.requested),
-            &[],
-            &project,
-            &solve,
-            |item| requirement(item, input.requested, &base_versions),
-        )
-        .await);
+        return Err(root.conflict(&project).await);
     }
 
     // Tier 2: find a deterministic inclusion-minimal drop set over sorted unused catalog packages.
@@ -252,14 +248,7 @@ pub async fn solve_conda(
     let (settled, solves) = settle_base(&final_base, &kept_unused).await?;
     pass_solves += solves;
     let Some((records, moved)) = settled else {
-        return Err(explain_conflict(
-            conda_root(input.environment, input.subdir, input.requested),
-            &[],
-            &root_specs,
-            &solve,
-            |item| requirement(item, input.requested, &base_versions),
-        )
-        .await);
+        return Err(root.conflict(&root_specs).await);
     };
 
     Ok(CondaSolveOutput {
@@ -274,6 +263,9 @@ pub async fn solve_conda(
 
 /// The conda solve of one environment and platform over root items.
 struct CondaRoot<'a> {
+    /// The channel of a requested package in each solve of an explanation. Empty for the solves
+    /// that make the lock.
+    selected: BTreeMap<PackageName, Option<String>>,
     gateway: &'a Gateway,
     sources: &'a [Source],
     input: &'a CondaSolveInput<'a>,
@@ -287,7 +279,93 @@ struct CondaRoot<'a> {
     locked: Vec<&'a RepoDataRecord>,
 }
 
-impl CondaRoot<'_> {
+impl<'a> CondaRoot<'a> {
+    /// The conflict of `items`, which cannot solve.
+    async fn conflict(&self, items: &[RootSpec]) -> PkgError {
+        let input = self.input;
+        let root = conda_root(input.environment, input.subdir, input.requested);
+        let query_error = match self.with_each_version().await {
+            Ok(each_version) => {
+                return explain_conflict(
+                    root,
+                    &[],
+                    items,
+                    &async |items: &[RootSpec]| each_version.fails(items).await,
+                    |item| requirement(item, input.requested, self.base_versions),
+                )
+                .await;
+            }
+            Err(err) => err,
+        };
+        match self.fails(items).await {
+            Ok(reason) => {
+                let chain = root.requested.clone();
+                let reason = format!(
+                    "{}\n\nThe query for the other versions of the requested packages failed ({query_error}). Thus the chain has each request of the project and is not minimal.",
+                    reason.unwrap_or_default().trim_end()
+                );
+                PkgError::Conflict(Box::new(SolveConflict::new(root, chain, reason)))
+            }
+            Err(err) => err,
+        }
+    }
+
+    /// The solver of an explanation. The gateway gives only the records of a requested package
+    /// that its request permits, but a set without that request also needs the other versions.
+    /// Each set must see the same records, else its chain is not minimal. Thus the requests of the
+    /// project select the channel of each package one time, and strict channel priority does not
+    /// select it again for each set.
+    async fn with_each_version(&self) -> Result<CondaRoot<'a>> {
+        let names: Vec<MatchSpec> = self
+            .input
+            .requested
+            .iter()
+            .map(|spec| match spec.name.as_exact() {
+                Some(name) => MatchSpec::from(name.clone()),
+                None => spec.clone(),
+            })
+            .collect();
+        let requested: HashSet<&PackageName> = self
+            .input
+            .requested
+            .iter()
+            .filter_map(|spec| spec.name.as_exact())
+            .collect();
+        let mut selected = BTreeMap::new();
+        for record in self.repodata.iter().flat_map(RepoData::iter) {
+            let name = &record.package_record.name;
+            if requested.contains(name) && !selected.contains_key(name) {
+                selected.insert(name.clone(), record.channel.clone());
+            }
+        }
+        Ok(CondaRoot {
+            selected,
+            gateway: self.gateway,
+            sources: self.sources,
+            input: self.input,
+            base_versions: self.base_versions,
+            unused: self.unused,
+            repodata: self.query(&names).await?,
+            relaxed_repodata: tokio::sync::OnceCell::new(),
+            relaxed_queries: AtomicUsize::new(0),
+            locked: self.locked.clone(),
+        })
+    }
+
+    async fn query(&self, requested: &[MatchSpec]) -> Result<Vec<RepoData>> {
+        self.gateway
+            .query(
+                self.sources.to_vec(),
+                [self.input.subdir, Subdir::NoArch],
+                build_specs(requested, self.unused),
+            )
+            .channel_relations(ChannelRelationsMode::Disabled)
+            .recursive(true)
+            .await
+            .map(|output| output.repodata)
+            .map_err(|err| map_gateway_error(err, self.input.environment))
+    }
+
     fn resolve(
         &self,
         repodata: &[RepoData],
@@ -320,7 +398,18 @@ impl CondaRoot<'_> {
                 }
             })
             .collect();
-        match run_resolvo(repodata, &self.locked, self.input.virtual_packages, &specs) {
+        let is_candidate = |record: &RepoDataRecord| {
+            self.selected
+                .get(&record.package_record.name)
+                .is_none_or(|channel| *channel == record.channel)
+        };
+        match run_resolvo(
+            repodata,
+            &self.locked,
+            self.input.virtual_packages,
+            &specs,
+            is_candidate,
+        ) {
             Ok(records) => Ok(Ok(records)),
             Err(SolveError::Unsolvable(reasons)) => Ok(Err(reasons)),
             Err(
@@ -361,17 +450,7 @@ impl RootSolver<PackageName> for CondaRoot<'_> {
                                 }
                             })
                             .collect();
-                        self.gateway
-                            .query(
-                                self.sources.to_vec(),
-                                [self.input.subdir, Subdir::NoArch],
-                                build_specs(&relaxed, self.unused),
-                            )
-                            .channel_relations(ChannelRelationsMode::Disabled)
-                            .recursive(true)
-                            .await
-                            .map(|output| output.repodata)
-                            .map_err(|err| map_gateway_error(err, self.input.environment))
+                        self.query(&relaxed).await
                     })
                     .await?
             }
@@ -632,8 +711,11 @@ fn run_resolvo(
     locked_records: &[&RepoDataRecord],
     virtual_packages: &[GenericVirtualPackage],
     specs: &[MatchSpec],
+    is_candidate: impl Fn(&RepoDataRecord) -> bool,
 ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
-    let available = repodata.iter().map(|repo| RepoDataIter(repo.iter()));
+    let available = repodata
+        .iter()
+        .map(|repo| RepoDataIter(repo.iter().filter(|record| is_candidate(record))));
     let task = SolverTask {
         available_packages: available,
         locked_packages: locked_records.to_vec(),

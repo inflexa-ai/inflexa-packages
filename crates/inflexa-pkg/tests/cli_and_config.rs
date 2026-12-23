@@ -461,7 +461,7 @@ fn scenario_schema_without_the_required_arguments() {
         );
     }
 
-    // The schema of `solve` is closed, and a conflict always holds `suggestion`.
+    // The schema of `solve` is closed, and a conflict always holds `suggestion` and `hint`.
     let out = Command::new(bin)
         .args(["solve", "--json-schema"])
         .output()
@@ -477,6 +477,7 @@ fn scenario_schema_without_the_required_arguments() {
             "chain": [],
             "reason": "r",
             "suggestion": null,
+            "hint": null,
         },
     });
     json::assert_valid("solve", &conflict);
@@ -486,15 +487,17 @@ fn scenario_schema_without_the_required_arguments() {
         !validator.is_valid(&extra),
         "a conflict with `lock` must not validate"
     );
-    let mut missing = conflict.clone();
-    missing["conflict"]
-        .as_object_mut()
-        .expect("conflict object")
-        .remove("suggestion");
-    assert!(
-        !validator.is_valid(&missing),
-        "a conflict without `suggestion` must not validate"
-    );
+    for field in ["suggestion", "hint"] {
+        let mut missing = conflict.clone();
+        missing["conflict"]
+            .as_object_mut()
+            .expect("conflict object")
+            .remove(field);
+        assert!(
+            !validator.is_valid(&missing),
+            "a conflict without `{field}` must not validate"
+        );
+    }
 }
 
 #[test]

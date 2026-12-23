@@ -524,6 +524,33 @@ async fn keep_maximal_unused_pypi(
     Ok(())
 }
 
+pub(crate) fn depends_on_python(record: &RepoDataRecord) -> bool {
+    record
+        .package_record
+        .depends
+        .iter()
+        .any(|dep| matches!(dep.split_whitespace().next(), Some("python" | "python_abi")))
+}
+
+/// The PyPI packages that a conda package gives.
+pub(crate) fn pypi_names(record: &RepoDataRecord) -> Vec<PackageName> {
+    match &record.package_record.purls {
+        Some(purls) => purls
+            .iter()
+            .filter(|purl| purl.package_type() == "pypi")
+            .filter_map(|purl| PackageName::from_str(purl.name()).ok())
+            .collect(),
+        None => {
+            let conda_name = record.package_record.name.as_normalized();
+            if conda_name != "python" && depends_on_python(record) {
+                PackageName::from_str(conda_name).into_iter().collect()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct CondaInstalledPackages {
     by_name: Arc<BTreeMap<PackageName, InstalledDist>>,
@@ -538,27 +565,7 @@ impl CondaInstalledPackages {
                 continue;
             };
 
-            let pypi_names: Vec<PackageName> = match &record.package_record.purls {
-                Some(purls) => purls
-                    .iter()
-                    .filter(|purl| purl.package_type() == "pypi")
-                    .filter_map(|purl| PackageName::from_str(purl.name()).ok())
-                    .collect(),
-                None => {
-                    let conda_name = record.package_record.name.as_normalized();
-                    let depends_on_python = conda_name != "python"
-                        && record.package_record.depends.iter().any(|dep| {
-                            matches!(dep.split_whitespace().next(), Some("python" | "python_abi"))
-                        });
-                    if depends_on_python {
-                        PackageName::from_str(conda_name).into_iter().collect()
-                    } else {
-                        Vec::new()
-                    }
-                }
-            };
-
-            for name in pypi_names {
+            for name in pypi_names(record) {
                 let dist =
                     InstalledDist::from(InstalledDistKind::Registry(InstalledRegistryDist {
                         name: name.clone(),

@@ -4,7 +4,7 @@ Defines `inflexa-pkg fetch`, which downloads the archives that one environment o
 ## ADDED Requirements
 
 ### Requirement: Fetch downloads each archive that the base does not have
-`inflexa-pkg fetch` SHALL read `--lock` and `--base-lock` in `pixi.lock` format, and SHALL write to `--out` each conda and PyPI archive of the environment `--env` (default `default`) for `--platform` (default: the host) whose sha256 is not in the environment `default` or `tools` of the base lockfile for that platform. No other environment of the base lockfile counts. Each file SHALL have the percent-decoded file name of its URL. An archive with an `http`, `https`, or `file` URL, or with a path (relative to the directory of the lockfile), SHALL be accepted. `--out` SHALL be a directory that `materialize --custom-pkgs` takes for the same lockfile and environment. When the base has each archive, `--out` SHALL be an empty directory.
+`inflexa-pkg fetch` SHALL read `--lock` and `--base-lock` in `pixi.lock` format, and SHALL write to `--out` each conda and PyPI archive of the environment `--env` (default `default`) for `--platform` (default: the host) whose sha256 is not in the environment `default` or `tools` of the base lockfile for that platform. No other environment of the base lockfile counts. Each file SHALL have the percent-decoded file name of its URL. An archive with an `http`, `https`, or `file` URL, or with an absolute path, SHALL be accepted. `--out` SHALL be a directory that `materialize --custom-pkgs` takes for the same lockfile and environment. When the base has each archive, `--out` SHALL be an empty directory.
 
 #### Scenario: Only the new archives are downloaded
 - **WHEN** a lock has a conda package, a wheel, and a local archive that the base lock does not have, a package that `default` of the base has, and a package that only `build` of the base has
@@ -19,7 +19,7 @@ Defines `inflexa-pkg fetch`, which downloads the archives that one environment o
 - **THEN** `fetch` fails with exit code `2`, names the environment, and does not make `--out`
 
 ### Requirement: The sha256 of the lock decides each archive
-`fetch` SHALL compare the sha256 of each archive with its lock entry while it reads it, and SHALL stop at 1 GiB for one archive. It SHALL refuse a lock entry without a sha256, a PyPI source archive that the base does not have, a file name that is not one plain path component, and two archives of one environment with the same file name before it downloads an archive. Each failure SHALL name the package or the archive.
+`fetch` SHALL compare the sha256 of each archive with its lock entry while it reads it, and SHALL stop at 1 GiB for one archive. It SHALL refuse a lock entry without a sha256, a PyPI source archive that the base does not have, a file name that is not one plain path component, a conda archive that is not `.conda` or `.tar.bz2`, and two archives of one environment with the same file name before it downloads an archive. Each failure SHALL name the package or the archive.
 
 #### Scenario: Other bytes leave no file
 - **WHEN** the server gives bytes with another sha256 for one of the archives
@@ -34,7 +34,7 @@ Defines `inflexa-pkg fetch`, which downloads the archives that one environment o
 - **THEN** `fetch` fails with exit code `4`, names the archive and the status, and `--out` does not exist
 
 #### Scenario: A file name cannot leave the directory
-- **WHEN** the file name of an archive URL is `..%2Fevil.conda`
+- **WHEN** the file name of an archive URL is `..%2Fdemo-1.0-py3-none-any.whl`
 - **THEN** `fetch` fails with exit code `2`, sends no request, and writes no file
 
 ### Requirement: Fetch writes a complete directory or nothing
