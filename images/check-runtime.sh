@@ -111,6 +111,16 @@ check_compilers() {
   fi
 }
 
+check_exceptions() {
+  local name="runtime holds check-exceptions.toml of the commit"
+  if docker run --rm --network none "${image}" cat /usr/local/share/inflexa/check-exceptions.toml |
+    cmp - "${root}/check-exceptions.toml"; then
+    pass "${name}"
+  else
+    fail "${name}" "the file of the image is different or not readable"
+  fi
+}
+
 check_user() {
   local name="runtime runs as uid 1000 with HOME mode 1777" config_user ids home
   config_user="$(docker image inspect --format '{{.Config.User}}' "${image}")"
@@ -282,6 +292,7 @@ summary "| --- | --- | --- | --- |"
 check_size
 check_inflexa_pkg_size
 check_compilers
+check_exceptions
 check_user
 check_apt_source
 check_environment

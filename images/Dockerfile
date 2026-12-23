@@ -48,8 +48,9 @@ RUN set -eux; \
     groupadd --gid 1000 sandbox; \
     useradd --uid 1000 --gid 1000 --home-dir /home/sandbox --no-create-home --shell /bin/bash sandbox; \
     install -d -m 1777 -o 1000 -g 1000 /home/sandbox; \
-    install -d -m 0755 /opt/env /opt/tools
+    install -d -m 0755 /opt/env /opt/tools /usr/local/share/inflexa
 COPY --from=fetch --chmod=0755 /fetch/inflexa-pkg /usr/local/bin/inflexa-pkg
+COPY --chmod=0644 check-exceptions.toml /usr/local/share/inflexa/check-exceptions.toml
 ENV PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin \
     R_LIBS_SITE=/opt/env/lib/R/library \
     HOME=/home/sandbox \
@@ -97,5 +98,6 @@ RUN set -eux; \
 FROM runtime AS provisioner
 COPY --from=toolchain /opt/build /opt/build
 COPY --from=r-recipes /src/target/release/inflexa-r-recipes /usr/local/bin/inflexa-r-recipes
+COPY --chmod=0644 r-lock.json /usr/local/share/inflexa/r-lock.json
 ENV PATH=/opt/env/bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin
 LABEL org.opencontainers.image.description="Inflexa provisioner: runtime plus the pinned conda build toolchain, rattler-build, uv, and inflexa-r-recipes"

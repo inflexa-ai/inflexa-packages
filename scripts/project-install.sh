@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Install packages into one project (openspec spec `pkg-install`). Each step runs in a container of
+# its own, because `build` and `check` run code of strangers with the user id of the caller.
+#   scripts/project-install.sh --project <dir> --base <dir> [options] <request>...
+set -euo pipefail
+export LC_ALL=C
+
+# shellcheck source=scripts/dag-ci/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/dag-ci/common.sh"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: scripts/project-install.sh --project <dir> --base <dir> [options] <request>...
+
+  --project <dir>            the folder of the project, with its generations gen-<N>
+  --base <dir>               the mounted base image, with base.lock and pkg-cache/
+  --cache <dir>              keep the package indexes there for the next install
+  --config <file>            the TOML configuration of the channels
+  --provisioner-image <image>
+  --runtime-image <image>
+  --json                     print the JSON result of the last step
+
+Requests, at least one, each one can repeat:
+  --conda <spec>             a conda package, such as 'numpy >=2.5'
+  --pypi <requirement>       a PyPI package, such as 'polars>=1'
+  --tool <spec>              a command-line tool for /opt/tools
+  --cran <name>              an R package of CRAN
+  --bioc <name>              an R package of Bioconductor
+  --github <owner/repo[/subdir][@ref]>  an R package of GitHub
+  --env <name>               put --conda and --pypi into this named environment
+
+Set GITHUB_TOKEN for more than a few requests to GitHub. Only the first step gets it.
+EOF
+  exit 2
+}
+
+refuse() {
+  echo "project-install: $*" >&2
+  exit 2
+}
+
+project=""
+base=""
+cache=""
+config=""
+provisioner_image="${DEFAULT_PROVISIONER_IMAGE}"
+runtime_image="${DEFAULT_RUNTIME_IMAGE}"
+json="false"
+requests=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --json) json="true"; shift; continue ;;
+    -h | --help) usage ;;
+  esac
+  [[ $# -ge 2 ]] || usage
+  case "$1" in
+    --project) project="$2" ;;
+    --base) base="$2" ;;
+    --cache) cache="$2" ;;
+    --config) config="$2" ;;
+    --provisioner-image) provisioner_image="$2" ;;
+    --runtime-image) runtime_image="$2" ;;
+    --conda | --pypi | --tool | --cran | --bioc | --github | --env) requests+=("$1=$2") ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[[ -n "${project}" && -n "${base}" && ${#requests[@]} -gt 0 ]] || usage
+[[ "$(id -u)" -ne 0 ]] || refuse "the packages must not run as root: start the script as the owner of the project"
+[[ -d "${project}" ]] || refuse "\`--project ${project}\` is not a folder"
+[[ -f "${base}/base.lock" && -d "${base}/pkg-cache" ]] ||
+  refuse "\`--base ${base}\` has no \`base.lock\` and \`pkg-cache/\`"
+# Docker makes a folder on the host for a mount that is absent.
+[[ -z "${config}" || -f "${config}" ]] || refuse "\`--config ${config}\` is not a file"
+project="$(real_dir "${project}")"
+base="$(real_dir "${base}")"
+
+work="$(mktemp_dir)"
+# Two hosts can share the project, thus the random part of the name makes the id its own.
+id="$(date -u +%Y%m%d%H%M%S)-${work##*.}"
+install="${project}/.install-${id}"
+cleanup() {
+  # Code of a package can make its folders unreadable. Not `gen/`: it has the inodes of the active
+  # generation.
+  local dir
+  for dir in "${work}" "${install}/build/out"; do
+    [[ ! -d "${dir}" ]] || chmod -R u+rwX "${dir}" || :
+  done
+  rm -rf -- "${work}" "${install}"
+}
+trap cleanup EXIT
+mkdir -- "${work}/env" "${work}/tools" "${work}/cache"
+if [[ -n "${cache}" ]]; then
+  mkdir -p -- "${cache}"
+  cache="$(real_dir "${cache}")"
+else
+  cache="${work}/cache"
+fi
+config_mount=()
+config_flag=()
+if [[ -n "${config}" ]]; then
+  config_mount=(-v "$(real_dir "$(dirname "${config}")")/$(basename "${config}"):/channels.toml:ro")
+  config_flag=(--config /channels.toml)
+fi
+
+# The limit of processes is for a build that starts them without an end.
+readonly locked=(docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL
+  --security-opt no-new-privileges --read-only --pids-limit 4096 -e HOME=/tmp)
+readonly proxy=(-e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY -e http_proxy -e https_proxy -e no_proxy)
+readonly at=(--project /project --id "${id}")
+
+# step <name> <docker arguments>... -- <arguments of the step>...
+step() {
+  local name="$1" docker_args=() rc=0
+  shift
+  while [[ "$1" != -- ]]; do
+    docker_args+=("$1")
+    shift
+  done
+  shift
+  echo "project-install: ${name}" >&2
+  "${docker_args[@]}" inflexa-pkg install "${name}" --json "$@" >"${work}/${name}.json" || rc=$?
+  if [[ "${rc}" -ne 0 || "${name}" == activate ]]; then
+    [[ "${json}" == false ]] || cat -- "${work}/${name}.json"
+    exit "${rc}"
+  fi
+}
+
+step plan "${locked[@]}" --tmpfs /tmp "${proxy[@]}" -e GITHUB_TOKEN \
+  -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \
+  ${config_mount[@]+"${config_mount[@]}"} "${provisioner_image}" -- \
+  "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} "${requests[@]}"
+
+# `/tmp` holds R and the compilers, thus it is a volume on the disk and not a tmpfs.
+step build "${locked[@]}" "${COMPILER_DOCKER_ARGS[@]}" -v /tmp "${proxy[@]}" \
+  -v "${install}/build/in:/in:ro" -v "${install}/build/out:/out" "${provisioner_image}" -- \
+  --in /in --out /out
+
+step lock "${locked[@]}" --tmpfs /tmp "${proxy[@]}" \
+  -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \
+  ${config_mount[@]+"${config_mount[@]}"} "${provisioner_image}" -- \
+  "${at[@]}" ${config_flag[@]+"${config_flag[@]}"}
+
+step check "${locked[@]}" --tmpfs /tmp:rw,nosuid,nodev,size=2g --network none \
+  -v "${project}:/project:ro" -v "${base}:/base:ro" \
+  -v "${work}/env:/opt/env" -v "${work}/tools:/opt/tools" "${runtime_image}" -- \
+  "${at[@]}"
+
+step activate "${locked[@]}" --network none \
+  -v "${project}:/project" -v "${work}/check.json:/check.json:ro" "${runtime_image}" -- \
+  "${at[@]}" --check /check.json

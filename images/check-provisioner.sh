@@ -104,6 +104,16 @@ check_pinned() {
   fi
 }
 
+check_r_lock() {
+  local name="provisioner holds r-lock.json of the commit"
+  if docker run --rm --network none "${image}" cat /usr/local/share/inflexa/r-lock.json |
+    cmp - "${root}/r-lock.json"; then
+    pass "${name}"
+  else
+    fail "${name}" "the file of the image is different or not readable"
+  fi
+}
+
 check_toolchain() {
   local name="provisioner compiles C, C++, and Fortran without capabilities" out rc=0
   out="$("${locked_run[@]}" --network none --tmpfs "/work:exec,uid=1000,gid=1000" --workdir /work "${image}" bash -ec '
@@ -206,6 +216,7 @@ check_proxy() {
 check_from_runtime
 check_environment
 check_pinned
+check_r_lock
 check_toolchain
 check_proxy
 

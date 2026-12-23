@@ -72,7 +72,12 @@ Each project environment directory holds immutable generations:
 - `gen-<N>/project.lock`: full SAT-solved lockfile for that project.
 - `gen-<N>/envs/<name>.lock`: optional named per-project environments (Tier 3).
 - `gen-<N>/custom-pkgs/<env>/`: private `.conda`, `.tar.bz2`, or wheel archives built or fetched for that project only, in one directory for each environment.
-- An atomic pointer swap promotes `gen-<N>`. Active sandboxes on `gen-<N-1>` never change while a provisioner writes `gen-<N>`.
+- The active generation is the `gen-<N>` with the highest number. There is no pointer. One atomic rename makes the directory `gen-<N>`, and the content of a generation never changes after it. The rename also refuses the second of two installs from the same generation.
+- A caller reads the highest number one time for each start of a sandbox. Active sandboxes on `gen-<N-1>` do not see an install.
+- To go back to an older generation, a caller makes a new generation from it.
+- `.install-<id>/`: one install that is not active. After a crash it can stay, and no later install reads it.
+
+`scripts/project-install.sh` runs an install as five containers with one step of `inflexa-pkg install` each. `build` runs the build scripts of the new packages, and `check` runs their load code. Thus the container of `build` has only its recipes and its output, and the container of `check` has no network and cannot write the project. The check finds a broken package. It is no security gate, because the code of a package can forge the result of its own check.
 
 ### Conflict resolution ladder in `inflexa-pkg solve`
 
@@ -97,7 +102,7 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 ## Language and crate boundaries
 
 - **Rust** owns all code that parses, validates, plans, transforms, or unpacks package-system formats (`pixi.lock`, `project.toml`, `r-sources.toml`, `recipe.yaml`, `repodata.json`, `.conda`, `.tar.bz2`, `.whl`, `conda-meta/`, `*.dist-info/`, ELF, and SBOM) on pinned `rattler*`, `uv-*`, `zip`, and `goblin` crates.
-- **`inflexa-pkg`** (the shipped runtime binary) owns the environment lifecycle (`solve`, `materialize`, `load-check`, `elf-audit`, `sbom`) and the shared cache unpack (`inflexa-pkg extract`).
+- **`inflexa-pkg`** (the shipped runtime binary) owns the environment lifecycle (`solve`, `fetch`, `materialize`, `load-check`, `elf-audit`, `sbom`, `install`) and the shared cache unpack (`inflexa-pkg extract`).
 - **`inflexa-catalog`** (CI and repository tools, never shipped) owns catalog validation (`check-r-sources`, `check-lock`), DAG planning (`dag-plan`), R2 repodata diff and channel probes, archive pre-caching (`prepare-recipes`, `fetch-cache`), and publish-manifest validation (`verify-manifest`).
 - **Python** uses the standard library only: no PyYAML (`yaml`) and no `ctypes`. Python is permitted only for standalone ops, CI, or test tools against external APIs or OS and tool output (`compare-ldd.py`, `strict_s3_proxy.py`, `r2_cost_guard.py`, `layer-sizes.py`, `check-links.py`, and `scripts/check-python-imports.py`). CI rejects `yaml` and `ctypes` imports across `.py` files, with `scripts/base-catalog/lock-packages.py` as the sole temporary exception.
 - **Bash** is thin process glue only: no format parsing and no graph algorithms.

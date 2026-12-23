@@ -6,6 +6,9 @@ name: Packages DAG CI & R2 Publish
 # - `test` runs on pull requests and pushes to `main` on GitHub-hosted runners
 #   with zero secrets, zero access to self-hosted builders, and zero live
 #   CRAN/Bioconductor/GitHub/R2 network coupling (Q3).
+# - `project-install` runs `scripts/project-install.sh` with real packages of conda-forge, CRAN,
+#   PyPI, and GitHub, thus it needs the network. In a pull request it runs only when `changes`
+#   finds a file that it depends on.
 # - `precheck` solves the environments of each planned recipe on a GitHub-hosted runner, for both
 #   arches. No builder starts before it passes. It reports each failure in one run.
 # - `plan`, `precheck`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `catalog-gate-*`,
@@ -35,6 +38,9 @@ on:
     paths:
       - ".github/workflows/packages.yml"
       - "scripts/dag-ci/**"
+      - "scripts/project-install.sh"
+      - "scripts/project-install/**"
+      - "check-exceptions.toml"
       - "crates/inflexa-pkg/**"
       - "crates/inflexa-catalog/**"
       - "crates/inflexa-r-recipes/**"
@@ -131,6 +137,74 @@ jobs:
             --inflexa-pkg-bin "${GITHUB_WORKSPACE}/target/${TARGET}/release/inflexa-pkg" \
             --inflexa-catalog-bin "${GITHUB_WORKSPACE}/target/${TARGET}/release/inflexa-catalog" \
             --publish-tools-dir "${RUNNER_TEMP}/publish-tools"
+
+  changes:
+    name: Look for changes of the project install
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      project_install: ${{ steps.diff.outputs.project_install }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Compare the merge commit with the base branch
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          changed=true
+          if [[ "${EVENT}" == "pull_request" ]] && git diff --quiet HEAD^1 HEAD -- \
+            .github/workflows/packages.yml scripts/project-install.sh scripts/project-install \
+            scripts/dag-ci/common.sh crates Cargo.toml Cargo.lock r-lock.json check-exceptions.toml; then
+            changed=false
+          fi
+          echo "project_install=${changed}" >> "${GITHUB_OUTPUT}"
+
+  project-install:
+    name: Install packages into a project (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.project_install == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    concurrency:
+      group: packages-project-install-${{ github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The glibc of the images (trixie) is newer than the one of the runner.
+      - name: Build inflexa-pkg and inflexa-r-recipes
+        run: cargo build --locked --release -p inflexa-pkg -p inflexa-r-recipes
+
+      # The test gives the token to the step that writes the recipes only.
+      - name: Install real packages in the two images
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/project-install/test.sh \
+            --inflexa-pkg-bin "${GITHUB_WORKSPACE}/target/release/inflexa-pkg" \
+            --inflexa-r-recipes-bin "${GITHUB_WORKSPACE}/target/release/inflexa-r-recipes"
 
   build-inflexa-pkg-amd64:
     name: Build static inflexa-pkg & inflexa-catalog (linux-64)

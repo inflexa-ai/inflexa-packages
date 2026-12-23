@@ -1,0 +1,15 @@
+package:
+  name: r-litter
+  version: "1.0"
+build:
+  number: 0
+  noarch: generic
+  script:
+    content: |
+      mkdir -p "$PREFIX/share/litter" /out/locked
+      : > "$PREFIX/share/litter/file"
+      : > /out/locked/file
+      chmod 000 /out/locked
+about:
+  license: Apache-2.0
+  summary: A build script that leaves a folder that nobody can delete without a chmod
