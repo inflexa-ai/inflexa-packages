@@ -11,8 +11,8 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `ARCHITECTURE.md`: settled architecture decisions, shared interface contracts, and traps.
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
-- `r-published.json`: the pinned conda-forge and bioconda archives whose recipes give the build facts of the compiled R packages. Only `inflexa-r-recipes generate --update-published` writes it.
-- `crates/inflexa-catalog`: CI and repository tools for R source pins (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, and publish-manifest validation (`verify-manifest`).
+- `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
+- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `images/`: the `Dockerfile` of the `runtime` and `provisioner` container images, their checks, and the offline check fixture (`images/smoke/`).
@@ -99,34 +99,56 @@ cargo run --locked -p inflexa-pkg -- solve --json-schema
 
 ## Run `inflexa-r-recipes generate`
 
-`inflexa-r-recipes generate` reads the upstream metadata of R packages and writes a `recipe.yaml` for each package of the dependency closure. Each recipe builds with `rattler-build` against `conda-forge` `r-base 4.6.2`:
+`inflexa-r-recipes generate` writes a `recipe.yaml` for each R package of a dependency closure. Each recipe builds with `rattler-build` against `conda-forge` `r-base 4.6.2`. For the catalog, `r-lock.json` gives each package:
 
 ```bash
 cargo run --locked -p inflexa-r-recipes -- generate \
   --sources r-sources.toml \
-  --published r-published.json \
-  --channel https://packages.inflexa.dev \
+  --lock r-lock.json \
   --out recipes
 ```
 
-`--sources` reads the pinned sources of the catalog. Without `--sources`, pass ad hoc roots: repeatable `--cran <name>`, `--bioc <name>`, and `--github owner/repo[/subdir][@ref]`. A `--cran` root that the CRAN index lacks resolves to the newest archive of the CRAN `Archive/` directory. A `--github` tag or branch resolves to a commit, and the recipe pins that commit.
+This run reads no package index, thus a new upstream version changes no recipe. It downloads each source, and the SHA-256 of the row decides. If the lock does not agree with `r-sources.toml`, or if a source is absent or different, the run stops and names the package.
 
-`--published` reads `r-published.json`. For each compiled package, this file pins the archive of conda-forge or bioconda whose recipe gives the system packages, the build script, and the patches. A row with `null` tells that no usable recipe is published. For such a package, and without `--published`, the generator translates the `SystemRequirements` field. If a compiled package has no row, the generator fails with exit code `2` and names the package. The command below adds each absent row from the newest published archives, keeps each row that exists, and drops the rows of the packages that left the catalog. To pin a package again, delete its row before you run the command. A new row can bring a build script, patches, and other files that the build runs, and the diff of the file shows only its hash. To read them, generate the recipes with the new file and open each file of `r-<name>/` in the output directory. For a row that you pinned again, also generate the recipes with the old file into a second directory, and compare the directories with `diff -r`. The old file cannot generate a catalog that has a new package, because that package has no row in it.
+To install packages that the catalog does not have, pass roots in place of `--sources`: repeatable `--cran <name>`, `--bioc <name>`, and `--github owner/repo[/subdir][@ref]`. A `--cran` root that the CRAN index lacks resolves to the newest archive of the CRAN `Archive/` directory. A `--github` tag or branch resolves to a commit, and the recipe pins that commit.
 
 ```bash
-cargo run --locked -p inflexa-r-recipes -- generate \
-  --sources r-sources.toml \
-  --published r-published.json \
-  --update-published
+cargo run --locked -p inflexa-r-recipes -- generate --cran <name> --lock r-lock.json --out recipes
 ```
 
+With `--lock`, each package of the catalog keeps its version and gets no recipe. If a new package needs a newer version of a locked package, that package also gets a recipe, and the report names the requirement. This run does not write the lock. Without `--lock`, each package comes from the current indexes.
+
+In the lock, `published` pins the archive of conda-forge or bioconda whose recipe gives the system packages, the build script, and the patches of a compiled package. For a compiled package with `null`, and for a package that has no row, the generator translates the `SystemRequirements` field.
+
 `--channel` skips a package whose name and version the channel has. If a channel subdir returns HTTP 404, the generator uses an empty subdir. If a dependency is in no index and no source, the generator fails with exit code `2` and names the dependency and the packages that need it. For a large closure, set `GITHUB_TOKEN` to prevent the anonymous rate limit of the GitHub API. Use a fine-grained token with read-only access to public repositories only. The generator sends the token to `https://api.github.com` only, but the `Remotes:` field of an upstream `DESCRIPTION` selects the repositories that it reads. Run `inflexa-r-recipes --help` to list the exit codes.
+
+## Add or update an R package
+
+To add a package, write its name in `r-sources.toml`, and run:
+
+```bash
+cargo run --locked -p inflexa-r-recipes -- lock
+```
+
+The command adds the rows of the package and of its new dependencies, and keeps each other row. A locked package moves only when a new package needs another version of it. The report names each added, moved, and removed package, and the requirement that moved it. If only a `Remotes:` field gives a package, the command stops and prints the `[[github]]` entry to add.
+
+To update packages, name them, or update all of them:
+
+```bash
+cargo run --locked -p inflexa-r-recipes -- lock --update <name>
+cargo run --locked -p inflexa-r-recipes -- lock --update-all
+```
+
+To move a `[[github]]` or `[[git]]` package, change its `commit` in `r-sources.toml`, and run `lock`.
+
+A new row can bring a build script, patches, and other files that the build runs, and the diff of the lock shows only their hash. To read them, generate the recipes two times into different directories, and compare the directories with `diff -r`. For the old recipes, take `r-sources.toml` and `r-lock.json` together from the commit before the change, because the lock must agree with `r-sources.toml`. Set `GITHUB_TOKEN` for the two runs, as the part before this one tells.
 
 ## Update the catalog and lockfile
 
 Edit `pixi.toml` directly (or use `pixi add` / `pixi update`) and edit `r-sources.toml` for upstream R sources. Then run these steps before you open or update a pull request:
 
 ```bash
+cargo run --locked -p inflexa-r-recipes -- lock
 cargo run -p inflexa-catalog -- check-r-sources --path r-sources.toml
 pixi lock
 cargo run -p inflexa-catalog -- check-lock --path pixi.lock
@@ -206,8 +228,6 @@ scripts/dag-ci/test.sh \
 - `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of sharded repodata and anonymous write rejection, and runs anonymous `pixi install` for the exact new build.
 
 `.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `precheck`, `build-amd64`, `build-arm64`, `catalog-gate-amd64`, `catalog-gate-arm64`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), and `smoke-live`. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary. A failed package gate also does not stop a `dry-run` dispatch: the job uploads its packages and then fails, and the later jobs run.
-
-A new version of an R package on CRAN or Bioconductor changes the inputs of each package that needs it. To let a dry run use the packages that an earlier dry run built, give the ID of that run: `gh workflow run packages.yml --ref <branch> -f recipes_from_run=<run ID>`. The new run then takes the recipes of the earlier run, and it does not run the recipe generator. Thus, after a change of `r-sources.toml`, `r-published.json`, or `crates/inflexa-r-recipes`, start the run without this input. The earlier run must be a dispatch of this workflow, and its plan must not skip a package that the channel had. The recipes of a run stay available for 14 days.
 
 ## Contribute
 

@@ -14,6 +14,9 @@ use std::io::BufReader;
 use std::path::{Component, Path};
 use std::str::FromStr;
 
+use inflexa_catalog::r_lock::{
+    BIOCONDA, CONDA_FORGE, PUBLISHED_SUBDIRS, PublishedPin, published_index_url,
+};
 use inflexa_pkg::bounded::Bounded;
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
@@ -28,11 +31,6 @@ use crate::resolve::Package;
 use crate::sysreqs::Mapped;
 use patch::SourceTree;
 use template::Declared;
-
-const HOST: &str = "https://conda.anaconda.org";
-const CONDA_FORGE: &str = "conda-forge";
-const BIOCONDA: &str = "bioconda";
-const SUBDIRS: [&str; 2] = ["linux-64", "noarch"];
 
 /// A published archive. The largest of the compiled closure, `r-duckdb`, is
 /// 20 MiB (2026-12-21).
@@ -54,78 +52,6 @@ const LICENSE: &str = "recipe-scripts-license.txt";
 /// `LICENSE` of https://github.com/bioconda/bioconda-recipes: its archives
 /// ship no license of the recipe.
 static BIOCONDA_LICENSE: &str = include_str!("published/bioconda-recipes-license.txt");
-
-/// One archive of conda-forge or bioconda.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pin {
-    url: String,
-    sha256: String,
-}
-
-impl Pin {
-    /// The channel, the subdir, and the file name of a valid pin.
-    fn parts(&self) -> Option<(&str, &str, &str)> {
-        let path = self.url.strip_prefix(HOST)?.strip_prefix('/')?;
-        let mut parts = path.split('/');
-        let (channel, subdir, file) = (parts.next()?, parts.next()?, parts.next()?);
-        let valid = parts.next().is_none()
-            && [CONDA_FORGE, BIOCONDA].contains(&channel)
-            && SUBDIRS.contains(&subdir)
-            && file.ends_with(".conda")
-            && file
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-+!".contains(&b))
-            && inflexa_catalog::r_sources::is_valid_sha256(&self.sha256);
-        valid.then_some((channel, subdir, file))
-    }
-}
-
-/// `r-published.json`: the pin of each compiled package of the catalog, by
-/// conda name. An empty row says that no usable recipe is published.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(transparent)]
-pub struct Pins(pub BTreeMap<String, Row>);
-
-pub type Row = Option<Pin>;
-
-impl Pins {
-    pub fn read(path: &Path) -> Result<Self> {
-        let text =
-            std::fs::read_to_string(path).map_err(|err| RecipeError::io(path.display(), err))?;
-        let invalid = |detail: String| RecipeError::Parse {
-            file: path.display().to_string(),
-            detail,
-        };
-        let pins: Self = serde_json::from_str(&text).map_err(|err| invalid(err.to_string()))?;
-        for (name, pin) in &pins.0 {
-            if pin.as_ref().is_some_and(|pin| pin.parts().is_none()) {
-                return Err(invalid(format!(
-                    "the row {name} is not a .conda archive of {CONDA_FORGE} or {BIOCONDA} at {HOST} with a sha256"
-                )));
-            }
-        }
-        Ok(pins)
-    }
-}
-
-/// One line for each row, so that git merges the changes of different rows.
-impl fmt::Display for Pins {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("{\n")?;
-        for (i, (name, pin)) in self.0.iter().enumerate() {
-            let comma = if i == 0 { "" } else { ",\n" };
-            write!(f, "{comma}  \"{name}\": ")?;
-            match pin {
-                Some(Pin { url, sha256 }) => {
-                    write!(f, "{{\"url\": \"{url}\", \"sha256\": \"{sha256}\"}}")?;
-                }
-                None => f.write_str("null")?,
-            }
-        }
-        f.write_str("\n}\n")
-    }
-}
 
 /// The records of the R packages of a `repodata.json`: the rest of
 /// conda-forge does not stay in memory.
@@ -202,11 +128,14 @@ type Rank = (Version, bool, u64, Option<u64>);
 
 /// The newest published archive of each R package of `names` (lowercase R
 /// names), by R name. conda-forge wins for the same version.
-pub async fn newest(fetch: &dyn Fetch, names: &BTreeSet<String>) -> Result<BTreeMap<String, Pin>> {
-    let mut newest: BTreeMap<String, (Rank, Pin)> = BTreeMap::new();
+pub async fn newest(
+    fetch: &dyn Fetch,
+    names: &BTreeSet<String>,
+) -> Result<BTreeMap<String, PublishedPin>> {
+    let mut newest: BTreeMap<String, (Rank, PublishedPin)> = BTreeMap::new();
     for channel in [CONDA_FORGE, BIOCONDA] {
-        for subdir in SUBDIRS {
-            let index = format!("{HOST}/{channel}/{subdir}/repodata.json.zst");
+        for subdir in PUBLISHED_SUBDIRS {
+            let index = published_index_url(channel, subdir);
             let failed = |err| map_fetch_error(&index, err);
             let bytes = fetch
                 .get(&url(index.clone()), MAX_INDEX_BYTES)
@@ -221,10 +150,7 @@ pub async fn newest(fetch: &dyn Fetch, names: &BTreeSet<String>) -> Result<BTree
                 let Some(r_name) = r_name(channel, &record.name) else {
                     continue;
                 };
-                let pin = Pin {
-                    url: format!("{HOST}/{channel}/{subdir}/{file}"),
-                    sha256: record.sha256,
-                };
+                let pin = PublishedPin::new(channel, subdir, &file, record.sha256);
                 let Ok(version) = Version::from_str(&record.version) else {
                     continue;
                 };
@@ -288,7 +214,7 @@ pub struct Copied {
 /// the archive is read before its sha256 agrees.
 pub async fn fetch_recipe(
     fetch: &dyn Fetch,
-    pin: &Pin,
+    pin: &PublishedPin,
     conda_name: &str,
     path: &Path,
 ) -> Result<Published> {
@@ -307,7 +233,7 @@ pub async fn fetch_recipe(
             pin.sha256
         )));
     }
-    let (channel, _, file) = pin
+    let (channel, file) = pin
         .parts()
         .ok_or_else(|| refuse("not a pin of a published archive".to_string()))?;
     let (index, files) = read_archive(path).map_err(|err| refuse(err.to_string()))?;

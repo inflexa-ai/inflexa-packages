@@ -47,5 +47,5 @@
 
 - [x] 7.1 Keep the packages of a dry run whose package gate fails, and start the later jobs, with a test that runs the shell of the job (B29).
 - [x] 7.2 Run the catalog gate of `linux-64` beside `build-arm64` (B29).
-- [x] 7.3 Add `recipes_from_run` for a dry run (B30).
+- [x] 7.3 Add `recipes_from_run` for a dry run (B30). The change `r-source-lock` removes it.
 - [x] 7.4 Add the rows of `checksum-profile`, and let a row for the time limit have no failure (B31).

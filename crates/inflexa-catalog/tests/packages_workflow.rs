@@ -34,14 +34,6 @@ if [ "$1" = "--check" ]; then exec cat > /dev/null; fi
 echo digest
 "#;
 
-const CATALOG_STUB: &str = r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "$1" == "dag-plan" ]]; then
-  mkdir -p "${RUNNER_TEMP}/plan"
-  echo '{"has_work": true}' > "${RUNNER_TEMP}/plan/plan.json"
-fi
-"#;
-
 struct Sandbox {
     root: TempDir,
     workflow: Value,
@@ -181,91 +173,6 @@ fn a_failed_package_gate_keeps_the_packages_of_a_dry_run_and_stops_a_run_that_pu
         let condition = Some("steps.build.outputs.gate_failed == 'true'");
         assert_eq!(last["if"].as_str(), condition, "{job}");
         assert_eq!(sandbox.run(job, gate_step, &[]).code, Some(1), "{job}");
-    }
-}
-
-const COMPLETE_PLAN: &str = r#"{"skipped": {"noarch": [], "linux-64": [], "linux-aarch64": []}}"#;
-const DISPATCH: &str =
-    r#"{"event": "workflow_dispatch", "path": ".github/workflows/packages.yml"}"#;
-
-fn plan_step(
-    [mode, prefix, earlier_run]: [&str; 3],
-    earlier_run_json: &str,
-    earlier_plan: &str,
-) -> (Sandbox, StepRun) {
-    let sandbox = Sandbox::new();
-    sandbox.script("path/cargo", "#!/bin/sh\nexit 0\n");
-    let gh = format!(
-        "#!/bin/sh\n[ \"$*\" = 'api repos/o/r/actions/runs/51282623082' ] || exit 1\necho '{earlier_run_json}'\n"
-    );
-    sandbox.script("path/gh", &gh);
-    sandbox.script("target/release/inflexa-catalog", CATALOG_STUB);
-    sandbox.script(
-        "target/release/inflexa-r-recipes",
-        "#!/bin/sh\nmkdir -p \"$RUNNER_TEMP/recipes/r-new\"\n",
-    );
-    sandbox.script("temp/earlier-plan/recipes-linux-64/r-old/recipe.yaml", "");
-    sandbox.script("temp/earlier-plan/plan.json", earlier_plan);
-    let env = [
-        ("PUBLISH_MODE", mode),
-        ("TEST_PREFIX", prefix),
-        ("RECIPES_FROM_RUN", earlier_run),
-        ("GITHUB_REPOSITORY", "o/r"),
-    ];
-    let step = "Validate dispatch parameters and plan absent DAG";
-    let run = sandbox.run("plan", step, &env);
-    (sandbox, run)
-}
-
-#[test]
-fn a_dry_run_takes_the_recipes_of_an_earlier_run_and_a_run_that_publishes_refuses_them() {
-    for (mode, prefix, earlier_run, code, taken) in [
-        ("dry-run", "", "", 0, false),
-        ("dry-run", "", "51282623082", 0, true),
-        ("test-prefix", "ci/a", "51282623082", 1, false),
-        ("production", "", "51282623082", 1, false),
-        ("production", "", "", 0, false),
-    ] {
-        let case = format!("{mode}, run `{earlier_run}`");
-        let (sandbox, run) = plan_step([mode, prefix, earlier_run], DISPATCH, COMPLETE_PLAN);
-        assert_eq!(run.code, Some(code), "{case}: {}", run.text);
-        assert_eq!(sandbox.temp("recipes/r-old").exists(), taken, "{case}");
-        let generated = code == 0 && !taken;
-        assert_eq!(sandbox.temp("recipes/r-new").exists(), generated, "{case}");
-        let planned = run.outputs.contains("has_work=true\n");
-        assert_eq!(planned, code == 0, "{case}");
-        let refused = "recipes_from_run is only for publish_mode=dry-run";
-        assert_eq!(
-            run.text.contains(refused),
-            code == 1,
-            "{case}: {}",
-            run.text
-        );
-    }
-}
-
-#[test]
-fn a_dry_run_refuses_the_recipes_of_a_foreign_run_and_an_incomplete_plan() {
-    let foreign = "run 51282623082 is not a dispatch of packages.yml";
-    let incomplete = "run 51282623082 has no recipe for a package that its channel had";
-    let pull_request = DISPATCH.replace("workflow_dispatch", "pull_request");
-    let other_workflow = DISPATCH.replace("packages.yml", "images.yml");
-    let one_skipped = r#"{"skipped": {"noarch": [], "linux-aarch64": ["r-old"]}}"#;
-    for (earlier_run, plan, refused) in [
-        (pull_request.as_str(), COMPLETE_PLAN, foreign),
-        (&other_workflow, COMPLETE_PLAN, foreign),
-        ("", COMPLETE_PLAN, foreign),
-        (DISPATCH, one_skipped, incomplete),
-        (DISPATCH, "{}", incomplete),
-        (DISPATCH, "not JSON", incomplete),
-        (DISPATCH, "", incomplete),
-    ] {
-        let (sandbox, run) = plan_step(["dry-run", "", "51282623082"], earlier_run, plan);
-        let case = format!("{earlier_run}, {plan}: {}", run.text);
-        assert_eq!(run.code, Some(1), "{case}");
-        assert!(run.text.contains(refused), "{case}");
-        assert_eq!(run.outputs, "", "{case}");
-        assert!(!sandbox.temp("recipes").exists(), "{case}");
     }
 }
 

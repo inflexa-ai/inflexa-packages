@@ -1,58 +1,17 @@
 use deb822_fast::{Deb822, Paragraph};
 use r_description::Version;
 use r_description::lossy::{Relation, Relations};
-use serde::Serialize;
 
 use crate::error::{RecipeError, Result};
 
-/// The base packages that ship with `r-base`, in lowercase. A dependency on
-/// one of them needs no recipe.
-pub const R_BASE_PACKAGES: &[&str] = &[
-    "base",
-    "compiler",
-    "datasets",
-    "graphics",
-    "grdevices",
-    "grid",
-    "methods",
-    "parallel",
-    "splines",
-    "stats",
-    "stats4",
-    "tcltk",
-    "tools",
-    "utils",
-];
+pub use inflexa_catalog::r_lock::{Dependency, is_base_package};
 
-/// Whether an R package name (in any case) is a base package of `r-base`.
-pub fn is_base_package(name: &str) -> bool {
-    R_BASE_PACKAGES.contains(&name.to_ascii_lowercase().as_str())
-}
-
-/// One entry of a dependency field, rendered as the suffix of a conda spec.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct Dependency {
-    pub name: String,
-    pub constraint: Option<String>,
-}
-
-impl Dependency {
-    pub fn conda_spec(&self) -> String {
-        let mut spec = format!("r-{}", self.name.to_ascii_lowercase());
-        if let Some(constraint) = &self.constraint {
-            spec.push(' ');
-            spec.push_str(constraint);
-        }
-        spec
-    }
-
-    fn from_relation(relation: Relation) -> Self {
-        Self {
-            name: relation.name,
-            constraint: relation
-                .version
-                .map(|(op, version)| format!("{op}{version}")),
-        }
+fn dependency(relation: Relation) -> Dependency {
+    Dependency {
+        name: relation.name,
+        constraint: relation
+            .version
+            .map(|(op, version)| format!("{op}{version}")),
     }
 }
 
@@ -70,7 +29,7 @@ fn parse_relations(
         .0
         .into_iter()
         .filter(|relation| relation.name != "R")
-        .map(Dependency::from_relation)
+        .map(dependency)
         .collect())
 }
 
@@ -88,7 +47,7 @@ pub fn conda_version(r_version: &str) -> Result<String> {
     trimmed
         .parse::<Version>()
         .map_err(|_| parse_error("version", trimmed, "not an R version"))?;
-    Ok(trimmed.replace('-', "_"))
+    Ok(inflexa_catalog::r_lock::conda_version(trimmed))
 }
 
 fn raw_r_version(paragraph: &Paragraph, file: &str, package: &str) -> Result<String> {

@@ -293,6 +293,14 @@ impl FakeFetch {
         for url in INDEX_URLS {
             fake.documents.insert(url.to_string(), gzip(b""));
         }
+        for channel in ["conda-forge", "bioconda"] {
+            for subdir in ["linux-64", "noarch"] {
+                fake.documents.insert(
+                    format!("https://conda.anaconda.org/{channel}/{subdir}/repodata.json.zst"),
+                    zstd::encode_all(&b"{}"[..], 1).expect("zstd"),
+                );
+            }
+        }
         fake
     }
 

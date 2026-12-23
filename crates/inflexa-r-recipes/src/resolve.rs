@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use inflexa_catalog::r_lock::{LockedPackage, LockedSource, conda_version};
+
 use crate::dcf::{Dependency, Description, is_base_package};
-use crate::error::RecipeError;
+use crate::error::{RecipeError, Result};
+use inflexa_catalog::r_sources::{GitSource, GithubSource};
 
 /// The three repositories of a Bioconductor release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +67,7 @@ pub struct ExplicitPackage {
 /// A root of the closure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Root {
-    /// A name of the CRAN index.
+    /// A name of the CRAN index, or of the CRAN archive when the run read it.
     Cran(String),
     /// A name of the Bioconductor indexes.
     Bioc(String),
@@ -88,6 +91,49 @@ pub struct Package {
     pub needed_by: BTreeSet<String>,
 }
 
+impl From<&LockedPackage> for Package {
+    fn from(row: &LockedPackage) -> Self {
+        Self {
+            name: row.name.clone(),
+            version: conda_version(&row.version),
+            r_version: row.version.clone(),
+            origin: match &row.source {
+                LockedSource::Cran(_) => Origin::Cran,
+                LockedSource::Bioc(_) => Origin::Bioc(BiocRepo::Software),
+                LockedSource::BiocAnnotation(_) => Origin::Bioc(BiocRepo::Annotation),
+                LockedSource::BiocExperiment(_) => Origin::Bioc(BiocRepo::Experiment),
+                LockedSource::Github(entry) => Origin::from(entry),
+                LockedSource::Git(entry) => Origin::from(entry),
+            },
+            md5sum: None,
+            depends: row.depends.clone(),
+            imports: row.imports.clone(),
+            linking_to: row.linking_to.clone(),
+            needed_by: BTreeSet::new(),
+        }
+    }
+}
+
+impl From<&GithubSource> for Origin {
+    fn from(entry: &GithubSource) -> Self {
+        Self::GitHub {
+            repo: entry.repo.clone(),
+            subdir: entry.subdir.clone(),
+            commit: entry.commit.clone(),
+        }
+    }
+}
+
+impl From<&GitSource> for Origin {
+    fn from(entry: &GitSource) -> Self {
+        Self::Git {
+            url: entry.url.clone(),
+            subdir: entry.subdir.clone(),
+            commit: entry.commit.clone(),
+        }
+    }
+}
+
 impl Package {
     fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
         self.depends
@@ -109,6 +155,31 @@ impl Closure {
 
     pub fn iter(&self) -> impl Iterator<Item = &Package> {
         self.packages.values()
+    }
+
+    /// Each constraint that the closure does not satisfy, as the package that
+    /// has it, the dependency, and the package that is there.
+    pub fn violations(&self) -> Result<Vec<(&Package, &Dependency, &Package)>> {
+        let mut violations = Vec::new();
+        for package in self.iter() {
+            for dependency in package.dependencies() {
+                let Some(needed) = self.get(&dependency.name.to_ascii_lowercase()) else {
+                    continue;
+                };
+                let satisfied = dependency
+                    .is_satisfied_by(&needed.version)
+                    .map_err(|detail| {
+                        RecipeError::source(format!(
+                            "{} needs {dependency}: {detail}",
+                            package.name
+                        ))
+                    })?;
+                if !satisfied {
+                    violations.push((package, dependency, needed));
+                }
+            }
+        }
+        Ok(violations)
     }
 }
 
@@ -151,9 +222,11 @@ impl std::fmt::Display for Unresolved {
     }
 }
 
-/// The inputs of the resolution: the indexes and the explicit sources, all by
-/// lowercase name.
+/// The inputs of the resolution: the locked packages, the indexes, and the
+/// explicit sources, all by lowercase name. A locked package hides each other
+/// record of its name.
 pub struct Resolver<'a> {
+    pub locked: &'a BTreeMap<String, Package>,
     pub cran: &'a Index,
     pub bioc: &'a Index,
     pub explicit: &'a BTreeMap<String, ExplicitPackage>,
@@ -223,17 +296,26 @@ impl Resolver<'_> {
     /// A root resolves in the index that the operator named, or in the
     /// explicit sources. `key` is the lowercase name of the root.
     fn lookup_root(&self, root: &Root, key: &str) -> Option<Package> {
+        if let Some(package) = self.locked.get(key) {
+            return Some(package.clone());
+        }
         match root {
-            Root::Cran(_) => self.index_package(self.cran, key),
+            Root::Cran(_) => self.index_package(self.cran, key).or_else(|| {
+                self.explicit_package(key)
+                    .filter(|package| matches!(package.origin, Origin::CranArchive { .. }))
+            }),
             Root::Bioc(_) => self.index_package(self.bioc, key),
             Root::Explicit(_) => self.explicit_package(key),
         }
     }
 
-    /// A dependency resolves in the explicit sources, then in CRAN, then in
-    /// Bioconductor.
+    /// A dependency resolves in the locked packages, then in the explicit
+    /// sources, then in CRAN, then in Bioconductor.
     fn lookup_dependency(&self, key: &str) -> Option<Package> {
-        self.explicit_package(key)
+        self.locked
+            .get(key)
+            .cloned()
+            .or_else(|| self.explicit_package(key))
             .or_else(|| self.index_package(self.cran, key))
             .or_else(|| self.index_package(self.bioc, key))
     }
@@ -370,6 +452,7 @@ NeedsCompilation: no
         let bioc = bioc();
         let explicit = BTreeMap::new();
         let resolver = Resolver {
+            locked: &BTreeMap::new(),
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
@@ -404,6 +487,7 @@ NeedsCompilation: no
         );
         let explicit = BTreeMap::from([(key, package)]);
         let resolver = Resolver {
+            locked: &BTreeMap::new(),
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
@@ -422,6 +506,7 @@ NeedsCompilation: no
         let bioc = bioc();
         let explicit = BTreeMap::new();
         let resolver = Resolver {
+            locked: &BTreeMap::new(),
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
@@ -447,6 +532,7 @@ NeedsCompilation: no
         let bioc = bioc();
         let explicit = BTreeMap::new();
         let resolver = Resolver {
+            locked: &BTreeMap::new(),
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
@@ -457,8 +543,8 @@ NeedsCompilation: no
         assert!(err.to_string().contains("rjags (a root)"), "{err}");
     }
 
-    /// A root of an index resolves in that index alone: an explicit source
-    /// of the same name is a second source, which the run refuses before.
+    /// A root of an index does not resolve in a repository of the same name:
+    /// that is a second source, which the run refuses before.
     #[test]
     fn an_index_root_does_not_fall_back_to_an_explicit_source() {
         let cran = cran();
@@ -473,6 +559,7 @@ NeedsCompilation: no
         );
         let explicit = BTreeMap::from([(key, package)]);
         let resolver = Resolver {
+            locked: &BTreeMap::new(),
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,

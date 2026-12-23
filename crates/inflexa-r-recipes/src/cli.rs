@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::error::{EXIT_CODES_HELP, RecipeError, Result};
 use crate::fetch::HttpFetch;
 use crate::generate::{GenerateReport, GenerateRequest, generate, validate_request};
+use crate::lock::{LockRequest, lock};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,13 +24,40 @@ pub struct Cli {
 pub enum Commands {
     /// Write a `recipe.yaml` for each R package of the closure of the roots
     Generate(GenerateArgs),
+    /// Add to `r-lock.json` what `r-sources.toml` has and the lock does not,
+    /// and keep each other row
+    Lock(LockArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LockArgs {
+    #[arg(long, default_value = "r-sources.toml")]
+    pub sources: PathBuf,
+
+    #[arg(long, default_value = "r-lock.json")]
+    pub lock: PathBuf,
+
+    /// An R package that moves to its newest version (repeatable)
+    #[arg(long)]
+    pub update: Vec<String>,
+
+    /// Move each package to its newest version
+    #[arg(long, conflicts_with = "update")]
+    pub update_all: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct GenerateArgs {
-    /// The R sources of the catalog, such as `r-sources.toml`
+    /// The R sources of the catalog, such as `r-sources.toml`. It needs
+    /// `--lock` and goes with no other root
     #[arg(long)]
     pub sources: Option<PathBuf>,
+
+    /// The lock of the catalog, such as `r-lock.json`. With `--sources`, it
+    /// gives each package. With other roots, each locked package keeps its
+    /// version and gets no recipe
+    #[arg(long)]
+    pub lock: Option<PathBuf>,
 
     /// A root of the CRAN index (repeatable), in any case; a name that the
     /// index lacks resolves to the newest archive of the CRAN `Archive/`
@@ -50,16 +78,6 @@ pub struct GenerateArgs {
     /// The channel whose existing packages are skipped, as a URL
     #[arg(long)]
     pub channel: Option<String>,
-
-    /// The pinned archives of conda-forge and bioconda whose recipes give the
-    /// build facts of the compiled packages, such as `r-published.json`
-    #[arg(long)]
-    pub published: Option<PathBuf>,
-
-    /// Pin the newest published archive of each compiled package of the
-    /// catalog, and write the file of `--published`
-    #[arg(long)]
-    pub update_published: bool,
 
     /// The directory that receives `r-<name>/recipe.yaml`
     #[arg(long, default_value = "recipes")]
@@ -88,18 +106,27 @@ where
             let report = execute_generate(args).await?;
             Ok(Some(report.to_string()))
         }
+        Commands::Lock(args) => {
+            let request = LockRequest {
+                sources_path: args.sources,
+                lock_path: args.lock,
+                update: args.update,
+                update_all: args.update_all,
+            };
+            let report = lock(&request, &HttpFetch::new()?).await?;
+            Ok(Some(report.to_string()))
+        }
     }
 }
 
 async fn execute_generate(args: GenerateArgs) -> Result<GenerateReport> {
     let request = validate_request(&GenerateRequest {
         sources_path: args.sources,
+        lock_path: args.lock,
         cran_roots: args.cran,
         bioc_roots: args.bioc,
         github_roots: args.github,
         channel: args.channel,
-        published_path: args.published,
-        update_published: args.update_published,
         out_dir: args.out,
     })?;
     generate(&request, &HttpFetch::new()?).await

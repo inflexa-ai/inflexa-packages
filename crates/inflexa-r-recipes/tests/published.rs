@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use common::{FakeFetch, INDEX_URLS};
+use inflexa_r_recipes::dcf::Description;
 use inflexa_r_recipes::error::{EXIT_USAGE, RecipeError};
 use inflexa_r_recipes::generate::{GenerateReport, GenerateRequest, generate, validate_request};
+use inflexa_r_recipes::lock::{LockReport, LockRequest, lock};
 use inflexa_r_recipes::recipe::R_BASE_SPEC;
 use rattler_conda_types::compression_level::CompressionLevel;
 use rattler_package_streaming::write::write_conda_package;
@@ -35,6 +37,18 @@ struct Source<'a> {
     files: &'a [(&'a str, &'a str)],
 }
 
+/// `r-sources.toml` with each package of `sources` as a root.
+fn catalog_of(sources: &[Source<'_>]) -> String {
+    let names: Vec<String> = sources
+        .iter()
+        .map(|source| format!("\"{}\"", source.name))
+        .collect();
+    format!(
+        "bioconductor = \"3.24\"\ncran = [{}]\nbioc = []\n",
+        names.join(", ")
+    )
+}
+
 const C_FILE: &[(&str, &str)] = &[("src/x.c", "int x(void) { return 0; }\n")];
 
 fn compiled<'a>(name: &'a str, version: &'a str) -> Source<'a> {
@@ -46,9 +60,14 @@ fn compiled<'a>(name: &'a str, version: &'a str) -> Source<'a> {
     }
 }
 
-/// The file of pins and the upstream of one run.
+/// The lock and the upstream of one run.
 struct World {
     fake: FakeFetch,
+    /// `r-sources.toml`.
+    sources: String,
+    /// The rows of the lock, without `published`.
+    packages: Vec<serde_json::Value>,
+    /// The `published` field of each package that has one, by conda name.
     rows: BTreeMap<String, serde_json::Value>,
     dir: PathBuf,
 }
@@ -57,6 +76,7 @@ impl World {
     fn new(sources: &[Source<'_>]) -> Self {
         let mut fake = FakeFetch::empty();
         let mut index = String::new();
+        let mut packages = Vec::new();
         for source in sources {
             let Source {
                 name,
@@ -72,6 +92,15 @@ impl World {
                 "Package: {name}\nVersion: {version}\nLicense: MIT\n{fields}MD5sum: {}\n\n",
                 common::md5_hex(&bytes)
             ));
+            let description = Description::parse(&description, name).expect("a DESCRIPTION");
+            packages.push(serde_json::json!({
+                "name": name,
+                "version": version,
+                "source": { "cran": { "sha256": common::sha256_hex(&bytes) } },
+                "depends": description.depends,
+                "imports": description.imports,
+                "linking_to": description.linking_to,
+            }));
             fake.documents.insert(
                 format!("https://cran.r-project.org/src/contrib/{name}_{version}.tar.gz"),
                 bytes,
@@ -81,6 +110,8 @@ impl World {
             .insert(INDEX_URLS[0].to_string(), common::gzip(index.as_bytes()));
         Self {
             fake,
+            sources: catalog_of(sources),
+            packages,
             rows: BTreeMap::new(),
             dir: tempfile::tempdir().expect("tempdir").keep(),
         }
@@ -96,35 +127,67 @@ impl World {
         self.fake.documents.insert(url, archive);
     }
 
-    fn pins_path(&self) -> PathBuf {
-        self.dir.join("r-published.json")
+    fn sources_path(&self) -> PathBuf {
+        self.dir.join("r-sources.toml")
     }
 
-    async fn run(&self, roots: &[&str]) -> Result<GenerateReport, RecipeError> {
-        let json = serde_json::to_string(&self.rows).expect("the rows are JSON");
-        std::fs::write(self.pins_path(), json).expect("the file of pins");
-        self.run_request(&GenerateRequest {
-            cran_roots: roots.iter().map(ToString::to_string).collect(),
-            ..self.request()
-        })
-        .await
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join("r-lock.json")
     }
 
-    async fn run_request(&self, request: &GenerateRequest) -> Result<GenerateReport, RecipeError> {
-        generate(&validate_request(request)?, &self.fake).await
+    async fn run(&self) -> Result<GenerateReport, RecipeError> {
+        let packages: Vec<serde_json::Value> = self
+            .packages
+            .iter()
+            .map(|package| {
+                let mut package = package.clone();
+                let name = package["name"].as_str().expect("a name");
+                let conda_name = format!("r-{}", name.to_ascii_lowercase());
+                package["published"] = self.rows.get(&conda_name).cloned().unwrap_or_default();
+                package
+            })
+            .collect();
+        let lock = serde_json::json!({ "bioconductor": "3.24", "packages": packages });
+        std::fs::write(self.lock_path(), lock.to_string()).expect("the lock");
+        std::fs::write(self.sources_path(), &self.sources).expect("r-sources.toml");
+        self.generate().await
     }
 
-    fn request(&self) -> GenerateRequest {
-        GenerateRequest {
-            sources_path: None,
+    async fn generate(&self) -> Result<GenerateReport, RecipeError> {
+        let request = GenerateRequest {
+            sources_path: Some(self.sources_path()),
+            lock_path: Some(self.lock_path()),
             cran_roots: Vec::new(),
             bioc_roots: Vec::new(),
             github_roots: Vec::new(),
             channel: None,
-            published_path: Some(self.pins_path()),
-            update_published: false,
             out_dir: self.out(),
-        }
+        };
+        generate(&validate_request(&request)?, &self.fake).await
+    }
+
+    async fn lock(&self) -> Result<LockReport, RecipeError> {
+        std::fs::write(self.sources_path(), &self.sources).expect("r-sources.toml");
+        let request = LockRequest {
+            sources_path: self.sources_path(),
+            lock_path: self.lock_path(),
+            update: Vec::new(),
+            update_all: false,
+        };
+        lock(&request, &self.fake).await
+    }
+
+    /// The `published` field of each row of the written lock.
+    fn published(&self) -> BTreeMap<String, serde_json::Value> {
+        let text = std::fs::read_to_string(self.lock_path()).expect("the lock");
+        let lock: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let rows = lock["packages"].as_array().expect("the rows");
+        rows.iter()
+            .map(|row| {
+                let name = row["name"].as_str().expect("a name");
+                (name.to_string(), row["published"].clone())
+            })
+            .collect()
     }
 
     fn out(&self) -> PathBuf {
@@ -160,7 +223,7 @@ impl World {
     /// The run fails with exit code 2, the message holds each needle, and no
     /// recipe is written.
     async fn refused(&self, root: &str, needles: &[&str]) {
-        let err = self.run(&[root]).await.expect_err("the run fails");
+        let err = self.run().await.expect_err("the run fails");
         assert_eq!(err.exit_code(), ExitCode::from(EXIT_USAGE), "{err}");
         for needle in needles {
             assert!(err.to_string().contains(needle), "{needle:?} in: {err}");
@@ -340,7 +403,7 @@ async fn a_published_script_brings_its_files_and_its_rpaths() {
             ],
         ),
     );
-    world.run(&["rjags"]).await.expect("generates");
+    world.run().await.expect("generates");
 
     assert_eq!(
         world.files("r-rjags"),
@@ -387,7 +450,7 @@ async fn a_backup_file_of_a_published_script_stays_out_of_the_package() {
             LICENSE,
         ],
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
 
     assert_eq!(
         world.recipe("r-any")["build"]["files"],
@@ -417,7 +480,7 @@ async fn a_link_to_tbb_that_cannot_load_stays_out_of_the_package() {
             &cran_template(ANY_URL, "1.0"),
             &[("build.sh", script), LICENSE],
         );
-        world.run(&["any"]).await.expect("generates");
+        world.run().await.expect("generates");
 
         assert_eq!(world.recipe("r-any")["build"]["files"], files, "{script}");
     }
@@ -442,7 +505,7 @@ async fn a_bioconda_recipe_gives_its_libraries_and_gets_the_mit_text() {
         BIOCONDA,
         named_archive("bioconductor-any", "1.0", &template.text(), &[SCRIPT]),
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     let recipe = world.recipe("r-any");
     assert_eq!(
         recipe["requirements"]["host"],
@@ -470,7 +533,7 @@ async fn each_archive_goes_when_its_package_is_done() {
             usable(&format!("r-{name}"), "1.0"),
         );
     }
-    let report = world.run(&names).await.expect("generates");
+    let report = world.run().await.expect("generates");
     assert_eq!(report.written.len(), names.len());
     let live = world.fake.live_archives();
     assert!((2..=8).contains(&live), "{live}");
@@ -490,7 +553,7 @@ async fn a_noarch_package_takes_no_published_recipe() {
         BIOCONDA,
         archive("1.0", &template, &[("post-link.sh", "curl\n")]),
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     let recipe = world.recipe("r-any");
     assert_eq!(recipe["build"]["noarch"], "generic");
     assert_eq!(
@@ -517,7 +580,7 @@ async fn an_empty_row_uses_the_rules_of_system_requirements() {
     world
         .rows
         .insert("r-any".to_string(), serde_json::Value::Null);
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     let recipe = world.recipe("r-any");
     assert_eq!(
         recipe["requirements"]["host"],
@@ -536,7 +599,7 @@ async fn each_published_constraint_stays() {
     let world = any_with_requirements(
         "  build:\n    - {{ posix }}make >=4.4\n    - pkg-config\n  host:\n    - r-base\n    - zlib\n    - zlib >=1.2\n    - zlib <2\n    - zlib>=1.2\n  run:\n    - r-base\n",
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     let requirements = &world.recipe("r-any")["requirements"];
     assert_eq!(
         requirements["build"],
@@ -578,7 +641,7 @@ async fn arrow_takes_the_published_requirements_and_no_other_library() {
             &[("build.sh", "export LIBARROW_BUILD=false\n"), LICENSE],
         ),
     );
-    world.run(&["arrow"]).await.expect("generates");
+    world.run().await.expect("generates");
     let recipe = world.recipe("r-arrow");
     assert_eq!(
         recipe["build"]["script"],
@@ -608,7 +671,7 @@ async fn the_variables_of_an_override_reach_a_published_script() {
         "conda-forge/linux-64/r-arrow-26.0.1-r46_0.conda",
         named_archive("r-arrow", "26.0.1", &template.text(), &[SCRIPT, LICENSE]),
     );
-    world.run(&["arrow"]).await.expect("generates");
+    world.run().await.expect("generates");
     assert_eq!(
         world.recipe("r-arrow")["build"]["script"],
         serde_json::json!({
@@ -625,10 +688,10 @@ async fn a_second_run_leaves_no_file_of_the_first_run() {
         &cran_template(ANY_URL, "1.0"),
         &[SCRIPT, LICENSE, ("patches/Makevars", "PKG_LIBS=-lz\n")],
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     assert!(world.out().join("r-any/patches/Makevars").exists());
     world.pin("r-any", CONDA_FORGE, usable("r-any", "1.0"));
-    world.run(&["any"]).await.expect("generates again");
+    world.run().await.expect("generates again");
     assert_eq!(
         world.files("r-any"),
         ["build.sh", "recipe-scripts-license.txt", "recipe.yaml"]
@@ -638,8 +701,8 @@ async fn a_second_run_leaves_no_file_of_the_first_run() {
 /// The index of a `Depends`, `Imports`, or `LinkingTo` field that is not the
 /// one of the archive would give dependencies that no file names.
 #[tokio::test]
-async fn an_index_with_other_dependencies_than_the_archive_is_refused() {
-    let world = World::new(&[
+async fn a_row_with_other_dependencies_than_the_archive_is_refused() {
+    let mut world = World::new(&[
         Source {
             fields: "Imports: dep (>= 1.0)\n",
             ..compiled("any", "1.0")
@@ -649,20 +712,13 @@ async fn an_index_with_other_dependencies_than_the_archive_is_refused() {
             ..compiled("dep", "2.0")
         },
     ]);
-    let index = common::gunzip(&world.fake.documents[INDEX_URLS[0]]);
-    let index = String::from_utf8(index).expect("UTF-8");
-    let mut world = world;
-    world.fake.documents.insert(
-        INDEX_URLS[0].to_string(),
-        common::gzip(index.replace("dep (>= 1.0)", "dep").as_bytes()),
-    );
+    world.packages[0]["imports"] = serde_json::json!(["dep"]);
     world
-        .rows
-        .insert("r-any".to_string(), serde_json::Value::Null);
-    world.refused("any", &["any", "Imports"]).await;
+        .refused("any", &["any", "Imports", "r-lock.json says"])
+        .await;
 }
 
-/// Spec: "An archive of another package is refused".
+/// Spec: "A published archive of another package is refused".
 #[tokio::test]
 async fn an_archive_of_another_package_is_refused() {
     let mut world = World::new(&[compiled("any", "1.0")]);
@@ -670,7 +726,7 @@ async fn an_archive_of_another_package_is_refused() {
     world.refused("any", &["r-any", "r-other"]).await;
 }
 
-/// Spec: "A sha256 that disagrees fails the run".
+/// Spec: "A published sha256 that disagrees fails the run".
 #[tokio::test]
 async fn an_archive_with_another_sha256_is_refused() {
     let mut world = any(&cran_template(ANY_URL, "1.0"), &[SCRIPT, LICENSE]);
@@ -684,16 +740,7 @@ async fn an_archive_with_another_sha256_is_refused() {
     world.refused("any", &["any", "sha256"]).await;
 }
 
-/// Spec: "A compiled package without a row fails the run".
-#[tokio::test]
-async fn a_compiled_package_without_a_row_is_refused() {
-    let world = World::new(&[compiled("any", "1.0")]);
-    world
-        .refused("any", &["r-any", "r-published.json", "--update-published"])
-        .await;
-}
-
-/// Spec: "A row that names another host is refused".
+/// Spec: "A malformed pin is refused".
 #[tokio::test]
 async fn a_row_outside_of_the_two_channels_is_refused_before_the_network() {
     let sha256 = "ab".repeat(32);
@@ -724,7 +771,9 @@ async fn a_row_outside_of_the_two_channels_is_refused_before_the_network() {
             "r-any".to_string(),
             serde_json::json!({ "url": url, "sha256": sha256 }),
         );
-        world.refused("any", &["r-any"]).await;
+        world
+            .refused("any", &["any: `published` is not a .conda archive"])
+            .await;
         assert_eq!(world.fake.requests(), Vec::<String>::new(), "{url}");
     }
 }
@@ -831,7 +880,7 @@ async fn pins_and_bare_versions_become_the_syntax_of_rattler_build() {
     let world = any_with_requirements(
         "  host:\n    - r-base\n    - imagemagick\n    - libarrow 26.0.1\n    - nng >=1.9.0\n  run:\n    - r-base\n    - {{ pin_compatible('imagemagick', exact=True) }}  # [not win]\n    - {{ pin_compatible('nng', max_pin='x.x.x') }}\n    - {{ pin_compatible('r-matrix', exact=True) }}\n    # zlib\n",
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     let requirements = &world.recipe("r-any")["requirements"];
     assert_eq!(
         requirements["host"],
@@ -870,7 +919,7 @@ async fn another_source_tree_gives_only_the_requirements() {
             LICENSE,
         ],
     );
-    let report = world.run(&["any"]).await.expect("generates");
+    let report = world.run().await.expect("generates");
     let recipe = world.recipe("r-any");
     assert_eq!(
         recipe["build"]["script"],
@@ -909,7 +958,7 @@ async fn a_script_that_is_not_the_one_of_our_source_is_left_out() {
         any(&inline(), &[SCRIPT, LICENSE]),
         any(&inline(), &[LICENSE]),
     ] {
-        let report = world.run(&["any"]).await.expect("generates");
+        let report = world.run().await.expect("generates");
         assert_eq!(world.files("r-any"), ["recipe.yaml"]);
         assert_eq!(
             world.recipe("r-any")["build"]["script"],
@@ -935,7 +984,7 @@ async fn the_report_names_a_script_env_that_is_left_out() {
         },
         &[SCRIPT, LICENSE],
     );
-    let report = world.run(&["any"]).await.expect("generates").to_string();
+    let report = world.run().await.expect("generates").to_string();
     let named: Vec<&str> = report
         .lines()
         .filter(|line| line.contains("script_env"))
@@ -977,7 +1026,7 @@ async fn a_selector_sees_the_r_version_of_our_build() {
     let world = any_with_requirements(&format!(
         "  host:\n    - r-base\n    - zlib  # [r_base == \"{major}.{minor}\"]\n    - bzip2  # [r_base == \"4.5\"]\n  run:\n    - r-base\n"
     ));
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     assert_eq!(
         world.recipe("r-any")["requirements"]["host"],
         serde_json::json!([R_BASE_SPEC, "zlib"])
@@ -998,18 +1047,12 @@ async fn our_git_source_gets_only_the_requirements() {
             "Package: any\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
         )
         .has_src = true;
-    std::fs::write(
-        world.pins_path(),
-        serde_json::to_string(&world.rows).expect("JSON"),
-    )
-    .expect("the file of pins");
-    let report = world
-        .run_request(&GenerateRequest {
-            github_roots: vec![format!("owner/any@{commit}")],
-            ..world.request()
-        })
-        .await
-        .expect("generates");
+    world.sources = format!(
+        "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"owner/any\"\ncommit = \"{commit}\"\n"
+    );
+    world.packages[0]["source"] =
+        serde_json::json!({ "github": { "repo": "owner/any", "commit": commit } });
+    let report = world.run().await.expect("generates");
     assert_eq!(world.files("r-any"), ["recipe.yaml"]);
     assert_eq!(
         world.recipe("r-any")["requirements"]["host"],
@@ -1055,7 +1098,7 @@ async fn a_patch_that_does_not_apply_to_the_same_version_is_refused() {
 #[tokio::test]
 async fn a_patch_that_does_not_apply_to_another_version_is_left_out() {
     let world = two_patches("0.9");
-    let report = world.run(&["any"]).await.expect("generates");
+    let report = world.run().await.expect("generates");
     assert_eq!(
         world.recipe("r-any")["source"][0]["patches"],
         serde_json::json!(["fix.patch"])
@@ -1090,7 +1133,7 @@ async fn a_patch_applies_to_the_result_of_the_patch_before_it() {
         },
         &[SCRIPT, LICENSE, ("fix.patch", FIX), ("again.patch", &again)],
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     assert_eq!(
         world.recipe("r-any")["source"][0]["patches"],
         serde_json::json!(["fix.patch", "again.patch"])
@@ -1140,7 +1183,7 @@ async fn a_patch_applies_as_rattler_build_applies_it() {
             },
             &files,
         );
-        world.run(&["any"]).await.expect("generates");
+        world.run().await.expect("generates");
         let kept: Vec<String> = kept.iter().map(|i: &usize| format!("{i}.patch")).collect();
         assert_eq!(
             world.recipe("r-any")["source"][0]["patches"],
@@ -1180,16 +1223,7 @@ async fn a_patch_through_a_link_that_leaves_the_source_is_refused() {
     );
     let description = "Package: any\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n";
     let source = common::tarball_with_link("any", description, "src", outside.path());
-    world.fake.documents.insert(
-        INDEX_URLS[0].to_string(),
-        common::gzip(
-            format!(
-                "Package: any\nVersion: 1.0\nLicense: MIT\nMD5sum: {}\n\n",
-                common::md5_hex(&source)
-            )
-            .as_bytes(),
-        ),
-    );
+    world.packages[0]["source"]["cran"]["sha256"] = common::sha256_hex(&source).into();
     world.fake.documents.insert(
         "https://cran.r-project.org/src/contrib/any_1.0.tar.gz".to_string(),
         source,
@@ -1229,7 +1263,7 @@ async fn a_link_script_a_nested_recipe_and_variants_do_not_reach_the_recipe() {
             ("variants.yaml", "zlib: ['1.2']\n"),
         ],
     );
-    world.run(&["any"]).await.expect("generates");
+    world.run().await.expect("generates");
     assert_eq!(
         world.files("r-any"),
         ["build.sh", "recipe-scripts-license.txt", "recipe.yaml"]
@@ -1302,7 +1336,7 @@ fn index(records: &[(&str, &str, u64, u64, &str)]) -> Vec<u8> {
 /// `(channel, subdir, name, version, build number, archive)`.
 type Published<'a> = (&'a str, &'a str, &'a str, &'a str, u64, Vec<u8>);
 
-fn catalog(sources: &[Source<'_>], archives: &[Published<'_>]) -> (World, GenerateRequest) {
+fn catalog(sources: &[Source<'_>], archives: &[Published<'_>]) -> World {
     let mut world = World::new(sources);
     for channel in ["conda-forge", "bioconda"] {
         for subdir in ["linux-64", "noarch"] {
@@ -1331,25 +1365,7 @@ fn catalog(sources: &[Source<'_>], archives: &[Published<'_>]) -> (World, Genera
             bytes.clone(),
         );
     }
-    let names: Vec<String> = sources
-        .iter()
-        .map(|source| format!("\"{}\"", source.name))
-        .collect();
-    let sources_path = world.dir.join("r-sources.toml");
-    std::fs::write(
-        &sources_path,
-        format!(
-            "bioconductor = \"3.24\"\ncran = [{}]\nbioc = []\ngithub = []\ngit = []\n",
-            names.join(", ")
-        ),
-    )
-    .expect("r-sources.toml");
-    let request = GenerateRequest {
-        sources_path: Some(sources_path),
-        update_published: true,
-        ..world.request()
-    };
-    (world, request)
+    world
 }
 
 /// A usable archive of `name`, whose source is an R source archive.
@@ -1366,17 +1382,17 @@ fn usable(name: &str, version: &str) -> Vec<u8> {
     )
 }
 
-fn row(channel: &str, file: &str, archive: &[u8]) -> String {
-    format!(
-        "{{\"url\": \"https://conda.anaconda.org/{channel}/{file}\", \"sha256\": \"{}\"}}",
-        common::sha256_hex(archive)
-    )
+fn row(channel: &str, file: &str, archive: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "url": format!("https://conda.anaconda.org/{channel}/{file}"),
+        "sha256": common::sha256_hex(archive),
+    })
 }
 
-/// Spec: "An update writes the rows of the closure", "The newest version
-/// wins", and "An archive without a usable recipe gives an empty row".
+/// Spec: "The newest published version wins" and "A published archive without a
+/// usable recipe gives null".
 #[tokio::test]
-async fn an_update_writes_one_row_for_each_compiled_package() {
+async fn a_new_row_pins_the_newest_published_recipe() {
     let no_recipe = archive_with("r-bare", "1.0", |recipe| {
         std::fs::write(recipe.join("meta.yaml"), "package: {}\n").expect("a recipe");
     });
@@ -1394,7 +1410,7 @@ async fn an_update_writes_one_row_for_each_compiled_package() {
         files: &[],
         ..compiled("pure", "1.0")
     };
-    let (world, request) = catalog(
+    let world = catalog(
         &[
             compiled("new", "1.0"),
             compiled("same", "1.0"),
@@ -1439,19 +1455,35 @@ async fn an_update_writes_one_row_for_each_compiled_package() {
             ("conda-forge", "noarch", "r-pure", "1.0", 0, loser.clone()),
         ],
     );
-    std::fs::write(world.pins_path(), "{\n  \"r-gone\": null\n}\n").expect("the old pins");
-    let report = world.run_request(&request).await.expect("updates");
+    let report = world.lock().await.expect("locks");
+    let null = serde_json::Value::Null;
     assert_eq!(
-        std::fs::read_to_string(world.pins_path()).expect("the new pins"),
-        format!(
-            "{{\n  \"r-absent\": null,\n  \"r-bare\": null,\n  \"r-new\": {},\n  \"r-outputs\": null,\n  \"r-rebuilt\": {},\n  \"r-same\": {}\n}}\n",
-            row(
-                "bioconda",
-                "linux-64/bioconductor-new-2.0-r46_0.conda",
-                &new
-            ),
-            row("conda-forge", "noarch/r-rebuilt-1.0-r46_10.conda", &rebuilt),
-            row("conda-forge", "linux-64/r-same-1.0-r46_0.conda", &same),
+        world.published(),
+        BTreeMap::from(
+            [
+                ("absent", null.clone()),
+                ("bare", null.clone()),
+                (
+                    "new",
+                    row(
+                        "bioconda",
+                        "linux-64/bioconductor-new-2.0-r46_0.conda",
+                        &new
+                    )
+                ),
+                ("outputs", null.clone()),
+                ("pure", null.clone()),
+                (
+                    "rebuilt",
+                    row("conda-forge", "noarch/r-rebuilt-1.0-r46_10.conda", &rebuilt)
+                ),
+                (
+                    "same",
+                    row("conda-forge", "linux-64/r-same-1.0-r46_0.conda", &same)
+                ),
+                ("V8", null),
+            ]
+            .map(|(name, published)| (name.to_string(), published))
         )
     );
     let report = report.to_string();
@@ -1461,102 +1493,7 @@ async fn an_update_writes_one_row_for_each_compiled_package() {
     ] {
         assert!(report.contains(needle), "{needle:?} in: {report}");
     }
+    world.generate().await.expect("the lock is a valid input");
     let host = &world.recipe("r-bare")["requirements"]["host"];
     assert_eq!(*host, serde_json::json!(["r-base ==4.6.2", "zlib"]));
-
-    let again = GenerateRequest {
-        update_published: false,
-        ..request
-    };
-    world
-        .run_request(&again)
-        .await
-        .expect("the written file is a valid input");
-}
-
-/// Spec: "An update keeps each row that exists": one new package brings one
-/// new row, and no new build script of another package.
-#[tokio::test]
-async fn an_update_keeps_each_row_that_exists() {
-    let kept = usable("r-kept", "1.0");
-    let newer = usable("r-kept", "2.0");
-    let empty = usable("r-empty", "1.0");
-    let added = usable("r-added", "1.0");
-    let (world, request) = catalog(
-        &[
-            compiled("kept", "1.0"),
-            compiled("empty", "1.0"),
-            compiled("added", "1.0"),
-        ],
-        &[
-            ("conda-forge", "linux-64", "r-kept", "1.0", 0, kept.clone()),
-            ("conda-forge", "linux-64", "r-kept", "2.0", 0, newer),
-            ("conda-forge", "linux-64", "r-empty", "1.0", 0, empty),
-            (
-                "conda-forge",
-                "linux-64",
-                "r-added",
-                "1.0",
-                0,
-                added.clone(),
-            ),
-        ],
-    );
-    let kept = row("conda-forge", "linux-64/r-kept-1.0-r46_0.conda", &kept);
-    std::fs::write(
-        world.pins_path(),
-        format!("{{\n  \"r-empty\": null,\n  \"r-gone\": null,\n  \"r-kept\": {kept}\n}}\n"),
-    )
-    .expect("the old pins");
-    world.run_request(&request).await.expect("updates");
-    assert_eq!(
-        std::fs::read_to_string(world.pins_path()).expect("the new pins"),
-        format!(
-            "{{\n  \"r-added\": {},\n  \"r-empty\": null,\n  \"r-kept\": {kept}\n}}\n",
-            row("conda-forge", "linux-64/r-added-1.0-r46_0.conda", &added),
-        )
-    );
-}
-
-/// Each of these requests would drop or add rows of other packages.
-#[tokio::test]
-async fn an_update_needs_the_catalog_alone() {
-    let (world, request) = catalog(&[compiled("any", "1.0")], &[]);
-    let ad_hoc = vec!["any".to_string()];
-    for (request, needle) in [
-        (
-            GenerateRequest {
-                published_path: None,
-                ..request.clone()
-            },
-            "--published",
-        ),
-        (
-            GenerateRequest {
-                sources_path: None,
-                cran_roots: ad_hoc.clone(),
-                ..request.clone()
-            },
-            "--sources",
-        ),
-        (
-            GenerateRequest {
-                channel: Some("https://packages.example.test".to_string()),
-                ..request.clone()
-            },
-            "--channel",
-        ),
-        (
-            GenerateRequest {
-                bioc_roots: ad_hoc,
-                ..request.clone()
-            },
-            "--bioc",
-        ),
-    ] {
-        let err = world.run_request(&request).await.expect_err("refused");
-        assert!(matches!(err, RecipeError::Usage(_)), "{err:?}");
-        assert!(err.to_string().contains(needle), "{needle:?} in: {err}");
-        assert!(!world.pins_path().exists());
-    }
 }

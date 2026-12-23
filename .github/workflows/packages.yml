@@ -21,8 +21,6 @@ name: Packages DAG CI & R2 Publish
 #   input of the recipe changed (`build.sh --kept-outputs`). The outputs of all
 #   branches stand in one directory with an age limit and a size limit. A run that
 #   publishes never reads them.
-#   With `recipes_from_run`, `plan` takes the recipes of an earlier run, because
-#   one new version on CRAN changes the inputs of each package that needs it.
 # - In `dry-run` mode, each builder builds each recipe that does not need a
 #   failed recipe (`build.sh --keep-going`), skips its package gate when a
 #   recipe failed, and fails at the end with the list in the job summary.
@@ -41,7 +39,7 @@ on:
       - "crates/inflexa-catalog/**"
       - "crates/inflexa-r-recipes/**"
       - "r-sources.toml"
-      - "r-published.json"
+      - "r-lock.json"
       - "images/Dockerfile"
   workflow_dispatch:
     inputs:
@@ -55,10 +53,6 @@ on:
           - "production"
       test_prefix:
         description: "Non-empty R2 bucket prefix for test-prefix mode (must be empty for production)"
-        type: string
-        default: ""
-      recipes_from_run:
-        description: "dry-run only: the ID of an earlier run, whose recipes this run takes. A later change of r-sources.toml, r-published.json, or the generator then has no effect"
         type: string
         default: ""
 
@@ -255,9 +249,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read
     outputs:
       channel_url: ${{ steps.plan.outputs.channel_url }}
       has_work: ${{ steps.plan.outputs.has_work }}
@@ -272,40 +263,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.recipes_from_run != '' && inputs.publish_mode == 'dry-run'
-        with:
-          name: dag-plan
-          path: ${{ runner.temp }}/earlier-plan
-          run-id: ${{ inputs.recipes_from_run }}
-          github-token: ${{ github.token }}
-
       - name: Validate dispatch parameters and plan absent DAG
         id: plan
         env:
           PUBLISH_MODE: ${{ inputs.publish_mode }}
           TEST_PREFIX: ${{ inputs.test_prefix }}
-          RECIPES_FROM_RUN: ${{ inputs.recipes_from_run }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ -n "${RECIPES_FROM_RUN}" && "${PUBLISH_MODE}" != "dry-run" ]]; then
-            echo "::error::recipes_from_run is only for publish_mode=dry-run"
-            exit 1
-          fi
-          if [[ -n "${RECIPES_FROM_RUN}" ]]; then
-            # A builder runs the scripts of these recipes, and a pull request of a fork can also upload a `dag-plan`.
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RECIPES_FROM_RUN}" \
-              | jq -e '.event == "workflow_dispatch" and .path == ".github/workflows/packages.yml"' >/dev/null || {
-              echo "::error::run ${RECIPES_FROM_RUN} is not a dispatch of packages.yml"
-              exit 1
-            }
-            # The artifact has the recipes of the absent packages only.
-            jq -e '[.skipped[][]] == []' "${RUNNER_TEMP}/earlier-plan/plan.json" >/dev/null || {
-              echo "::error::run ${RECIPES_FROM_RUN} has no recipe for a package that its channel had"
-              exit 1
-            }
-          fi
           cargo build --locked --release -p inflexa-catalog -p inflexa-r-recipes
           catalog_bin="${GITHUB_WORKSPACE}/target/release/inflexa-catalog"
           recipes_bin="${GITHUB_WORKSPACE}/target/release/inflexa-r-recipes"
@@ -339,14 +304,10 @@ jobs:
           "${catalog_bin}" check-lock --path pixi.lock
           # No --channel: dag-plan alone decides which packages the channel has, and it needs the
           # recipe of each package for the build order.
-          if [[ -n "${RECIPES_FROM_RUN}" ]]; then
-            mv -- "${RUNNER_TEMP}/earlier-plan/recipes-linux-64" "${RUNNER_TEMP}/recipes"
-          else
-            "${recipes_bin}" generate \
-              --sources r-sources.toml \
-              --published r-published.json \
-              --out "${RUNNER_TEMP}/recipes"
-          fi
+          "${recipes_bin}" generate \
+            --sources r-sources.toml \
+            --lock r-lock.json \
+            --out "${RUNNER_TEMP}/recipes"
 
           "${catalog_bin}" dag-plan \
             --recipes-dir "${RUNNER_TEMP}/recipes" \
@@ -360,7 +321,7 @@ jobs:
             echo "has_work=${has_work}"
           } >> "${GITHUB_OUTPUT}"
           {
-            echo "### DAG CI Plan (${PUBLISH_MODE}${RECIPES_FROM_RUN:+, recipes of run ${RECIPES_FROM_RUN}})"
+            echo "### DAG CI Plan (${PUBLISH_MODE})"
             echo '```json'
             cat "${RUNNER_TEMP}/plan/plan.json"
             echo '```'
@@ -371,8 +332,7 @@ jobs:
           name: dag-plan
           path: ${{ runner.temp }}/plan/
           if-no-files-found: error
-          # As long as `build.sh` keeps the outputs of these recipes (KEPT_OUTPUT_DAYS).
-          retention-days: 14
+          retention-days: 1
 
   precheck:
     name: Solve each planned recipe without a compiler

@@ -5,7 +5,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use inflexa_catalog::r_sources::{GitSource, GithubSource, RSources};
+use inflexa_catalog::r_lock::{LockedPackage, PublishedPin, RLock, bioconductor_archive_url};
+use inflexa_catalog::r_sources::{GitSource, GithubSource, validate_r_sources_file};
 use serde_json::Value as Json;
 use url::Url;
 
@@ -18,7 +19,7 @@ use crate::fetch::{
     channel_versions, gunzip_bounded, is_commit_sha, map_fetch_error, parse_github_ref,
     scan_tarball, url,
 };
-use crate::published::{self, Copied, Pin, Pins, Published, Row, Taken};
+use crate::published::{self, Copied, Published, Taken};
 use crate::recipe::Recipe;
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
@@ -26,6 +27,7 @@ use crate::resolve::{
 use crate::sysreqs::Mapped;
 use inflexa_catalog::r_sources::is_valid_r_name;
 use rattler_conda_types::Version;
+use rattler_digest::{Sha256, compute_file_digest};
 use tempfile::TempPath;
 
 pub const DEFAULT_BIOCONDUCTOR_VERSION: &str = "3.24";
@@ -37,19 +39,17 @@ type Result<T> = std::result::Result<T, RecipeError>;
 /// What the generator writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateRequest {
-    /// `r-sources.toml`. `None` for ad hoc roots only.
+    /// `r-sources.toml`, for a run of the catalog. It goes with `lock_path`
+    /// and with no ad hoc root.
     pub sources_path: Option<PathBuf>,
+    /// `r-lock.json`. An ad hoc run keeps its versions.
+    pub lock_path: Option<PathBuf>,
     pub cran_roots: Vec<String>,
     pub bioc_roots: Vec<String>,
     /// `owner/repo[/subdir][@ref]`.
     pub github_roots: Vec<String>,
     /// The channel whose packages are skipped, as a URL.
     pub channel: Option<String>,
-    /// `r-published.json`. `None` for the `SystemRequirements` rules only.
-    pub published_path: Option<PathBuf>,
-    /// Add the absent rows to `published_path` from the indexes of conda-forge
-    /// and bioconda, and drop the rows of the packages that left the closure.
-    pub update_published: bool,
     pub out_dir: PathBuf,
 }
 
@@ -66,6 +66,11 @@ pub struct GenerateReport {
     pub written: Vec<Written>,
     /// The conda names that the channel already has.
     pub skipped: Vec<String>,
+    /// The packages of an ad hoc closure that keep their locked version.
+    pub locked: Vec<String>,
+    /// The locked packages that an ad hoc run takes from another source, and
+    /// why.
+    pub moved: Vec<String>,
     /// The R package and the rules that its `SystemRequirements` matched
     /// without a `conda-forge` counterpart.
     pub unmapped: BTreeMap<String, Vec<String>>,
@@ -98,6 +103,12 @@ impl fmt::Display for GenerateReport {
         for skipped in &self.skipped {
             writeln!(f, "skipped {skipped}: the channel has this version")?;
         }
+        for locked in &self.locked {
+            writeln!(f, "locked {locked}: the lock has it")?;
+        }
+        for moved in &self.moved {
+            writeln!(f, "moved {}", Sanitized(moved))?;
+        }
         for (package, rules) in &self.unmapped {
             writeln!(
                 f,
@@ -114,36 +125,44 @@ impl fmt::Display for GenerateReport {
     }
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     /// A recipe that is ready to write. The run writes each recipe after all
     /// of them are built, so that a failure writes none.
     Built(Box<Built>),
     Skipped(String),
 }
 
-struct Built {
+pub(crate) struct Built {
     conda_name: String,
     version: String,
+    pub(crate) package: crate::resolve::Package,
+    /// The sha256 of the source archive, when the source is an archive.
+    pub(crate) sha256: Option<String>,
+    pub(crate) pin: Option<PublishedPin>,
     recipe: Recipe,
     /// The matched rules without a conda-forge counterpart, by R package.
     unmapped: BTreeMap<String, Vec<String>>,
     /// The files of the published recipe that the script needs.
     files: BTreeMap<String, Vec<u8>>,
-    /// The R package and the notes on its published recipe.
-    published: (String, Vec<String>),
-    /// The row of the package, when it has one.
-    row: Option<Row>,
+    /// What the report tells about the published recipe.
+    pub(crate) notes: Vec<String>,
 }
 
-/// The rows of a run.
-struct Rows<'a> {
-    pinned: &'a Pins,
-    /// The newest archive of each R package with no pinned row, for an update.
-    newest: Option<BTreeMap<String, Pin>>,
+/// What a run knows about a package before it reads the source.
+#[derive(Clone, Copy)]
+pub(crate) enum Known<'a> {
+    /// The row of the lock decides the bytes of the source and the published
+    /// recipe.
+    Row(&'a LockedPackage),
+    /// The package gets a new row, with the newest published archive by
+    /// lowercase R name.
+    NewRow(&'a BTreeMap<String, PublishedPin>),
+    /// An ad hoc package.
+    Nothing,
 }
 
 /// An explicit source of the catalog or of the command line.
-enum ExplicitSource {
+pub(crate) enum ExplicitSource {
     CatalogGithub(GithubSource),
     CatalogGit(GitSource),
     AdHocGithub(GitHubRef),
@@ -168,34 +187,94 @@ struct SourceFacts {
     archive: Option<Arc<TempPath>>,
 }
 
-/// What the row of one compiled package gives.
+/// What the published recipe of one compiled package gives.
 #[derive(Default)]
 struct FromPublished {
     taken: Option<Taken>,
     /// What the report tells about the package.
     notes: Vec<String>,
-    row: Row,
+    pin: Option<PublishedPin>,
 }
 
 /// The state of one run.
-struct Run<'a> {
-    fetch: &'a dyn Fetch,
+pub(crate) struct Run<'a> {
+    pub(crate) fetch: &'a dyn Fetch,
     bioc_version: String,
-    out_dir: PathBuf,
-    download_dir: PathBuf,
-    report: GenerateReport,
-    explicit: BTreeMap<String, ExplicitPackage>,
+    download_dir: tempfile::TempDir,
+    pub(crate) report: GenerateReport,
+    pub(crate) explicit: BTreeMap<String, ExplicitPackage>,
     archive_facts: BTreeMap<String, ArchiveFacts>,
     /// Each name that a source gives, with that source, by lowercase name.
-    seen: BTreeMap<String, String>,
+    pub(crate) seen: BTreeMap<String, String>,
     /// The `Remotes:` repositories that a round tried, so that the next round
     /// tries each one time.
     tried_remotes: BTreeSet<String>,
+    /// The packages that keep their row, by lowercase name. `None` for an ad
+    /// hoc run without a lock, which compares no constraint.
+    pub(crate) locked: Option<BTreeMap<String, crate::resolve::Package>>,
+    /// The locked packages that left `locked`, and why.
+    pub(crate) moved: BTreeMap<String, Moved>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Moved {
+    pub(crate) from: crate::resolve::Package,
+    pub(crate) reason: String,
+}
+
+impl<'a> Run<'a> {
+    pub(crate) fn new(fetch: &'a dyn Fetch, bioc_version: &str) -> Result<Self> {
+        Ok(Self {
+            fetch,
+            bioc_version: bioc_version.to_string(),
+            download_dir: tempfile::tempdir().map_err(|err| RecipeError::io("temp-dir", err))?,
+            report: GenerateReport::default(),
+            explicit: BTreeMap::new(),
+            archive_facts: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            tried_remotes: BTreeSet::new(),
+            locked: None,
+            moved: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn is_locked(&self, key: &str) -> bool {
+        self.locked
+            .as_ref()
+            .is_some_and(|locked| locked.contains_key(key))
+    }
+
+    /// Take the row of `key` out of the run, so that another source gives the
+    /// package.
+    pub(crate) fn unlock(&mut self, key: &str, reason: String) {
+        if let Some(package) = self.locked.as_mut().and_then(|locked| locked.remove(key)) {
+            self.moved.insert(
+                key.to_string(),
+                Moved {
+                    from: package,
+                    reason,
+                },
+            );
+        }
+    }
+
+    /// Undo `unlock`.
+    fn relock(&mut self, key: &str) {
+        if let Some(moved) = self.moved.remove(key)
+            && let Some(locked) = &mut self.locked
+        {
+            locked.insert(key.to_string(), moved.from);
+        }
+    }
 }
 
 /// One rule for each name: a second source of a name fails the run and names
 /// both sources.
-fn refuse_duplicate(seen: &mut BTreeMap<String, String>, name: &str, label: String) -> Result<()> {
+pub(crate) fn refuse_duplicate(
+    seen: &mut BTreeMap<String, String>,
+    name: &str,
+    label: String,
+) -> Result<()> {
     let key = name.to_ascii_lowercase();
     if let Some(first) = seen.get(&key) {
         return Err(RecipeError::DuplicateName {
@@ -213,79 +292,35 @@ fn refuse_duplicate(seen: &mut BTreeMap<String, String>, name: &str, label: Stri
 /// effect with an argument that skipped its check.
 #[derive(Debug)]
 pub struct ValidatedRequest {
-    sources: Option<RSources>,
-    cran_roots: Vec<String>,
-    bioc_roots: Vec<String>,
-    github_roots: Vec<GitHubRef>,
+    packages: Packages,
     /// The channel, and the label that names it in an error.
     channel: Option<(Url, String)>,
-    /// `None` for the `SystemRequirements` rules only.
-    published: Option<PublishedRequest>,
     out_dir: PathBuf,
-    /// The names of the catalog lists and of the index roots.
-    seen: BTreeMap<String, String>,
 }
 
+/// What selects the packages of a run.
 #[derive(Debug)]
-struct PublishedRequest {
-    pins: Pins,
-    /// The file to write, for an update.
-    update: Option<PathBuf>,
+enum Packages {
+    /// Each row of a lock that agrees with `r-sources.toml`.
+    Catalog(RLock),
+    /// The closure of the roots.
+    AdHoc {
+        cran_roots: Vec<String>,
+        bioc_roots: Vec<String>,
+        github_roots: Vec<GitHubRef>,
+        lock: Option<RLock>,
+        /// The names of the index roots.
+        seen: BTreeMap<String, String>,
+    },
 }
 
-/// An update writes the rows of the compiled closure of the catalog: a root
-/// next to the catalog would add rows, and a channel would leave rows out.
-fn validate_published(request: &GenerateRequest) -> Result<Option<PublishedRequest>> {
-    let Some(path) = &request.published_path else {
-        if request.update_published {
-            return Err(RecipeError::usage("--update-published needs --published"));
-        }
-        return Ok(None);
-    };
-    if !request.update_published {
-        return Ok(Some(PublishedRequest {
-            pins: Pins::read(path)?,
-            update: None,
-        }));
-    }
-    if request.sources_path.is_none() {
-        return Err(RecipeError::usage("--update-published needs --sources"));
-    }
-    for (flag, given) in [
-        ("--channel", request.channel.is_some()),
-        ("--cran", !request.cran_roots.is_empty()),
-        ("--bioc", !request.bioc_roots.is_empty()),
-        ("--github", !request.github_roots.is_empty()),
-    ] {
-        if given {
-            return Err(RecipeError::usage(format!(
-                "--update-published does not go with {flag}: it changes the set of rows"
-            )));
-        }
-    }
-    let exists = path
-        .try_exists()
-        .map_err(|err| RecipeError::io(path.display(), err))?;
-    Ok(Some(PublishedRequest {
-        pins: if exists {
-            Pins::read(path)?
-        } else {
-            Pins::default()
-        },
-        update: Some(path.clone()),
-    }))
+pub(crate) fn sources_error(err: inflexa_catalog::CatalogError) -> RecipeError {
+    RecipeError::Sources(err.to_string())
 }
 
 /// Check each argument of the request and make the output directory. It
 /// reads no network.
 pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
-    let sources = match &request.sources_path {
-        Some(path) => Some(
-            inflexa_catalog::r_sources::validate_r_sources_file(path)
-                .map_err(|err| RecipeError::Sources(err.to_string()))?,
-        ),
-        None => None,
-    };
     let github_roots = request
         .github_roots
         .iter()
@@ -297,21 +332,33 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let catalog_has_roots = sources.as_ref().is_some_and(|sources| {
-        !(sources.github.is_empty()
-            && sources.git.is_empty()
-            && sources.cran.is_empty()
-            && sources.bioc.is_empty())
-    });
-    if !catalog_has_roots
-        && github_roots.is_empty()
-        && request.cran_roots.is_empty()
-        && request.bioc_roots.is_empty()
-    {
-        return Err(RecipeError::usage(
-            "no roots: pass --sources, --cran, --bioc, or --github",
-        ));
+    let ad_hoc = [
+        ("--cran", !request.cran_roots.is_empty()),
+        ("--bioc", !request.bioc_roots.is_empty()),
+        ("--github", !request.github_roots.is_empty()),
+    ];
+    let first_root = ad_hoc.iter().find(|(_, given)| *given);
+    let sources = match (&request.sources_path, &request.lock_path, first_root) {
+        (None, _, None) => {
+            return Err(RecipeError::usage(
+                "no roots: pass --sources with --lock, or --cran, --bioc, or --github",
+            ));
+        }
+        (Some(_), _, Some((flag, _))) => {
+            return Err(RecipeError::usage(format!(
+                "--sources does not go with {flag}: a run of the catalog takes each package from --lock"
+            )));
+        }
+        (Some(path), _, None) => Some(validate_r_sources_file(path).map_err(sources_error)?),
+        (None, _, Some(_)) => None,
+    };
+    if sources.is_some() && request.lock_path.is_none() {
+        return Err(RecipeError::usage("--sources needs --lock"));
     }
+    let lock = match &request.lock_path {
+        Some(path) => Some(RLock::read(path).map_err(sources_error)?),
+        None => None,
+    };
     for name in request.cran_roots.iter().chain(&request.bioc_roots) {
         if !is_valid_r_name(name) {
             return Err(RecipeError::usage(format!(
@@ -327,8 +374,7 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
         }
         None => None,
     };
-    let published = validate_published(request)?;
-    let mut seen = sources.as_ref().map(catalog_names).unwrap_or_default();
+    let mut seen = BTreeMap::new();
     for (flag, names) in [
         ("--cran", &request.cran_roots),
         ("--bioc", &request.bioc_roots),
@@ -337,138 +383,99 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
             refuse_duplicate(&mut seen, name, format!("{flag} root {name}"))?;
         }
     }
+    let packages = match (sources, lock) {
+        (Some(sources), Some(lock)) => {
+            lock.check(&sources).map_err(sources_error)?;
+            Packages::Catalog(lock)
+        }
+        (_, lock) => Packages::AdHoc {
+            cran_roots: request.cran_roots.clone(),
+            bioc_roots: request.bioc_roots.clone(),
+            github_roots,
+            lock,
+            seen,
+        },
+    };
     std::fs::create_dir_all(&request.out_dir)
         .map_err(|err| RecipeError::io(request.out_dir.display(), err))?;
     Ok(ValidatedRequest {
-        sources,
-        cran_roots: request.cran_roots.clone(),
-        bioc_roots: request.bioc_roots.clone(),
-        github_roots,
+        packages,
         channel,
-        published,
         out_dir: request.out_dir.clone(),
-        seen,
     })
 }
 
-/// Generate the recipes of the closure of the roots.
+/// Generate the recipes of the packages that the request selects.
 pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<GenerateReport> {
-    let bioc_version = request
-        .sources
-        .as_ref()
-        .map(|sources| sources.bioconductor.clone())
-        .unwrap_or_else(|| DEFAULT_BIOCONDUCTOR_VERSION.to_string());
-    let download_dir = tempfile::tempdir().map_err(|err| RecipeError::io("temp-dir", err))?;
-    let mut run = Run {
-        fetch,
-        bioc_version,
-        out_dir: request.out_dir.clone(),
-        download_dir: download_dir.path().to_path_buf(),
-        report: GenerateReport::default(),
-        explicit: BTreeMap::new(),
-        archive_facts: BTreeMap::new(),
-        seen: request.seen.clone(),
-        tried_remotes: BTreeSet::new(),
+    let (mut run, packages) = match &request.packages {
+        Packages::Catalog(lock) => (
+            Run::new(fetch, &lock.bioconductor)?,
+            lock.packages
+                .iter()
+                .map(|row| (row.into(), Known::Row(row)))
+                .collect(),
+        ),
+        Packages::AdHoc {
+            cran_roots,
+            bioc_roots,
+            github_roots,
+            lock,
+            seen,
+        } => {
+            let bioc_version = lock
+                .as_ref()
+                .map_or(DEFAULT_BIOCONDUCTOR_VERSION, |lock| &lock.bioconductor);
+            let mut run = Run::new(fetch, bioc_version)?;
+            run.seen = seen.clone();
+            run.locked = lock.as_ref().map(|lock| {
+                lock.packages
+                    .iter()
+                    .map(|row| (row.key(), row.into()))
+                    .collect()
+            });
+            let closure = ad_hoc_closure(&mut run, cran_roots, bioc_roots, github_roots).await?;
+            let mut packages: Vec<(crate::resolve::Package, Known<'_>)> = Vec::new();
+            for (key, package) in closure.packages {
+                if run.is_locked(&key) {
+                    run.report.locked.push(format!("r-{key}"));
+                    continue;
+                }
+                if let Some(Moved { from, reason }) = run.moved.get(&key) {
+                    run.report.moved.push(format!(
+                        "r-{key} {} -> {}: {reason}",
+                        from.r_version, package.r_version
+                    ));
+                }
+                packages.push((package, Known::Nothing));
+            }
+            (run, packages)
+        }
     };
 
-    let mut explicit_sources = Vec::new();
-    let mut roots = Vec::new();
-    if let Some(sources) = &request.sources {
-        for entry in &sources.github {
-            explicit_sources.push(ExplicitSource::CatalogGithub(entry.clone()));
-        }
-        for entry in &sources.git {
-            explicit_sources.push(ExplicitSource::CatalogGit(entry.clone()));
-        }
-        for name in &sources.cran {
-            roots.push(Root::Cran(name.clone()));
-        }
-        for name in &sources.bioc {
-            roots.push(Root::Bioc(name.clone()));
-        }
-    }
-    for root in &request.github_roots {
-        explicit_sources.push(ExplicitSource::AdHocGithub(root.clone()));
-    }
-
-    let (cran, bioc) = fetch_indexes(fetch, &run.bioc_version).await?;
-
-    load_explicit(&mut run, &explicit_sources).await?;
-    roots.extend(run.explicit.keys().cloned().map(Root::Explicit));
-    for name in &request.cran_roots {
-        if cran.contains_key(&name.to_ascii_lowercase()) {
-            roots.push(Root::Cran(name.clone()));
-        } else if archive_root(&mut run, name).await? {
-            roots.push(Root::Explicit(name.to_ascii_lowercase()));
-        } else {
-            roots.push(Root::Cran(name.clone()));
-        }
-    }
-    for name in &request.bioc_roots {
-        roots.push(Root::Bioc(name.clone()));
-    }
-
-    let closure = resolve_with_remotes(&mut run, &cran, &bioc, &roots).await?;
-
-    let conda_names: BTreeSet<String> = closure
-        .iter()
-        .map(|package| format!("r-{}", package.name.to_ascii_lowercase()))
-        .collect();
     let channel = match &request.channel {
-        Some((url, label)) => channel_versions(fetch, url, &conda_names)
-            .await
-            .map_err(|err| map_fetch_error(label, err))?,
+        Some((url, label)) => {
+            let names = packages
+                .iter()
+                .map(|(package, _)| conda_name(package))
+                .collect();
+            channel_versions(fetch, url, &names)
+                .await
+                .map_err(|err| map_fetch_error(label, err))?
+        }
         None => ChannelVersions::default(),
     };
-
-    let rows = match &request.published {
-        None => None,
-        Some(PublishedRequest { pins, update }) => {
-            let newest = if update.is_some() {
-                let names = conda_names
-                    .iter()
-                    .filter(|name| !pins.0.contains_key(*name))
-                    .filter_map(|name| Some(name.strip_prefix("r-")?.to_string()))
-                    .collect();
-                Some(published::newest(fetch, &names).await?)
-            } else {
-                None
-            };
-            Some(Rows {
-                pinned: pins,
-                newest,
-            })
-        }
-    };
-
-    let context = BuildContext {
-        bioc_version: run.bioc_version.clone(),
-    };
-    let packages: Vec<crate::resolve::Package> = closure.iter().cloned().collect();
-    // The first error drops the futures in flight, so that no other archive
-    // downloads after a failure.
-    let outcomes: Vec<Outcome> = stream::iter(packages)
-        .map(|package| generate_package(&run, &context, &channel, rows.as_ref(), package))
-        .buffer_unordered(MAX_CONCURRENT_DOWNLOADS)
-        .try_collect()
-        .await?;
-    let mut built = Vec::new();
-    for outcome in outcomes {
-        match outcome {
-            Outcome::Built(built_recipe) => built.push(built_recipe),
-            Outcome::Skipped(conda_name) => run.report.skipped.push(conda_name),
-        }
-    }
-    let mut pins = Pins::default();
-    for built in built {
-        let path = write_recipe(&run.out_dir, &built)?;
+    for outcome in generate_packages(&run, &channel, packages).await? {
+        let built = match outcome {
+            Outcome::Built(built) => built,
+            Outcome::Skipped(conda_name) => {
+                run.report.skipped.push(conda_name);
+                continue;
+            }
+        };
+        let path = write_recipe(&request.out_dir, &built)?;
         run.report.unmapped.extend(built.unmapped);
-        let (package, notes) = built.published;
-        if !notes.is_empty() {
-            run.report.published.insert(package, notes);
-        }
-        if let Some(row) = built.row {
-            pins.0.insert(built.conda_name.clone(), row);
+        if !built.notes.is_empty() {
+            run.report.published.insert(built.package.name, built.notes);
         }
         run.report.written.push(Written {
             conda_name: built.conda_name,
@@ -476,12 +483,6 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             noarch: built.recipe.build.noarch.is_some(),
             path,
         });
-    }
-    if let Some(PublishedRequest {
-        update: Some(path), ..
-    }) = &request.published
-    {
-        write_file(path, pins.to_string().as_bytes())?;
     }
     run.report
         .written
@@ -492,14 +493,225 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
     Ok(run.report)
 }
 
+fn conda_name(package: &crate::resolve::Package) -> String {
+    format!("r-{}", package.name.to_ascii_lowercase())
+}
+
+/// The closure of the ad hoc roots. A root that has a row keeps it.
+async fn ad_hoc_closure(
+    run: &mut Run<'_>,
+    cran_roots: &[String],
+    bioc_roots: &[String],
+    github_roots: &[GitHubRef],
+) -> Result<crate::resolve::Closure> {
+    let (cran, bioc) = fetch_indexes(run.fetch, &run.bioc_version).await?;
+    let sources: Vec<ExplicitSource> = github_roots
+        .iter()
+        .cloned()
+        .map(ExplicitSource::AdHocGithub)
+        .collect();
+    load_explicit(run, &sources).await?;
+    let mut roots: Vec<Root> = run.explicit.keys().cloned().map(Root::Explicit).collect();
+    roots.extend(cran_roots.iter().cloned().map(Root::Cran));
+    roots.extend(bioc_roots.iter().cloned().map(Root::Bioc));
+    let closure = resolve_locked(run, &cran, &bioc, &roots, Constraints::OfLocked).await?;
+    for package in closure.iter() {
+        if let Origin::CranArchive { file } = &package.origin {
+            let line = format!("{} -> {file}", package.name);
+            run.report.archives.push(line);
+        }
+    }
+    Ok(closure)
+}
+
+/// Read each CRAN root that the index lacks and that is not locked from the
+/// CRAN archive. A root that the archive also lacks stays unresolved.
+async fn load_archived_roots(run: &mut Run<'_>, cran: &Index, roots: &[Root]) -> Result<()> {
+    for root in roots {
+        if let Root::Cran(name) = root {
+            let key = name.to_ascii_lowercase();
+            let given = cran.contains_key(&key) || run.explicit.contains_key(&key);
+            if !given && !run.is_locked(&key) {
+                archive_root(run, name).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The constraints that a closure must satisfy. Only a user install
+/// (`OfLocked`) reads a root that CRAN archived: the lock takes no such source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Constraints {
+    /// Each one, for the lock of the catalog. A git package never moves,
+    /// because `r-sources.toml` decides its commit.
+    All,
+    /// Those with a locked package on one side, for a user install. A run
+    /// without the lock compares no constraint of two live packages.
+    OfLocked,
+}
+
+/// Resolve the closure of `roots`. A locked package keeps its version, unless
+/// a constraint of the closure needs another one.
+///
+/// A user install that resolves without the lock also resolves with it: when
+/// the locked packages make the resolution fail, all of them leave the locked
+/// ones, and then each one that the closure accepts comes back.
+pub(crate) async fn resolve_locked(
+    run: &mut Run<'_>,
+    cran: &Index,
+    bioc: &Index,
+    roots: &[Root],
+    constraints: Constraints,
+) -> Result<crate::resolve::Closure> {
+    if run.locked.is_none() {
+        return resolve_with_remotes(run, cran, bioc, roots, constraints).await;
+    }
+    let requested: BTreeSet<String> = run.moved.keys().cloned().collect();
+    let mut closure = match unlock_violated(run, cran, bioc, roots, constraints).await {
+        Err(RecipeError::Source(_) | RecipeError::Unresolved { .. })
+            if constraints == Constraints::OfLocked =>
+        {
+            let locked: Vec<String> = run
+                .locked
+                .iter()
+                .flat_map(BTreeMap::keys)
+                .cloned()
+                .collect();
+            for key in locked {
+                let reason = "the closure does not resolve with the locked version";
+                run.unlock(&key, reason.to_string());
+            }
+            // An earlier round can have read a repository whose package was
+            // locked then.
+            run.tried_remotes.clear();
+            resolve_with_remotes(run, cran, bioc, roots, constraints).await?
+        }
+        result => result?,
+    };
+    // The package that moved a row can leave the closure in a later round. Thus
+    // each row that moved must fail again with its locked version. Each turn of
+    // the loop has fewer moved rows than the turn before it.
+    loop {
+        let (inside, outside): (Vec<String>, Vec<String>) = run
+            .moved
+            .keys()
+            .filter(|key| !requested.contains(*key))
+            .cloned()
+            .partition(|key| closure.get(key).is_some());
+        for key in outside {
+            run.relock(&key);
+        }
+        let mut restored = false;
+        for key in inside {
+            let (locked, moved) = (run.locked.clone(), run.moved.clone());
+            run.relock(&key);
+            match unlock_known(run, cran, bioc, roots, constraints) {
+                Ok(next) if run.moved.len() <= moved.len() => {
+                    restored |= run.moved.len() < moved.len();
+                    closure = next;
+                }
+                Ok(_) | Err(_) => (run.locked, run.moved) = (locked, moved),
+            }
+        }
+        if !restored {
+            return Ok(closure);
+        }
+    }
+}
+
+/// Take each locked package that violates a constraint out of the locked ones,
+/// and resolve again, until the closure satisfies the constraints.
+async fn unlock_violated(
+    run: &mut Run<'_>,
+    cran: &Index,
+    bioc: &Index,
+    roots: &[Root],
+    constraints: Constraints,
+) -> Result<crate::resolve::Closure> {
+    loop {
+        let closure = resolve_with_remotes(run, cran, bioc, roots, constraints).await?;
+        if !unlock_round(run, &closure, constraints)? {
+            return Ok(closure);
+        }
+    }
+}
+
+/// `unlock_violated` with the sources that the run has already. It reads no
+/// network.
+fn unlock_known(
+    run: &mut Run<'_>,
+    cran: &Index,
+    bioc: &Index,
+    roots: &[Root],
+    constraints: Constraints,
+) -> Result<crate::resolve::Closure> {
+    loop {
+        let closure = resolve_known(run, cran, bioc, roots)?;
+        if !unlock_round(run, &closure, constraints)? {
+            return Ok(closure);
+        }
+    }
+}
+
+/// Unlock each package of `closure` that violates a constraint. Returns whether
+/// a package left the locked ones.
+fn unlock_round(
+    run: &mut Run<'_>,
+    closure: &crate::resolve::Closure,
+    constraints: Constraints,
+) -> Result<bool> {
+    let mut unlocked = BTreeSet::new();
+    for (package, dependency, needed) in closure.violations()? {
+        let key = needed.name.to_ascii_lowercase();
+        if unlocked.contains(&key) {
+            continue;
+        }
+        let is_git = matches!(needed.origin, Origin::GitHub { .. } | Origin::Git { .. });
+        let is_pinned = is_git && constraints == Constraints::All;
+        let reason = format!("{} needs {dependency}", package.name);
+        if run.is_locked(&key) && !is_pinned {
+            run.unlock(&key, reason);
+            unlocked.insert(key);
+        } else if constraints == Constraints::All
+            || run.is_locked(&package.name.to_ascii_lowercase())
+        {
+            let source = if is_git {
+                "the pinned commit has"
+            } else {
+                "the newest version is"
+            };
+            return Err(RecipeError::source(format!(
+                "{reason}, and {source} {} {}",
+                needed.name, needed.r_version
+            )));
+        }
+    }
+    Ok(!unlocked.is_empty())
+}
+
+/// The recipe of each package, at most `MAX_CONCURRENT_DOWNLOADS` at the same
+/// time. The first error drops the futures in flight, so that no other archive
+/// downloads after a failure.
+pub(crate) async fn generate_packages(
+    run: &Run<'_>,
+    channel: &ChannelVersions,
+    packages: Vec<(crate::resolve::Package, Known<'_>)>,
+) -> Result<Vec<Outcome>> {
+    stream::iter(packages)
+        .map(|(package, known)| generate_package(run, channel, known, package))
+        .buffer_unordered(MAX_CONCURRENT_DOWNLOADS)
+        .try_collect()
+        .await
+}
+
 async fn generate_package(
     run: &Run<'_>,
-    context: &BuildContext,
     channel: &ChannelVersions,
-    rows: Option<&Rows<'_>>,
+    known: Known<'_>,
     package: crate::resolve::Package,
 ) -> Result<Outcome> {
-    let conda_name = format!("r-{}", package.name.to_ascii_lowercase());
+    let conda_name = conda_name(&package);
     let version = Version::from_str(&package.version).map_err(|err| {
         RecipeError::source(format!(
             "{}: {} is not a conda version: {err}",
@@ -514,22 +726,18 @@ async fn generate_package(
         has_src,
         description,
         archive,
-    } = package_facts(run, &package).await?;
+    } = package_facts(run, known, &package).await?;
     let override_ = crate::sysreqs::override_for(&package.name);
-    let has_row = is_compiled(&package, description.needs_compilation, has_src)
+    let takes_published = is_compiled(&package, description.needs_compilation, has_src)
         && !override_
             .as_ref()
             .is_some_and(|override_| override_.replaces_published);
-    let from_row = match rows.filter(|_| has_row) {
-        Some(rows) => {
-            let archive = archive.as_deref().map(|path| &**path);
-            Some(take_published(run, rows, &conda_name, &package, archive).await?)
-        }
-        None => None,
+    let FromPublished { taken, notes, pin } = if takes_published {
+        take_published(run, known, &conda_name, &package, archive.as_deref()).await?
+    } else {
+        FromPublished::default()
     };
     drop(archive);
-    let row = from_row.as_ref().map(|from| from.row.clone());
-    let FromPublished { taken, notes, .. } = from_row.unwrap_or_default();
     let rules = match &taken {
         Some(_) => Mapped::default(),
         None => description
@@ -551,7 +759,9 @@ async fn generate_package(
             description: &description.description,
             url: description.url.as_deref(),
         },
-        context,
+        &BuildContext {
+            bioc_version: run.bioc_version.clone(),
+        },
     )?;
     let covered = override_.map_or(&[][..], |override_| override_.covers);
     let unmapped: Vec<String> = rules
@@ -566,51 +776,48 @@ async fn generate_package(
     };
     Ok(Outcome::Built(Box::new(Built {
         conda_name,
-        version: package.version,
+        version: package.version.clone(),
+        package,
+        sha256,
+        pin,
         recipe,
         unmapped,
         files: taken
             .and_then(|taken| taken.copied)
             .map(|Copied { files, .. }| files)
             .unwrap_or_default(),
-        published: (package.name, notes),
-        row,
+        notes,
     })))
 }
 
 async fn take_published(
     run: &Run<'_>,
-    rows: &Rows<'_>,
+    known: Known<'_>,
     conda_name: &str,
     package: &crate::resolve::Package,
-    archive: Option<&Path>,
+    archive: Option<&TempPath>,
 ) -> Result<FromPublished> {
-    let (row, is_new) = match (rows.pinned.0.get(conda_name), &rows.newest) {
-        (Some(row), _) => (row.as_ref(), false),
-        (None, Some(newest)) => (newest.get(&package.name.to_ascii_lowercase()), true),
-        (None, None) => {
-            return Err(RecipeError::source(format!(
-                "{conda_name} has no row in r-published.json: run `inflexa-r-recipes generate --sources r-sources.toml --published r-published.json --update-published`"
-            )));
-        }
+    let (pin, is_new) = match known {
+        Known::Row(row) => (row.published.as_ref(), false),
+        Known::NewRow(newest) => (newest.get(&package.name.to_ascii_lowercase()), true),
+        Known::Nothing => (None, false),
     };
-    let Some(pin) = row else {
+    let Some(pin) = pin else {
         return Ok(FromPublished::default());
     };
     let path = temp_path(run, &format!("{conda_name}.conda"))?;
     match published::fetch_recipe(run.fetch, pin, conda_name, &path).await? {
         Published::Usable(recipe) => {
-            let mut taken = recipe.take(package, archive)?;
+            let mut taken = recipe.take(package, archive.map(|path| &**path))?;
             Ok(FromPublished {
                 notes: std::mem::take(&mut taken.notes),
                 taken: Some(taken),
-                row: Some(pin.clone()),
+                pin: Some(pin.clone()),
             })
         }
         Published::Unusable(reason) if is_new => Ok(FromPublished {
-            taken: None,
             notes: vec![format!("no published recipe is pinned: {reason}")],
-            row: None,
+            ..FromPublished::default()
         }),
         Published::Unusable(reason) => Err(RecipeError::source(format!(
             "{conda_name}: the pinned archive has no usable recipe: {reason}"
@@ -620,21 +827,27 @@ async fn take_published(
 
 /// A file of the download directory that goes with the returned value.
 fn temp_path(run: &Run<'_>, file: &str) -> Result<TempPath> {
-    let path = run.download_dir.join(file);
+    let path = run.download_dir.path().join(file);
     TempPath::try_from_path(&path).map_err(|err| RecipeError::io(path.display(), err))
 }
 
-async fn package_facts(run: &Run<'_>, package: &crate::resolve::Package) -> Result<SourceFacts> {
+async fn package_facts(
+    run: &Run<'_>,
+    known: Known<'_>,
+    package: &crate::resolve::Package,
+) -> Result<SourceFacts> {
     let key = package.name.to_ascii_lowercase();
     match &package.origin {
         Origin::GitHub { .. } | Origin::Git { .. } => {
-            let explicit = run.explicit.get(&key).ok_or_else(|| {
-                RecipeError::source(format!("no DESCRIPTION for {}", package.name))
-            })?;
+            let explicit = match run.explicit.get(&key) {
+                Some(explicit) => explicit.clone(),
+                None => read_explicit(run.fetch, package.origin.clone(), &package.name).await?,
+            };
+            verify_description(package, &explicit.description, known)?;
             Ok(SourceFacts {
                 sha256: None,
                 has_src: explicit.has_src,
-                description: explicit.description.clone(),
+                description: explicit.description,
                 archive: None,
             })
         }
@@ -682,11 +895,32 @@ async fn package_facts(run: &Run<'_>, package: &crate::resolve::Package) -> Resu
                         .join(" or ")
                 )));
             };
+            if let Known::Row(row) = known
+                && let Some(expected) = row.source.sha256()
+            {
+                let sha256 = compute_file_digest::<Sha256>(&tarball)
+                    .map(hex::encode)
+                    .map_err(|err| RecipeError::io(tarball.display(), err))?;
+                if sha256 != expected {
+                    return Err(RecipeError::source(format!(
+                        "{}: {fetched} has the sha256 {sha256}, and r-lock.json says {expected}",
+                        package.name
+                    )));
+                }
+            }
             let facts = scan(&tarball, fetched.as_str(), &package.name)?;
             let file = format!("{fetched}/DESCRIPTION");
             let description =
                 Description::parse(&text_to_string(&facts.description, &file)?, &file)?;
-            verify_archive(package, &description, &facts)?;
+            verify_description(package, &description, known)?;
+            if let Some(md5sum) = &package.md5sum
+                && !md5sum.eq_ignore_ascii_case(&facts.md5)
+            {
+                return Err(RecipeError::source(format!(
+                    "the source archive of {} has md5 {}, the index says {md5sum}",
+                    package.name, facts.md5
+                )));
+            }
             Ok(SourceFacts {
                 sha256: Some(facts.sha256),
                 has_src: facts.has_src,
@@ -712,31 +946,27 @@ fn scan(tarball: &Path, url: &str, label: &str) -> Result<TarballFacts> {
     })
 }
 
-/// The archive of an index package must agree with its `PACKAGES` record on
-/// the name, the version, the `MD5sum`, and the dependencies, which the
-/// closure takes from the record.
-fn verify_archive(
+/// The source of a package must agree with the record that the closure used, a
+/// row of the lock or a record of `PACKAGES`, on the name, the version, and
+/// the dependencies.
+fn verify_description(
     package: &crate::resolve::Package,
     description: &Description,
-    facts: &TarballFacts,
+    known: Known<'_>,
 ) -> Result<()> {
+    let record = match known {
+        Known::Row(_) => "r-lock.json",
+        Known::NewRow(_) | Known::Nothing => "the index",
+    };
     if !description.name.eq_ignore_ascii_case(&package.name)
         || description.version != package.version
     {
         return Err(RecipeError::source(format!(
-            "the source archive of {} holds {} {}, the index says {} {}",
+            "the source archive of {} holds {} {}, {record} says {} {}",
             package.name, description.name, description.r_version, package.name, package.r_version
         )));
     }
-    if let Some(md5sum) = &package.md5sum
-        && !md5sum.eq_ignore_ascii_case(&facts.md5)
-    {
-        return Err(RecipeError::source(format!(
-            "the source archive of {} has md5 {}, the index says {md5sum}",
-            package.name, facts.md5
-        )));
-    }
-    for (field, index, archive) in [
+    for (field, recorded, archive) in [
         ("Depends", &package.depends, &description.depends),
         ("Imports", &package.imports, &description.imports),
         ("LinkingTo", &package.linking_to, &description.linking_to),
@@ -744,10 +974,10 @@ fn verify_archive(
         let set = |dependencies: &[Dependency]| -> BTreeSet<String> {
             dependencies.iter().map(Dependency::conda_spec).collect()
         };
-        let (index, archive) = (set(index), set(archive));
-        if index != archive {
+        let (recorded, archive) = (set(recorded), set(archive));
+        if recorded != archive {
             return Err(RecipeError::source(format!(
-                "the source archive of {} has {field} {archive:?}, the index says {index:?}",
+                "the source archive of {} has {field} {archive:?}, {record} says {recorded:?}",
                 package.name
             )));
         }
@@ -756,7 +986,7 @@ fn verify_archive(
 }
 
 /// The URLs of the source archive of an index package, in the order to try:
-/// CRAN first serves the current `src/contrib`, then the `Archive/`.
+/// the current `src/contrib`, then the `Archive/`.
 fn archive_urls(
     name: &str,
     r_version: &str,
@@ -769,10 +999,14 @@ fn archive_urls(
             format!("{CRAN_URL}/src/contrib/{file}"),
             format!("{CRAN_URL}/src/contrib/Archive/{name}/{file}"),
         ],
-        Some(repo) => vec![format!(
-            "{BIOCONDUCTOR_URL}/{bioc_version}/{}/src/contrib/{file}",
-            bioc_path(repo)
-        )],
+        Some(repo) => {
+            let first = format!(
+                "{BIOCONDUCTOR_URL}/{bioc_version}/{}/src/contrib/{file}",
+                bioc_path(repo)
+            );
+            let archive = bioconductor_archive_url(&first);
+            std::iter::once(first).chain(archive).collect()
+        }
     };
     urls.into_iter().map(url).collect()
 }
@@ -786,7 +1020,7 @@ fn text_to_string(bytes: &[u8], file: &str) -> Result<String> {
 
 /// The indexes of CRAN and of the three Bioconductor repositories, by
 /// lowercase name.
-async fn fetch_indexes(fetch: &dyn Fetch, bioc_version: &str) -> Result<(Index, Index)> {
+pub(crate) async fn fetch_indexes(fetch: &dyn Fetch, bioc_version: &str) -> Result<(Index, Index)> {
     let mut cran: Index = BTreeMap::new();
     let mut bioc: Index = BTreeMap::new();
     let entries = fetch_gzipped_index(
@@ -901,24 +1135,9 @@ async fn github_default_branch(
     Ok(branch.to_string())
 }
 
-/// The names of the catalog lists, with the section that gives each one.
-fn catalog_names(sources: &RSources) -> BTreeMap<String, String> {
-    let mut names = BTreeMap::new();
-    for name in &sources.cran {
-        names.insert(name.to_ascii_lowercase(), "cran".to_string());
-    }
-    for name in &sources.bioc {
-        names.insert(name.to_ascii_lowercase(), "bioc".to_string());
-    }
-    for entry in &sources.git {
-        names.insert(entry.name.to_ascii_lowercase(), "git".to_string());
-    }
-    names
-}
-
 /// Read each explicit source: resolve its commit, read its `DESCRIPTION`,
 /// refuse a name that two sources give.
-async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource]) -> Result<()> {
+pub(crate) async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource]) -> Result<()> {
     for source in sources {
         let (origin, label, declared_name) = match source {
             ExplicitSource::CatalogGithub(entry) => {
@@ -934,22 +1153,10 @@ async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource]) -> Result<
                         )));
                     }
                 }
-                (
-                    Origin::GitHub {
-                        repo: entry.repo.clone(),
-                        subdir: entry.subdir.clone(),
-                        commit: entry.commit.clone(),
-                    },
-                    label,
-                    None,
-                )
+                (Origin::from(entry), label, None)
             }
             ExplicitSource::CatalogGit(entry) => (
-                Origin::Git {
-                    url: entry.url.clone(),
-                    subdir: entry.subdir.clone(),
-                    commit: entry.commit.clone(),
-                },
+                Origin::from(entry),
                 format!("git entry {}", entry.name),
                 Some(entry.name.clone()),
             ),
@@ -1010,6 +1217,7 @@ async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource]) -> Result<
             .has_src(&origin)
             .await
             .map_err(|err| map_fetch_error(&label, err))?;
+        run.unlock(&key, format!("the {label} gives it"));
         run.explicit.insert(
             key,
             ExplicitPackage {
@@ -1022,19 +1230,33 @@ async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource]) -> Result<
     Ok(())
 }
 
+/// The `DESCRIPTION` and the `src` entry of a git source at its commit.
+async fn read_explicit(fetch: &dyn Fetch, origin: Origin, label: &str) -> Result<ExplicitPackage> {
+    let failed = |err| map_fetch_error(label, err);
+    let bytes = fetch.description(&origin).await.map_err(failed)?;
+    let file = format!("{label}/DESCRIPTION");
+    let description = Description::parse(&text_to_string(&bytes, &file)?, &file)?;
+    let has_src = fetch.has_src(&origin).await.map_err(failed)?;
+    Ok(ExplicitPackage {
+        origin,
+        has_src,
+        description,
+    })
+}
+
 /// Resolve a root that the CRAN index lacks to the newest archive of
-/// `https://cran.r-project.org/src/contrib/Archive/<name>/`. `false` when the
-/// archive has no such package.
-async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<bool> {
+/// `https://cran.r-project.org/src/contrib/Archive/<name>/`, when the archive
+/// has such a package.
+async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<()> {
     let base = format!("{CRAN_URL}/src/contrib/Archive/{name}/");
     let listing_url = url(base.clone());
     let listing = match run.fetch.get(&listing_url, MAX_DOCUMENT_BYTES).await {
         Ok(listing) => String::from_utf8_lossy(&listing).to_string(),
-        Err(FetchError::NotFound) => return Ok(false),
+        Err(FetchError::NotFound) => return Ok(()),
         Err(err) => return Err(map_fetch_error(&base, err)),
     };
     let Some(file) = newest_archive(&listing, name) else {
-        return Ok(false);
+        return Ok(());
     };
     let url = url(format!("{base}{file}"));
     let tarball = temp_path(run, &format!("archive-{file}"))?;
@@ -1054,7 +1276,6 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<bool> {
             description.name
         )));
     }
-    run.report.archives.push(format!("{name} -> {file}"));
     let key = description.name.to_ascii_lowercase();
     run.archive_facts.insert(
         key.clone(),
@@ -1072,7 +1293,7 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<bool> {
             description,
         },
     );
-    Ok(true)
+    Ok(())
 }
 
 /// The newest `name_<version>.tar.gz` of the HTML listing of a CRAN archive
@@ -1098,14 +1319,13 @@ async fn resolve_with_remotes(
     cran: &Index,
     bioc: &Index,
     roots: &[Root],
+    constraints: Constraints,
 ) -> Result<crate::resolve::Closure> {
+    if constraints == Constraints::OfLocked {
+        load_archived_roots(run, cran, roots).await?;
+    }
     loop {
-        let resolver = Resolver {
-            cran,
-            bioc,
-            explicit: &run.explicit,
-        };
-        let unresolved = match resolver.resolve(roots) {
+        let unresolved = match resolve_known(run, cran, bioc, roots) {
             Ok(closure) => return Ok(closure),
             Err(unresolved) => unresolved,
         };
@@ -1113,6 +1333,22 @@ async fn resolve_with_remotes(
             return Err(unresolved.into());
         }
     }
+}
+
+fn resolve_known(
+    run: &Run<'_>,
+    cran: &Index,
+    bioc: &Index,
+    roots: &[Root],
+) -> std::result::Result<crate::resolve::Closure, Unresolved> {
+    let nothing = BTreeMap::new();
+    let resolver = Resolver {
+        locked: run.locked.as_ref().unwrap_or(&nothing),
+        cran,
+        bioc,
+        explicit: &run.explicit,
+    };
+    resolver.resolve(roots)
 }
 
 /// The `Remotes:` entries that a round tries at most. The 17 `[[github]]`
@@ -1255,7 +1491,7 @@ fn write_recipe(out_dir: &Path, built: &Built) -> Result<PathBuf> {
 }
 
 /// Write a file, so that a reader sees the old contents or the new ones.
-fn write_file(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_file(path: &Path, contents: &[u8]) -> Result<()> {
     let failed = |err| RecipeError::io(path.display(), err);
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,

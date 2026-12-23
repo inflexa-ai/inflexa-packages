@@ -1164,6 +1164,7 @@ mod tests {
             has_src: true,
         };
         let resolver_package = crate::resolve::Resolver {
+            locked: &BTreeMap::new(),
             cran: &BTreeMap::new(),
             bioc: &BTreeMap::new(),
             explicit: &BTreeMap::from([("numbat".to_string(), explicit)]),
