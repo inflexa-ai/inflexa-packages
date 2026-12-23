@@ -42,3 +42,10 @@
 
 - [x] 6.1 Give each container that compiles a hard stack limit of 64 MiB (`COMPILER_DOCKER_ARGS`), with a check in the fixtures `dag-base` and `fixcsdist` (B23).
 - [x] 6.2 Exclude `*.bak` from the package of a recipe whose copied script uses `sed -i.bak`, with a generator test that fails first (B24).
+
+## 7. Failures of the second dry run on the builders
+
+- [x] 7.1 Keep the packages of a dry run whose package gate fails, and start the later jobs, with a test that runs the shell of the job (B29).
+- [x] 7.2 Run the catalog gate of `linux-64` beside `build-arm64` (B29).
+- [x] 7.3 Add `recipes_from_run` for a dry run (B30).
+- [x] 7.4 Add the rows of `checksum-profile`, and let a row for the time limit have no failure (B31).
