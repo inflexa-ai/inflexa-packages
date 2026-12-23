@@ -2226,11 +2226,10 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "unexpected jobs in packages.yml"
     );
 
-    // Without `--published`, `generate` guesses the build facts from `SystemRequirements` (B13).
     let plan = jobs.get("plan").expect("plan job");
     assert!(
-        plan.contains("--published r-published.json"),
-        "the plan job must take the build facts from the published recipes"
+        plan.contains("--lock r-lock.json"),
+        "the plan job must take each R package from the lock"
     );
     let generate = plan
         .split_once(" generate \\\n")
@@ -2344,14 +2343,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
                 .any(|l| l.trim().starts_with("timeout-minutes:")),
             "job `{name}` must declare timeout-minutes"
         );
-        // `plan` reads the artifact of an earlier run.
-        let permissions = body.replace(
-            "    permissions:\n      contents: read\n      actions: read\n",
-            "",
-        );
-        assert_eq!(permissions.len() < body.len(), name == "plan", "{name}");
         assert!(
-            !permissions
+            !body
                 .lines()
                 .any(|l| l.trim_start().starts_with("permissions:")),
             "job `{name}` must not override top-level permissions"

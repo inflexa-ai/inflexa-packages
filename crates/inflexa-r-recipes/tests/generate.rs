@@ -9,6 +9,7 @@ use inflexa_catalog::dag_plan::{compute_plan, read_build_order, write_plan_outpu
 use inflexa_r_recipes::error::{EXIT_ERROR, EXIT_NETWORK, EXIT_USAGE, RecipeError};
 use inflexa_r_recipes::fetch::MAX_DOCUMENT_BYTES;
 use inflexa_r_recipes::generate::{GenerateReport, GenerateRequest, generate, validate_request};
+use inflexa_r_recipes::lock::{LockRequest, lock};
 use inflexa_r_recipes::resolve::Origin;
 
 /// An empty output directory that outlives the run, so that a test can count
@@ -23,12 +24,11 @@ fn out_dir() -> PathBuf {
 fn request() -> GenerateRequest {
     GenerateRequest {
         sources_path: None,
+        lock_path: None,
         cran_roots: Vec::new(),
         bioc_roots: Vec::new(),
         github_roots: Vec::new(),
         channel: None,
-        published_path: None,
-        update_published: false,
         out_dir: out_dir(),
     }
 }
@@ -36,6 +36,28 @@ fn request() -> GenerateRequest {
 /// The path of the command: the checks of the request, then the run.
 async fn run(request: &GenerateRequest, fake: &FakeFetch) -> Result<GenerateReport, RecipeError> {
     generate(&validate_request(request)?, fake).await
+}
+
+/// Lock the catalog of `sources`, then generate its recipes from the lock.
+async fn run_catalog(sources: &str, fake: &FakeFetch) -> Result<GenerateReport, RecipeError> {
+    let sources_path = sources_file(sources);
+    let lock_path = sources_path.with_file_name("r-lock.json");
+    lock(
+        &LockRequest {
+            sources_path: sources_path.clone(),
+            lock_path: lock_path.clone(),
+            update: Vec::new(),
+            update_all: false,
+        },
+        fake,
+    )
+    .await?;
+    let request = GenerateRequest {
+        sources_path: Some(sources_path),
+        lock_path: Some(lock_path),
+        ..request()
+    };
+    run(&request, fake).await
 }
 
 fn usage(code: u8) -> ExitCode {
@@ -487,48 +509,15 @@ async fn a_root_and_another_source_of_one_name_are_refused() {
         fake.requests()
     );
 
-    let fake = mini_index(&[("coda", "1.0", false)]);
-    let err = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(
-                "bioconductor = \"3.24\"\ncran = [\"Coda\"]\nbioc = []\n",
-            )),
-            cran_roots: vec!["coda".to_string()],
-            ..request()
-        },
-        &fake,
-    )
-    .await
-    .expect_err("the catalog list and the root give coda");
-    assert!(
-        matches!(
-            &err,
-            RecipeError::DuplicateName { name, first, second }
-                if name == "coda" && first == "cran" && second == "--cran root coda"
-        ),
-        "{err}"
-    );
-    assert!(
-        fake.requests().is_empty(),
-        "the roots are compared before the network: {:?}",
-        fake.requests()
-    );
-
     let mut fake = mini_index(&[("coda", "1.0", false)]);
     fake.add_github(
         "example/coda",
         commit,
         "Package: coda\nTitle: T\nVersion: 9.9\nDescription: D.\nLicense: MIT\n",
     );
-    let err = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(&format!(
+    let err = run_catalog(&format!(
                 "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[git]]\nname = \"coda\"\nurl = \"https://git.bioconductor.org/packages/coda\"\ncommit = \"{commit}\"\n[[github]]\nrepo = \"example/coda\"\ncommit = \"{commit}\"\n"
-            ))),
-            ..request()
-        },
-        &fake,
-    )
+            ), &fake)
     .await
     .expect_err("a git entry and a GitHub entry give coda");
     assert!(
@@ -543,7 +532,7 @@ async fn a_root_and_another_source_of_one_name_are_refused() {
         fake.requests()
             .iter()
             .all(|url| !url.contains("git.bioconductor.org")),
-        "the GitHub entry is read first, and its name hits the git name that the catalog put in the set, before the git source is read: {:?}",
+        "the GitHub entry is read first, and its name hits the name of the git entry before the git source is read: {:?}",
         fake.requests()
     );
     assert!(
@@ -676,15 +665,7 @@ async fn a_moved_tag_is_refused() {
         "https://api.github.com/repos/example/pkg/commits/v1.0".to_string(),
         common::github_commit_json("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"),
     );
-    let err = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(
-                "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ntag = \"v1.0\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n",
-            )),
-            ..request()
-        },
-        &fake,
-    )
+    let err = run_catalog("bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ntag = \"v1.0\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n", &fake)
     .await
     .expect_err("the tag moved");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
@@ -711,18 +692,10 @@ async fn a_name_that_two_sources_give_is_refused() {
         "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
         "Package: Numbat\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
     );
-    let sources = sources_file(
-        "bioconductor = \"3.24\"\ncran = [\"Numbat\"]\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n[[github]]\nrepo = \"example/copy\"\ncommit = \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"\n",
-    );
-    let err = run(
-        &GenerateRequest {
-            sources_path: Some(sources),
-            ..request()
-        },
-        &fake,
-    )
-    .await
-    .expect_err("CRAN and a GitHub entry give numbat");
+    let sources = "bioconductor = \"3.24\"\ncran = [\"Numbat\"]\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n[[github]]\nrepo = \"example/copy\"\ncommit = \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"\n";
+    let err = run_catalog(sources, &fake)
+        .await
+        .expect_err("CRAN and a GitHub entry give numbat");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
     assert!(
         matches!(
@@ -749,15 +722,7 @@ async fn a_name_that_two_sources_give_is_refused() {
         "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
         "Package: numbat\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: MIT\n",
     );
-    let err = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(
-                "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n[[github]]\nrepo = \"example/copy\"\ncommit = \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"\n",
-            )),
-            ..request()
-        },
-        &fake,
-    )
+    let err = run_catalog("bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n[[github]]\nrepo = \"example/copy\"\ncommit = \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"\n", &fake)
     .await
     .expect_err("two GitHub entries give numbat");
     assert!(
@@ -1068,15 +1033,9 @@ async fn a_git_source_reads_the_description_at_the_commit() {
             ("pkg/src/a.cpp", b"int a() { return 0; }\n"),
         ],
     );
-    let report = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(&format!(
+    let report = run_catalog(&format!(
                 "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[git]]\nname = \"gitpkg\"\nurl = \"{url}\"\ncommit = \"{commit}\"\nsubdir = \"pkg\"\n"
-            ))),
-            ..request()
-        },
-        &fake,
-    )
+            ), &fake)
     .await
     .expect("generates");
     let recipe = read(&report, "r-gitpkg");
@@ -1104,15 +1063,9 @@ async fn a_git_entry_whose_description_names_another_package_is_refused() {
             b"Package: other\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
         )],
     );
-    let err = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(&format!(
+    let err = run_catalog(&format!(
                 "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[git]]\nname = \"declared\"\nurl = \"{url}\"\ncommit = \"{commit}\"\n"
-            ))),
-            ..request()
-        },
-        &fake,
-    )
+            ), &fake)
     .await
     .expect_err("the name differs");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
@@ -1571,23 +1524,12 @@ async fn a_remotes_entry_and_a_root_of_one_name_are_refused() {
         "https://api.github.com/repos/example/orphan/commits/main".to_string(),
         common::github_commit_json(remote_commit),
     );
-    let request_with = |sources: Option<PathBuf>, cran_roots: Vec<String>| GenerateRequest {
-        sources_path: sources,
-        cran_roots,
-        github_roots: vec![format!("example/root@{commit}")],
-        ..request()
-    };
-    let err = run(
-        &request_with(
-            Some(sources_file(
-                "bioconductor = \"3.24\"\ncran = [\"orphanpkg\"]\nbioc = []\n",
-            )),
-            Vec::new(),
-        ),
-        &fake,
-    )
-    .await
-    .expect_err("the catalog list and the remote give orphanpkg");
+    let sources = format!(
+        "bioconductor = \"3.24\"\ncran = [\"orphanpkg\"]\nbioc = []\n[[github]]\nrepo = \"example/root\"\ncommit = \"{commit}\"\n"
+    );
+    let err = run_catalog(&sources, &fake)
+        .await
+        .expect_err("the catalog list and the remote give orphanpkg");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
     assert!(
         matches!(
@@ -1598,7 +1540,12 @@ async fn a_remotes_entry_and_a_root_of_one_name_are_refused() {
         "{err}"
     );
 
-    let err = run(&request_with(None, vec!["orphanpkg".to_string()]), &fake)
+    let ad_hoc = GenerateRequest {
+        cran_roots: vec!["orphanpkg".to_string()],
+        github_roots: vec![format!("example/root@{commit}")],
+        ..request()
+    };
+    let err = run(&ad_hoc, &fake)
         .await
         .expect_err("the ad hoc root and the remote give orphanpkg");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
@@ -1740,15 +1687,9 @@ async fn a_git_description_over_the_limit_fails_the_run() {
         "x".repeat(5 * 1024 * 1024)
     );
     let commit = fake.add_git_repo(url, &[("DESCRIPTION", description.as_bytes())]);
-    let err = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(&format!(
+    let err = run_catalog(&format!(
                 "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[git]]\nname = \"bigpkg\"\nurl = \"{url}\"\ncommit = \"{commit}\"\n"
-            ))),
-            ..request()
-        },
-        &fake,
-    )
+            ), &fake)
     .await
     .expect_err("the DESCRIPTION is over the limit");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
@@ -2052,16 +1993,9 @@ async fn an_explicit_source_wins_over_an_index_through_generate() {
         commit,
         "Package: xpkg\nTitle: T\nVersion: 9.9\nDescription: D.\nLicense: MIT\n",
     );
-    let report = run(
-        &GenerateRequest {
-            sources_path: Some(sources_file(&format!(
-                "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/xpkg\"\ncommit = \"{commit}\"\n"
-            ))),
-            cran_roots: vec!["alpha".to_string()],
-            ..request()
-        },
-        &fake,
-    )
+    let report = run_catalog(&format!(
+                "bioconductor = \"3.24\"\ncran = [\"alpha\"]\nbioc = []\n[[github]]\nrepo = \"example/xpkg\"\ncommit = \"{commit}\"\n"
+            ), &fake)
     .await
     .expect("generates");
     assert_eq!(sorted_names(&report), ["r-alpha", "r-xpkg"]);

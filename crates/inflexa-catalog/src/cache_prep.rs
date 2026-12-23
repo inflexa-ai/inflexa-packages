@@ -34,6 +34,7 @@ use crate::dag_common::{
 };
 use crate::dag_plan::{BUILD_ORDER_FILE, read_build_order};
 use crate::lock::MAX_LOCK_BYTES;
+use crate::r_lock::bioconductor_archive_url;
 use crate::r_sources::is_valid_sha256;
 use crate::rendered::parse_rendered;
 use crate::repodata::{
@@ -687,9 +688,15 @@ async fn precache_source_node(
                 }
             }
 
+            // The recipe does not name this folder: a new URL in it changes the
+            // key of each package that is built already.
+            let archive_urls: Vec<String> = http_urls
+                .iter()
+                .filter_map(|url| bioconductor_archive_url(url))
+                .collect();
             fetch_verified_archive(
                 client,
-                &http_urls,
+                &[http_urls, archive_urls].concat(),
                 &sha,
                 r_sources_store,
                 ext,

@@ -258,6 +258,19 @@ repo = "MRCIEU/TwoSampleMR"
 tag = "v0.7.10"
 commit = "a8abe0390bf2460cff17ab2cd126ef78b0bb7ad6"
 
+# TwoSampleMR imports these three, and CRAN does not have them.
+[[github]]
+repo = "WSpiller/RadialMR"
+commit = "c9f3a5277f4a89779de01f881d97d92fd51a6f10"
+
+[[github]]
+repo = "gqi/MRMix"
+commit = "56afdb2bc96760842405396f5d3f02e60e305039"
+
+[[github]]
+repo = "rondolab/MR-PRESSO"
+commit = "3e3c92d7eda6dce0d1d66077373ec0f7ff4f7e87"
+
 # Spatial deconvolution
 [[github]]
 repo = "dmcable/spacexr"

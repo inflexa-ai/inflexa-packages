@@ -65,7 +65,8 @@ fn usage_errors_exit_with_code_2() {
     let output = run(&["generate"]);
     assert_eq!(code(&output), 2, "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("no roots: pass --sources, --cran, --bioc, or --github"),
+        stderr(&output)
+            .contains("no roots: pass --sources with --lock, or --cran, --bioc, or --github"),
         "{}",
         stderr(&output)
     );

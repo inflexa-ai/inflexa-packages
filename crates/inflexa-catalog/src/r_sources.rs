@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{CatalogError, Result, read_file_bounded};
 
@@ -21,21 +21,24 @@ pub struct RSources {
     pub git: Vec<GitSource>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubSource {
     pub repo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subdir: Option<String>,
     pub commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitSource {
     pub name: String,
     pub url: String,
     pub commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subdir: Option<String>,
 }
 

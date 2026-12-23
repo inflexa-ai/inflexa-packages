@@ -25,6 +25,7 @@ use inflexa_catalog::manifest::{
 };
 use inflexa_catalog::output_key::{BuildInputs, output_keys};
 use inflexa_catalog::precheck::{PrecheckOptions, precheck, report_failures};
+use inflexa_catalog::r_lock::RLock;
 use inflexa_catalog::r_sources::validate_r_sources_file;
 use inflexa_catalog::repodata::{
     PROBE_TIMEOUT_SECS, REPODATA_TIMEOUT_SECS, check_expected_archives_in_repodata,
@@ -66,6 +67,14 @@ fn parse_sub_args<T: Parser>(cmd: &str, rest: Vec<String>) -> Result<Option<T>> 
             }
         }
     }
+}
+
+#[derive(Parser)]
+struct CheckRSourcesArgs {
+    #[arg(long, default_value = "r-sources.toml")]
+    path: PathBuf,
+    #[arg(long, default_value = "r-lock.json")]
+    lock: PathBuf,
 }
 
 #[derive(Parser)]
@@ -485,12 +494,12 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
 
     match cmd.as_str() {
         "check-r-sources" => {
-            let Some(path) = parse_path_arg(args, "r-sources.toml")? else {
-                println!("{}", usage());
+            let Some(a) = parse_sub_args::<CheckRSourcesArgs>(&cmd, args.collect())? else {
                 return Ok(());
             };
-            validate_r_sources_file(&path)?;
-            println!("r-sources valid: {path:?}");
+            let sources = validate_r_sources_file(&a.path)?;
+            RLock::read(&a.lock)?.check(&sources)?;
+            println!("r-sources valid: {:?} and {:?}", a.path, a.lock);
             Ok(())
         }
         "check-lock" => {
@@ -981,7 +990,7 @@ fn parse_path_arg<I: Iterator<Item = String>>(
 fn usage() -> String {
     "\
 Usage:
-  inflexa-catalog check-r-sources [--path r-sources.toml]
+  inflexa-catalog check-r-sources [--path r-sources.toml] [--lock r-lock.json]
   inflexa-catalog check-lock [--path pixi.lock]
   inflexa-catalog validate-prefix <prefix>
   inflexa-catalog branch-slug <ref>

@@ -3727,3 +3727,55 @@ async fn the_precheck_reports_a_recipe_without_an_output() {
     };
     assert_eq!(got, [expected("linux-64"), expected("linux-aarch64")]);
 }
+
+/// Spec: "The builder uses the archive of Bioconductor". The recipe names only
+/// the first URL, and it stays as it is.
+#[tokio::test]
+async fn the_source_cache_uses_the_archive_of_bioconductor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bytes = b"BIOC_TARBALL".to_vec();
+    let sha = sha256_bytes(&bytes);
+    let folder = "/packages/3.24/bioc/src/contrib";
+    let (port, srv) = spawn_http_server(BTreeMap::from([(
+        format!("{folder}/Archive/tool/tool_1.0.tar.gz"),
+        (200, bytes),
+    )]))
+    .await;
+    let first = format!("http://127.0.0.1:{port}{folder}/tool_1.0.tar.gz");
+    let recipes = tmp.path().join("recipes");
+    write_recipe(
+        &recipes,
+        "r-tool",
+        &format!(
+            "package:\n  name: r-tool\n  version: \"1.0\"\nsource:\n- url:\n  - {first}\n  sha256: {sha}\nbuild:\n  number: 0\n"
+        ),
+    );
+    let empty_channel = tmp.path().join("empty-channel");
+    fs::create_dir_all(&empty_channel).expect("mkdir");
+    let staged = tmp.path().join("staged");
+    let cached = prepare_recipes_with_r_source_cache(
+        &staged_plan(tmp.path(), &recipes, &empty_channel)
+            .await
+            .join("recipes-linux-64"),
+        &tmp.path().join("cache"),
+        &staged,
+        &tmp.path().join("build-plan.json"),
+        None,
+        "linux-64",
+        "linux-64",
+    )
+    .await
+    .expect("the archive folder has the source");
+    srv.abort();
+    assert_eq!(cached, 1);
+    assert!(
+        tmp.path()
+            .join(format!("cache/r-sources/{sha}.tar.gz"))
+            .is_file()
+    );
+    let recipe = fs::read_to_string(staged.join("r-tool/recipe.yaml")).expect("the staged recipe");
+    assert!(
+        recipe.contains(&first) && !recipe.contains("/Archive/"),
+        "the archive URL would change the key of each kept package: {recipe}"
+    );
+}
