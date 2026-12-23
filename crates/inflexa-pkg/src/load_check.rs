@@ -21,6 +21,9 @@ use uv_install_wheel::read_record;
 
 use crate::elf_audit::{Roots, display_rel, resolve_pkg_cache, resolve_prefix_dirs};
 use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
+use crate::exceptions::{
+    Check, Exception, LoadTarget, PrefixExceptions, accepted_note, failure_text, load_target,
+};
 use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted, variant_name};
 
 pub const DEFAULT_R_BATCH_SIZE: usize = 48;
@@ -32,6 +35,7 @@ const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const HEAD_CAPTURE_BYTES: usize = 64 * 1024;
 const TAIL_CAPTURE_BYTES: usize = 64 * 1024;
 const STREAM_WINDOW_OVERLAP: usize = 128;
+const MAX_LOADER_ERROR_BYTES: usize = 4096;
 const MAX_TOP_LEVEL_BYTES: usize = 1024 * 1024;
 const MAX_PREFIX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAMESPACE_DEPTH: usize = 2;
@@ -91,6 +95,7 @@ const CLI_LOADER_ERROR_PATTERNS: &[&str] = &[
 pub struct LoadCheckRequest {
     pub prefixes: Vec<PathBuf>,
     pub pkg_cache: Option<PathBuf>,
+    pub exceptions: Vec<Exception>,
     pub r_batch_size: usize,
     pub jobs: usize,
     pub module_timeout: Duration,
@@ -133,6 +138,7 @@ impl LoadCheckRequest {
         Ok(Self {
             prefixes,
             pkg_cache,
+            exceptions: Vec::new(),
             r_batch_size,
             jobs: resolved_jobs,
             module_timeout: DEFAULT_MODULE_TIMEOUT,
@@ -156,6 +162,8 @@ pub struct PrefixLoadReport {
     pub r_namespaces_checked: usize,
     pub r_batches_run: usize,
     pub cli_binaries_checked: usize,
+    /// The failures that a row of `--exceptions` accepts.
+    pub accepted: Vec<CheckFailure>,
 }
 
 impl Report for LoadCheckSummary {
@@ -163,12 +171,13 @@ impl Report for LoadCheckSummary {
         let mut out = String::new();
         for report in &self.prefixes {
             out.push_str(&format!(
-                "load-check ok: {} (python: {}, r: {} in {} batches, cli: {})\n",
+                "load-check ok: {} (python: {}, r: {} in {} batches, cli: {}{})\n",
                 report.prefix.display(),
                 report.python_modules_checked,
                 report.r_namespaces_checked,
                 report.r_batches_run,
                 report.cli_binaries_checked,
+                accepted_note(report.accepted.len())
             ));
         }
         out
@@ -252,29 +261,35 @@ struct CapturedStream {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     truncated: bool,
-    matched_loader_error: bool,
+    /// The first loader error, from its pattern to the end of its line.
+    loader_error: Option<String>,
     r_fail_lines: Vec<String>,
     r_fail_lines_overflowed: bool,
     r_done_count: Option<usize>,
 }
 
 impl CapturedStream {
+    // The indent of the first line stays: without it, an indented traceback looks like one whose
+    // exception is a line of a frame.
     fn render(&self) -> String {
+        let text = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .trim_start_matches(['\r', '\n'])
+                .trim_end()
+                .to_string()
+        };
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
         if !self.truncated {
-            let mut full = Vec::with_capacity(self.head.len() + self.tail.len());
-            full.extend_from_slice(&self.head);
-            full.extend(self.tail.iter().copied());
-            return String::from_utf8_lossy(&full).trim().to_string();
+            return text(&[self.head.as_slice(), &tail].concat());
         }
-        let head = String::from_utf8_lossy(&self.head).trim().to_string();
-        let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
-        let tail = String::from_utf8_lossy(&tail_bytes).trim().to_string();
-        match (head.is_empty(), tail.is_empty()) {
-            (false, false) => format!("{head}\n...(truncated)...\n{tail}"),
-            (true, false) => format!("...(truncated)...\n{tail}"),
-            (false, true) => format!("{head}\n...(truncated)"),
-            (true, true) => String::new(),
+        let gap = "...(truncated)...".to_string();
+        let mut parts = vec![text(&self.head), gap.clone()];
+        if let Some(line) = &self.loader_error {
+            parts.extend([line.clone(), gap]);
         }
+        parts.push(text(&tail));
+        parts.retain(|part| !part.is_empty());
+        parts.join("\n")
     }
 }
 
@@ -357,7 +372,7 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
     let mut all_failures = BTreeSet::new();
 
     for prefix in &canonical_prefixes {
-        let (report, failures) = check_single_prefix(
+        let (mut report, mut failures) = check_single_prefix(
             Roots {
                 prefix,
                 pkg_cache: pkg_cache.as_deref(),
@@ -368,6 +383,31 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
             Arc::clone(&semaphore),
         )
         .await?;
+        let reader = PrefixReader {
+            roots: Roots {
+                prefix,
+                pkg_cache: pkg_cache.as_deref(),
+            },
+            category: CheckCategory::Cli,
+        };
+        report.accepted =
+            PrefixExceptions::for_prefix(&request.exceptions, Check::LoadCheck, &reader).accept(
+                &mut failures,
+                |row, failure| {
+                    (failure.category, failure.target.clone()) == row_target(row)
+                        && failure_text(&failure.detail) == row.failure
+                },
+                |row, detail| {
+                    let (category, target) = row_target(row);
+                    CheckFailure {
+                        prefix: prefix.clone(),
+                        category,
+                        target,
+                        detail,
+                    }
+                },
+                |failure| failure,
+            );
         reports.push(report);
         all_failures.extend(failures);
     }
@@ -387,6 +427,21 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
     }
 
     Ok(LoadCheckSummary { prefixes: reports })
+}
+
+fn row_target(row: &Exception) -> (CheckCategory, String) {
+    match load_target(&row.file) {
+        Some(LoadTarget::PythonModule(module)) => (CheckCategory::Python, module),
+        // `read_exceptions` refuses a `load-check` row without a target.
+        Some(LoadTarget::Program) | None => (
+            CheckCategory::Cli,
+            cli_target(Path::new(&row.file), &row.package),
+        ),
+    }
+}
+
+fn cli_target(rel_path: &Path, package: &str) -> String {
+    format!("{} (package `{package}`)", rel_path.display())
 }
 
 async fn check_single_prefix(
@@ -447,21 +502,22 @@ async fn check_single_prefix(
             r_namespaces_checked: r_checked,
             r_batches_run,
             cli_binaries_checked: cli_checked,
+            accepted: Vec::new(),
         },
         failures,
     ))
 }
 
-type PrefixRead<T> = std::result::Result<T, CheckFailure>;
+pub(crate) type PrefixRead<T> = std::result::Result<T, CheckFailure>;
 
 // The one reader of the paths of a prefix for one category. A path can resolve into the prefix or
 // into the package cache root. A failed read is one finding: the target holds the path that the
 // category reads, also when the defect is on a parent directory, and the detail holds the action
 // and the error. A failed listing gives no entries. An absent path with no dangling symlink on it
 // is not a failure, and the caller decides what the absence means.
-struct PrefixReader<'a> {
-    roots: Roots<'a>,
-    category: CheckCategory,
+pub(crate) struct PrefixReader<'a> {
+    pub(crate) roots: Roots<'a>,
+    pub(crate) category: CheckCategory,
 }
 
 impl PrefixReader<'_> {
@@ -558,7 +614,7 @@ impl PrefixReader<'_> {
         })
     }
 
-    fn conda_records(&self, failures: &mut Vec<CheckFailure>) -> Vec<PrefixRecord> {
+    pub(crate) fn conda_records(&self, failures: &mut Vec<CheckFailure>) -> Vec<PrefixRecord> {
         let Ok(Some(conda_meta)) = self
             .dir(&self.roots.prefix.join("conda-meta"))
             .map_err(|f| failures.push(f))
@@ -627,18 +683,63 @@ impl PrefixReader<'_> {
         dirs
     }
 
+    pub(crate) fn dist_infos(&self, failures: &mut Vec<CheckFailure>) -> Vec<PathBuf> {
+        let mut dist_infos = Vec::new();
+        for dir in self.site_packages(failures) {
+            let entries = self.list(&dir).map_err(|f| failures.push(f));
+            dist_infos.extend(
+                entries
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(path, name)| {
+                        name.to_str()?.ends_with(".dist-info").then_some(path)
+                    }),
+            );
+        }
+        dist_infos.sort();
+        dist_infos
+    }
+
     /// The files of a wheel, relative to `site-packages`.
-    fn wheel_files(&self, dist_info: &Path) -> PrefixRead<Vec<String>> {
+    pub(crate) fn wheel_files(&self, dist_info: &Path) -> PrefixRead<Vec<String>> {
         let record = dist_info.join("RECORD");
         let text = self.read_to_string(&record, MAX_PREFIX_RECORD_BYTES)?;
         let entries = read_record(text.as_bytes())
             .map_err(|err| self.failure(&record, "parse wheel RECORD", err))?;
         Ok(entries.into_iter().map(|entry| entry.path).collect())
     }
+
+    /// Each other file that Python can import as the module of `file`.
+    pub(crate) fn other_module_files(&self, file: &Path, module: &str) -> Vec<String> {
+        let last = module.rsplit('.').next().unwrap_or(module);
+        let path = self.roots.prefix.join(file);
+        let is_init = file
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(is_init_module_file);
+        let Some(parent) = path.ancestors().nth(if is_init { 2 } else { 1 }) else {
+            return Vec::new();
+        };
+        let named = |dir: &Path, is_module: &dyn Fn(&str) -> bool| -> Vec<PathBuf> {
+            self.list(dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, name)| name.to_str().is_some_and(is_module))
+                .map(|(path, _)| path)
+                .collect()
+        };
+        let mut files = named(parent, &|name| python_module_stem(name) == Some(last));
+        files.extend(named(&parent.join(last), &is_init_module_file));
+        files.retain(|other| *other != path);
+        files
+            .iter()
+            .map(|other| display_rel(other, self.roots.prefix))
+            .collect()
+    }
 }
 
 /// The files of a conda package, relative to the prefix, without its directories.
-fn conda_files(record: &PrefixRecord) -> impl Iterator<Item = &Path> {
+pub(crate) fn conda_files(record: &PrefixRecord) -> impl Iterator<Item = &Path> {
     let paths = &record.paths_data.paths;
     paths
         .iter()
@@ -653,7 +754,7 @@ fn conda_files(record: &PrefixRecord) -> impl Iterator<Item = &Path> {
         )
 }
 
-fn python_module_stem(file_name: &str) -> Option<&str> {
+pub(crate) fn python_module_stem(file_name: &str) -> Option<&str> {
     if let Some(stem) = file_name.strip_suffix(".py") {
         Some(stem)
     } else if file_name.ends_with(".so") {
@@ -828,7 +929,7 @@ fn collect_python_dir_modules(
     }
 }
 
-fn is_init_module_file(name: &str) -> bool {
+pub(crate) fn is_init_module_file(name: &str) -> bool {
     name == "__init__.py"
         || name == "__init__.pyc"
         || (name.starts_with("__init__.") && name.ends_with(".so"))
@@ -1384,7 +1485,7 @@ async fn check_cli_binaries(
         let cwd_owned = isolated_cwd.to_path_buf();
 
         join_set.spawn(async move {
-            let target = format!("{} (package `{}`)", rel_owned.display(), pkg_owned);
+            let target = cli_target(&rel_owned, &pkg_owned);
             let Ok(_guard) = permit.acquire_owned().await else {
                 return CliCheckOutcome::PreflightFailed(CheckFailure {
                     prefix: prefix_owned,
@@ -1531,8 +1632,8 @@ async fn check_cli_binaries(
 fn evaluate_cli_result(res: &CommandResult) -> std::result::Result<(), String> {
     if exit_signal(&res.status).is_some()
         || res.status.code().is_none()
-        || res.stderr.matched_loader_error
-        || res.stdout.matched_loader_error
+        || res.stderr.loader_error.is_some()
+        || res.stdout.loader_error.is_some()
     {
         return Err(format_process_failure(res));
     }
@@ -1581,6 +1682,8 @@ async fn run_command_bounded(
         .take()
         .ok_or_else(|| CommandError::RuntimeFailed("child stderr pipe unavailable".to_string()))?;
 
+    let mut stdout = CapturedStream::default();
+    let mut stderr = CapturedStream::default();
     let run_future = async {
         let write_stdin = async move {
             if let (Some(mut pipe), Some(bytes)) = (child_stdin, stdin_bytes) {
@@ -1597,8 +1700,8 @@ async fn run_command_bounded(
             }
             Ok::<(), String>(())
         };
-        let read_stdout = read_stream_bounded(child_stdout, false);
-        let read_stderr = read_stream_bounded(child_stderr, collect_r_markers);
+        let read_stdout = read_stream_bounded(child_stdout, false, &mut stdout);
+        let read_stderr = read_stream_bounded(child_stderr, collect_r_markers, &mut stderr);
 
         let (stdin_res, stdout_res, stderr_res) =
             tokio::join!(write_stdin, read_stdout, read_stderr);
@@ -1606,39 +1709,51 @@ async fn run_command_bounded(
             .wait()
             .await
             .map_err(|err| format!("failed waiting for process: {err}"))?;
-        let stdout = stdout_res.map_err(|err| format!("failed reading stdout: {err}"))?;
-        let stderr = stderr_res.map_err(|err| format!("failed reading stderr: {err}"))?;
+        stdout_res.map_err(|err| format!("failed reading stdout: {err}"))?;
+        stderr_res.map_err(|err| format!("failed reading stderr: {err}"))?;
         stdin_res?;
-
-        Ok::<CommandResult, String>(CommandResult {
-            status,
-            stdout,
-            stderr,
-        })
+        Ok::<ExitStatus, String>(status)
     };
 
-    match tokio::time::timeout(timeout, run_future).await {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(detail)) => Err(CommandError::RuntimeFailed(detail)),
+    let mut detail = match tokio::time::timeout(timeout, run_future).await {
+        Ok(Ok(status)) => {
+            return Ok(CommandResult {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        Ok(Err(detail)) => detail,
         Err(_) => {
             // Best-effort cleanup on timeout; kill fails only if the child already exited.
             child.kill().await.ok();
             child.wait().await.ok();
-            Err(CommandError::RuntimeFailed(format!(
-                "process timed out after {timeout:?}"
-            )))
+            format!("process timed out after {timeout:?}")
         }
+    };
+    // This detail has no other output of the process.
+    let loader_errors: Vec<String> = [stderr.loader_error, stdout.loader_error]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !loader_errors.is_empty() {
+        detail = format!(
+            "{detail}: {}",
+            indent_child_output(&loader_errors.join("\n"))
+        );
     }
+    Err(CommandError::RuntimeFailed(detail))
 }
 
 async fn read_stream_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     collect_r_markers: bool,
-) -> std::io::Result<CapturedStream> {
-    let mut out = CapturedStream::default();
+    out: &mut CapturedStream,
+) -> std::io::Result<()> {
     let mut buf = [0u8; 8192];
     let mut scan_buf: Vec<u8> = Vec::with_capacity(STREAM_WINDOW_OVERLAP + buf.len());
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut loader_error_ended = false;
 
     loop {
         let n = reader.read(&mut buf).await?;
@@ -1648,7 +1763,7 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
         let chunk = &buf[..n];
 
         if collect_r_markers {
-            collect_r_markers_from_chunk(chunk, &mut line_buf, &mut out);
+            collect_r_markers_from_chunk(chunk, &mut line_buf, out);
         }
 
         let head_remaining = HEAD_CAPTURE_BYTES.saturating_sub(out.head.len());
@@ -1660,11 +1775,15 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
             out.truncated = true;
         }
 
-        if !out.matched_loader_error {
+        if !loader_error_ended {
             scan_buf.extend_from_slice(chunk);
-            if find_loader_error_pos(&scan_buf).is_some() {
-                out.matched_loader_error = true;
-                scan_buf.clear();
+            if let Some(pos) = find_loader_error_pos(&scan_buf) {
+                scan_buf.drain(..pos);
+                let end = scan_buf.iter().position(|&byte| byte == b'\n');
+                let len = end.unwrap_or(scan_buf.len()).min(MAX_LOADER_ERROR_BYTES);
+                loader_error_ended = end.is_some() || len == MAX_LOADER_ERROR_BYTES;
+                let line = String::from_utf8_lossy(&scan_buf[..len]);
+                out.loader_error = Some(line.trim_end().to_string());
             } else if scan_buf.len() > STREAM_WINDOW_OVERLAP {
                 let drop_n = scan_buf.len() - STREAM_WINDOW_OVERLAP;
                 scan_buf.drain(..drop_n);
@@ -1673,10 +1792,10 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
     }
 
     if collect_r_markers && !line_buf.is_empty() {
-        flush_r_marker_line(&mut line_buf, &mut out);
+        flush_r_marker_line(&mut line_buf, out);
     }
 
-    Ok(out)
+    Ok(())
 }
 
 fn push_tail_ring(tail: &mut VecDeque<u8>, chunk: &[u8]) -> bool {
@@ -1769,7 +1888,7 @@ fn format_process_failure(res: &CommandResult) -> String {
     }
 }
 
-const CHILD_OUTPUT_INDENT: &str = "      | ";
+pub(crate) const CHILD_OUTPUT_INDENT: &str = "      | ";
 
 // Only `indent_child_output` may start a continuation line of a finding. Any other newline in a
 // `detail` comes from a path, a record value, or a child message, and must stay on one line.
@@ -1925,7 +2044,8 @@ mod tests {
     async fn streaming_reader_avoids_duplication_under_128kib_and_preserves_late_soname() {
         let mut mid = vec![b'A'; HEAD_CAPTURE_BYTES];
         mid.extend_from_slice(b"TAIL_MARKER");
-        let mid_stream = read_stream_bounded(&mid[..], false)
+        let mut mid_stream = CapturedStream::default();
+        read_stream_bounded(&mid[..], false, &mut mid_stream)
             .await
             .expect("read 65 KiB stream");
         assert!(!mid_stream.truncated);
@@ -1935,7 +2055,8 @@ mod tests {
         assert!(mid_rendered.ends_with("TAIL_MARKER"));
 
         let exact = vec![b'B'; HEAD_CAPTURE_BYTES + TAIL_CAPTURE_BYTES];
-        let exact_stream = read_stream_bounded(&exact[..], false)
+        let mut exact_stream = CapturedStream::default();
+        read_stream_bounded(&exact[..], false, &mut exact_stream)
             .await
             .expect("read exact 128 KiB stream");
         assert!(!exact_stream.truncated);
@@ -1945,7 +2066,8 @@ mod tests {
         );
 
         let over = vec![b'C'; HEAD_CAPTURE_BYTES + TAIL_CAPTURE_BYTES + 1];
-        let over_stream = read_stream_bounded(&over[..], false)
+        let mut over_stream = CapturedStream::default();
+        read_stream_bounded(&over[..], false, &mut over_stream)
             .await
             .expect("read 128 KiB + 1 stream");
         assert!(over_stream.truncated);
@@ -1959,11 +2081,40 @@ mod tests {
         payload.extend_from_slice(
             b"\ntool: error while loading shared libraries: liblate.so.7: cannot open shared object file: No such file or directory\n",
         );
-        let stream = read_stream_bounded(&payload[..], false)
+        let mut stream = CapturedStream::default();
+        read_stream_bounded(&payload[..], false, &mut stream)
             .await
             .expect("read bounded stream");
         assert!(stream.truncated);
-        assert!(stream.matched_loader_error);
+        assert_eq!(
+            stream.loader_error.as_deref(),
+            Some(
+                "error while loading shared libraries: liblate.so.7: cannot open shared object file: No such file or directory"
+            )
+        );
+        // A read can end inside the line of the loader error.
+        let start = b"tool: symbol lookup error: /x/libla";
+        let mut split = CapturedStream::default();
+        read_stream_bounded(
+            AsyncReadExt::chain(&start[..], &b"te.so: undefined symbol: f\nmore"[..]),
+            false,
+            &mut split,
+        )
+        .await
+        .expect("read a split line");
+        assert_eq!(
+            split.loader_error.as_deref(),
+            Some("symbol lookup error: /x/liblate.so: undefined symbol: f")
+        );
+        let mut long = b"symbol lookup error".to_vec();
+        long.resize(MAX_LOADER_ERROR_BYTES * 3, b'x');
+        let mut bounded = CapturedStream::default();
+        read_stream_bounded(&long[..], false, &mut bounded)
+            .await
+            .expect("read a line without an end");
+        let kept = bounded.loader_error.map(|line| line.len());
+        assert_eq!(kept, Some(MAX_LOADER_ERROR_BYTES));
+
         let rendered = stream.render();
         assert!(
             rendered.contains("Traceback (most recent call last):"),

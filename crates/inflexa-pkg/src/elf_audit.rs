@@ -12,6 +12,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::error::{PkgError, Result, canonical_dir, sanitize_single_line};
+use crate::exceptions::{Check, Exception, PrefixExceptions, accepted_note};
+use crate::load_check::{CheckCategory, PrefixReader};
 use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted};
 
 const MAX_PHDRS_BYTES: usize = 4 * 1024 * 1024;
@@ -50,6 +52,7 @@ pub const GLIBC_FLOOR_SONAMES: &[&str] = &[
 pub struct ElfAuditRequest {
     pub prefixes: Vec<PathBuf>,
     pub pkg_cache: Option<PathBuf>,
+    pub exceptions: Vec<Exception>,
 }
 
 impl ElfAuditRequest {
@@ -62,6 +65,7 @@ impl ElfAuditRequest {
         Ok(Self {
             prefixes,
             pkg_cache,
+            exceptions: Vec::new(),
         })
     }
 }
@@ -96,6 +100,8 @@ pub struct PrefixAuditReport {
     pub prefix: PathBuf,
     pub elf_files_audited: usize,
     pub elf_files: Vec<AuditedElfFile>,
+    /// The failures that a row of `--exceptions` accepts.
+    pub accepted: Vec<AuditFailure>,
 }
 
 /// The failures of an `elf-audit` run, with the counts of each prefix.
@@ -148,9 +154,10 @@ impl Report for ElfAuditSummary {
         let mut out = String::new();
         for report in &self.prefixes {
             out.push_str(&format!(
-                "elf-audit ok: {} ({} ELF files audited)\n",
+                "elf-audit ok: {} ({} ELF files audited{})\n",
                 report.prefix.display(),
-                report.elf_files_audited
+                report.elf_files_audited,
+                accepted_note(report.accepted.len())
             ));
         }
         out
@@ -271,17 +278,33 @@ pub fn audit_prefixes(request: &ElfAuditRequest) -> Result<ElfAuditSummary> {
             .filter(|(other_idx, _)| *other_idx != idx)
             .map(|(_, p)| p.clone())
             .collect();
-        let (elf_files_audited, elf_files, failures) = audit_single_prefix(
-            Roots {
-                prefix,
-                pkg_cache: pkg_cache.as_deref(),
-            },
-            &other_prefixes,
-        )?;
+        let roots = Roots {
+            prefix,
+            pkg_cache: pkg_cache.as_deref(),
+        };
+        let (elf_files_audited, elf_files, mut failures) =
+            audit_single_prefix(roots, &other_prefixes)?;
+        let audit_failure = |file: String, detail: String| AuditFailure {
+            prefix: prefix.clone(),
+            file,
+            detail,
+        };
+        let reader = PrefixReader {
+            roots,
+            category: CheckCategory::Cli,
+        };
+        let accepted = PrefixExceptions::for_prefix(&request.exceptions, Check::ElfAudit, &reader)
+            .accept(
+                &mut failures,
+                |row, failure| failure.file == row.file && failure.detail == row.failure,
+                |row, detail| audit_failure(row.file.clone(), detail),
+                |failure| audit_failure(failure.target, failure.detail),
+            );
         reports.push(PrefixAuditReport {
             prefix: prefix.clone(),
             elf_files_audited,
             elf_files,
+            accepted,
         });
         all_failures.extend(failures);
     }

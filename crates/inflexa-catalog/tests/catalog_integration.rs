@@ -8,6 +8,9 @@ use inflexa_catalog::lock::{R2_CHANNEL_URL, verify_lock_file, verify_lock_str};
 use inflexa_catalog::r_sources::{
     MAX_R_SOURCES_BYTES, validate_r_sources_file, validate_r_sources_str,
 };
+use inflexa_pkg::exceptions::{Check, Exception, read_exceptions};
+use inflexa_pkg::materialize::{DEFAULT_ENV_PREFIX, TOOLS_ENV_PREFIX};
+use rattler_lock::LockFile;
 use tempfile::TempDir;
 
 const VALID_SHA256: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -99,6 +102,46 @@ packages:
     )
 }
 
+/// The reason why a row of `check-exceptions.toml` is refused: the lock does not have its package at
+/// its platform, or we build the package. We compile the libraries of a wheel from a source archive,
+/// thus such a wheel has no row of `elf-audit`. Its other files are the ones of its authors.
+fn exception_problem(lock: &LockFile, row: &Exception) -> Option<String> {
+    let environment = match row.prefix.to_str() {
+        Some(DEFAULT_ENV_PREFIX) => "default",
+        Some(TOOLS_ENV_PREFIX) => "tools",
+        _ => return Some("the prefix is not a prefix of the catalog".to_string()),
+    };
+    let env = lock
+        .environment(environment)
+        .expect("check-lock needs the two environments");
+    let platform = row.platform.as_str();
+    let conda: Vec<&str> = env
+        .conda_packages_by_platform()
+        .filter(|(own, _)| own.name().as_str() == platform)
+        .flat_map(|(_, packages)| packages)
+        .filter(|package| package.name().as_normalized() == row.package)
+        .map(|package| package.location().as_str())
+        .collect();
+    let pypi: Vec<&str> = env
+        .pypi_packages_by_platform()
+        .filter(|(own, _)| own.name().as_str() == platform)
+        .flat_map(|(_, packages)| packages)
+        .filter(|package| package.name().as_ref() == row.package)
+        .map(|package| package.location().inner().as_str())
+        .collect();
+    if conda.is_empty() && pypi.is_empty() {
+        return Some("the lock does not have the package".to_string());
+    }
+    let ours = conda
+        .iter()
+        .find(|url| url.starts_with(R2_CHANNEL_URL))
+        .or_else(|| {
+            pypi.iter()
+                .find(|url| row.check == Check::ElfAudit && !url.ends_with(".whl"))
+        });
+    ours.map(|url| format!("we build the package (`{url}`), thus its failure needs a fix"))
+}
+
 #[test]
 fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
     let root = repo_root();
@@ -187,6 +230,88 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
 
     // Spec scenario: Committed `pixi.lock` satisfies the `tools` R-package ban.
     verify_lock_file(&root.join("pixi.lock")).expect("committed pixi.lock must pass check-lock");
+
+    // Spec scenario: Each committed exception is for an upstream package of the lock.
+    let lock = LockFile::from_path(&root.join("pixi.lock")).expect("read pixi.lock");
+    let rows = read_exceptions(&root.join("check-exceptions.toml")).expect("read the exceptions");
+    assert!(!rows.is_empty());
+    let problems: Vec<String> = rows
+        .iter()
+        .filter_map(|row| Some(format!("{row:?}: {}", exception_problem(&lock, row)?)))
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn scenario_an_exception_needs_an_upstream_package_of_the_lock_at_its_platform() {
+    let tmp = TempDir::new().expect("tempdir");
+    let rows_path = tmp.path().join("check-exceptions.toml");
+    let sdist = "https://files.pythonhosted.org/packages/eb/69/ncls-0.0.71.tar.gz";
+    let ours = format!("{R2_CHANNEL_URL}/linux-64/r-foo-1.0-0.conda");
+    // A PyPI package can have the name of our conda package.
+    let same_name = "https://files.pythonhosted.org/packages/aa/bb/r_foo-1.0-py3-none-any.whl";
+    let numpy = "        - pypi: https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl\n";
+    let lock = minimal_valid_lock().replacen(
+        numpy,
+        &format!(
+            "        - conda: {ours}\n{numpy}        - pypi: {sdist}\n        - pypi: {same_name}\n"
+        ),
+        1,
+    ) + &format!(
+        "  - conda: {ours}\n    sha256: \"{VALID_SHA256}\"\n  - pypi: {sdist}\n    name: ncls\n    version: \"0.0.71\"\n    sha256: \"{VALID_SHA256}\"\n  - pypi: {same_name}\n    name: r-foo\n    version: \"1.0\"\n    sha256: \"{VALID_SHA256}\"\n"
+    );
+    verify_lock_str(&lock).expect("the lock of the test is valid");
+    let lock = LockFile::from_str_with_base_directory(&lock, None).expect("parse the lock");
+
+    let problem_of = |check: &str, file: &str, platform: &str, prefix: &str, package: &str| {
+        let row = format!(
+            "[[exception]]\ncheck = \"{check}\"\nplatform = \"{platform}\"\nprefix = \"{prefix}\"\npackage = \"{package}\"\nfile = \"{file}\"\nfailure = \"f\"\nreason = \"r\"\n"
+        );
+        fs::write(&rows_path, row).expect("write the row");
+        let rows = read_exceptions(&rows_path).expect("the row is valid");
+        exception_problem(&lock, &rows[0]).unwrap_or_default()
+    };
+    let problem = |platform: &str, prefix: &str, package: &str| {
+        problem_of("elf-audit", "lib/x.so", platform, prefix, package)
+    };
+    assert_eq!(
+        problem_of("load-check", "bin/x", "linux-64", "/opt/env", "ncls"),
+        ""
+    );
+    let found = problem_of("load-check", "bin/x", "linux-64", "/opt/env", "r-foo");
+    assert!(found.contains(&ours), "{found}");
+    for (platform, prefix, package) in [
+        ("linux-64", "/opt/env", "python"),
+        ("linux-aarch64", "/opt/env", "numpy"),
+        ("linux-64", "/opt/tools", "samtools"),
+    ] {
+        assert_eq!(problem(platform, prefix, package), "", "{package}");
+    }
+    for (platform, prefix, package, expected) in [
+        (
+            "linux-64",
+            "/opt/env",
+            "samtools",
+            "does not have the package",
+        ),
+        (
+            "linux-aarch64",
+            "/opt/env",
+            "r-foo",
+            "does not have the package",
+        ),
+        (
+            "linux-64",
+            "/opt/project",
+            "python",
+            "is not a prefix of the catalog",
+        ),
+        ("linux-64", "/opt/env", "r-foo", ours.as_str()),
+        ("linux-64", "/opt/env", "ncls", sdist),
+    ] {
+        let found = problem(platform, prefix, package);
+        assert!(found.contains(expected), "{package}: {found}");
+    }
 }
 
 #[test]
