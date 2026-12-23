@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use inflexa_catalog::r_lock::{LockedPackage, PublishedPin, RLock, bioconductor_archive_url};
 use inflexa_catalog::r_sources::{GitSource, GithubSource, validate_r_sources_file};
+use serde::Serialize;
 use serde_json::Value as Json;
 use url::Url;
 
@@ -61,8 +62,39 @@ pub struct Written {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RootFlag {
+    Cran,
+    Bioc,
+    Github,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageKind {
+    Noarch,
+    Arch,
+    /// It keeps its row of the lock and has no recipe.
+    Locked,
+    /// The channel has it, and it has no recipe.
+    Skipped,
+}
+
+/// One package of the closure of a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClosurePackage {
+    pub name: String,
+    pub version: String,
+    pub kind: PackageKind,
+    /// The flag of the command line that names the package.
+    pub root: Option<RootFlag>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GenerateReport {
+    /// Each package of the closure, by name.
+    pub packages: Vec<ClosurePackage>,
     pub written: Vec<Written>,
     /// The conda names that the channel already has.
     pub skipped: Vec<String>,
@@ -80,6 +112,20 @@ pub struct GenerateReport {
     pub resolved: Vec<String>,
     /// `name -> name_version.tar.gz` of each root that came from the CRAN archive.
     pub archives: Vec<String>,
+}
+
+impl GenerateReport {
+    /// The document of `--json`.
+    pub fn to_json(&self) -> String {
+        let text = self.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        let document = serde_json::json!({
+            "schema": 1,
+            "packages": self.packages,
+            "report": lines,
+        });
+        format!("{document}\n")
+    }
 }
 
 impl fmt::Display for GenerateReport {
@@ -129,7 +175,10 @@ pub(crate) enum Outcome {
     /// A recipe that is ready to write. The run writes each recipe after all
     /// of them are built, so that a failure writes none.
     Built(Box<Built>),
-    Skipped(String),
+    Skipped {
+        conda_name: String,
+        version: String,
+    },
 }
 
 pub(crate) struct Built {
@@ -407,6 +456,7 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
 
 /// Generate the recipes of the packages that the request selects.
 pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<GenerateReport> {
+    let mut roots = BTreeMap::new();
     let (mut run, packages) = match &request.packages {
         Packages::Catalog(lock) => (
             Run::new(fetch, &lock.bioconductor)?,
@@ -433,11 +483,19 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                     .map(|row| (row.key(), row.into()))
                     .collect()
             });
-            let closure = ad_hoc_closure(&mut run, cran_roots, bioc_roots, github_roots).await?;
+            let closure;
+            (closure, roots) =
+                ad_hoc_closure(&mut run, cran_roots, bioc_roots, github_roots).await?;
             let mut packages: Vec<(crate::resolve::Package, Known<'_>)> = Vec::new();
             for (key, package) in closure.packages {
                 if run.is_locked(&key) {
                     run.report.locked.push(format!("r-{key}"));
+                    run.report.packages.push(ClosurePackage {
+                        name: conda_name(&package),
+                        version: package.version,
+                        kind: PackageKind::Locked,
+                        root: roots.get(&key).copied(),
+                    });
                     continue;
                 }
                 if let Some(Moved { from, reason }) = run.moved.get(&key) {
@@ -464,14 +522,38 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
         }
         None => ChannelVersions::default(),
     };
+    let root_of = |conda_name: &str| {
+        let key = conda_name.strip_prefix("r-")?;
+        roots.get(key).copied()
+    };
     for outcome in generate_packages(&run, &channel, packages).await? {
         let built = match outcome {
             Outcome::Built(built) => built,
-            Outcome::Skipped(conda_name) => {
+            Outcome::Skipped {
+                conda_name,
+                version,
+            } => {
+                run.report.packages.push(ClosurePackage {
+                    root: root_of(&conda_name),
+                    name: conda_name.clone(),
+                    version,
+                    kind: PackageKind::Skipped,
+                });
                 run.report.skipped.push(conda_name);
                 continue;
             }
         };
+        let noarch = built.recipe.build.noarch.is_some();
+        run.report.packages.push(ClosurePackage {
+            name: built.conda_name.clone(),
+            version: built.version.clone(),
+            kind: if noarch {
+                PackageKind::Noarch
+            } else {
+                PackageKind::Arch
+            },
+            root: root_of(&built.conda_name),
+        });
         let path = write_recipe(&request.out_dir, &built)?;
         run.report.unmapped.extend(built.unmapped);
         if !built.notes.is_empty() {
@@ -480,13 +562,14 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
         run.report.written.push(Written {
             conda_name: built.conda_name,
             version: built.version,
-            noarch: built.recipe.build.noarch.is_some(),
+            noarch,
             path,
         });
     }
     run.report
         .written
         .sort_by(|a, b| a.conda_name.cmp(&b.conda_name));
+    run.report.packages.sort_by(|a, b| a.name.cmp(&b.name));
     run.report.skipped.sort();
     run.report.resolved.sort();
     run.report.archives.sort();
@@ -497,13 +580,14 @@ fn conda_name(package: &crate::resolve::Package) -> String {
     format!("r-{}", package.name.to_ascii_lowercase())
 }
 
-/// The closure of the ad hoc roots. A root that has a row keeps it.
+/// The closure of the ad hoc roots, and the flag of each root by lowercase
+/// name. A root that has a row keeps it.
 async fn ad_hoc_closure(
     run: &mut Run<'_>,
     cran_roots: &[String],
     bioc_roots: &[String],
     github_roots: &[GitHubRef],
-) -> Result<crate::resolve::Closure> {
+) -> Result<(crate::resolve::Closure, BTreeMap<String, RootFlag>)> {
     let (cran, bioc) = fetch_indexes(run.fetch, &run.bioc_version).await?;
     let sources: Vec<ExplicitSource> = github_roots
         .iter()
@@ -514,6 +598,14 @@ async fn ad_hoc_closure(
     let mut roots: Vec<Root> = run.explicit.keys().cloned().map(Root::Explicit).collect();
     roots.extend(cran_roots.iter().cloned().map(Root::Cran));
     roots.extend(bioc_roots.iter().cloned().map(Root::Bioc));
+    let flags = roots
+        .iter()
+        .map(|root| match root {
+            Root::Explicit(key) => (key.clone(), RootFlag::Github),
+            Root::Cran(name) => (name.to_ascii_lowercase(), RootFlag::Cran),
+            Root::Bioc(name) => (name.to_ascii_lowercase(), RootFlag::Bioc),
+        })
+        .collect();
     let closure = resolve_locked(run, &cran, &bioc, &roots, Constraints::OfLocked).await?;
     for package in closure.iter() {
         if let Origin::CranArchive { file } = &package.origin {
@@ -521,7 +613,7 @@ async fn ad_hoc_closure(
             run.report.archives.push(line);
         }
     }
-    Ok(closure)
+    Ok((closure, flags))
 }
 
 /// Read each CRAN root that the index lacks and that is not locked from the
@@ -719,7 +811,10 @@ async fn generate_package(
         ))
     })?;
     if channel.has(&conda_name, &version) {
-        return Ok(Outcome::Skipped(conda_name));
+        return Ok(Outcome::Skipped {
+            conda_name,
+            version: package.version,
+        });
     }
     let SourceFacts {
         sha256,
