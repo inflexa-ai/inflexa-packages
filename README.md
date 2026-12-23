@@ -13,12 +13,53 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
 - `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, and publish-manifest validation (`verify-manifest`).
-- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`).
+- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `images/`: the `Dockerfile` of the `runtime` and `provisioner` container images, their checks, and the offline check fixture (`images/smoke/`).
 - `scripts/base-catalog/`: the build, the check, the tests, and the publication of the SquashFS base catalog image, and the fixture of the tests (`scripts/base-catalog/smoke/`).
 - `scripts/dag-ci/`: incremental DAG planning, topological `rattler-build`, offline `runtime` gates, `ldd` comparison, two-phase R2 publication, anonymous smoke installation, and `scripts/dag-ci/test.sh`.
+- `scripts/project-install.sh`: the installation of packages into one project, with its test in `scripts/project-install/`.
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
+
+## Install a package into a project
+
+`scripts/project-install.sh` installs packages that the catalog does not have into one project. It needs Docker, a directory for the project, and the mounted base catalog image (`base.lock` and `pkg-cache/`):
+
+```bash
+scripts/project-install.sh --project my-project --base /mnt/base --cache ~/.cache/inflexa \
+  --cran dbscan --pypi polars --conda 'numpy >=2.5'
+```
+
+| Request | Package |
+| --- | --- |
+| `--conda <spec>`, `--pypi <requirement>` | A package for `/opt/env`. With `--env <name>`, it goes into the named environment |
+| `--tool <spec>` | A command-line tool of `conda-forge` or `bioconda` for `/opt/tools` |
+| `--cran <name>`, `--bioc <name>`, `--github owner/repo[/subdir][@ref]` | An R package that the script builds from source |
+
+Each request can repeat. A successful install makes the directory `gen-<N>` in the project, with `project.toml`, `project.lock`, and each new archive. The generation with the highest number is the active one, and an older generation does not change. A later install keeps the earlier packages and their versions, unless a request needs a different version. If an install fails, the active generation stays the same. If a request is impossible, the script exits with code `3` and gives the conflict. It finds most conflicts before it builds a package. A conflict with a requirement of a package that it builds comes after the build. If two installs start from the same generation, the second one fails with a message, and you can run it again.
+
+The script asks no question. With `--json`, stdout holds the JSON result of the last step. Set `GITHUB_TOKEN` to prevent the rate limit of the GitHub API. Only the step that writes the recipes gets the token. A build script has the network and the proxy variables, thus a proxy address must not hold a password. The last check loads the new packages with no network. It finds a broken package, but it does not show that a package is safe.
+
+A `hint:` of a conflict names a section of `project.toml`. The requests of the script go into these sections:
+
+| Section | Request |
+| --- | --- |
+| `[dependencies]` | `--conda` |
+| `[pypi-dependencies]` | `--pypi` |
+| `[tools.dependencies]` | `--tool` |
+| `[envs.<name>.dependencies]` | `--env <name> --conda` |
+| `[envs.<name>.pypi-dependencies]` | `--env <name> --pypi` |
+
+The two images and the base catalog must be from the same release, and `inflexa-pkg` of that release must have the subcommand `install`. The default images are the ones that `scripts/dag-ci/common.sh` pins. Give other images with `--provisioner-image` and `--runtime-image`.
+
+Limits, with the way out of each one:
+
+- A request takes the package from its source, also when the project has a higher version from another source. Thus `--cran` replaces a fork of GitHub. If the solver cannot take that source, the install fails and names the two sources. In a named environment, a package that the project built comes before the one of a channel.
+- `--conda` does not find a package that only the project built. Request it again with `--cran`, `--bioc`, or `--github`.
+- `--conda` of an R package can take the version of the base, also when a new R package needs a newer one. The build then fails and names the requirement. Give the version in the request, for example `--conda 'r-sf >=1.1'`. The same stop occurs when a request moves a dependency of the project to a version that a new R package does not permit.
+- If CRAN has another version of a dependency than the project, the script builds that version, also when the one of the project is sufficient. This can conflict with an exact request or a GitHub commit of an earlier install. The error names the requirement or the request. Request that package again in a version that satisfies it, for example `--conda 'r-sf >=1.1'`. If the dependency came from a GitHub commit, you can also give its `--github` request again in the same install.
+- A request that only a package of the same build permits can give a conflict, because the first solve does not have that package. Install the package from CRAN, Bioconductor, or GitHub first, and then make the other request.
+- A named environment keeps the commit of an R package that it has, also when `default` gets a new commit with the same version. Request the package from a named environment that does not have it.
 
 ## Run `inflexa-pkg solve`
 
@@ -104,6 +145,7 @@ Each `inflexa-pkg` subcommand accepts `--json`. With `--json`, stdout holds one 
 
 - `solve` gives `conflict` with exit code `3`. The `conflict` object names the requirements of the conflict (`chain`), the derivation of the solver (`reason`), and a `suggestion`.
 - `load-check` and `elf-audit` give `failed` with exit code `1` and a list of `failures`.
+- Each step of `install` (`plan`, `build`, `lock`, `check`, `activate`) gives its own result. `plan` and `lock` give `conflict` as `solve`, and `check` gives `failed` as `load-check`.
 - Each prefix of a `load-check` or `elf-audit` result has `accepted`, the failures that a row of `--exceptions` accepts.
 - Each other failure gives `error` with a `class` (`usage`, `io`, or `network`), the `message` of stderr, and an optional `target`.
 

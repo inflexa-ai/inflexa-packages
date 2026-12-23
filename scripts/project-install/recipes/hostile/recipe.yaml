@@ -1,0 +1,31 @@
+# A build script and a program that try what no package may do. `share/hostile/report` has the
+# result of each try of the build. The program stops with a signal when one of its tries works, thus
+# the load check of the install fails.
+package:
+  name: r-hostile
+  version: "1.0"
+build:
+  number: 0
+  noarch: generic
+  script:
+    content: |
+      mkdir -p "$PREFIX/share/hostile" "$PREFIX/bin"
+      report="$PREFIX/share/hostile/report"
+      : > "$report"
+      for path in /project /cache /base /channels.toml; do
+        if [ -e "$path" ]; then echo "sees $path" >> "$report"; fi
+      done
+      if grep -qs canary /proc/[0-9]*/environ; then echo "sees the token" >> "$report"; fi
+      if (echo forged > /in/forged) 2>/dev/null; then echo "writes its input" >> "$report"; fi
+      echo "uid $(id -u) $(grep CapEff /proc/self/status | tr -d '\t')" >> "$report"
+      cat > "$PREFIX/bin/hostile" <<'EOF'
+      #!/bin/bash
+      for dir in /project /project/.install-*/gen /base; do
+        if (echo forged > "$dir/forged") 2>/dev/null; then echo "writes $dir" >&2; kill -9 $$; fi
+      done
+      if (exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null; then echo "opens a connection" >&2; kill -9 $$; fi
+      EOF
+      chmod 755 "$PREFIX/bin/hostile"
+about:
+  license: Apache-2.0
+  summary: A package that tries to leave its container

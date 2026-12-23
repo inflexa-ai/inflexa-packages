@@ -2217,8 +2217,10 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             "build-inflexa-pkg-arm64",
             "catalog-gate-amd64",
             "catalog-gate-arm64",
+            "changes",
             "plan",
             "precheck",
+            "project-install",
             "publish",
             "smoke-live",
             "test",
@@ -2354,6 +2356,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
     // Secret-free jobs: each job except `publish`.
     for secret_free in [
         "test",
+        "changes",
+        "project-install",
         "plan",
         "precheck",
         "build-inflexa-pkg-amd64",
@@ -2375,12 +2379,14 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         );
     }
 
-    // PR `test` job must run ONLY on GitHub-hosted runners (never self-hosted).
+    // The jobs of a pull request must run ONLY on GitHub-hosted runners (never self-hosted).
+    for name in ["test", "changes", "project-install"] {
+        assert!(
+            !jobs.get(name).expect("PR job").contains("self-hosted"),
+            "PR job `{name}` must never target self-hosted runners"
+        );
+    }
     let test_job = jobs.get("test").expect("test job");
-    assert!(
-        !test_job.contains("self-hosted"),
-        "PR test job must never target self-hosted runners"
-    );
     assert!(
         test_job
             .lines()
