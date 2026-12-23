@@ -71,6 +71,9 @@ pub struct PypiSolveInput<'a> {
     pub base_packages: &'a [PypiPackageData],
     /// The version of each one is preferred to the version of the base.
     pub previous_packages: &'a [PypiPackageData],
+    /// Python has the same `major.minor` as in the base. The base has a wheel of each of its source
+    /// archives, for its own Python only.
+    pub has_base_python: bool,
     pub requested: &'a [pep508_rs::Requirement],
     pub cache_dir: &'a Path,
 }
@@ -141,6 +144,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     let (preferences, dependency_metadata, locked_sdists, base_versions) = extract_base_state(
         input.base_packages,
         input.previous_packages,
+        input.has_base_python,
         &conda_installed,
         &env,
     )?;
@@ -981,6 +985,7 @@ fn locked_name_and_version(pkg: &PypiPackageData) -> Result<(PackageName, Versio
 fn extract_base_state(
     base_packages: &[PypiPackageData],
     previous_packages: &[PypiPackageData],
+    has_base_python: bool,
     conda_installed: &CondaInstalledPackages,
     env: &ResolverEnvironment,
 ) -> Result<BasePypiState> {
@@ -1058,7 +1063,7 @@ fn extract_base_state(
                 )));
             }
         };
-        if is_sdist {
+        if is_sdist && has_base_python {
             let mut uv_requires = Vec::with_capacity(dist.requires_dist.len());
             for req in &dist.requires_dist {
                 let parsed = uv_pep508::Requirement::<VerbatimParsedUrl>::from_str(

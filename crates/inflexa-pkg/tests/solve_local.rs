@@ -2355,6 +2355,14 @@ async fn scenario_conda_pypi_deduplication_multi_platform_extras_and_python_upgr
         }],
     );
     pkgs.insert(
+        "annoy",
+        vec![PypiWheelEntry {
+            filename: "annoy-1.17.3.tar.gz".to_string(),
+            metadata: wheel_metadata("annoy", "1.17.3", &[]),
+            is_wheel: false,
+        }],
+    );
+    pkgs.insert(
         "py312-only",
         vec![PypiWheelEntry {
             filename: "py312_only-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl".to_string(),
@@ -2395,6 +2403,7 @@ environments:
         - conda: {cf}/noarch/packaging-26.4-pyhd_0.conda
         - pypi: {pypi_base}/files/numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
         - pypi: {pypi_base}/files/py312_only-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl
+        - pypi: {pypi_base}/files/annoy-1.17.3.tar.gz
       linux-aarch64:
         - conda: {cf}/linux-aarch64/python-3.12.16-h0_0.conda
         - conda: {cf}/noarch/packaging-26.4-pyhd_0.conda
@@ -2433,10 +2442,15 @@ packages:
     version: "1.0.0"
     sha256: "{}"
     requires_python: ">=3.12,<3.13"
+  - pypi: {pypi_base}/files/annoy-1.17.3.tar.gz
+    name: annoy
+    version: "1.17.3"
+    sha256: "{}"
 "#,
         fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
         fake_sha256("numpy-2.1.0-cp312-cp312-manylinux_2_28_aarch64.whl"),
         fake_sha256("py312_only-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        fake_sha256("annoy-1.17.3.tar.gz"),
     );
 
     let base_lock = tmp.path().join("pixi.lock");
@@ -2537,9 +2551,11 @@ packages:
         !pypi_vers.contains_key("numpy"),
         "conda-provided numpy must not be duplicated in PyPI: {pypi_vers:?}"
     );
+    assert!(pypi_vers.contains_key("annoy"), "{pypi_vers:?}");
 
     // 3. Conda `python` upgrade (3.12.16 -> 3.13.2) triggers PyPI re-solve even when
     //    `[pypi-dependencies]` is empty, upgrading `numpy` to cp313 wheel and dropping `py312-only`.
+    //    The base built `annoy` from its source archive for 3.12 only, thus it goes away too.
     let proj_py313 = tmp.path().join("project-py313.toml");
     fs::write(
         &proj_py313,
@@ -2605,6 +2621,12 @@ packages:
     let pypi_313 = pypi_versions_in_lock(&out_py313, "default");
     assert_eq!(pypi_313.get("numpy").map(String::as_str), Some("2.4.0"));
     assert!(!pypi_313.contains_key("py312-only"));
+    assert!(!pypi_313.contains_key("annoy"), "{pypi_313:?}");
+    assert!(
+        run.doc["dropped"].to_string().contains("\"annoy\""),
+        "{}",
+        run.doc
+    );
     assert_eq!(downloads.load(Ordering::SeqCst), 0);
 }
 
