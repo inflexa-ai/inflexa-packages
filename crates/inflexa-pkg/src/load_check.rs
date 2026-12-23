@@ -24,6 +24,7 @@ use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
 use crate::exceptions::{
     Check, Exception, LoadTarget, PrefixExceptions, accepted_note, failure_text, load_target,
 };
+use crate::lockfile::normalize_lexical_path;
 use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted, variant_name};
 
 pub const DEFAULT_R_BATCH_SIZE: usize = 48;
@@ -96,6 +97,8 @@ pub struct LoadCheckRequest {
     pub prefixes: Vec<PathBuf>,
     pub pkg_cache: Option<PathBuf>,
     pub exceptions: Vec<Exception>,
+    /// The packages to check, by conda name or name of a wheel. Empty for each package.
+    pub packages: BTreeSet<String>,
     pub r_batch_size: usize,
     pub jobs: usize,
     pub module_timeout: Duration,
@@ -139,6 +142,7 @@ impl LoadCheckRequest {
             prefixes,
             pkg_cache,
             exceptions: Vec::new(),
+            packages: BTreeSet::new(),
             r_batch_size,
             jobs: resolved_jobs,
             module_timeout: DEFAULT_MODULE_TIMEOUT,
@@ -367,17 +371,20 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
         )?;
     }
 
+    let selections = select_packages(&request.packages, &canonical_prefixes, pkg_cache.as_deref())?;
+
     let semaphore = Arc::new(Semaphore::new(request.jobs));
     let mut reports = Vec::with_capacity(canonical_prefixes.len());
     let mut all_failures = BTreeSet::new();
 
-    for prefix in &canonical_prefixes {
+    for (prefix, selection) in canonical_prefixes.iter().zip(&selections) {
         let (mut report, mut failures) = check_single_prefix(
             Roots {
                 prefix,
                 pkg_cache: pkg_cache.as_deref(),
             },
             &request,
+            selection.as_ref(),
             cwd_dir.path(),
             &path_env,
             Arc::clone(&semaphore),
@@ -437,7 +444,7 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
     Ok(LoadCheckSummary { prefixes: reports })
 }
 
-fn row_target(row: &Exception) -> (CheckCategory, String) {
+pub(crate) fn row_target(row: &Exception) -> (CheckCategory, String) {
     match load_target(&row.file) {
         Some(LoadTarget::PythonModule(module)) => (CheckCategory::Python, module),
         // `read_exceptions` refuses a `load-check` row without a target.
@@ -452,9 +459,108 @@ fn cli_target(rel_path: &Path, package: &str) -> String {
     format!("{} (package `{package}`)", rel_path.display())
 }
 
+/// What the named packages own in one prefix.
+struct Selection {
+    /// The reads that failed, thus the selection is not complete.
+    failures: Vec<CheckFailure>,
+    files: HashSet<PathBuf>,
+    modules: HashSet<String>,
+}
+
+/// One selection for each prefix, or `None` for each when `packages` is empty.
+fn select_packages(
+    packages: &BTreeSet<String>,
+    prefixes: &[PathBuf],
+    pkg_cache: Option<&Path>,
+) -> Result<Vec<Option<Selection>>> {
+    if packages.is_empty() {
+        return Ok(prefixes.iter().map(|_| None).collect());
+    }
+    let mut absent: BTreeSet<&String> = packages.iter().collect();
+    let mut selections = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        let reader = PrefixReader {
+            roots: Roots { prefix, pkg_cache },
+            category: CheckCategory::Cli,
+        };
+        // The discovery of the check reads the same records and reports each failed read.
+        let mut unread = Vec::new();
+        let mut files = HashSet::new();
+        let mut failures = Vec::new();
+        // The record of a conda package lists its files, thus it needs no `RECORD`.
+        let mut conda_dist_infos = HashSet::new();
+        for record in reader.conda_records(&mut unread) {
+            conda_dist_infos.extend(
+                conda_files(&record)
+                    .filter_map(Path::parent)
+                    .filter(|dir| dir.extension() == Some(OsStr::new("dist-info")))
+                    .map(|dir| prefix.join(dir)),
+            );
+            let name = record.name().as_normalized();
+            if packages.contains(name) {
+                absent.retain(|package| *package != name);
+                files.extend(conda_files(&record).map(Path::to_path_buf));
+            }
+        }
+        let mut dist_infos = reader.dist_infos(&mut unread);
+        dist_infos.retain(|dist_info| !conda_dist_infos.contains(dist_info));
+        for dist_info in dist_infos {
+            let Some(name) = wheel_name(&dist_info).filter(|name| packages.contains(name)) else {
+                continue;
+            };
+            absent.retain(|package| **package != name);
+            match reader.wheel_files(&dist_info) {
+                Ok(paths) => files.extend(
+                    paths
+                        .iter()
+                        .filter_map(|path| installed_wheel_file(prefix, &dist_info, path)),
+                ),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        let mut modules = HashSet::new();
+        for file in files.iter().filter_map(|file| file.to_str()) {
+            if let Some(LoadTarget::PythonModule(module)) = load_target(file) {
+                // `top_level.txt` can name a parent that has no file of its own.
+                let parents = module.match_indices('.').map(|(end, _)| &module[..end]);
+                modules.extend(parents.map(str::to_string));
+                modules.insert(module);
+            }
+        }
+        selections.push(Some(Selection {
+            failures,
+            files,
+            modules,
+        }));
+    }
+    if absent.is_empty() {
+        return Ok(selections);
+    }
+    let names: Vec<&str> = absent.iter().map(|name| name.as_str()).collect();
+    Err(PkgError::Usage(format!(
+        "no prefix has the package `{}`",
+        names.join("`, `")
+    )))
+}
+
+/// The normalized name of the wheel of a `.dist-info` folder.
+pub(crate) fn wheel_name(dist_info: &Path) -> Option<String> {
+    let name = dist_info.file_name()?.to_str()?.split('-').next()?;
+    let name = uv_normalize::PackageName::from_str(name).ok()?;
+    Some(name.to_string())
+}
+
+/// A path of `RECORD`, which starts in `site-packages`, relative to the prefix. A file in `bin/`
+/// has `..` in its path.
+pub(crate) fn installed_wheel_file(prefix: &Path, dist_info: &Path, path: &str) -> Option<PathBuf> {
+    let file = normalize_lexical_path(&dist_info.join("..").join(path));
+    file.strip_prefix(prefix).ok().map(Path::to_path_buf)
+}
+
 async fn check_single_prefix(
     roots: Roots<'_>,
     request: &LoadCheckRequest,
+    selection: Option<&Selection>,
     isolated_cwd: &Path,
     path_env: &OsStr,
     semaphore: Arc<Semaphore>,
@@ -462,7 +568,11 @@ async fn check_single_prefix(
     let prefix = roots.prefix;
     let mut failures = BTreeSet::new();
 
-    let (python_modules, py_disc_failures) = discover_python_modules(roots);
+    let (mut python_modules, py_disc_failures) = discover_python_modules(roots);
+    if let Some(selection) = selection {
+        failures.extend(selection.failures.iter().cloned());
+        python_modules.retain(|module| selection.modules.contains(module));
+    }
     failures.extend(py_disc_failures);
     let python_checked = python_modules.len();
     check_python_modules(
@@ -476,7 +586,13 @@ async fn check_single_prefix(
     )
     .await;
 
-    let (r_namespaces, r_disc_failures) = discover_r_namespaces(roots);
+    let (mut r_namespaces, r_disc_failures) = discover_r_namespaces(roots);
+    if let Some(selection) = selection {
+        r_namespaces.retain(|name| {
+            let description = Path::new("lib/R/library").join(name).join("DESCRIPTION");
+            selection.files.contains(&description)
+        });
+    }
     failures.extend(r_disc_failures);
     let r_checked = r_namespaces.len();
     let r_batches_run = check_r_namespaces(
@@ -490,7 +606,10 @@ async fn check_single_prefix(
     )
     .await?;
 
-    let (cli_binaries, meta_failures) = discover_cli_binaries(roots);
+    let (mut cli_binaries, meta_failures) = discover_cli_binaries(roots);
+    if let Some(selection) = selection {
+        cli_binaries.retain(|path, _| selection.files.contains(path));
+    }
     failures.extend(meta_failures);
     let cli_checked = check_cli_binaries(
         roots,
