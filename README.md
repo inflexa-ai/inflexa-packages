@@ -33,6 +33,8 @@ cargo run --locked -p inflexa-pkg -- solve \
 
 Pass `--config channels.toml` to configure channels or set `[default].r2_channel = "https://packages.inflexa.dev"`. If the configuration omits `r2_channel` or sets an empty value, `solve` skips the R2 channel. If an R2 channel returns HTTP 404 for a subdir, `solve` uses an empty subdir. Run `inflexa-pkg --help` to list the documented exit codes.
 
+A conflict exits with code `3` and gives the chain of the requests that cannot solve together. When `solve` knows a way out, the last line starts with `hint:`. The line names the request and the section of `project.toml` for it, for example `[tools.dependencies]` for a command-line tool. A hint is never false, because `solve` ran it with the request in that section. The other requests of the project can still conflict.
+
 ## Run `inflexa-pkg fetch`
 
 `inflexa-pkg fetch` downloads each archive that one environment of a solved lockfile has and the base catalog does not have. The output directory is the `--custom-pkgs` of `materialize` for the same lockfile and the same environment:

@@ -48,10 +48,11 @@ pub enum PkgError {
     Lock(String),
 
     #[error(
-        "unsatisfiable dependencies in `{}` ({}):\n{}",
+        "unsatisfiable dependencies in `{}` ({}):\n{}{}",
         Sanitized(&.0.root.environment),
         Sanitized(&.0.root.platform),
-        Sanitized(&.0.reason)
+        Sanitized(&.0.reason),
+        Sanitized(&.0.hint.as_ref().map(|hint| format!("\nhint: {hint}")).unwrap_or_default())
     )]
     Conflict(Box<SolveConflict>),
 

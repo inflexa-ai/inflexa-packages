@@ -5,7 +5,7 @@ use rattler_conda_types::{MatchSpec, VersionSpec};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Serialize;
 
-use crate::error::PkgError;
+use crate::error::{PkgError, redact_url_userinfo};
 use crate::output::{ErrorReport, Report, serialize_redacted, variant_name};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -53,7 +53,7 @@ pub struct Requirement {
     pub specifier: String,
     pub source: RequirementSource,
     #[serde(skip)]
-    exact_pin: bool,
+    pub(super) exact_pin: bool,
 }
 
 impl Requirement {
@@ -109,7 +109,7 @@ impl Requirement {
         }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         if self.specifier == "*" {
             self.name.clone()
         } else {
@@ -159,6 +159,8 @@ pub struct SolveConflict {
     pub reason: String,
     #[schemars(required, schema_with = "nullable::<Suggestion>")]
     suggestion: Option<Suggestion>,
+    #[schemars(required, schema_with = "nullable::<String>")]
+    pub(crate) hint: Option<String>,
 }
 
 // `schemars` drops `null` from a required `Option`, but a field of this schema is always present
@@ -166,6 +168,21 @@ pub struct SolveConflict {
 fn nullable<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
     let schema = generator.subschema_for::<T>();
     json_schema!({ "anyOf": [schema, { "type": "null" }] })
+}
+
+/// The section of `project.toml` that holds the requests of an environment.
+pub(crate) fn section(environment: &str, ecosystem: Ecosystem) -> String {
+    let table = match ecosystem {
+        Ecosystem::Conda => "dependencies",
+        Ecosystem::Pypi => "pypi-dependencies",
+    };
+    if environment == "default" {
+        format!("[{table}]")
+    } else if environment.contains('.') {
+        format!("[envs.\"{environment}\".{table}]")
+    } else {
+        format!("[envs.{environment}.{table}]")
+    }
 }
 
 impl SolveConflict {
@@ -193,7 +210,13 @@ impl SolveConflict {
             chain,
             reason,
             suggestion,
+            hint: None,
         }
+    }
+
+    pub(crate) fn with_hint(mut self, hint: Option<String>) -> Self {
+        self.hint = hint.map(|hint| redact_url_userinfo(&hint).into_owned());
+        self
     }
 }
 

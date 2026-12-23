@@ -118,7 +118,7 @@ fn validate_env_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_conda_specs(
+pub(crate) fn parse_conda_specs(
     map: &BTreeMap<String, String>,
     section: &str,
     forbid_r_packages: bool,

@@ -1,5 +1,6 @@
 mod conda;
 mod explain;
+mod hint;
 mod pypi;
 mod result;
 
@@ -81,83 +82,46 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
     let mut dropped = Vec::new();
     let mut moved = Vec::new();
 
-    let default_solved = solve_default_like_env(
-        &gateway,
-        &base_lock,
-        &target_platforms,
-        &request.config,
-        "default",
-        &request.manifest.default_conda,
-        &request.manifest.default_pypi,
+    let solver = ProjectSolver {
+        gateway: &gateway,
+        base_lock: &base_lock,
+        targets: &target_platforms,
+        config: &request.config,
+        manifest: &request.manifest,
         cache_dir,
-        &mut dropped,
-        &mut moved,
-    )
-    .await?;
-
-    let include_tools =
-        base_lock.environment("tools").is_some() || !request.manifest.tools_conda.is_empty();
-    let mut tools_solved = BTreeMap::new();
-    if include_tools {
-        for target in &target_platforms {
-            let (base_conda, base_pypi) =
-                extract_env_records(&base_lock, "tools", target.data.subdir)?;
-            if !base_pypi.is_empty() {
-                let names: Vec<&str> = base_pypi.iter().map(|pkg| pkg.name().as_ref()).collect();
-                return Err(PkgError::Lock(format!(
-                    "environment `tools` ({}) must not contain PyPI packages in base lockfile: {}",
-                    target.data.subdir,
-                    names.join(", ")
-                )));
-            }
-            let conda_out = solve_conda(
-                &gateway,
-                &CondaSolveInput {
-                    environment: "tools",
-                    subdir: target.data.subdir,
-                    channels: &request.config.tools.conda_channels,
-                    r2_channel: None,
-                    virtual_packages: &target.virtual_packages,
-                    base_records: &base_conda,
-                    requested: &request.manifest.tools_conda,
-                },
-            )
-            .await?;
-
-            validate_tools_records(
-                &conda_out.records,
-                target.data.subdir,
-                &request.manifest.tools_conda,
-            )?;
-            dropped.extend(conda_out.dropped);
-            moved.extend(conda_out.moved);
-
-            tools_solved.insert(
-                target.data.name.as_str().to_string(),
-                SolvedPlatformPackages {
-                    conda: conda_out.records,
-                    pypi: Vec::new(),
-                },
-            );
-        }
-    }
-
-    // Solve all Tier 3 named environments in memory before writing any lockfile to disk.
-    let mut rendered_named_locks: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
-    for (env_name, env_manifest) in &request.manifest.envs {
-        let named_solved = solve_default_like_env(
-            &gateway,
-            &base_lock,
-            &target_platforms,
-            &request.config,
-            env_name,
-            &env_manifest.conda,
-            &env_manifest.pypi,
-            cache_dir,
+    };
+    let default_solved = solver
+        .env_or_hint(
+            "default",
+            &request.manifest.default_conda,
+            &request.manifest.default_pypi,
             &mut dropped,
             &mut moved,
         )
         .await?;
+
+    let include_tools =
+        base_lock.environment("tools").is_some() || !request.manifest.tools_conda.is_empty();
+    let tools_solved = if include_tools {
+        solver
+            .tools(&request.manifest.tools_conda, &mut dropped, &mut moved)
+            .await?
+    } else {
+        BTreeMap::new()
+    };
+
+    // Solve all Tier 3 named environments in memory before writing any lockfile to disk.
+    let mut rendered_named_locks: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    for (env_name, env_manifest) in &request.manifest.envs {
+        let named_solved = solver
+            .env_or_hint(
+                env_name,
+                &env_manifest.conda,
+                &env_manifest.pypi,
+                &mut dropped,
+                &mut moved,
+            )
+            .await?;
 
         let lock = render_lockfile(
             &target_platforms,
@@ -194,80 +158,152 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
     })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal helper threading shared solve inputs without an extra wrapper struct"
-)]
-async fn solve_default_like_env(
-    gateway: &rattler_repodata_gateway::Gateway,
-    base_lock: &LockFile,
-    target_platforms: &[TargetPlatform],
-    config: &ChannelConfig,
-    env_name: &str,
-    requested_conda: &[rattler_conda_types::MatchSpec],
-    requested_pypi: &[pep508_rs::Requirement],
-    cache_dir: &Path,
-    dropped: &mut Vec<Dropped>,
-    moved: &mut Vec<Moved>,
-) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
-    let mut solved = BTreeMap::new();
-    for target in target_platforms {
-        let (base_conda, base_pypi) =
-            extract_env_records(base_lock, "default", target.data.subdir)?;
-        let conda_out = solve_conda(
-            gateway,
-            &CondaSolveInput {
-                environment: env_name,
-                subdir: target.data.subdir,
-                channels: &config.default.conda_channels,
-                r2_channel: config.default.r2_channel.as_ref(),
-                virtual_packages: &target.virtual_packages,
-                base_records: &base_conda,
-                requested: requested_conda,
-            },
-        )
-        .await?;
+/// Solves an environment of a project with the inputs that each environment shares.
+struct ProjectSolver<'a> {
+    gateway: &'a rattler_repodata_gateway::Gateway,
+    base_lock: &'a LockFile,
+    targets: &'a [TargetPlatform],
+    config: &'a ChannelConfig,
+    manifest: &'a ProjectManifest,
+    cache_dir: &'a Path,
+}
 
-        dropped.extend(conda_out.dropped);
-        moved.extend(conda_out.moved);
-
-        let base_python = find_python_version(&base_conda);
-        let solved_python = find_python_version(&conda_out.records);
-        let pypi_packages = if requested_pypi.is_empty()
-            && base_python == solved_python
-            && !conda_changes_require_pypi_resolve(&base_conda, &conda_out.records, &base_pypi)
+impl ProjectSolver<'_> {
+    /// `env`, with a hint in its conflict.
+    async fn env_or_hint(
+        &self,
+        env_name: &str,
+        requested_conda: &[rattler_conda_types::MatchSpec],
+        requested_pypi: &[pep508_rs::Requirement],
+        dropped: &mut Vec<Dropped>,
+        moved: &mut Vec<Moved>,
+    ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
+        match self
+            .env(env_name, requested_conda, requested_pypi, dropped, moved)
+            .await
         {
-            base_pypi
-        } else {
-            let py_ver = solved_python
-                .or(base_python)
-                .unwrap_or_else(|| "3.12.0".to_string());
-            let pypi_out = solve_pypi(&PypiSolveInput {
-                environment: env_name,
-                subdir: target.data.subdir,
-                python_version: &py_ver,
-                virtual_packages: &target.virtual_packages,
-                indexes: &config.default.pypi_indexes,
-                conda_records: &conda_out.records,
-                base_packages: &base_pypi,
-                requested: requested_pypi,
-                cache_dir,
-            })
-            .await?;
-            dropped.extend(pypi_out.dropped);
-            moved.extend(pypi_out.moved);
-            pypi_out.packages
-        };
-
-        solved.insert(
-            target.data.name.as_str().to_string(),
-            SolvedPlatformPackages {
-                conda: conda_out.records,
-                pypi: pypi_packages,
-            },
-        );
+            Ok(solved) => Ok(solved),
+            Err(err) => Err(self
+                .with_hint(err, env_name, requested_conda, requested_pypi)
+                .await),
+        }
     }
-    Ok(solved)
+
+    /// Solves `default` or a named environment, which starts from `default` of the base.
+    async fn env(
+        &self,
+        env_name: &str,
+        requested_conda: &[rattler_conda_types::MatchSpec],
+        requested_pypi: &[pep508_rs::Requirement],
+        dropped: &mut Vec<Dropped>,
+        moved: &mut Vec<Moved>,
+    ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
+        let mut solved = BTreeMap::new();
+        for target in self.targets {
+            let (base_conda, base_pypi) =
+                extract_env_records(self.base_lock, "default", target.data.subdir)?;
+            let conda_out = solve_conda(
+                self.gateway,
+                &CondaSolveInput {
+                    environment: env_name,
+                    subdir: target.data.subdir,
+                    channels: &self.config.default.conda_channels,
+                    r2_channel: self.config.default.r2_channel.as_ref(),
+                    virtual_packages: &target.virtual_packages,
+                    base_records: &base_conda,
+                    requested: requested_conda,
+                },
+            )
+            .await?;
+
+            dropped.extend(conda_out.dropped);
+            moved.extend(conda_out.moved);
+
+            let base_python = find_python_version(&base_conda);
+            let solved_python = find_python_version(&conda_out.records);
+            let pypi_packages = if requested_pypi.is_empty()
+                && base_python == solved_python
+                && !conda_changes_require_pypi_resolve(&base_conda, &conda_out.records, &base_pypi)
+            {
+                base_pypi
+            } else {
+                let py_ver = solved_python
+                    .or(base_python)
+                    .unwrap_or_else(|| "3.12.0".to_string());
+                let pypi_out = solve_pypi(&PypiSolveInput {
+                    environment: env_name,
+                    subdir: target.data.subdir,
+                    python_version: &py_ver,
+                    virtual_packages: &target.virtual_packages,
+                    indexes: &self.config.default.pypi_indexes,
+                    conda_records: &conda_out.records,
+                    base_packages: &base_pypi,
+                    requested: requested_pypi,
+                    cache_dir: self.cache_dir,
+                })
+                .await?;
+                dropped.extend(pypi_out.dropped);
+                moved.extend(pypi_out.moved);
+                pypi_out.packages
+            };
+
+            solved.insert(
+                target.data.name.as_str().to_string(),
+                SolvedPlatformPackages {
+                    conda: conda_out.records,
+                    pypi: pypi_packages,
+                },
+            );
+        }
+        Ok(solved)
+    }
+
+    async fn tools(
+        &self,
+        requested: &[rattler_conda_types::MatchSpec],
+        dropped: &mut Vec<Dropped>,
+        moved: &mut Vec<Moved>,
+    ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
+        let mut solved = BTreeMap::new();
+        for target in self.targets {
+            let (base_conda, base_pypi) =
+                extract_env_records(self.base_lock, "tools", target.data.subdir)?;
+            if !base_pypi.is_empty() {
+                let names: Vec<&str> = base_pypi.iter().map(|pkg| pkg.name().as_ref()).collect();
+                return Err(PkgError::Lock(format!(
+                    "environment `tools` ({}) must not contain PyPI packages in base lockfile: {}",
+                    target.data.subdir,
+                    names.join(", ")
+                )));
+            }
+            let conda_out = solve_conda(
+                self.gateway,
+                &CondaSolveInput {
+                    environment: "tools",
+                    subdir: target.data.subdir,
+                    channels: &self.config.tools.conda_channels,
+                    r2_channel: None,
+                    virtual_packages: &target.virtual_packages,
+                    base_records: &base_conda,
+                    requested,
+                },
+            )
+            .await?;
+
+            validate_tools_records(&conda_out.records, target.data.subdir, requested)?;
+            dropped.extend(conda_out.dropped);
+            moved.extend(conda_out.moved);
+
+            solved.insert(
+                target.data.name.as_str().to_string(),
+                SolvedPlatformPackages {
+                    conda: conda_out.records,
+                    pypi: Vec::new(),
+                },
+            );
+        }
+        Ok(solved)
+    }
 }
 
 fn validate_tools_records(

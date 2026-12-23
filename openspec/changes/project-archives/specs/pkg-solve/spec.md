@@ -4,15 +4,19 @@
 When a single-process request in `project.toml` is unsatisfiable even after dropping all unused catalog packages, `inflexa-pkg solve` SHALL fail with exit code `3` and print the PubGrub or Resolvo conflict chain to stderr before downloading or compiling any package archive.
 
 The conflict SHALL give:
-- `chain`: a minimal set of the project requirements of the failed environment and ecosystem that cannot solve together, sorted by name, each with the source `project`. When the final solve after Tier 2 fails, the chain can also hold kept catalog packages with the source `base.lock`. Minimal means that each proper subset solves.
+- `chain`: a minimal set of the project requirements of the failed environment and ecosystem that cannot solve together, sorted by name, each with the source `project`. When the final solve after Tier 2 fails, the chain can also hold kept catalog packages with the source `base.lock`. Minimal means that each proper subset solves when each requested package comes from the channel that the requests of the project select. A request of the chain can still fail in a project of its own.
 - `reason`: the derivation that the solver gives for that minimal set, as it gives it.
 - `suggestion`: `relax-pin` when a requirement of the chain pins one exact version, else `replace-or-remove` when exactly one requirement of the chain has the source `project`, alone or with `base.lock` requirements, else `named-environment` when the chain holds two or more requirements, else null.
-- `hint`: one sentence that names the way out, or null. The first of these that is true SHALL give it:
-  1. A request of `[dependencies]` in the chain has no record in the channels of `default`, and the channels of `tools` have a record that it permits. The hint SHALL name `[tools.dependencies]`. An R package SHALL not get this hint.
-  2. A PyPI request in the chain names a package that conda gives in a version that it excludes. The hint SHALL name the conda package, its version, and `[dependencies]` (`[envs.<name>.dependencies]` in a named environment).
-  3. The chain has two or more requests of the project, and one of them solves alone. The hint SHALL name that request and `[envs.<name>]`. An exact pin comes before another request.
+- `hint`: one sentence that names a request and the section of `project.toml` for it, or null.
 
-The text on stderr SHALL end with the hint when it is not null. When the query for a hint fails, the hint SHALL be null and the conflict SHALL stay.
+A hint is never false, because `solve` ran it. The chain and the reason help a person, and they carry no such promise. Each hint SHALL come only from a complete solve with the request in the section that the hint names, for each platform. That solve SHALL have the same input as a solve of a `project.toml` with the request in that section, also the order of the requests. When that solve fails for any reason, the hint SHALL be null, and the conflict and its exit code SHALL stay.
+  1. When the chain of a conda conflict has one request of the project, and `tools` solves with that request beside its other requests, the hint SHALL name `[tools.dependencies]`. A package that depends on `python` or `python_abi` SHALL not get this hint.
+  2. When the chain of a PyPI conflict has one request of the project, the base has that package from conda, and the environment solves with the request in its conda section, the hint SHALL name `[dependencies]` (`[envs.<name>.dependencies]` in a named environment, with quotation marks around a name that has a dot). Conda SHALL give the same Python package in that solve.
+  3. When the chain has two or more requests of the project, and an environment with only one of them solves, the hint SHALL name that request and `[envs.<name>.dependencies]` or `[envs.<name>.pypi-dependencies]`. An exact pin SHALL come before another request, then the order of the chain SHALL decide. `solve` SHALL try at most four requests. A conflict of `tools` SHALL not get this hint.
+
+When the query for the other versions of the requested packages fails, `chain` SHALL list each request of the project, and `reason` SHALL say that the chain is not minimal.
+
+The text on stderr SHALL end with the hint when it is not null.
 
 When the `tools` environment resolves an R package, the conflict SHALL name the R package and its version in `reason`, give an empty `chain`, give the suggestion null, and give the hint null.
 
@@ -36,6 +40,10 @@ When the `tools` environment resolves an R package, the conflict SHALL name the 
 - **WHEN** `[dependencies]` requests `old-only >=1.0` (which needs `core <2.0`) and `core >=2.0`
 - **THEN** `solve --json` exits `3`, `root.ecosystem` is `conda`, `solver` is `resolvo`, `chain` holds both requirements, and `reason` names `core`
 
+#### Scenario: A version that another request excludes is still a candidate
+- **WHEN** `[dependencies]` requests `old-only ==1.0.0` (which needs `core <2.0`) and `core >=2.0`, and the base lockfile does not have `core`
+- **THEN** `chain` holds both requirements, `reason` names them, and `reason` does not say that `core <2.0` has no candidates
+
 #### Scenario: A tool in the wrong section gets a hint
 - **WHEN** `[dependencies]` requests a package that only the channels of `tools` have
 - **THEN** `solve --json` exits `3`, and `hint` names the package and `[tools.dependencies]`
@@ -44,9 +52,41 @@ When the `tools` environment resolves an R package, the conflict SHALL name the 
 - **WHEN** `[dependencies]` requests a `bioconductor-` package that only the channels of `tools` have
 - **THEN** `solve --json` exits `3`, and `hint` is null
 
+#### Scenario: A package that does not work from `tools` gets no hint
+- **WHEN** `[dependencies]` requests a package that only the channels of `tools` have, and the package depends on Python or on an R package
+- **THEN** `solve --json` exits `3`, and `hint` is null
+
+#### Scenario: A request that has no part in the conflict is not in the chain
+- **WHEN** the first channel has only `demo 1.0.0`, a later channel has `demo 2.0.0`, and `[dependencies]` requests `demo >=2.0` beside `core >=2.0` and `old-only ==1.0.0`, which conflict
+- **THEN** `chain` holds exactly `core` and `old-only`
+
+#### Scenario: A failed query of the explanation keeps the conflict
+- **WHEN** `[dependencies]` requests `core >=2.0` and `old-only ==1.0.0`, which conflict, and the query for each version of `core` fails
+- **THEN** `solve --json` exits `3` with the outcome `conflict`, `chain` holds the two requests, and `reason` says that the chain is not minimal
+
+#### Scenario: A pin that does not solve alone is not in the hint
+- **WHEN** the first channel has only `aaa 1.0.0`, a later channel has `aaa 2.0.0`, and `[dependencies]` requests `aaa >=2.0`, `core >=2.0`, and `needs-aaa ==1.0.0`, which needs `aaa >=2.0.0` and `core <2.0.0`
+- **THEN** `chain` holds `core` and `needs-aaa`, and `hint` names `core >=2.0`, which solves alone
+
+#### Scenario: The trial of a hint has the order of the section
+- **WHEN** `[dependencies]` requests `atool`, which only the channels of `tools` have, `[tools.dependencies]` requests `ztool`, and `tools` solves only when `ztool` comes first
+- **THEN** `solve --json` exits `3`, and `hint` is null
+
+#### Scenario: A PyPI request that conda cannot satisfy gets no hint
+- **WHEN** conda gives `numpy` in version `2.1.0`, no channel has `numpy >=2.5`, and `[pypi-dependencies]` requests `numpy >=2.5`
+- **THEN** `solve --json` exits `3`, and `hint` is null
+
+#### Scenario: A PyPI conflict beside a conda request
+- **WHEN** `[pypi-dependencies]` requests `helper >=2` and `oldtool`, which needs `helper <2`, and the same environment has a conda request
+- **THEN** `chain` holds the two PyPI requests, and `hint` names `helper >=2`, because an environment with only that request solves
+
+#### Scenario: Another Python package of conda gets no hint
+- **WHEN** conda gives `dist 1.0.0`, `[pypi-dependencies]` requests `dist >=2`, and `dist 2.0.0` of conda gives another Python package
+- **THEN** `solve --json` exits `3`, and `hint` is null
+
 #### Scenario: A PyPI request against a conda package gets a hint
-- **WHEN** conda gives `numpy` in version `2.1.0`, and `[pypi-dependencies]` requests `numpy >=2.3`
-- **THEN** `solve --json` exits `3`, and `hint` names `numpy`, `2.1.0`, and `[dependencies]`
+- **WHEN** conda gives `numpy` in version `2.1.0`, a channel of `default` has `numpy 2.4.0`, and `[pypi-dependencies]` requests `numpy >=2.3`
+- **THEN** `solve --json` exits `3`, and `hint` names `numpy >=2.3` and `[dependencies]`
 
 #### Scenario: A request that solves alone gets the hint of a named environment
 - **WHEN** the chain has the pin `legacy-pkg ==1.0.0` and `numpy >=2.3`, and each one solves alone

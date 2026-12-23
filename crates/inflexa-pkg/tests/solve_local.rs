@@ -4483,3 +4483,476 @@ async fn regression_mdvtools_resolve_without_mdvtools_changes_nothing_else() {
     assert_eq!(pypi_records_in_lock(&out_lock), earlier);
     assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conflict_names_the_way_out() {
+    let tmp = TempDir::new().expect("tempdir");
+    let package = |name, version, depends| CondaPkgSpec {
+        name,
+        version,
+        build: "h0_0",
+        subdir: "linux-64",
+        depends,
+    };
+    let forge = tmp.path().join("conda-forge");
+    write_conda_channel(
+        &forge,
+        &[
+            (
+                "linux-64",
+                vec![
+                    package("python", "3.12.16", vec![]),
+                    package("numpy", "2.1.0", vec!["python"]),
+                    package("numpy", "2.3.0", vec!["python"]),
+                    package("numpy", "2.4.0", vec!["python"]),
+                    package("scipy", "1.5.0", vec!["python", "numpy"]),
+                    package("scipy", "1.16.0", vec!["python", "numpy <2.4"]),
+                    package("shared", "1.0.0", vec![]),
+                    package("shared", "2.0.0", vec![]),
+                    package("ztool", "1.0.0", vec!["r-base"]),
+                    package("ztool", "2.0.0", vec!["shared ==2.0.0"]),
+                    package("r-base", "4.5.3", vec![]),
+                    package("demo", "1.0.0", vec![]),
+                    package("aaa", "1.0.0", vec![]),
+                    package("dist", "1.0.0", vec!["python"]),
+                    package("dist", "2.0.0", vec!["python"]),
+                    package("core", "1.0.0", vec![]),
+                    package("core", "2.0.0", vec![]),
+                    package("old-only", "1.0.0", vec!["core <2.0.0"]),
+                ],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+    let second = tmp.path().join("second");
+    write_conda_channel(
+        &second,
+        &[
+            (
+                "linux-64",
+                vec![
+                    package("demo", "2.0.0", vec![]),
+                    package("aaa", "2.0.0", vec![]),
+                    package("needs-aaa", "1.0.0", vec!["aaa >=2.0.0", "core <2.0.0"]),
+                    package("needs-demo", "1.0.0", vec!["demo >=2.0.0", "core <2.0.0"]),
+                ],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+    // `dist 2.0.0` of conda gives another Python package than `dist`.
+    let index = forge.join("linux-64/repodata.json");
+    let mut repodata: Value =
+        serde_json::from_str(&fs::read_to_string(&index).expect("read repodata.json"))
+            .expect("parse repodata.json");
+    repodata["packages.conda"]["dist-2.0.0-h0_0.conda"]["purls"] = json!(["pkg:pypi/other-dist"]);
+    fs::write(&index, repodata.to_string()).expect("write repodata.json");
+    let bio = tmp.path().join("bioconda");
+    write_conda_channel(
+        &bio,
+        &[
+            (
+                "linux-64",
+                vec![
+                    package("seqkit", "2.13.0", vec![]),
+                    package("atool", "1.0.0", vec![]),
+                    package("atool", "2.0.0", vec!["shared ==1.0.0"]),
+                    package("bioconductor-limma", "3.60.0", vec![]),
+                    package("pysam", "0.23.0", vec!["python"]),
+                    package("tool-with-r", "1.0.0", vec!["r-base"]),
+                    package("wrapper", "1.0.0", vec!["pysam"]),
+                ],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+    let (forge, second, bio) = (
+        file_channel_url(&forge),
+        file_channel_url(&second),
+        file_channel_url(&bio),
+    );
+    let wheel = |name: &str, version: &str, requires: &[&str]| PypiWheelEntry {
+        filename: format!("{name}-{version}-py3-none-any.whl"),
+        metadata: wheel_metadata(name, version, requires),
+        is_wheel: true,
+    };
+    let mut wheels = standard_local_pypi_packages();
+    wheels.insert(
+        "helper",
+        vec![wheel("helper", "1.0.0", &[]), wheel("helper", "2.0.0", &[])],
+    );
+    wheels.insert("oldtool", vec![wheel("oldtool", "1.0.0", &["helper<2"])]);
+    wheels.insert("scanpy", vec![wheel("scanpy", "1.11.4", &["scipy>=1.8"])]);
+    let (pypi, _, server) = start_mock_http_server(build_pep503_routes(wheels)).await;
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{forge}\", \"{second}\"]\npypi_indexes = [\"http://{pypi}/simple\"]\n\n[tools]\nconda_channels = [\"{forge}\", \"{bio}\"]\n"
+        ),
+    )
+    .expect("write channels.toml");
+    let root = forge.trim_end_matches('/');
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        format!(
+            r#"version: 6
+environments:
+  default:
+    channels:
+    - url: {root}/
+    packages:
+      linux-64:
+      - conda: {root}/linux-64/dist-1.0.0-h0_0.conda
+      - conda: {root}/linux-64/numpy-2.1.0-h0_0.conda
+      - conda: {root}/linux-64/python-3.12.16-h0_0.conda
+packages:
+- conda: {root}/linux-64/dist-1.0.0-h0_0.conda
+  subdir: linux-64
+  sha256: {SHA256_A}
+  depends:
+  - python
+- conda: {root}/linux-64/numpy-2.1.0-h0_0.conda
+  subdir: linux-64
+  sha256: {SHA256_A}
+  depends:
+  - python
+- conda: {root}/linux-64/python-3.12.16-h0_0.conda
+  subdir: linux-64
+  sha256: {SHA256_A}
+"#
+        ),
+    )
+    .expect("write base lock");
+
+    struct Case {
+        manifest: &'static str,
+        chain: &'static [(&'static str, &'static str)],
+        /// The hint, and the manifest that obeys it.
+        way_out: Option<(&'static str, &'static str)>,
+    }
+    let case = |manifest, chain, way_out| Case {
+        manifest,
+        chain,
+        way_out,
+    };
+    let cases = [
+        case(
+            "[dependencies]\nseqkit = '*'",
+            &[("seqkit", "*")],
+            Some((
+                "`seqkit` solves in `tools`: request it in `[tools.dependencies]`",
+                "[tools.dependencies]\nseqkit = '*'",
+            )),
+        ),
+        case(
+            "[envs.other.dependencies]\nseqkit = '>=2'",
+            &[("seqkit", ">=2")],
+            Some((
+                "`seqkit >=2` solves in `tools`: request it in `[tools.dependencies]`",
+                "[tools.dependencies]\nseqkit = '>=2'",
+            )),
+        ),
+        case(
+            "[dependencies]\nseqkit = '*'\n[tools.dependencies]\ncore = '>=2.0'",
+            &[("seqkit", "*")],
+            Some((
+                "`seqkit` solves in `tools`: request it in `[tools.dependencies]`",
+                "[tools.dependencies]\ncore = '>=2.0'\nseqkit = '*'",
+            )),
+        ),
+        // The order of the requests selects the versions. As the first request, `atool` gets its
+        // newest version, and `ztool` then needs R.
+        case(
+            "[dependencies]\natool = '*'\n[tools.dependencies]\nztool = '*'",
+            &[("atool", "*")],
+            None,
+        ),
+        // As the first request, `numpy` gets 2.4.0, and `scipy` is then too old for `scanpy`.
+        case(
+            "[dependencies]\nscipy = '*'\n[pypi-dependencies]\nnumpy = '>=2.3'\nscanpy = '*'",
+            &[("numpy", ">=2.3")],
+            None,
+        ),
+        case(
+            "[dependencies]\nseqkit = '>=99'",
+            &[("seqkit", ">=99")],
+            None,
+        ),
+        case(
+            "[dependencies]\nbioconductor-limma = '*'",
+            &[("bioconductor-limma", "*")],
+            None,
+        ),
+        // Python of `/opt/env` does not see a library of `/opt/tools`.
+        case("[dependencies]\npysam = '*'", &[("pysam", "*")], None),
+        // A command can use Python of `/opt/tools` through another package.
+        case(
+            "[dependencies]\nwrapper = '*'",
+            &[("wrapper", "*")],
+            Some((
+                "`wrapper` solves in `tools`: request it in `[tools.dependencies]`",
+                "[tools.dependencies]\nwrapper = '*'",
+            )),
+        ),
+        // `tools` refuses each R package.
+        case(
+            "[dependencies]\ntool-with-r = '*'",
+            &[("tool-with-r", "*")],
+            None,
+        ),
+        case(
+            "[pypi-dependencies]\nnumpy = '>=2.3'",
+            &[("numpy", ">=2.3")],
+            Some((
+                "the conda package `numpy` gives `numpy`: request `numpy >=2.3` in `[dependencies]`, not from PyPI",
+                "[dependencies]\nnumpy = '>=2.3'",
+            )),
+        ),
+        case(
+            "[envs.other.pypi-dependencies]\nnumpy = '>=2.3'",
+            &[("numpy", ">=2.3")],
+            Some((
+                "the conda package `numpy` gives `numpy`: request `numpy >=2.3` in `[envs.other.dependencies]`, not from PyPI",
+                "[envs.other.dependencies]\nnumpy = '>=2.3'",
+            )),
+        ),
+        case(
+            "[envs.'a.b'.pypi-dependencies]\nnumpy = '>=2.3'",
+            &[("numpy", ">=2.3")],
+            Some((
+                "the conda package `numpy` gives `numpy`: request `numpy >=2.3` in `[envs.\"a.b\".dependencies]`, not from PyPI",
+                "[envs.\"a.b\".dependencies]\nnumpy = '>=2.3'",
+            )),
+        ),
+        case(
+            "[pypi-dependencies]\nnumpy = '>=2.5'",
+            &[("numpy", ">=2.5")],
+            None,
+        ),
+        case(
+            "[pypi-dependencies]\ndist = '>=2'",
+            &[("dist", ">=2")],
+            None,
+        ),
+        // Conda has 2.4.0, but the project also asks conda for another version.
+        case(
+            "[dependencies]\nnumpy = '<2.4'\n[pypi-dependencies]\nnumpy = '>=2.3'",
+            &[("numpy", ">=2.3")],
+            None,
+        ),
+        case(
+            "[dependencies]\ncore = '>=2.0'\nold-only = '==1.0.0'",
+            &[("core", ">=2.0"), ("old-only", "==1.0.0")],
+            Some((
+                "`old-only ==1.0.0` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`",
+                "[dependencies]\ncore = '>=2.0'\n[envs.old.dependencies]\nold-only = '==1.0.0'",
+            )),
+        ),
+        case(
+            "[dependencies]\ncore = '>=2.0'\nold-only = '>=1.0'",
+            &[("core", ">=2.0"), ("old-only", ">=1.0")],
+            Some((
+                "`core >=2.0` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`",
+                "[dependencies]\nold-only = '>=1.0'\n[envs.new.dependencies]\ncore = '>=2.0'",
+            )),
+        ),
+        // The first channel has only an older `demo`, which has no part in the conflict.
+        case(
+            "[dependencies]\ncore = '>=2.0'\ndemo = '>=2.0'\nold-only = '==1.0.0'",
+            &[("core", ">=2.0"), ("old-only", "==1.0.0")],
+            Some((
+                "`old-only ==1.0.0` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`",
+                "[dependencies]\ncore = '>=2.0'\ndemo = '>=2.0'\n[envs.old.dependencies]\nold-only = '==1.0.0'",
+            )),
+        ),
+        // The pin does not solve alone, because the first channel then hides `aaa 2.0.0`.
+        case(
+            "[dependencies]\naaa = '>=2.0'\ncore = '>=2.0'\nneeds-aaa = '==1.0.0'",
+            &[("core", ">=2.0"), ("needs-aaa", "==1.0.0")],
+            Some((
+                "`core >=2.0` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`",
+                "[dependencies]\naaa = '>=2.0'\nneeds-aaa = '==1.0.0'\n[envs.new.dependencies]\ncore = '>=2.0'",
+            )),
+        ),
+        case(
+            "[dependencies]\ncore = '>=2.0'\ndemo = '>=2.0'\nneeds-demo = '==1.0.0'",
+            &[("core", ">=2.0"), ("needs-demo", "==1.0.0")],
+            Some((
+                "`core >=2.0` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`",
+                "[dependencies]\ndemo = '>=2.0'\nneeds-demo = '==1.0.0'\n[envs.new.dependencies]\ncore = '>=2.0'",
+            )),
+        ),
+        case("[dependencies]\ncore = '>=99'", &[("core", ">=99")], None),
+        case(
+            "[tools.dependencies]\ncore = '>=2.0'\nold-only = '>=1.0'",
+            &[("core", ">=2.0"), ("old-only", ">=1.0")],
+            None,
+        ),
+        case(
+            "[pypi-dependencies]\nhelper = '>=2'\noldtool = '*'",
+            &[("helper", ">=2"), ("oldtool", "*")],
+            Some((
+                "`helper >=2` solves alone: request it in an environment of its own, `[envs.<name>.pypi-dependencies]`",
+                "[pypi-dependencies]\noldtool = '*'\n[envs.new.pypi-dependencies]\nhelper = '>=2'",
+            )),
+        ),
+        case(
+            "[dependencies]\ncore = '>=2.0'\n[pypi-dependencies]\nhelper = '>=2'\noldtool = '*'",
+            &[("helper", ">=2"), ("oldtool", "*")],
+            Some((
+                "`helper >=2` solves alone: request it in an environment of its own, `[envs.<name>.pypi-dependencies]`",
+                "[dependencies]\ncore = '>=2.0'\n[pypi-dependencies]\noldtool = '*'\n[envs.new.pypi-dependencies]\nhelper = '>=2'",
+            )),
+        ),
+    ];
+    let project = tmp.path().join("project.toml");
+    let output = tmp.path().join("project.lock");
+    let solve = |manifest: &str| {
+        fs::write(&project, manifest).expect("write project.toml");
+        solve_json(
+            &base_lock,
+            &project,
+            &config,
+            &output,
+            &tmp.path().join("cache"),
+        )
+    };
+    let mut wrong = Vec::new();
+    for Case {
+        manifest,
+        chain,
+        way_out,
+    } in cases
+    {
+        let run = solve(manifest);
+        assert_eq!(
+            run.code,
+            i32::from(EXIT_CONFLICT),
+            "{manifest}: {}",
+            run.stderr
+        );
+        let conflict = &run.doc["conflict"];
+        let reason = conflict["reason"].as_str().expect("reason");
+        if chain.len() > 1
+            && (reason.contains("no candidates were found")
+                || chain.iter().any(|(name, _)| !reason.contains(name)))
+        {
+            wrong.push(format!(
+                "{manifest}: a false or incomplete reason: {reason}"
+            ));
+        }
+        let hint = way_out.map(|(hint, _)| hint);
+        let chain: Vec<Value> = chain
+            .iter()
+            .map(|(name, specifier)| requirement(name, specifier, "project"))
+            .collect();
+        if conflict["hint"] != json!(hint) || conflict["chain"] != json!(chain) {
+            wrong.push(format!("{manifest}:\n{conflict:#}"));
+        }
+        match hint {
+            Some(hint) if !run.stderr.ends_with(&format!("\nhint: {hint}\n")) => {
+                wrong.push(format!("{manifest}: no hint at the end: {}", run.stderr));
+            }
+            None if run.stderr.contains("hint:") => {
+                wrong.push(format!("{manifest}: a hint: {}", run.stderr));
+            }
+            Some(_) | None => {}
+        }
+        if let Some((_, obeyed)) = way_out {
+            let run = solve(obeyed);
+            if run.code != i32::from(EXIT_OK) {
+                wrong.push(format!("{obeyed}: {}", run.stderr));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_failed_query_of_the_explanation_keeps_the_conflict() {
+    let tmp = TempDir::new().expect("tempdir");
+    let package = |name, version, depends| CondaPkgSpec {
+        name,
+        version,
+        build: "h0_0",
+        subdir: "linux-64",
+        depends,
+    };
+    let forge = tmp.path().join("conda-forge");
+    write_conda_channel(
+        &forge,
+        &[
+            (
+                "linux-64",
+                vec![
+                    // Only the query of each version of `core` gets to `broken`.
+                    package("core", "1.0.0", vec!["broken"]),
+                    package("core", "2.0.0", vec![]),
+                    package("old-only", "1.0.0", vec!["core <2.0.0"]),
+                    package("broken", "1.0.0", vec![]),
+                ],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+    let index = forge.join("linux-64/repodata.json");
+    let mut repodata: Value =
+        serde_json::from_str(&fs::read_to_string(&index).expect("read repodata.json"))
+            .expect("parse repodata.json");
+    repodata["packages.conda"]["broken-1.0.0-h0_0.conda"]["depends"] = json!(7);
+    fs::write(&index, repodata.to_string()).expect("write repodata.json");
+    let forge = file_channel_url(&forge);
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!("[default]\nconda_channels = [\"{forge}\"]\npypi_indexes = [\"https://pypi.org/simple\"]\n\n[tools]\nconda_channels = [\"{forge}\"]\n"),
+    )
+    .expect("write channels.toml");
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        format!(
+            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: {forge}\n    packages:\n      linux-64: []\npackages: []\n"
+        ),
+    )
+    .expect("write base lock");
+    let project = tmp.path().join("project.toml");
+    let solve = |manifest: &str| {
+        fs::write(&project, manifest).expect("write project.toml");
+        solve_json(
+            &base_lock,
+            &project,
+            &config,
+            &tmp.path().join("project.lock"),
+            &tmp.path().join("cache"),
+        )
+    };
+    let broken = solve("[dependencies]\nbroken = '*'");
+    assert_eq!(broken.code, i32::from(EXIT_NETWORK), "{}", broken.stderr);
+
+    let run = solve("[dependencies]\ncore = '>=2.0'\nold-only = '==1.0.0'");
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.stderr);
+    assert_eq!(run.doc["outcome"], "conflict", "{}", run.doc);
+    let conflict = &run.doc["conflict"];
+    assert_eq!(
+        conflict["chain"],
+        json!([
+            requirement("core", ">=2.0", "project"),
+            requirement("old-only", "==1.0.0", "project")
+        ]),
+        "{conflict}"
+    );
+    let reason = conflict["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains("the chain has each request of the project and is not minimal"),
+        "{reason}"
+    );
+    // `old-only` alone needs the broken index entry, and `core` does not.
+    assert_eq!(
+        conflict["hint"],
+        "`core >=2.0` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`"
+    );
+}
