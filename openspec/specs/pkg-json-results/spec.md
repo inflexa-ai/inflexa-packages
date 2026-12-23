@@ -6,7 +6,7 @@ Defines the machine contract of `inflexa-pkg`: the `--json` result and the `--js
 ## Requirements
 
 ### Requirement: `--json` gives one result document on stdout
-Each subcommand (`solve`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`) SHALL accept `--json`. With `--json`, stdout SHALL hold exactly one JSON document, the result of the subcommand, followed by one newline, and the human text SHALL go to stderr. Without `--json`, stdout SHALL not change. `--help` and `--version` SHALL print their text on stdout also with `--json`, because they are not a run of a subcommand. The exit code SHALL be the same with and without `--json` for the same input.
+Each subcommand (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`) SHALL accept `--json`. With `--json`, stdout SHALL hold exactly one JSON document, the result of the subcommand, followed by one newline, and the human text SHALL go to stderr. Without `--json`, stdout SHALL not change. `--help` and `--version` SHALL print their text on stdout also with `--json`, because they are not a run of a subcommand. The exit code SHALL be the same with and without `--json` for the same input.
 
 #### Scenario: Successful subcommand with `--json`
 - **WHEN** a subcommand succeeds with `--json`
@@ -19,6 +19,7 @@ Each subcommand (`solve`, `materialize`, `extract`, `load-check`, `elf-audit`, `
 ### Requirement: One envelope for each result, with the error outcome
 Each result SHALL be a JSON object with the fields `schema` (the number `1`) and `outcome`. The values of `outcome` SHALL be:
 - `solve`: `solved`, `conflict`, or `error`
+- `fetch`: `fetched` or `error`
 - `materialize`: `materialized` or `error`
 - `extract`: `extracted` or `error`
 - `load-check` and `elf-audit`: `passed`, `failed`, or `error`
@@ -67,10 +68,11 @@ With the outcome `conflict`, the result SHALL hold `conflict` and, when a file e
 - `chain`: a list of requirements (see the requirement of Tier 4 in `pkg-solve`)
 - `reason`: the derivation of the solver, as the solver gives it
 - `suggestion`: `relax-pin`, `replace-or-remove`, `named-environment`, or null
+- `hint`: a sentence or null (see the requirement of Tier 4 in `pkg-solve`)
 
 A requirement SHALL have the fields `name`, `specifier`, and `source`. `specifier` SHALL be the requirement as the solver saw it without the name, or `*` when it has no constraint. `source` SHALL be `project` for a requirement of `project.toml` and `base.lock` for a catalog package of the base lockfile.
 
-`moved` is an additive field, and the `schema` number of the `solve` result SHALL not change for it.
+`moved` and `hint` are additive fields, and the `schema` number of the `solve` result SHALL not change for them.
 
 The text report of a solved result SHALL give one line for each move, with the ecosystem, the environment, the platform, the name, `from`, `to`, the requirements of `needed_by`, and `pin` when it is not null. The line SHALL say that `pin` keeps the moved package at its base version, not the whole base. When `needed_by` is empty, the line SHALL say that the base version does not solve alone.
 
@@ -122,3 +124,10 @@ The `extract` result with the outcome `extracted` SHALL hold `out` (the path of 
 #### Scenario: Extract result gives output path and extracted counts
 - **WHEN** `extract --json` extracts verified `.conda`/`.tar.bz2` and `.whl` archives for a lockfile
 - **THEN** `outcome` is `extracted`, the result gives `out`, `platform`, `environments`, `conda_packages`, and `pypi_wheels`, and validates against `extract --json-schema` under `"schema": 1`
+
+### Requirement: `fetch` result
+The `fetch` result with the outcome `fetched` SHALL hold `out` (the path of the directory), `platform`, `environment`, `archives` (the count of the files), and `bytes` (their size).
+
+#### Scenario: Fetch result gives the path and the counts
+- **WHEN** `fetch --json` downloads two archives
+- **THEN** `outcome` is `fetched`, `archives` is `2`, `bytes` is the sum of the file sizes, and the document validates against `fetch --json-schema`

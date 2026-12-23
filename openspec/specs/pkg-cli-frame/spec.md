@@ -39,7 +39,7 @@ All network clients in the workspace SHALL use `rustls` exclusively and SHALL di
 - **THEN** no `openssl-sys` package appears in the dependency graph
 
 ### Requirement: Subcommand frame with implemented subcommands
-`inflexa-pkg` SHALL expose a static command-line interface with `--version`, `--help`, and the implemented `solve`, `materialize`, `load-check`, `elf-audit`, and `sbom` subcommands.
+`inflexa-pkg` SHALL expose a static command-line interface with `--version`, `--help`, and the implemented `solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, and `sbom` subcommands.
 
 #### Scenario: Version and help succeed
 - **WHEN** `inflexa-pkg --version` or `inflexa-pkg --help` runs
