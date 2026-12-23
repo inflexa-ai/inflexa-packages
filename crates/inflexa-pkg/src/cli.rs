@@ -117,7 +117,7 @@ pub struct MaterializeArgs {
     #[arg(long, required_unless_present = "json_schema")]
     pub pkg_cache: Option<PathBuf>,
 
-    /// Optional path to the per-project `custom-pkgs/` directory containing `.conda` or `.whl` archives
+    /// Optional path to the per-project `custom-pkgs/` directory with `.conda`, `.tar.bz2`, or `.whl` archives for `--env`
     #[arg(long)]
     pub custom_pkgs: Option<PathBuf>,
 

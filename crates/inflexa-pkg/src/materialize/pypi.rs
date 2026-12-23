@@ -1690,6 +1690,20 @@ fn resolve_single_locked_pypi(
 ) -> Result<ResolvedWheel> {
     if let Some(wf) = wanted.filename() {
         let exact_name = wf.to_string();
+        // The archive comes before the cache, as for a conda package.
+        if let Some((path, custom_wf)) = custom_by_filename.get(&exact_name) {
+            let (sha256, destinations) =
+                preflight_custom_wheel(path, custom_wf, Some(&wanted), env_target, layout)?;
+            return Ok(ResolvedWheel {
+                filename: custom_wf.clone(),
+                source: WheelSource::CustomArchive {
+                    path: path.clone(),
+                    sha256,
+                },
+                destinations,
+            });
+        }
+
         let exact_stem = wf.stem();
         let mut stems: Vec<&str> = Vec::with_capacity(2);
         if let Some(url_stem) = url_wheel_dir {
@@ -1734,19 +1748,6 @@ fn resolve_single_locked_pypi(
                     });
                 }
             }
-        }
-
-        if let Some((path, custom_wf)) = custom_by_filename.get(&exact_name) {
-            let (sha256, destinations) =
-                preflight_custom_wheel(path, custom_wf, Some(&wanted), env_target, layout)?;
-            return Ok(ResolvedWheel {
-                filename: custom_wf.clone(),
-                source: WheelSource::CustomArchive {
-                    path: path.clone(),
-                    sha256,
-                },
-                destinations,
-            });
         }
     }
 

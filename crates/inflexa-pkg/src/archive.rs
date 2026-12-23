@@ -70,7 +70,8 @@ impl OpenArchive {
             .ok_or_else(|| "its name does not end with .conda or .tar.bz2".to_string())
     }
 
-    /// The content of the file `name` in the `info-` part of a `.conda` archive.
+    /// The content of the file `name` in the `info-` part of a `.conda` archive, or in a
+    /// `.tar.bz2` archive.
     pub(crate) fn info_file(
         &mut self,
         name: &str,
@@ -88,7 +89,11 @@ impl OpenArchive {
         read: impl FnOnce(&mut dyn Read) -> Result<T, String>,
     ) -> Result<Option<T>, String> {
         self.file.rewind().map_err(|err| err.to_string())?;
+        let format = self.conda_format()?;
         let mut reader = BufReader::new(&self.file);
+        if format == CondaArchiveType::TarBz2 {
+            return read(&mut stream_tar_bz2(reader).into_inner()).map(Some);
+        }
         while let Some(entry) =
             read_zipfile_from_stream(&mut reader).map_err(|err| format_error_chain(&err))?
         {

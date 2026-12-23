@@ -7771,10 +7771,10 @@ fn a_lock_entry_selects_one_wheel() {
             )
         },
         locked_file(
-            "a custom wheel that is the locked file",
+            "a custom wheel that is the locked file, and a cached one with other bytes",
             PURE,
             vec![cached(PURE_DIR, "1.0"), custom(PURE, "1.0")],
-            Ok(0),
+            Ok(1),
         ),
         sdist(
             "the exact version wins in the cache",
@@ -7907,4 +7907,167 @@ fn a_custom_conda_with_a_long_record_is_refused_at_its_index() {
         "stderr: {stderr}"
     );
     assert!(!prefix.exists());
+}
+
+/// Write the package of a `.conda` archive as a `.tar.bz2` archive in `out_dir`, with its record.
+fn repack_as_tar_bz2(
+    conda: &Path,
+    record: &RepoDataRecord,
+    out_dir: &Path,
+) -> (PathBuf, RepoDataRecord) {
+    let tree = TempDir::new().expect("tree tempdir");
+    rattler_package_streaming::fs::extract(conda, tree.path()).expect("extract .conda");
+    let files: Vec<PathBuf> = walkdir::WalkDir::new(tree.path())
+        .into_iter()
+        .map(|entry| entry.expect("walk tree"))
+        .filter(|entry| !entry.file_type().is_dir())
+        .map(walkdir::DirEntry::into_path)
+        .collect();
+    let name = conda
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".conda"))
+        .expect(".conda name");
+    fs::create_dir_all(out_dir).expect("create out dir");
+    let archive = out_dir.join(format!("{name}.tar.bz2"));
+    rattler_package_streaming::write::write_tar_bz2_package(
+        fs::File::create(&archive).expect("create .tar.bz2"),
+        tree.path(),
+        &files,
+        CompressionLevel::Default,
+        None,
+        None,
+    )
+    .expect("write .tar.bz2");
+    let mut record = record.clone();
+    record.package_record.sha256 =
+        Some(compute_file_digest::<Sha256>(&archive).expect("archive sha256"));
+    record.package_record.md5 = None;
+    record.url = Url::parse(&format!(
+        "https://conda.anaconda.org/conda-forge/noarch/{name}.tar.bz2"
+    ))
+    .expect("archive URL");
+    (archive, record)
+}
+
+#[test]
+fn scenario_custom_tar_bz2_archive_unpacks_and_two_formats_of_a_package_are_refused() {
+    // Spec scenarios "Custom conda archive unpacks into the prefix and records metadata" and
+    // "A package in two conda formats is refused".
+    let work = TempDir::new().expect("work tempdir");
+    let pkg_cache = work.path().join("pkg-cache");
+    let custom_pkgs = work.path().join("custom-pkgs");
+    fs::create_dir_all(&pkg_cache).expect("create pkg-cache");
+    let (conda, record) = build_conda_archive(
+        &work.path().join("archives"),
+        &conda_spec(
+            "tifffile",
+            "2020.6.3",
+            "py_0",
+            "noarch",
+            NoArchType::generic(),
+            vec![FixtureFileSpec::Regular {
+                rel_path: "share/tifffile/data.txt".to_string(),
+                content: b"from-tar-bz2\n".to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            Vec::new(),
+        ),
+    );
+    let (_, record) = repack_as_tar_bz2(&conda, &record, &custom_pkgs);
+    let lock = work.path().join("legacy.lock");
+    lock_with(&lock, host_subdir(), vec![record], Vec::new());
+
+    let prefix = work.path().join("prefix");
+    let out = run_materialize(&lock, &pkg_cache, Some(&custom_pkgs), &prefix, work.path());
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("share/tifffile/data.txt")).expect("read data"),
+        "from-tar-bz2\n"
+    );
+    assert!(
+        prefix
+            .join("conda-meta/tifffile-2020.6.3-py_0.json")
+            .is_file()
+    );
+
+    let empty_lock = work.path().join("empty.lock");
+    lock_with(&empty_lock, host_subdir(), Vec::new(), Vec::new());
+    let unlocked = work.path().join("unlocked");
+    let out = run_materialize(
+        &empty_lock,
+        &pkg_cache,
+        Some(&custom_pkgs),
+        &unlocked,
+        work.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_of(&out));
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(unlocked.join("conda-meta/tifffile-2020.6.3-py_0.json")).expect("read record"),
+    )
+    .expect("parse record");
+    assert_eq!(record["fn"], "tifffile-2020.6.3-py_0.tar.bz2");
+
+    fs::copy(&conda, custom_pkgs.join("tifffile-2020.6.3-py_0.conda")).expect("copy .conda");
+    let refused = work.path().join("refused");
+    let out = run_materialize(&lock, &pkg_cache, Some(&custom_pkgs), &refused, work.path());
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    assert!(
+        stderr.contains("duplicate custom conda package `tifffile-2020.6.3-py_0`"),
+        "{stderr}"
+    );
+    assert!(!refused.exists());
+}
+
+#[test]
+fn scenario_an_archive_of_the_lock_comes_before_a_cached_package_with_other_bytes() {
+    let work = TempDir::new().expect("work tempdir");
+    let pkg_cache = work.path().join("pkg-cache");
+    let custom_pkgs = work.path().join("custom-pkgs");
+    let demo = |content: &[u8]| {
+        conda_spec(
+            "demo",
+            "1.0",
+            "0",
+            "noarch",
+            NoArchType::generic(),
+            vec![FixtureFileSpec::Regular {
+                rel_path: "share/demo.txt".to_string(),
+                content: content.to_vec(),
+                executable: false,
+                placeholder: None,
+            }],
+            Vec::new(),
+        )
+    };
+    let base = cached_conda_package(&work.path().join("base"), &pkg_cache, &demo(b"base"));
+    let (_, project) = build_conda_archive(&custom_pkgs, &demo(b"project"));
+    let lock = work.path().join("project.lock");
+
+    lock_with(&lock, host_subdir(), vec![project], Vec::new());
+    let prefix = work.path().join("prefix");
+    let out = run_materialize(&lock, &pkg_cache, Some(&custom_pkgs), &prefix, work.path());
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_of(&out));
+    assert_eq!(
+        fs::read_to_string(prefix.join("share/demo.txt")).expect("read demo.txt"),
+        "project"
+    );
+
+    lock_with(&lock, host_subdir(), vec![base], Vec::new());
+    let refused = work.path().join("refused");
+    let out = run_materialize(&lock, &pkg_cache, Some(&custom_pkgs), &refused, work.path());
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)), "{stderr}");
+    assert!(
+        stderr.contains("`demo-1.0-0`") && stderr.contains("sha256 digest mismatch"),
+        "{stderr}"
+    );
+    assert!(!refused.exists());
 }
