@@ -34,8 +34,12 @@ pub struct CondaSolveInput<'a> {
     pub subdir: Subdir,
     pub channels: &'a [Channel],
     pub r2_channel: Option<&'a Channel>,
+    /// It comes before each other channel.
+    pub private_channel: Option<&'a Channel>,
     pub virtual_packages: &'a [GenericVirtualPackage],
     pub base_records: &'a [RepoDataRecord],
+    /// Each one is preferred to the base record of its name.
+    pub previous_records: &'a [RepoDataRecord],
     pub requested: &'a [MatchSpec],
 }
 
@@ -115,7 +119,11 @@ pub async fn solve_conda(
         });
     }
 
-    let sources = build_sources(gateway, input.r2_channel, input.channels, input.subdir).await?;
+    let mut sources = Vec::new();
+    if let Some(private) = input.private_channel {
+        sources.push(Source::Channel(private.clone()));
+    }
+    sources.extend(build_sources(gateway, input.r2_channel, input.channels, input.subdir).await?);
 
     let mut requested_names = BTreeSet::new();
     for spec in input.requested {
@@ -163,7 +171,7 @@ pub async fn solve_conda(
         repodata,
         relaxed_repodata: tokio::sync::OnceCell::new(),
         relaxed_queries: AtomicUsize::new(0),
-        locked: input.base_records.iter().collect(),
+        locked: preferred_records(input),
     };
     let solve = async |items: &[RootSpec]| root.fails(items).await;
     let project: Vec<RootSpec> = (0..input.requested.len()).map(RootSpec::Project).collect();
@@ -259,6 +267,20 @@ pub async fn solve_conda(
         pass_solves,
         relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
     })
+}
+
+fn preferred_records<'a>(input: &CondaSolveInput<'a>) -> Vec<&'a RepoDataRecord> {
+    let previous: HashSet<&PackageName> = input
+        .previous_records
+        .iter()
+        .map(|record| &record.package_record.name)
+        .collect();
+    let base = input.base_records.iter();
+    input
+        .previous_records
+        .iter()
+        .chain(base.filter(|record| !previous.contains(&record.package_record.name)))
+        .collect()
 }
 
 /// The conda solve of one environment and platform over root items.
@@ -911,8 +933,10 @@ mod tests {
                 subdir: Subdir::Linux64,
                 channels: &[channel],
                 r2_channel: None,
+                private_channel: None,
                 virtual_packages: &[],
                 base_records,
+                previous_records: &[],
                 requested: &requested,
             },
         )

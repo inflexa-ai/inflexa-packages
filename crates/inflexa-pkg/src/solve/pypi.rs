@@ -69,6 +69,8 @@ pub struct PypiSolveInput<'a> {
     pub indexes: &'a [Url],
     pub conda_records: &'a [RepoDataRecord],
     pub base_packages: &'a [PypiPackageData],
+    /// The version of each one is preferred to the version of the base.
+    pub previous_packages: &'a [PypiPackageData],
     pub requested: &'a [pep508_rs::Requirement],
     pub cache_dir: &'a Path,
 }
@@ -136,8 +138,12 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
 
     let conda_installed = CondaInstalledPackages::from_conda_records(input.conda_records);
     let conda_constraints = conda_installed.as_constraints();
-    let (preferences, dependency_metadata, locked_sdists, base_versions) =
-        extract_base_state(input.base_packages, &conda_installed, &env)?;
+    let (preferences, dependency_metadata, locked_sdists, base_versions) = extract_base_state(
+        input.base_packages,
+        input.previous_packages,
+        &conda_installed,
+        &env,
+    )?;
     let requested_names: BTreeSet<&PackageName> =
         requested_uv.iter().map(|req| &req.name).collect();
     let base_sorted: Vec<PackageName> = base_versions.keys().cloned().collect();
@@ -954,10 +960,27 @@ type BasePypiState = (
     BTreeMap<PackageName, Version>,
 );
 
+fn locked_name_and_version(pkg: &PypiPackageData) -> Result<(PackageName, Version)> {
+    let name = PackageName::from_str(pkg.name().as_ref()).map_err(|err| {
+        PkgError::Lock(format!(
+            "invalid PyPI package name {:?} in the lockfile: {err}",
+            pkg.name()
+        ))
+    })?;
+    let raw = pkg.as_wheel().map(|dist| dist.version.to_string());
+    let version = Version::from_str(raw.as_deref().unwrap_or_default()).map_err(|err| {
+        PkgError::Lock(format!(
+            "invalid PyPI version {raw:?} for {name} in the lockfile: {err}"
+        ))
+    })?;
+    Ok((name, version))
+}
+
 /// The preferences, the locked sdists, and the version of each base package that the conda
 /// packages do not give.
 fn extract_base_state(
     base_packages: &[PypiPackageData],
+    previous_packages: &[PypiPackageData],
     conda_installed: &CondaInstalledPackages,
     env: &ResolverEnvironment,
 ) -> Result<BasePypiState> {
@@ -966,6 +989,14 @@ fn extract_base_state(
     let mut locked_sdists = HashSet::new();
     let mut base_versions = BTreeMap::new();
 
+    let mut previous_names = HashSet::new();
+    for pkg in previous_packages {
+        let (name, version) = locked_name_and_version(pkg)?;
+        if !conda_installed.contains(&name) && previous_names.insert(name.clone()) {
+            pref_list.push(Preference::from_locked(name, version, None, Vec::new()));
+        }
+    }
+
     for pkg in base_packages {
         let Some(dist) = pkg.as_wheel() else {
             return Err(PkgError::Lock(format!(
@@ -973,29 +1004,20 @@ fn extract_base_state(
                 pkg.location().inner().as_str()
             )));
         };
-        let name = PackageName::from_str(dist.name.as_ref()).map_err(|err| {
-            PkgError::Lock(format!(
-                "invalid PyPI package name {:?} in base lock: {err}",
-                dist.name
-            ))
-        })?;
-        let version = Version::from_str(&dist.version.to_string()).map_err(|err| {
-            PkgError::Lock(format!(
-                "invalid PyPI version {:?} for {name} in base lock: {err}",
-                dist.version
-            ))
-        })?;
+        let (name, version) = locked_name_and_version(pkg)?;
 
         if conda_installed.contains(&name) {
             continue;
         }
 
-        pref_list.push(Preference::from_locked(
-            name.clone(),
-            version.clone(),
-            None,
-            Vec::new(),
-        ));
+        if !previous_names.contains(&name) {
+            pref_list.push(Preference::from_locked(
+                name.clone(),
+                version.clone(),
+                None,
+                Vec::new(),
+            ));
+        }
 
         base_versions.insert(name.clone(), version.clone());
 

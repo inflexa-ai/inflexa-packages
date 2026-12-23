@@ -1,0 +1,329 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use rattler_conda_types::{RepoDataRecord, Subdir};
+use rattler_digest::Sha256Hash;
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::channels::{Installed, is_own};
+use super::{
+    CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Source,
+    create_dir, solve_into,
+};
+use crate::config::ChannelConfig;
+use crate::error::{PkgError, Result};
+use crate::fetch::{FetchRequest, FetchSummary, MAX_ARCHIVE_BYTES, fetch_archives};
+use crate::lockfile::{extract_env_records, read_lockfile, require_env_records};
+use crate::materialize::conda::index_custom_conda_archives;
+use crate::output::Report;
+use crate::project::ProjectFile;
+use crate::solve::{Dropped, Moved};
+
+#[derive(Debug, Clone)]
+pub struct LockRequest {
+    pub dir: InstallDir,
+    pub base_lock: PathBuf,
+    pub cache_dir: PathBuf,
+    pub config: ChannelConfig,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct LockSummary {
+    pub environments: Vec<FetchSummary>,
+    pub moved: Vec<Moved>,
+    pub dropped: Vec<Dropped>,
+}
+
+impl Report for LockSummary {
+    fn format_report(&self) -> String {
+        let mut out = String::new();
+        for environment in &self.environments {
+            out.push_str(&environment.format_report());
+        }
+        for moved in &self.moved {
+            out.push_str(&format!(
+                "moved `{}` {} -> {} ({})\n",
+                moved.name, moved.from, moved.to, moved.environment
+            ));
+        }
+        for dropped in &self.dropped {
+            out.push_str(&format!(
+                "dropped `{}` {} ({})\n",
+                dropped.name, dropped.version, dropped.environment
+            ));
+        }
+        out
+    }
+}
+
+/// Solve the project with the packages of the build, and fill the new generation.
+pub async fn lock(request: LockRequest) -> Result<LockSummary> {
+    let dir = &request.dir;
+    let plan = Plan::read(dir)?;
+    let built = dir.root().join("built");
+    create_dir(&built)?;
+    let archives = take_built(&dir.build_out(), &built, &plan)?;
+
+    let generation = dir.generation();
+    let project = ProjectFile::read(&generation.join(PROJECT_FILE))?;
+    let mut installed = Installed::read(dir, &plan)?;
+    installed.select(dir, &plan, Some(&built))?;
+    let solved = solve_into(
+        &generation,
+        &request.base_lock,
+        project.manifest()?,
+        request.config.clone(),
+        &request.cache_dir,
+        plan.platform,
+        installed.for_solver(&dir.root().join("private"), plan.platform)?,
+    )
+    .await?;
+
+    let mut locks = Vec::new();
+    let primary = generation.join(PROJECT_LOCK);
+    let lock = read_lockfile(&primary)?;
+    let records = require_env_records(&lock, "default", plan.platform)?.conda;
+    let base = read_lockfile(&request.base_lock)?;
+    let (base, _) = extract_env_records(&base, "default", plan.platform)?;
+    refuse_other_source(&plan, &archives, &records, &base)?;
+    for (name, _) in lock.environments() {
+        locks.push((name.to_string(), primary.clone()));
+    }
+    locks.sort();
+    for name in solved.envs.keys() {
+        let path = generation.join(ENVS_DIR).join(format!("{name}.lock"));
+        locks.push((name.clone(), path));
+    }
+    let mut environments = Vec::new();
+    for (name, lock_path) in locks {
+        let mut local_dirs = vec![built.clone()];
+        if let Some(active) = plan.active(dir) {
+            let archives = active.join(CUSTOM_PKGS_DIR);
+            local_dirs.push(archives.join(&name));
+            // Each environment can have a package that the project built.
+            local_dirs.push(archives.join("default"));
+        }
+        environments.push(
+            fetch_archives(FetchRequest {
+                lock_path,
+                base_lock_path: request.base_lock.clone(),
+                out_dir: generation.join(CUSTOM_PKGS_DIR).join(&name),
+                environment: name,
+                platform: Some(plan.platform),
+                local_dirs,
+            })
+            .await?,
+        );
+    }
+    Ok(LockSummary {
+        environments,
+        moved: solved.moved,
+        dropped: solved.dropped,
+    })
+}
+
+/// The solver knows a name and a version, and not the source of a request. Thus this step, and not
+/// the solver, makes sure that the lock has what the user asked for.
+fn refuse_other_source(
+    plan: &Plan,
+    built: &BTreeMap<String, Sha256Hash>,
+    locked: &[RepoDataRecord],
+    base: &[RepoDataRecord],
+) -> Result<()> {
+    for root in &plan.roots {
+        let record = locked
+            .iter()
+            .find(|record| record.package_record.name.as_normalized() == root.name)
+            .ok_or_else(|| PkgError::Install(format!("the lock has no `{}`", root.name)))?;
+        let sha256 = record.package_record.sha256;
+        let is_own = is_own(&record.url, plan.generation, "default");
+        let is_requested = match built.get(&root.name) {
+            Some(archive) if !matches!(root.source, Source::Conda) => sha256 == Some(*archive),
+            _ => !is_own,
+        };
+        if is_requested {
+            continue;
+        }
+        let is_base =
+            |base: &RepoDataRecord| sha256.is_some() && base.package_record.sha256 == sha256;
+        let taken = if sha256.is_some() && sha256 == built.get(&root.name).copied() {
+            "a build of this install".to_string()
+        } else if is_own {
+            "an earlier install of this project".to_string()
+        } else if base.iter().any(is_base) {
+            "the base".to_string()
+        } else {
+            format!("`{}`", record.url)
+        };
+        return Err(PkgError::Install(format!(
+            "the request for `{}` is for the package of {}, but the solver took version {} of {taken}",
+            root.name, root.source, record.package_record.version
+        )));
+    }
+    Ok(())
+}
+
+/// Copy the archive of each planned package from the output of the build. Code of a stranger wrote
+/// that folder, thus anything that the plan does not have stops the install. The result has the
+/// digest of each archive by the name of its package.
+fn take_built(out: &Path, built: &Path, plan: &Plan) -> Result<BTreeMap<String, Sha256Hash>> {
+    let io_error = |path: &Path| {
+        let path = path.display().to_string();
+        move |source| PkgError::Io { path, source }
+    };
+    let mut expected: Vec<&PlannedBuild> = plan.builds.iter().collect();
+    for entry in fs::read_dir(out).map_err(io_error(out))? {
+        let entry = entry.map_err(io_error(out))?;
+        let path = entry.path();
+        // `file_type` of an entry does not follow a symlink.
+        if !entry.file_type().map_err(io_error(&path))?.is_file() {
+            return Err(PkgError::Install(format!(
+                "the build left `{}`, which is not a regular file",
+                path.display()
+            )));
+        }
+        // Before the copy: a build can leave any number of files.
+        let file_name = entry.file_name();
+        let name_and_version = file_name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".conda"))
+            .and_then(|stem| stem.rsplit_once('-'))
+            .and_then(|(stem, _build)| stem.rsplit_once('-'));
+        let index = expected.iter().position(|build| {
+            name_and_version == Some((build.name.as_str(), build.version.as_str()))
+        });
+        let Some(index) = index else {
+            return Err(PkgError::Install(format!(
+                "the build left `{}`, which is not in the plan",
+                file_name.to_string_lossy()
+            )));
+        };
+        expected.swap_remove(index);
+        let size = entry.metadata().map_err(io_error(&path))?.len();
+        if size > MAX_ARCHIVE_BYTES {
+            return Err(PkgError::Install(format!(
+                "the build left `{}`, which has more than {MAX_ARCHIVE_BYTES} bytes",
+                path.display()
+            )));
+        }
+        let copy = built.join(&file_name);
+        fs::copy(&path, &copy).map_err(io_error(&path))?;
+        // The copy has the mode that the build gave, and each user of the project must read it.
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).map_err(io_error(&copy))?;
+    }
+
+    if let Some(build) = expected.first() {
+        return Err(PkgError::Install(format!(
+            "the build made no archive of `{}` {}",
+            build.name, build.version
+        )));
+    }
+
+    let mut archives = BTreeMap::new();
+    for custom in index_custom_conda_archives(built)?.into_values() {
+        let record = custom.record()?;
+        let package = &record.package_record;
+        let name = package.name.as_normalized();
+        let version = package.version.to_string();
+        let is_planned = plan.builds.iter().any(|build| {
+            let platform = if build.noarch {
+                Subdir::NoArch
+            } else {
+                plan.platform
+            };
+            build.name == name && build.version == version && package.subdir == platform.as_str()
+        });
+        let file_name = custom.archive_path.file_name().unwrap_or_default();
+        let has_own_name = file_name == record.identifier.to_file_name().as_str();
+        if !(is_planned && has_own_name) {
+            return Err(PkgError::Install(format!(
+                "the build left `{}` ({name} {version} for {}), which is not in the plan",
+                file_name.to_string_lossy(),
+                package.subdir
+            )));
+        }
+        archives.extend(package.sha256.map(|sha256| (name.to_string(), sha256)));
+    }
+    Ok(archives)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test code")]
+mod tests {
+    use std::str::FromStr;
+
+    use rattler_conda_types::package::DistArchiveIdentifier;
+    use rattler_conda_types::{PackageName, PackageRecord, Version};
+    use url::Url;
+
+    use super::super::Root;
+    use super::*;
+
+    fn record(url: &str, sha256: u8) -> RepoDataRecord {
+        let name = PackageName::from_str("r-demo").expect("name");
+        let version = Version::from_str("1.0").expect("version");
+        let mut package_record = PackageRecord::new(name, version, "0".parse().expect("build"));
+        package_record.sha256 = Some(Sha256Hash::from([sha256; 32]));
+        RepoDataRecord {
+            package_record,
+            identifier: DistArchiveIdentifier::from_str("r-demo-1.0-0.conda").expect("file name"),
+            url: Url::parse(url).expect("URL"),
+            channel: None,
+        }
+    }
+
+    #[test]
+    fn a_lock_with_another_source_than_the_request_is_refused() {
+        let own = "file:///p/gen-2/custom-pkgs/default/r-demo-1.0-0.conda";
+        let forge = "https://forge.test/noarch/r-demo-1.0-0.conda";
+        let base = [record(forge, 1)];
+        // The archive that this install built has the digest 9.
+        for (source, is_built, locked, taken) in [
+            (Source::Github, true, record(own, 9), None),
+            (Source::Github, true, record(forge, 1), Some("the base")),
+            (
+                Source::Github,
+                true,
+                record(own, 2),
+                Some("an earlier install"),
+            ),
+            (Source::Cran, true, record(forge, 3), Some(forge)),
+            (Source::Cran, false, record(forge, 1), None),
+            (Source::Conda, false, record(forge, 3), None),
+            (Source::Conda, true, record(forge, 3), None),
+            (Source::Conda, true, record(own, 9), Some("a build of this")),
+            (
+                Source::Conda,
+                false,
+                record(own, 2),
+                Some("an earlier install"),
+            ),
+        ] {
+            let plan = Plan {
+                generation: 2,
+                platform: Subdir::Linux64,
+                builds: Vec::new(),
+                roots: vec![Root {
+                    name: "r-demo".to_string(),
+                    source,
+                }],
+            };
+            let built = is_built.then(|| ("r-demo".to_string(), Sha256Hash::from([9; 32])));
+            let result = refuse_other_source(&plan, &built.into_iter().collect(), &[locked], &base);
+            let message = result.err().map(|err| err.to_string());
+            match (&message, taken) {
+                (None, None) => {}
+                (Some(message), Some(taken)) => {
+                    let source = source.to_string();
+                    for part in ["`r-demo`", source.as_str(), taken] {
+                        assert!(message.contains(part), "{message}");
+                    }
+                }
+                _ => panic!("{source}: {message:?}, not {taken:?}"),
+            }
+        }
+    }
+}

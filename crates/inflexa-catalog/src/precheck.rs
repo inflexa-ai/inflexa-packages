@@ -22,9 +22,10 @@ use serde::{Deserialize, Serialize};
 use crate::build_channels::BuildChannels;
 use crate::dag_common::VALID_PLATFORMS;
 use crate::dag_plan::read_build_order;
-use crate::lock::{RuntimePackage, write_lock_channel, write_repodata};
+use crate::lock::{RuntimePackage, write_lock_channel};
 use crate::rendered::{MAX_RENDERED_BYTES, ResolvedRecord, SolvedEnvironments};
 use crate::{CatalogError, Result};
+use inflexa_pkg::repodata::write_repodata;
 
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
 

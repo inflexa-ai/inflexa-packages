@@ -1,0 +1,255 @@
+//! `inflexa-pkg install`: the steps that install packages into one project. Each step runs in a
+//! container of its own, and only `activate` makes a generation.
+
+mod activate;
+mod build;
+mod channels;
+mod check;
+pub(crate) mod cli;
+mod lock;
+mod plan;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rattler_conda_types::Subdir;
+use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
+use serde::{Deserialize, Serialize};
+
+pub use activate::{ActivateSummary, activate};
+pub use build::{BuildSummary, build};
+pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, check};
+pub use lock::{LockRequest, LockSummary, lock};
+pub use plan::{PlanRequest, PlanSummary, Requests, plan};
+
+use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
+use crate::extract::sha256_hex;
+use crate::solve::{SolveRequest, SolveSummary, solve_project};
+
+const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const PROJECT_FILE: &str = "project.toml";
+pub(crate) const PROJECT_LOCK: &str = "project.lock";
+const ENVS_DIR: &str = "envs";
+const CUSTOM_PKGS_DIR: &str = "custom-pkgs";
+
+/// A project, and the folder of one install that is not active.
+#[derive(Debug, Clone)]
+pub struct InstallDir {
+    pub project: PathBuf,
+    pub id: String,
+}
+
+impl InstallDir {
+    pub fn new(project: &Path, id: &str) -> Result<Self> {
+        let is_plain = !id.is_empty()
+            && id.len() <= 64
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !is_plain {
+            return Err(PkgError::Usage(format!(
+                "`--id` {id:?} must have 1 to 64 ASCII letters, digits, or `-`"
+            )));
+        }
+        Ok(Self {
+            project: crate::error::canonical_dir(project, "`--project`")?,
+            id: id.to_string(),
+        })
+    }
+
+    fn root(&self) -> PathBuf {
+        self.project.join(format!(".install-{}", self.id))
+    }
+
+    fn generation(&self) -> PathBuf {
+        self.root().join("gen")
+    }
+
+    fn plan_file(&self) -> PathBuf {
+        self.root().join("plan.json")
+    }
+
+    fn build_in(&self) -> PathBuf {
+        self.root().join("build/in")
+    }
+
+    fn build_out(&self) -> PathBuf {
+        self.root().join("build/out")
+    }
+}
+
+/// What `plan` decided, for the later steps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Plan {
+    /// The number of the generation that this install makes.
+    pub(crate) generation: u64,
+    pub(crate) platform: Subdir,
+    pub(crate) builds: Vec<PlannedBuild>,
+    pub(crate) roots: Vec<Root>,
+}
+
+/// A request of this install for a package of `default`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Root {
+    pub(crate) name: String,
+    pub(crate) source: Source,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Source {
+    Conda,
+    Cran,
+    Bioc,
+    Github,
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Conda => "a conda channel",
+            Self::Cran => "CRAN",
+            Self::Bioc => "Bioconductor",
+            Self::Github => "GitHub",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedBuild {
+    pub name: String,
+    pub version: String,
+    pub noarch: bool,
+}
+
+impl Plan {
+    fn active(&self, dir: &InstallDir) -> Option<PathBuf> {
+        let active = self.generation - 1;
+        (active > 0).then(|| dir.project.join(generation_name(active)))
+    }
+
+    fn read(dir: &InstallDir) -> Result<Self> {
+        read_json(&dir.plan_file())
+    }
+}
+
+fn generation_name(number: u64) -> String {
+    format!("gen-{number}")
+}
+
+/// The generation with the highest number, or 0.
+pub fn active_generation(project: &Path) -> Result<u64> {
+    let io_error = |source| PkgError::Io {
+        path: project.display().to_string(),
+        source,
+    };
+    let mut highest = 0;
+    for entry in fs::read_dir(project).map_err(io_error)? {
+        let name = entry.map_err(io_error)?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("gen-"))
+            .and_then(|number| number.parse::<u64>().ok())
+            // `gen-01` and `gen-+1` parse too, but no install makes them.
+            .filter(|number| name.to_str() == Some(generation_name(*number).as_str()));
+        highest = highest.max(number.unwrap_or(0));
+    }
+    Ok(highest)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let text = read_file_bounded(path, MAX_DOCUMENT_BYTES)?;
+    serde_json::from_str(&text)
+        .map_err(|err| PkgError::Install(format!("invalid `{}`: {err}", path.display())))
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|err| PkgError::Install(format!("cannot write `{}`: {err}", path.display())))?;
+    write_atomic(path, &text)
+}
+
+fn create_dir(path: &Path) -> Result<()> {
+    crate::error::create_dir_all_with_mode(path, 0o755)
+}
+
+/// Solve the project of an install, with the lockfiles below `out`.
+async fn solve_into(
+    out: &Path,
+    base_lock: &Path,
+    manifest: crate::project::ProjectManifest,
+    config: crate::config::ChannelConfig,
+    cache_dir: &Path,
+    platform: Subdir,
+    installed: crate::solve::InstalledProject,
+) -> Result<SolveSummary> {
+    solve_project(SolveRequest {
+        base_lock_path: base_lock.to_path_buf(),
+        output_lock_path: out.join(PROJECT_LOCK),
+        envs_dir: out.join(ENVS_DIR),
+        config,
+        manifest,
+        platforms: Some(vec![platform]),
+        cache_dir: Some(cache_dir.join("solve")),
+        installed,
+    })
+    .await
+}
+
+/// The files and the folders of a generation.
+struct Content {
+    /// Relative to the generation, in order.
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+/// Anything in the generation that is not a file or a folder is an error.
+fn content_of(generation: &Path) -> Result<Content> {
+    let mut content = Content {
+        files: Vec::new(),
+        folders: Vec::new(),
+    };
+    for entry in walkdir::WalkDir::new(generation).sort_by_file_name() {
+        let entry = entry.map_err(|err| PkgError::Io {
+            path: err.path().unwrap_or(generation).display().to_string(),
+            source: err.into(),
+        })?;
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            content.folders.push(entry.into_path());
+        } else if kind.is_file() {
+            // Each entry of the walk is below its root.
+            let relative = entry
+                .path()
+                .strip_prefix(generation)
+                .unwrap_or(entry.path());
+            content.files.push(relative.to_path_buf());
+        } else {
+            return Err(PkgError::Install(format!(
+                "`{}` is not a regular file",
+                entry.path().display()
+            )));
+        }
+    }
+    content.files.sort();
+    Ok(content)
+}
+
+/// The sha256 over the path and the sha256 of each file.
+fn digest_of(generation: &Path, files: &[PathBuf]) -> Result<String> {
+    let mut list = String::new();
+    for file in files {
+        let path = generation.join(file);
+        let digest = compute_file_digest::<Sha256>(&path).map_err(|source| PkgError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        list.push_str(&format!("{} {}\n", sha256_hex(&digest), file.display()));
+    }
+    Ok(sha256_hex(&compute_bytes_digest::<Sha256>(&list)))
+}
+
+fn content_digest(generation: &Path) -> Result<String> {
+    digest_of(generation, &content_of(generation)?.files)
+}

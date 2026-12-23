@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::error::EXIT_CODES_HELP;
 use crate::load_check::DEFAULT_R_BATCH_SIZE;
+use crate::materialize::{DEFAULT_ENV_PREFIX, TOOLS_ENV_PREFIX};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,6 +34,168 @@ pub enum Commands {
     ElfAudit(ElfAuditArgs),
     /// Emit a deterministic CycloneDX 1.6 SBOM from a solved lockfile
     Sbom(SbomArgs),
+    /// Install packages into one project, in five steps that run in containers of their own
+    #[command(subcommand)]
+    Install(InstallStep),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InstallStep {
+    /// Add the requests to the project, solve what needs no build, and write the recipes
+    Plan(InstallPlanArgs),
+    /// Build the planned recipes. It runs code of strangers
+    Build(InstallBuildArgs),
+    /// Solve the project with the built packages, and collect each archive
+    Lock(InstallLockArgs),
+    /// Load the new packages. It runs code of strangers, and it is no security gate
+    Check(InstallCheckArgs),
+    /// Make the checked generation the active one
+    Activate(InstallActivateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InstallDirArgs {
+    /// The folder of the project, with its generations `gen-<N>`
+    #[arg(long, required_unless_present = "json_schema")]
+    pub project: Option<PathBuf>,
+
+    /// The name of this install: each step uses `<project>/.install-<id>`
+    #[arg(long, required_unless_present = "json_schema")]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallPlanArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    #[command(flatten)]
+    pub dir: InstallDirArgs,
+
+    /// The lockfile of the base image
+    #[arg(long, default_value = "/base/base.lock")]
+    pub base_lock: PathBuf,
+
+    /// The lock of the R packages of the catalog
+    #[arg(long, default_value = "/usr/local/share/inflexa/r-lock.json")]
+    pub r_lock: PathBuf,
+
+    /// The cache of the package indexes
+    #[arg(long, default_value = "/cache")]
+    pub cache_dir: PathBuf,
+
+    /// TOML channel configuration; the default adds the channel of Inflexa to `solve`
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Target platform subdir (defaults to the current host platform)
+    #[arg(long)]
+    pub platform: Option<String>,
+
+    /// The named environment of `--conda` and `--pypi` (defaults to `/opt/env`)
+    #[arg(long)]
+    pub env: Option<String>,
+
+    /// A conda package, such as `numpy` or `numpy >=2.5` (repeatable)
+    #[arg(long)]
+    pub conda: Vec<String>,
+
+    /// A PyPI package, such as `polars` or `polars[numpy]>=1` (repeatable)
+    #[arg(long)]
+    pub pypi: Vec<String>,
+
+    /// A command-line tool of conda-forge or bioconda for `/opt/tools` (repeatable)
+    #[arg(long)]
+    pub tool: Vec<String>,
+
+    /// An R package of CRAN (repeatable)
+    #[arg(long)]
+    pub cran: Vec<String>,
+
+    /// An R package of Bioconductor (repeatable)
+    #[arg(long)]
+    pub bioc: Vec<String>,
+
+    /// An R package of GitHub, `owner/repo[/subdir][@ref]` (repeatable)
+    #[arg(long)]
+    pub github: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallBuildArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    /// The folder `build/in` of the install
+    #[arg(long = "in", required_unless_present = "json_schema")]
+    pub input: Option<PathBuf>,
+
+    /// The folder `build/out` of the install
+    #[arg(long, required_unless_present = "json_schema")]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallLockArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    #[command(flatten)]
+    pub dir: InstallDirArgs,
+
+    /// The lockfile of the base image
+    #[arg(long, default_value = "/base/base.lock")]
+    pub base_lock: PathBuf,
+
+    /// The cache of the package indexes
+    #[arg(long, default_value = "/cache")]
+    pub cache_dir: PathBuf,
+
+    /// The channel configuration of `plan`
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallCheckArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    #[command(flatten)]
+    pub dir: InstallDirArgs,
+
+    /// The lockfile of the base image
+    #[arg(long, default_value = "/base/base.lock")]
+    pub base_lock: PathBuf,
+
+    /// The unpacked packages of the base image
+    #[arg(long, default_value = "/base/pkg-cache")]
+    pub pkg_cache: PathBuf,
+
+    /// The accepted failures of the catalog
+    #[arg(long, default_value = "/usr/local/share/inflexa/check-exceptions.toml")]
+    pub exceptions: PathBuf,
+
+    /// An empty folder that receives `default` and then each named environment
+    #[arg(long, default_value = DEFAULT_ENV_PREFIX)]
+    pub env_prefix: PathBuf,
+
+    /// An empty folder that receives `tools`
+    #[arg(long, default_value = TOOLS_ENV_PREFIX)]
+    pub tools_prefix: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallActivateArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    #[command(flatten)]
+    pub dir: InstallDirArgs,
+
+    /// The JSON result of `check`
+    #[arg(long, required_unless_present = "json_schema")]
+    pub check: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Args)]

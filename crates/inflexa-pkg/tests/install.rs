@@ -1,0 +1,1894 @@
+//! `inflexa-pkg install`, step by step through the command line, with local channels of real
+//! archives. `inflexa-r-recipes` and `rattler-build` are fakes: `scripts/project-install/test.sh`
+//! runs the real ones in the images.
+#![cfg(unix)]
+
+#[expect(dead_code, reason = "these tests need only `write_file`")]
+mod common;
+#[expect(dead_code, reason = "these tests need only `run_json_in`")]
+mod json;
+mod random;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use common::write_file;
+use json::{JsonRun, run_json_in};
+use rattler_conda_types::compression_level::CompressionLevel;
+use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const PLATFORM: &str = "linux-64";
+const STARTS: &str = "#!/bin/sh\nexit 0\n";
+const CRASHES: &str = "#!/bin/sh\nkill -9 $$\n";
+
+/// A conda package. Its build string is `0`, unless `build` changes it.
+#[derive(Clone)]
+struct Pkg {
+    name: String,
+    version: String,
+    build: &'static str,
+    subdir: &'static str,
+    depends: Vec<String>,
+    purls: Vec<String>,
+    files: Vec<(String, String)>,
+}
+
+fn pkg(name: &str, version: &str) -> Pkg {
+    Pkg {
+        name: name.to_string(),
+        version: version.to_string(),
+        build: "0",
+        subdir: "noarch",
+        depends: Vec::new(),
+        purls: Vec::new(),
+        files: vec![(format!("share/{name}/version"), version.to_string())],
+    }
+}
+
+impl Pkg {
+    fn depends(mut self, depends: &[&str]) -> Self {
+        self.depends = depends.iter().map(ToString::to_string).collect();
+        self
+    }
+
+    fn program(mut self, script: &str) -> Self {
+        self.files
+            .push((format!("bin/{}", self.name), script.to_string()));
+        self
+    }
+
+    fn build(mut self, build: &'static str) -> Self {
+        self.build = build;
+        self
+    }
+
+    /// A file that tells two archives of one version apart.
+    fn origin(mut self, origin: &str) -> Self {
+        self.files
+            .push((format!("share/{}/origin", self.name), origin.to_string()));
+        self
+    }
+
+    /// The name on PyPI, which is not always the name of the conda package.
+    fn pypi_name(mut self, name: &str) -> Self {
+        self.purls = vec![format!("pkg:pypi/{name}")];
+        self
+    }
+
+    fn arch(mut self) -> Self {
+        self.subdir = PLATFORM;
+        self
+    }
+
+    fn stem(&self) -> String {
+        format!("{}-{}-{}", self.name, self.version, self.build)
+    }
+
+    fn file_name(&self) -> String {
+        format!("{}.conda", self.stem())
+    }
+
+    /// Write `<dir>/<subdir>/<name>-<version>-<build>.conda`, and give its record.
+    fn write(&self, dir: &Path) -> (PathBuf, Value) {
+        let tree = TempDir::new().expect("tree tempdir");
+        let mut paths = Vec::new();
+        let mut entries = Vec::new();
+        for (file, content) in &self.files {
+            let path = tree.path().join(file);
+            write_file(&path, content);
+            if file.starts_with("bin/") {
+                set_mode(&path, 0o755);
+            }
+            entries.push(json!({
+                "_path": file,
+                "path_type": "hardlink",
+                "sha256": hex_of_file(&path),
+                "size_in_bytes": content.len(),
+            }));
+            paths.push(path);
+        }
+        let mut index = json!({
+            "name": self.name,
+            "version": self.version,
+            "build": self.build,
+            "build_number": 0,
+            "subdir": self.subdir,
+            "depends": self.depends,
+            "license": "MIT",
+            "purls": self.purls,
+        });
+        if self.subdir == "noarch" {
+            index["noarch"] = "generic".into();
+        }
+        for (name, content) in [
+            ("index.json", &index),
+            (
+                "paths.json",
+                &json!({ "paths_version": 1, "paths": entries }),
+            ),
+        ] {
+            let path = tree.path().join("info").join(name);
+            write_file(&path, content.to_string());
+            paths.push(path);
+        }
+        let archive = dir.join(self.subdir).join(self.file_name());
+        fs::create_dir_all(archive.parent().expect("subdir")).expect("create subdir");
+        rattler_package_streaming::write::write_conda_package(
+            fs::File::create(&archive).expect("create archive"),
+            tree.path(),
+            &paths,
+            CompressionLevel::Default,
+            None,
+            &self.stem(),
+            None,
+            None,
+        )
+        .expect("write archive");
+        index["sha256"] = hex_of_file(&archive).into();
+        index["size"] = fs::metadata(&archive).expect("stat archive").len().into();
+        (archive, index)
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hex_of_file(path: &Path) -> String {
+    hex(&compute_file_digest::<Sha256>(path).expect("sha256"))
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
+        .map(|entry| {
+            let name = entry.expect("entry").file_name();
+            name.into_string().expect("UTF-8 name")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The content, the mode, and the modification time of each file.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (String, u32, i64, i64)> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(|entry| entry.expect("walk"))
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            let meta = entry.metadata().expect("stat");
+            let state = (
+                hex_of_file(entry.path()),
+                meta.mode(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+            );
+            (entry.into_path(), state)
+        })
+        .collect()
+}
+
+struct World {
+    _tmp: TempDir,
+    root: PathBuf,
+}
+
+impl World {
+    /// `forge` has each package of `base` and `forge`, and `tools` is the channel of `/opt/tools`.
+    fn new(base: &[Pkg], forge: &[Pkg]) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical tempdir");
+        let world = Self { _tmp: tmp, root };
+        for dir in ["project", "built", "bin", "cache"] {
+            fs::create_dir(world.path(dir)).expect("create dir");
+        }
+        for channel in ["forge", "tools"] {
+            for subdir in ["noarch", PLATFORM] {
+                world.write_index(channel, subdir, serde_json::Map::new());
+            }
+        }
+        let base: Vec<(String, Value)> = base
+            .iter()
+            .map(|package| world.publish("forge", package))
+            .collect();
+        let tool = world.publish("tools", &pkg("base-tool", "1.0"));
+        for (url, _) in base.iter().chain([&tool]) {
+            let archive = PathBuf::from(url.strip_prefix("file://").expect("file URL"));
+            let stem = archive.file_stem().expect("stem");
+            rattler_package_streaming::fs::extract(
+                &archive,
+                &world.path("base/pkg-cache").join(stem),
+            )
+            .expect("unpack into pkg-cache");
+        }
+        write_file(
+            &world.path("base/base.lock"),
+            lock_text(&[("default", &base), ("tools", &[tool])]),
+        );
+        for package in forge {
+            world.publish("forge", package);
+        }
+        world.write_config("");
+        write_file(&world.path("rows.toml"), "exception = []\n");
+        world.script(
+            "inflexa-r-recipes",
+            r#"printf '%s\n' "$@" > "$root/generate.args"
+if [ -e "$root/generate.fails" ]; then cat "$root/generate.fails" >&2; exit 4; fi
+while [ "$1" != --out ]; do shift; done
+for name in $(cat "$root/recipes"); do
+  mkdir -p "$2/$name"
+  echo recipe > "$2/$name/recipe.yaml"
+done
+cat "$root/report.json"
+"#,
+        );
+        world.script(
+            "rattler-build",
+            r#"printf '%s\n' "$@" > "$root/build.args"
+echo 'a line of the log'
+if [ -e "$root/build.fails" ]; then exit 1; fi
+while [ "$1" != --recipe-dir ]; do shift; done
+recipes=$2
+while [ "$1" != --output-dir ]; do shift; done
+cp -R "$root/built/." "$2/"
+for name in $(cat "$root/recipes"); do
+  [ -d "$recipes/$name" ] || rm -f "$2"/*/"$name"-[0-9]*
+done
+"#,
+        );
+        world
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("file://{}", self.path(path).display())
+    }
+
+    /// Add a wheel to `default` of the base, with the URL of the index at `address`.
+    fn add_base_wheel(&self, address: &str, name: &str, requires: &[&str]) {
+        let (file, bytes, _) = wheel(name, "1.0", requires);
+        let folder = self
+            .path("base/pkg-cache")
+            .join(file.trim_end_matches(".whl"));
+        zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+            .and_then(|mut zip| zip.extract(&folder))
+            .expect("unpack into pkg-cache");
+        let url = format!("http://{address}/files/{file}");
+        let sha256 = hex(&compute_bytes_digest::<Sha256>(&bytes));
+        let lock = self.text("base/base.lock").replacen(
+            &format!("      {PLATFORM}:\n"),
+            &format!("      {PLATFORM}:\n        - pypi: {url}\n"),
+            1,
+        );
+        let requires = json!(requires);
+        write_file(
+            &self.path("base/base.lock"),
+            format!(
+                "{lock}  - pypi: {url}\n    name: {name}\n    version: '1.0'\n    sha256: {sha256}\n    requires_dist: {requires}\n"
+            ),
+        );
+    }
+
+    fn script(&self, name: &str, body: &str) {
+        let path = self.path("bin").join(name);
+        write_file(
+            &path,
+            format!("#!/bin/sh\nset -eu\nroot='{}'\n{body}", self.root.display()),
+        );
+        set_mode(&path, 0o755);
+    }
+
+    /// `fields` are more lines of `[default]`.
+    fn write_config(&self, fields: &str) {
+        write_file(
+            &self.path("channels.toml"),
+            format!(
+                "[default]\nconda_channels = [\"{}\"]\n{fields}\n[tools]\nconda_channels = [\"{}\"]\n",
+                self.url("forge"),
+                self.url("tools"),
+            ),
+        );
+    }
+
+    fn write_index(&self, channel: &str, subdir: &str, records: serde_json::Map<String, Value>) {
+        let index = json!({
+            "info": { "subdir": subdir },
+            "packages": {},
+            "packages.conda": records,
+            "repodata_version": 2,
+        });
+        let path = self.path(channel).join(subdir).join("repodata.json");
+        write_file(&path, index.to_string());
+    }
+
+    /// Add a package to a channel. The result is its URL and its record.
+    fn publish(&self, channel: &str, package: &Pkg) -> (String, Value) {
+        let (archive, record) = package.write(&self.path(channel));
+        let index = self
+            .path(channel)
+            .join(package.subdir)
+            .join("repodata.json");
+        let index: Value =
+            serde_json::from_slice(&fs::read(index).expect("read index")).expect("parse index");
+        let mut records = index["packages.conda"]
+            .as_object()
+            .expect("records")
+            .clone();
+        records.insert(package.file_name(), record.clone());
+        self.write_index(channel, package.subdir, records);
+        (format!("file://{}", archive.display()), record)
+    }
+
+    /// What the two fakes give: the report of `generate`, and the archives of the build.
+    fn builds(&self, report: &[(&str, &str, &str, Value)], archives: &[Pkg]) {
+        let packages: Vec<Value> = report
+            .iter()
+            .map(|(name, version, kind, root)| {
+                json!({ "name": name, "version": version, "kind": kind, "root": root })
+            })
+            .collect();
+        let recipes: Vec<&str> = report
+            .iter()
+            .filter(|(_, _, kind, _)| ["noarch", "arch"].contains(kind))
+            .map(|(name, ..)| *name)
+            .collect();
+        let report = json!({ "schema": 1, "packages": packages, "report": ["a line"] });
+        write_file(&self.path("report.json"), report.to_string());
+        write_file(&self.path("recipes"), recipes.join("\n"));
+        fs::remove_dir_all(self.path("built")).expect("delete built");
+        fs::create_dir(self.path("built")).expect("create built");
+        for archive in archives {
+            archive.write(&self.path("built"));
+        }
+    }
+
+    fn step(&self, step: &str, args: &[OsString]) -> JsonRun {
+        let path = std::env::join_paths(std::iter::once(self.path("bin")).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .expect("PATH");
+        run_json_in(&format!("install {step}"), args, |command| {
+            command.env("PATH", path);
+        })
+    }
+
+    fn dir_args(&self, id: &str) -> Vec<OsString> {
+        vec![
+            "--project".into(),
+            self.path("project").into(),
+            "--id".into(),
+            id.into(),
+        ]
+    }
+
+    fn solve_args(&self, id: &str) -> Vec<OsString> {
+        let mut args = self.dir_args(id);
+        args.extend([
+            "--base-lock".into(),
+            self.path("base/base.lock").into(),
+            "--cache-dir".into(),
+            self.path("cache").into(),
+            "--config".into(),
+            self.path("channels.toml").into(),
+        ]);
+        args
+    }
+
+    fn plan(&self, id: &str, requests: &[&str]) -> JsonRun {
+        let mut args = self.solve_args(id);
+        args.extend(["--platform".into(), PLATFORM.into()]);
+        args.extend(["--r-lock".into(), self.path("r-lock.json").into()]);
+        args.extend(requests.iter().map(OsString::from));
+        self.step("plan", &args)
+    }
+
+    fn build(&self, id: &str) -> JsonRun {
+        let build = self.install_dir(id).join("build");
+        self.step(
+            "build",
+            &[
+                "--in".into(),
+                build.join("in").into(),
+                "--out".into(),
+                build.join("out").into(),
+            ],
+        )
+    }
+
+    fn lock(&self, id: &str) -> JsonRun {
+        self.step("lock", &self.solve_args(id))
+    }
+
+    /// Run `check`, and write its result to `check-<id>.json`.
+    fn check(&self, id: &str) -> JsonRun {
+        let mut args = self.dir_args(id);
+        args.extend([
+            "--base-lock".into(),
+            self.path("base/base.lock").into(),
+            "--pkg-cache".into(),
+            self.path("base/pkg-cache").into(),
+            "--exceptions".into(),
+            self.path("rows.toml").into(),
+            "--env-prefix".into(),
+            self.path("env").into(),
+            "--tools-prefix".into(),
+            self.path("env-tools").into(),
+        ]);
+        let run = self.step("check", &args);
+        write_file(&self.check_file(id), run.doc.to_string());
+        run
+    }
+
+    fn check_file(&self, id: &str) -> PathBuf {
+        self.path(&format!("check-{id}.json"))
+    }
+
+    fn activate(&self, id: &str) -> JsonRun {
+        let mut args = self.dir_args(id);
+        args.extend(["--check".into(), self.check_file(id).into()]);
+        self.step("activate", &args)
+    }
+
+    /// The steps before `activate`, each one with success. The result is the one of `check`.
+    fn prepare(&self, id: &str, requests: &[&str]) -> JsonRun {
+        passed(self.plan(id, requests));
+        passed(self.build(id));
+        passed(self.lock(id));
+        passed(self.check(id))
+    }
+
+    fn install(&self, id: &str, requests: &[&str]) -> JsonRun {
+        let check = self.prepare(id, requests);
+        passed(self.activate(id));
+        check
+    }
+
+    fn install_dir(&self, id: &str) -> PathBuf {
+        self.path("project").join(format!(".install-{id}"))
+    }
+
+    /// `<name> <version>` of each conda package of an environment, from the lockfile at `path`
+    /// below the project.
+    fn locked(&self, path: &str, environment: &str) -> Vec<String> {
+        let lock = rattler_lock::LockFile::from_path(&self.path("project").join(path))
+            .expect("read lockfile");
+        let environment = lock.environment(environment).expect("environment");
+        let platform = environment.platforms().next().expect("platform");
+        let mut packages: Vec<String> = environment
+            .conda_repodata_records(platform)
+            .expect("records")
+            .expect("conda packages")
+            .iter()
+            .map(|record| {
+                let package = &record.package_record;
+                format!("{} {}", package.name.as_normalized(), package.version)
+            })
+            .collect();
+        packages.sort();
+        packages
+    }
+
+    /// Each archive that a lockfile of the project names below the project.
+    fn own_archives(&self, path: &str) -> Vec<PathBuf> {
+        let start = self.path("project");
+        self.text(&format!("project/{path}"))
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- conda: "))
+            .map(|place| PathBuf::from(place.trim_start_matches("file://")))
+            .filter(|path| path.starts_with(&start))
+            .collect()
+    }
+
+    fn text(&self, path: &str) -> String {
+        fs::read_to_string(self.path(path)).unwrap_or_else(|err| panic!("read {path}: {err}"))
+    }
+
+    fn project_file(&self, path: &str) -> toml::Value {
+        toml::from_str(&self.text(&format!("project/{path}/project.toml"))).expect("project.toml")
+    }
+}
+
+fn passed(run: JsonRun) -> JsonRun {
+    assert_eq!(run.code, 0, "{}\n{}", run.doc, run.stderr);
+    run
+}
+
+/// The message of a run that must end with `code` and the outcome `error`.
+fn refused(run: &JsonRun, code: i32) -> &str {
+    assert_eq!(run.code, code, "{}\n{}", run.doc, run.stderr);
+    assert_eq!(run.doc["outcome"], "error");
+    run.doc["error"]["message"].as_str().expect("message")
+}
+
+fn lock_text(environments: &[(&str, &[(String, Value)])]) -> String {
+    let mut text = format!(
+        "version: 7\nplatforms:\n  - name: {PLATFORM}\n    virtual-packages:\n      - __unix=0\n      - __linux=4.18\n      - __glibc=2.28\n      - __archspec=0=x86_64\nenvironments:\n"
+    );
+    for (name, packages) in environments {
+        text.push_str(&format!(
+            "  {name}:\n    channels:\n      - url: https://conda.anaconda.org/conda-forge/\n    indexes:\n      - https://pypi.org/simple\n    packages:\n      {PLATFORM}:\n"
+        ));
+        for (url, _) in *packages {
+            text.push_str(&format!("        - conda: {url}\n"));
+        }
+    }
+    text.push_str("packages:\n");
+    for (url, record) in environments.iter().flat_map(|(_, packages)| *packages) {
+        text.push_str(&format!(
+            "  - conda: {url}\n    subdir: {}\n{}    sha256: {}\n    depends: {}\n    purls: {}\n",
+            record["subdir"].as_str().expect("subdir"),
+            if record["noarch"].is_null() {
+                ""
+            } else {
+                "    noarch: generic\n"
+            },
+            record["sha256"].as_str().expect("sha256"),
+            record["depends"],
+            record["purls"],
+        ));
+    }
+    text
+}
+
+fn base() -> Vec<Pkg> {
+    vec![
+        pkg("lib", "1.0"),
+        pkg("app", "1.0").depends(&["lib"]).program(
+            "#!/bin/sh\nread -r version < \"$(dirname \"$0\")/../share/lib/version\" || :\n[ \"$version\" = 1.0 ] || kill -9 $$\n",
+        ),
+        // Its failure is not new, thus no check of an install may report it.
+        pkg("bystander", "1.0").program(CRASHES),
+    ]
+}
+
+#[test]
+fn scenario_the_first_install_makes_the_first_generation() {
+    let world = World::new(
+        &base(),
+        &[
+            pkg("lib", "2.0"),
+            pkg("extra", "1.0").depends(&["lib"]).program(STARTS),
+        ],
+    );
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!("github")),
+            ("r-dep", "0.2", "arch", json!(null)),
+            ("r-unused", "0.3", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "0.1").depends(&["r-dep"]).program(STARTS),
+            pkg("r-dep", "0.2").arch(),
+            pkg("r-unused", "0.3"),
+        ],
+    );
+    let requests = [
+        "--github",
+        "me/Demo@abc",
+        "--conda",
+        "extra >=1",
+        "--tool",
+        "seqkit",
+    ];
+
+    let plan = passed(world.plan("one", &requests));
+    assert_eq!(plan.doc["generation"], 1);
+    assert_eq!(
+        plan.doc["builds"],
+        json!([
+            { "name": "r-demo", "version": "0.1", "noarch": true },
+            { "name": "r-dep", "version": "0.2", "noarch": false },
+            { "name": "r-unused", "version": "0.3", "noarch": true },
+        ])
+    );
+    assert!(world.text("generate.args").contains("--github=me/Demo@abc"));
+    let build = passed(world.build("one"));
+    assert_eq!(
+        build.doc["archives"],
+        json!([
+            "r-demo-0.1-0.conda",
+            "r-dep-0.2-0.conda",
+            "r-unused-0.3-0.conda"
+        ])
+    );
+    assert!(
+        build.stderr.contains("a line of the log"),
+        "{}",
+        build.stderr
+    );
+    let lock = passed(world.lock("one"));
+    assert_eq!(lock.doc["moved"], json!([]), "{}", lock.doc);
+    let check = passed(world.check("one"));
+    let checked: Vec<Value> = check.doc["environments"]
+        .as_array()
+        .expect("environments")
+        .iter()
+        .map(|env| json!([env["environment"], env["packages"]]))
+        .collect();
+    assert_eq!(
+        checked,
+        [
+            json!(["default", ["extra", "r-demo", "r-dep"]]),
+            json!(["tools", ["seqkit"]]),
+        ]
+    );
+    assert_eq!(names(&world.path("project")), [".install-one"]);
+    let activated = passed(world.activate("one"));
+    assert_eq!(activated.doc["generation"], 1);
+
+    assert_eq!(names(&world.path("project")), ["gen-1"]);
+    assert_eq!(
+        names(&world.path("project/gen-1")),
+        ["custom-pkgs", "project.lock", "project.toml"]
+    );
+    assert_eq!(
+        json!(world.project_file("gen-1")["dependencies"]),
+        json!({ "extra": ">=1", "r-demo": "==0.1" })
+    );
+    assert_eq!(
+        json!(world.project_file("gen-1")["tools"]["dependencies"]),
+        json!({ "seqkit": "*" })
+    );
+    // `r-unused` was built, and the solve does not need it.
+    assert_eq!(
+        names(&world.path("project/gen-1/custom-pkgs/default")),
+        [
+            "extra-1.0-0.conda",
+            "r-demo-0.1-0.conda",
+            "r-dep-0.2-0.conda"
+        ]
+    );
+    assert_eq!(
+        names(&world.path("project/gen-1/custom-pkgs/tools")),
+        ["seqkit-2.8-0.conda"]
+    );
+    let text = world.text("project/gen-1/project.lock");
+    let place = world.path("project/gen-1/custom-pkgs/default/r-demo-0.1-0.conda");
+    assert!(text.contains(place.to_str().expect("UTF-8")), "{text}");
+    assert!(!text.contains(".install-"), "{text}");
+}
+
+#[test]
+fn scenario_each_other_step_leaves_the_list_of_generations() {
+    let world = World::new(&base(), &[pkg("extra", "1.0"), pkg("other", "1.0")]);
+    world.install("first", &["--conda", "extra"]);
+    let before = snapshot(&world.path("project"));
+    let steps: [&dyn Fn(&str) -> JsonRun; 4] = [
+        &|id| world.plan(id, &["--conda", "other"]),
+        &|id| world.build(id),
+        &|id| world.lock(id),
+        &|id| world.check(id),
+    ];
+    for count in 1..=steps.len() {
+        let id = format!("stop-{count}");
+        for step in &steps[..count] {
+            passed(step(&id));
+        }
+        let mut now = snapshot(&world.path("project"));
+        now.retain(|path, _| !path.to_string_lossy().contains("/.install-"));
+        assert_eq!(now, before, "after {count} steps");
+    }
+    world.install("last", &["--conda", "other"]);
+    assert_eq!(
+        names(&world.path("project/gen-2/custom-pkgs/default")),
+        ["extra-1.0-0.conda", "other-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn scenario_a_second_install_keeps_the_first_one() {
+    let world = World::new(&base(), &[pkg("extra", "1.0"), pkg("lib", "2.0")]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    world.install("one", &["--cran", "demo", "--conda", "extra"]);
+    let first = snapshot(&world.path("project/gen-1"));
+
+    // The first archive is gone, and there is a newer version of each package of the first install.
+    fs::remove_file(world.path("forge/noarch/extra-1.0-0.conda")).expect("delete archive");
+    world.publish("forge", &pkg("extra", "1.1"));
+    world.publish("forge", &pkg("r-demo", "0.2"));
+    world.publish("forge", &pkg("other", "1.0").depends(&["extra >=1.0"]));
+    world.builds(
+        &[("r-more", "0.1", "arch", json!("bioc"))],
+        &[pkg("r-more", "0.1").depends(&["r-demo"]).arch()],
+    );
+    passed(world.plan("two", &["--bioc", "more", "--conda", "other"]));
+
+    // The channels of the build: the packages of the project, the lock, the configuration.
+    let input = world.install_dir("two").join("build/in");
+    let build: Value =
+        serde_json::from_slice(&fs::read(input.join("build.json")).expect("read build.json"))
+            .expect("parse build.json");
+    let channels: Vec<&str> = build["channels"]
+        .as_array()
+        .expect("channels")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(channels.first(), Some(&"private"));
+    assert_eq!(
+        channels.last().map(|url| url.trim_end_matches('/')),
+        Some(world.url("forge").as_str())
+    );
+    assert!(input.join("private/noarch/r-demo-0.1-0.conda").is_file());
+    let mut locked = Vec::new();
+    for channel in &channels[1..channels.len() - 1] {
+        let index = fs::read(input.join(channel).join("noarch/repodata.json")).expect("index");
+        let index: Value = serde_json::from_slice(&index).expect("parse index");
+        locked.extend(
+            index["packages.conda"]
+                .as_object()
+                .expect("records")
+                .keys()
+                .cloned(),
+        );
+    }
+    locked.sort();
+    assert_eq!(
+        locked,
+        [
+            "app-1.0-0.conda",
+            "bystander-1.0-0.conda",
+            "extra-1.0-0.conda",
+            "lib-1.0-0.conda",
+            "other-1.0-0.conda",
+        ]
+    );
+
+    passed(world.build("two"));
+    passed(world.lock("two"));
+    passed(world.check("two"));
+    passed(world.activate("two"));
+    assert_eq!(snapshot(&world.path("project/gen-1")), first);
+    assert_eq!(
+        world.locked("gen-2/project.lock", "default"),
+        [
+            "app 1.0",
+            "bystander 1.0",
+            "extra 1.0",
+            "lib 1.0",
+            "other 1.0",
+            "r-demo 0.1",
+            "r-more 0.1",
+        ]
+    );
+    assert_eq!(
+        names(&world.path("project/gen-2/custom-pkgs/default")),
+        [
+            "extra-1.0-0.conda",
+            "other-1.0-0.conda",
+            "r-demo-0.1-0.conda",
+            "r-more-0.1-0.conda",
+        ]
+    );
+    assert_eq!(
+        json!(world.project_file("gen-2")["dependencies"]),
+        json!({ "extra": "*", "other": "*", "r-demo": ">=0.1", "r-more": ">=0.1" })
+    );
+    let text = world.text("project/gen-2/project.lock");
+    let place = world.path("project/gen-2/custom-pkgs/default/r-demo-0.1-0.conda");
+    assert!(text.contains(place.to_str().expect("UTF-8")), "{text}");
+    assert!(!text.contains("gen-1"), "{text}");
+
+    // A request that needs another version moves it, and the old archive goes.
+    world.install("three", &["--conda", "extra >=1.1"]);
+    assert_eq!(
+        names(&world.path("project/gen-3/custom-pkgs/default")),
+        [
+            "extra-1.1-0.conda",
+            "other-1.0-0.conda",
+            "r-demo-0.1-0.conda",
+            "r-more-0.1-0.conda",
+        ]
+    );
+}
+
+#[test]
+fn scenario_each_kind_of_request_has_its_section() {
+    let world = World::new(
+        &base(),
+        &[pkg("extra", "1.0"), pkg("extra", "2.0"), pkg("lib", "2.0")],
+    );
+    world.install("one", &["--conda", "extra <2"]);
+    world.install("two", &["--conda", "Extra>=2", "--env", "legacy"]);
+    let project = world.project_file("gen-2");
+    assert_eq!(json!(project["dependencies"]), json!({ "extra": "<2" }));
+    assert_eq!(
+        json!(project["envs"]["legacy"]["dependencies"]),
+        json!({ "extra": ">=2" })
+    );
+    for (environment, archive) in [
+        ("default", "extra-1.0-0.conda"),
+        ("legacy", "extra-2.0-0.conda"),
+    ] {
+        assert_eq!(
+            names(&world.path("project/gen-2/custom-pkgs").join(environment)),
+            [archive]
+        );
+    }
+    // The same package in the same section: the later request counts.
+    world.install("three", &["--conda", "extra ==2.0"]);
+    assert_eq!(
+        json!(world.project_file("gen-3")["dependencies"]),
+        json!({ "extra": "==2.0" })
+    );
+}
+
+#[test]
+fn a_request_that_is_not_possible_writes_nothing() {
+    let world = World::new(&base(), &[]);
+    for (requests, fragment) in [
+        (
+            &["--env", "legacy", "--cran", "dbscan"] as &[&str],
+            "`--env`",
+        ),
+        (&["--env", "legacy", "--tool", "seqkit"], "`--env`"),
+        (&[], "no request"),
+        (&["--conda", ">=2"], "`--conda`"),
+        (&["--conda", "lib >=>2"], "lib"),
+        (&["--env", "../x", "--conda", "lib"], "../x"),
+        (&["--pypi", "demo @ https://x.test/demo.whl"], "a URL"),
+        (&["--pypi", "demo; python_version > '3'"], "a marker"),
+    ] {
+        let run = world.plan("one", requests);
+        let message = refused(&run, 2);
+        assert!(message.contains(fragment), "{requests:?}: {message}");
+        assert!(names(&world.path("project")).is_empty(), "{requests:?}");
+    }
+    for id in ["", "../x", "a.b"] {
+        let run = world.plan(id, &["--conda", "lib"]);
+        assert!(refused(&run, 2).contains("`--id`"), "{id:?}");
+        assert!(names(&world.path("project")).is_empty(), "{id:?}");
+    }
+}
+
+#[test]
+fn scenario_a_conflict_leaves_the_project_as_it_was() {
+    let world = World::new(
+        &base(),
+        &[
+            pkg("lib", "2.0"),
+            pkg("old-only", "1.0").depends(&["lib <2"]),
+        ],
+    );
+    world.install("one", &["--conda", "old-only"]);
+    let before = snapshot(&world.path("project"));
+    let run = world.plan("two", &["--conda", "lib >=2"]);
+    assert_eq!(run.code, 3, "{}", run.doc);
+    assert_eq!(run.doc["outcome"], "conflict");
+    let chain: Vec<&str> = run.doc["conflict"]["chain"]
+        .as_array()
+        .expect("chain")
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert_eq!(chain, ["lib", "old-only"], "{}", run.doc);
+    assert_eq!(snapshot(&world.path("project")), before);
+    assert_eq!(names(&world.path("project")), ["gen-1"]);
+}
+
+#[test]
+fn a_failure_of_a_tool_ends_the_step_with_its_error() {
+    let world = World::new(&base(), &[]);
+    write_file(&world.path("generate.fails"), "the index does not answer\n");
+    let run = world.plan("one", &["--cran", "demo"]);
+    assert!(refused(&run, 4).contains("the index does not answer"));
+    assert_eq!(run.doc["error"]["class"], "network");
+    assert!(names(&world.path("project")).is_empty());
+
+    fs::remove_file(world.path("generate.fails")).expect("delete marker");
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    write_file(&world.path("build.fails"), "");
+    passed(world.plan("two", &["--cran", "demo"]));
+    let run = world.build("two");
+    assert!(refused(&run, 1).contains("`rattler-build` failed"));
+    assert!(names(&world.install_dir("two").join("build/out")).is_empty());
+}
+
+#[test]
+fn scenario_the_lock_of_the_r_packages_does_not_agree_with_the_base() {
+    let world = World::new(&[pkg("r-dep", "1.0"), pkg("r-far", "1.0")], &[]);
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!("cran")),
+            ("r-dep", "1.1", "locked", json!(null)),
+            ("r-far", "1.0", "locked", json!(null)),
+        ],
+        &[pkg("r-demo", "0.1")],
+    );
+    let run = world.plan("one", &["--cran", "demo"]);
+    let message = refused(&run, 2);
+    for fragment in ["`r-dep`", "1.1", "1.0"] {
+        assert!(message.contains(fragment), "{message}");
+    }
+    assert!(!message.contains("r-far"), "{message}");
+    assert!(names(&world.path("project")).is_empty());
+}
+
+#[test]
+fn a_root_that_the_base_has_needs_no_build() {
+    let world = World::new(&[pkg("r-dep", "1.0")], &[]);
+    world.builds(&[("r-dep", "1.0", "locked", json!("cran"))], &[]);
+    world.install("one", &["--cran", "dep"]);
+    assert!(!world.path("build.args").exists());
+    assert_eq!(
+        json!(world.project_file("gen-1")["dependencies"]),
+        json!({ "r-dep": ">=1.0" })
+    );
+}
+
+#[test]
+fn scenario_a_build_leaves_an_archive_that_is_not_planned() {
+    let world = World::new(&base(), &[]);
+    let planned = pkg("r-demo", "0.1");
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        std::slice::from_ref(&planned),
+    );
+    let archive = |package: &Pkg, out: &Path, name: &str| {
+        let dir = TempDir::new().expect("tempdir");
+        fs::copy(package.write(dir.path()).0, out.join(name)).expect("copy archive");
+    };
+    let own = planned.file_name();
+    type Leave<'a> = Box<dyn Fn(&Path) + 'a>;
+    let cases: [(&str, Leave<'_>, &str); 8] = [
+        (
+            "another package",
+            Box::new(|out| {
+                archive(&planned, out, &own);
+                archive(&pkg("python", "3.12"), out, "python-3.12-0.conda");
+            }),
+            "python-3.12-0.conda",
+        ),
+        (
+            "another version",
+            Box::new(|out| archive(&pkg("r-demo", "0.2"), out, "r-demo-0.2-0.conda")),
+            "r-demo-0.2-0.conda",
+        ),
+        (
+            "another platform",
+            Box::new(|out| archive(&planned.clone().arch(), out, &own)),
+            "r-demo-0.1-0.conda",
+        ),
+        (
+            "another content under the name of the plan",
+            Box::new(|out| archive(&pkg("python", "3.12"), out, &own)),
+            "r-demo-0.1-0.conda",
+        ),
+        (
+            "a symbolic link",
+            Box::new(|out| {
+                archive(&planned, &world.root, "target.conda");
+                symlink(world.path("target.conda"), out.join(&own)).expect("symlink");
+            }),
+            "not a regular file",
+        ),
+        (
+            "a folder",
+            Box::new(|out| fs::create_dir(out.join("more")).expect("create folder")),
+            "not a regular file",
+        ),
+        (
+            "another file",
+            Box::new(|out| {
+                archive(&planned, out, &own);
+                write_file(&out.join("notes.txt"), "text");
+            }),
+            "`notes.txt`, which is not in the plan",
+        ),
+        ("no archive", Box::new(|_| {}), "`r-demo`"),
+    ];
+    for (index, (case, leave, fragment)) in cases.iter().enumerate() {
+        let id = format!("case-{index}");
+        passed(world.plan(&id, &["--cran", "demo"]));
+        leave(&world.install_dir(&id).join("build/out"));
+        let run = world.lock(&id);
+        let message = refused(&run, 1);
+        assert!(message.contains(fragment), "{case}: {message}");
+        let copied = names(&world.install_dir(&id).join("built"));
+        assert!(copied.iter().all(|name| *name == own), "{case}: {copied:?}");
+        assert_eq!(
+            names(&world.install_dir(&id).join("gen")),
+            ["project.toml"],
+            "{case}"
+        );
+    }
+}
+
+fn failed_targets(run: &JsonRun) -> Vec<&str> {
+    assert_eq!(run.code, 1, "{}\n{}", run.doc, run.stderr);
+    assert_eq!(run.doc["outcome"], "failed");
+    run.doc["failures"]
+        .as_array()
+        .expect("failures")
+        .iter()
+        .filter_map(|failure| failure["target"].as_str())
+        .collect()
+}
+
+#[test]
+fn scenario_a_package_that_does_not_load() {
+    let world = World::new(&base(), &[pkg("broken", "1.0").program(CRASHES)]);
+    for request in [
+        &["--conda", "broken"] as &[&str],
+        &["--env", "x", "--conda", "broken"],
+    ] {
+        let id = format!("n{}", request.len());
+        passed(world.plan(&id, request));
+        passed(world.build(&id));
+        passed(world.lock(&id));
+        let run = world.check(&id);
+        assert_eq!(failed_targets(&run), ["bin/broken (package `broken`)"]);
+        let message = world.activate(&id);
+        assert!(refused(&message, 1).contains("not a passed check"));
+    }
+    assert!(!world.path("project/gen-1").exists());
+}
+
+#[test]
+fn scenario_a_moved_package_breaks_a_package_of_the_base() {
+    let world = World::new(&base(), &[pkg("lib", "2.0")]);
+    passed(world.plan("one", &["--conda", "lib >=2"]));
+    passed(world.build("one"));
+    let lock = passed(world.lock("one"));
+    assert_eq!(lock.doc["moved"][0]["name"], "lib", "{}", lock.doc);
+    let run = world.check("one");
+    assert_eq!(failed_targets(&run), ["bin/app (package `app`)"]);
+}
+
+#[test]
+fn only_an_environment_with_a_new_lock_is_checked() {
+    let world = World::new(&base(), &[pkg("extra", "1.0"), pkg("other", "1.0")]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    world.install("one", &["--conda", "extra", "--cran", "demo"]);
+    let check = world.install("two", &["--env", "legacy", "--conda", "other"]);
+    let environments = check.doc["environments"].as_array().expect("environments");
+    assert_eq!(environments.len(), 1, "{}", check.doc);
+    assert_eq!(environments[0]["environment"], "legacy");
+    assert_eq!(environments[0]["packages"], json!(["other"]));
+}
+
+#[test]
+fn a_named_environment_can_have_a_package_that_an_earlier_install_built() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    world.install("one", &["--cran", "demo"]);
+    world.install("two", &["--env", "legacy", "--conda", "r-demo"]);
+    for environment in ["default", "legacy"] {
+        assert_eq!(
+            names(&world.path("project/gen-2/custom-pkgs").join(environment)),
+            ["r-demo-0.1-0.conda"]
+        );
+    }
+}
+
+/// The sha256 of an archive below the project.
+fn archive_digest(world: &World, path: &str) -> String {
+    hex_of_file(&world.path("project").join(path))
+}
+
+#[test]
+fn a_dependency_does_not_replace_the_commit_of_an_earlier_install() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("github"))],
+        &[pkg("r-demo", "0.1").origin("the fork of the user")],
+    );
+    world.install("one", &["--github", "me/demo@c1"]);
+    // The closure of `more` has the release of CRAN, with the same version and file name.
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!(null)),
+            ("r-more", "1.0", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-demo", "0.1").origin("the release of CRAN"),
+            pkg("r-more", "1.0").depends(&["r-demo"]),
+        ],
+    );
+    let plan = passed(world.plan("two", &["--cran", "more"]));
+    assert_eq!(
+        plan.doc["builds"],
+        json!([{ "name": "r-more", "version": "1.0", "noarch": true }])
+    );
+    let recipes = world.install_dir("two").join("build/in/recipes");
+    assert_eq!(names(&recipes), ["r-more"]);
+    passed(world.build("two"));
+    passed(world.lock("two"));
+    passed(world.check("two"));
+    passed(world.activate("two"));
+    let archive = "custom-pkgs/default/r-demo-0.1-0.conda";
+    assert_eq!(
+        archive_digest(&world, &format!("gen-2/{archive}")),
+        archive_digest(&world, &format!("gen-1/{archive}"))
+    );
+}
+
+#[test]
+fn a_new_commit_of_the_same_version_replaces_the_old_one() {
+    for build in ["0", "h1_0"] {
+        let world = World::new(&base(), &[pkg("dep", "1.0"), pkg("dep", "2.0")]);
+        world.builds(
+            &[("r-demo", "0.1", "noarch", json!("github"))],
+            &[pkg("r-demo", "0.1").depends(&["dep <2"])],
+        );
+        world.install("one", &["--github", "me/demo@c1"]);
+        let second = pkg("r-demo", "0.1").build(build).depends(&["dep >=2"]);
+        world.builds(
+            &[("r-demo", "0.1", "noarch", json!("github"))],
+            std::slice::from_ref(&second),
+        );
+        // The first commit does not permit this request, and the second one does.
+        world.install("two", &["--github", "me/demo@c2", "--conda", "dep >=2"]);
+        assert_eq!(
+            names(&world.path("project/gen-2/custom-pkgs/default")),
+            ["dep-2.0-0.conda".to_string(), second.file_name()]
+        );
+        assert_eq!(
+            archive_digest(
+                &world,
+                &format!("gen-2/custom-pkgs/default/{}", second.file_name())
+            ),
+            hex_of_file(&world.path("built/noarch").join(second.file_name()))
+        );
+    }
+}
+
+#[test]
+fn a_fork_in_the_version_of_the_base_replaces_the_package_of_the_base() {
+    let mut packages = base();
+    packages.push(pkg("r-demo", "1.0"));
+    let world = World::new(&packages, &[]);
+    world.builds(
+        &[("r-demo", "1.0", "noarch", json!("github"))],
+        &[pkg("r-demo", "1.0").origin("the fork")],
+    );
+    let check = world.install("one", &["--github", "me/demo@c1"]);
+    assert_eq!(
+        archive_digest(&world, "gen-1/custom-pkgs/default/r-demo-1.0-0.conda"),
+        hex_of_file(&world.path("built/noarch/r-demo-1.0-0.conda"))
+    );
+    assert_eq!(check.doc["environments"][0]["packages"], json!(["r-demo"]));
+}
+
+#[test]
+fn a_request_takes_its_source_also_when_the_project_has_a_higher_version_of_a_fork() {
+    for (request, kind) in [
+        (["--cran", "demo"], Some("noarch")),
+        (["--cran", "demo"], Some("locked")),
+        (["--conda", "r-demo"], None),
+    ] {
+        let world = World::new(&base(), &[pkg("r-demo", "1.0").origin("the channel")]);
+        world.builds(
+            &[("r-demo", "2.0", "noarch", json!("github"))],
+            &[pkg("r-demo", "2.0").origin("the fork")],
+        );
+        world.install("one", &["--github", "me/demo@c1"]);
+        let release = pkg("r-demo", "1.0").origin("the release");
+        let is_built = kind == Some("noarch");
+        world.builds(
+            &[("r-demo", "1.0", kind.unwrap_or("noarch"), json!("cran"))],
+            if is_built {
+                std::slice::from_ref(&release)
+            } else {
+                &[]
+            },
+        );
+        world.install("two", &request);
+        let source = if is_built { "built" } else { "forge" };
+        assert_eq!(
+            archive_digest(&world, "gen-2/custom-pkgs/default/r-demo-1.0-0.conda"),
+            hex_of_file(&world.path(&format!("{source}/noarch/r-demo-1.0-0.conda"))),
+            "{request:?} {kind:?}"
+        );
+        assert_eq!(
+            names(&world.path("project/gen-2/custom-pkgs/default")),
+            ["r-demo-1.0-0.conda"]
+        );
+    }
+}
+
+#[test]
+fn a_dependency_that_this_run_builds_is_the_one_of_the_new_generation() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    world.install("one", &["--cran", "demo"]);
+    // The builder takes a package of its own output first, thus `more` saw version 0.2.
+    world.builds(
+        &[
+            ("r-demo", "0.2", "noarch", json!(null)),
+            ("r-more", "1.0", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-demo", "0.2"),
+            pkg("r-more", "1.0").depends(&["r-demo"]),
+        ],
+    );
+    world.install("two", &["--cran", "more"]);
+    assert_eq!(
+        names(&world.path("project/gen-2/custom-pkgs/default")),
+        ["r-demo-0.2-0.conda", "r-more-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn a_conda_request_wins_over_the_recipe_of_a_dependency() {
+    for (request, channel) in [
+        ("r-demo", "1.0"),
+        ("r-demo ==0.9", "0.9"),
+        ("r-demo >=2.0", "2.0"),
+    ] {
+        let world = World::new(&base(), &[pkg("r-demo", channel).origin("the channel")]);
+        world.builds(
+            &[
+                ("r-demo", "1.0", "noarch", json!(null)),
+                ("r-more", "1.0", "noarch", json!("cran")),
+            ],
+            &[pkg("r-more", "1.0").depends(&["r-demo"])],
+        );
+        let plan = passed(world.plan("look", &["--conda", request, "--cran", "more"]));
+        assert_eq!(
+            plan.doc["builds"].as_array().map(Vec::len),
+            Some(1),
+            "{request}: {}",
+            plan.doc
+        );
+        world.install("one", &["--conda", request, "--cran", "more"]);
+        assert_eq!(
+            archive_digest(
+                &world,
+                &format!("gen-1/custom-pkgs/default/r-demo-{channel}-0.conda")
+            ),
+            hex_of_file(&world.path(&format!("forge/noarch/r-demo-{channel}-0.conda"))),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn a_dependency_of_a_channel_that_the_project_has_is_not_built() {
+    let world = World::new(&base(), &[pkg("r-demo", "1.0").origin("the channel")]);
+    world.install("one", &["--conda", "r-demo"]);
+    world.builds(
+        &[
+            ("r-demo", "1.0", "noarch", json!(null)),
+            ("r-more", "1.0", "noarch", json!("cran")),
+        ],
+        &[pkg("r-more", "1.0").depends(&["r-demo"])],
+    );
+    let plan = passed(world.plan("two", &["--cran", "more"]));
+    assert_eq!(
+        plan.doc["builds"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        plan.doc
+    );
+}
+
+#[test]
+fn a_dependency_without_a_recipe_keeps_its_version_in_the_build() {
+    for old in [None, Some("1.0")] {
+        let mut packages = base();
+        packages.extend(old.map(|version| pkg("r-dep", version)));
+        let more = pkg("r-more", "1.0").depends(&["r-dep >=1.1"]);
+        let world = World::new(&packages, &[pkg("r-dep", "1.1"), more.clone()]);
+        world.install("one", &["--conda", "r-more"]);
+        world.publish("forge", &pkg("r-dep", "2.0"));
+        world.builds(
+            &[
+                ("r-dep", "1.1", "noarch", json!(null)),
+                ("r-more", "1.0", "noarch", json!("cran")),
+            ],
+            &[more],
+        );
+        passed(world.plan("two", &["--cran", "more"]));
+        // The build takes `r-dep` from the channels of the lock, before each other channel.
+        let input = world.install_dir("two").join("build/in");
+        let versions: Vec<String> = names(&input)
+            .into_iter()
+            .filter(|name| name.starts_with("lock-"))
+            .map(|name| input.join(name).join("noarch/repodata.json"))
+            .flat_map(|index| {
+                let index: Value = serde_json::from_slice(&fs::read(index).expect("read index"))
+                    .expect("parse index");
+                let records = index["packages.conda"]
+                    .as_object()
+                    .expect("records")
+                    .clone();
+                records.into_iter().map(|(file, _)| file)
+            })
+            .filter(|file| file.starts_with("r-dep-"))
+            .collect();
+        assert_eq!(versions, ["r-dep-1.1-0.conda"], "base: {old:?}");
+    }
+}
+
+#[test]
+fn a_dependency_without_a_recipe_moves_when_a_request_needs_another_version() {
+    let more = pkg("r-more", "1.0").depends(&["r-dep", "r-other >=1.1"]);
+    let mut packages = base();
+    packages.push(pkg("r-other", "1.0"));
+    let world = World::new(
+        &packages,
+        &[
+            pkg("libfoo", "1.0"),
+            pkg("libfoo", "2.0"),
+            pkg("r-dep", "1.0").depends(&["libfoo ==1.0"]),
+            pkg("r-dep", "1.1").depends(&["libfoo ==2.0"]),
+            pkg("r-other", "1.1"),
+            more.clone(),
+            pkg("tool", "1.0").depends(&["libfoo ==1.0"]),
+        ],
+    );
+    world.install("one", &["--conda", "r-more"]);
+    world.builds(
+        &[
+            ("r-dep", "1.1", "noarch", json!(null)),
+            ("r-other", "1.1", "noarch", json!(null)),
+            ("r-more", "1.0", "noarch", json!("cran")),
+        ],
+        &[more],
+    );
+    let requests = ["--cran", "more", "--conda", "tool"];
+    passed(world.plan("two", &requests));
+    // Only the package of the conflict gives way.
+    let planned = world.locked(".install-two/planned/project.lock", "default");
+    let has = |package: &str| planned.iter().any(|of| of == package);
+    assert!(has("r-other 1.1") && !has("r-dep 1.1"), "{planned:?}");
+    world.install("three", &requests);
+    let locked = world.locked("gen-2/project.lock", "default");
+    assert!(locked.iter().any(|of| of == "r-dep 1.0"), "{locked:?}");
+}
+
+#[test]
+fn a_conflict_names_only_requests_of_the_user() {
+    let world = World::new(
+        &base(),
+        &[
+            pkg("r-dep", "1.1"),
+            pkg("r-dep", "2.0"),
+            pkg("r-new", "1.0").depends(&["r-dep >=2.0"]),
+        ],
+    );
+    world.install("one", &["--conda", "r-dep ==1.1"]);
+    world.builds(
+        &[
+            ("r-dep", "1.1", "noarch", json!(null)),
+            ("r-more", "1.0", "noarch", json!("cran")),
+        ],
+        &[pkg("r-more", "1.0").depends(&["r-dep"])],
+    );
+    let plan = world.plan("two", &["--cran", "more", "--conda", "r-new"]);
+    assert_eq!(plan.code, 3, "{}", plan.doc);
+    let chain = plan.doc["conflict"]["chain"].as_array().expect("chain");
+    let links: Vec<(&str, &str)> = chain
+        .iter()
+        .filter(|link| link["source"] == "project")
+        .map(|link| {
+            let text = |field: &str| link[field].as_str().expect("text");
+            (text("name"), text("specifier"))
+        })
+        .collect();
+    assert_eq!(links, [("r-dep", "==1.1"), ("r-new", "*")]);
+}
+
+#[test]
+fn the_channels_of_a_build_have_each_dependency_of_their_packages() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[
+            ("r-dep", "1.0", "noarch", json!(null)),
+            ("r-demo", "1.0", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-dep", "1.0"),
+            pkg("r-demo", "1.0").depends(&["r-dep"]),
+        ],
+    );
+    world.install("one", &["--cran", "demo"]);
+    // `more` needs `r-dep` through `r-demo` only, thus the builder can make it before `r-dep` 1.1.
+    world.builds(
+        &[
+            ("r-dep", "1.1", "noarch", json!(null)),
+            ("r-demo", "1.0", "noarch", json!(null)),
+            ("r-more", "1.0", "noarch", json!("cran")),
+        ],
+        &[],
+    );
+    passed(world.plan("two", &["--cran", "more"]));
+    let index = world
+        .install_dir("two")
+        .join("build/in/private/noarch/repodata.json");
+    let text = fs::read_to_string(&index).expect("read index");
+    assert!(text.contains("r-demo-1.0-0.conda"), "{text}");
+    assert!(text.contains("r-dep-1.0-0.conda"), "{text}");
+}
+
+#[test]
+fn each_lock_names_the_archives_of_its_own_folder() {
+    let world = World::new(&base(), &[pkg("other", "1.0")]);
+    let demo = |version| {
+        world.builds(
+            &[("r-demo", version, "noarch", json!("cran"))],
+            &[pkg("r-demo", version)],
+        );
+    };
+    demo("0.1");
+    world.install("one", &["--cran", "demo"]);
+    world.install("two", &["--env", "legacy", "--conda", "r-demo"]);
+    demo("0.2");
+    // `legacy` keeps version 0.1, which `default` does not have any more.
+    world.install("three", &["--cran", "demo"]);
+    world.install("four", &["--conda", "other"]);
+    for (generation, version) in [(2, "0.1"), (3, "0.2"), (4, "0.2")] {
+        let place = |environment: &str, version: &str| {
+            world.path(&format!(
+                "project/gen-{generation}/custom-pkgs/{environment}/r-demo-{version}-0.conda"
+            ))
+        };
+        for (lock, archive) in [
+            ("project.lock", place("default", version)),
+            ("envs/legacy.lock", place("legacy", "0.1")),
+        ] {
+            assert!(archive.is_file(), "{}", archive.display());
+            let found = world.own_archives(&format!("gen-{generation}/{lock}"));
+            assert!(!found.is_empty(), "gen-{generation}/{lock}");
+            assert!(found.iter().all(|path| *path == archive), "{found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_package_of_a_channel_with_the_name_of_a_built_archive_stays() {
+    let world = World::new(&base(), &[pkg("r-demo", "0.1").origin("the channel")]);
+    world.install("one", &["--env", "legacy", "--conda", "r-demo"]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("github"))],
+        &[pkg("r-demo", "0.1").origin("the fork")],
+    );
+    world.install("two", &["--github", "me/demo@c1"]);
+    let archive = "custom-pkgs/legacy/r-demo-0.1-0.conda";
+    assert_eq!(
+        archive_digest(&world, &format!("gen-2/{archive}")),
+        archive_digest(&world, &format!("gen-1/{archive}"))
+    );
+    assert_eq!(
+        world.own_archives("gen-2/envs/legacy.lock"),
+        [] as [PathBuf; 0]
+    );
+}
+
+#[test]
+fn a_copy_of_a_project_without_its_empty_folders_takes_an_install() {
+    let world = World::new(&base(), &[pkg("extra", "1.0"), pkg("other", "1.0")]);
+    world.install("one", &["--conda", "extra"]);
+    fs::remove_dir(world.path("project/gen-1/custom-pkgs/tools")).expect("an empty folder");
+    world.install("two", &["--conda", "other"]);
+}
+
+#[test]
+fn the_rows_of_the_base_do_not_stop_an_install() {
+    let row = |package: &str, file: &str| {
+        format!(
+            "[[exception]]\ncheck = \"load-check\"\nplatform = \"{PLATFORM}\"\nprefix = \"/opt/env\"\npackage = \"{package}\"\nfile = \"{file}\"\nfailure = \"the text of another version\"\nreason = \"a test\"\n\n"
+        )
+    };
+    let world = World::new(&base(), &[pkg("broken", "1.0").program(CRASHES)]);
+    world.publish("forge", &pkg("fixed", "2.0").program(STARTS));
+    write_file(
+        &world.path("rows.toml"),
+        [
+            row("broken", "bin/broken"),
+            row("fixed", "bin/fixed"),
+            row("fixed", "lib/python3.12/site-packages/fixed/conf.py"),
+        ]
+        .concat(),
+    );
+    let check = world.install("one", &["--conda", "broken", "--conda", "fixed"]);
+    assert!(
+        check.stderr.contains("known failure") && check.stderr.contains("bin/broken"),
+        "{}",
+        check.stderr
+    );
+    let accepted = &check.doc["environments"][0]["report"]["accepted"];
+    assert_eq!(accepted.as_array().map(Vec::len), Some(1), "{}", check.doc);
+    assert_eq!(accepted[0]["target"], "bin/broken (package `broken`)");
+}
+
+#[test]
+fn the_check_refuses_a_prefix_that_has_files() {
+    let world = World::new(&base(), &[pkg("extra", "1.0")]);
+    write_file(&world.path("env/my-data/results.csv"), "1\n");
+    passed(world.plan("one", &["--conda", "extra"]));
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    let run = world.check("one");
+    let message = refused(&run, 2);
+    assert!(message.contains("not an empty directory"), "{message}");
+    assert_eq!(world.text("env/my-data/results.csv"), "1\n");
+
+    // The place of an environment that has nothing to check is examined too.
+    fs::remove_dir_all(world.path("env")).expect("delete env");
+    write_file(&world.path("env-tools/bin/tool"), "1\n");
+    let run = world.check("one");
+    assert!(refused(&run, 2).contains("not an empty directory"));
+}
+
+#[test]
+fn a_failed_check_names_the_environment() {
+    let world = World::new(&base(), &[pkg("broken", "1.0").program(CRASHES)]);
+    passed(world.plan("one", &["--env", "legacy", "--conda", "broken"]));
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    let run = world.check("one");
+    assert_eq!(run.code, 1, "{}", run.doc);
+    let detail = run.doc["failures"][0]["detail"].as_str().expect("detail");
+    assert!(detail.contains("`legacy`"), "{detail}");
+    assert!(run.stderr.contains("`legacy`"), "{}", run.stderr);
+}
+
+#[test]
+fn two_requests_for_one_package_are_a_usage_error() {
+    let world = World::new(&base(), &[]);
+    world.builds(&[("r-demo", "0.1", "noarch", json!("cran"))], &[]);
+    for requests in [
+        ["--conda", "lib >=1", "--conda", "LIB <1"],
+        ["--pypi", "demo-pkg>=1", "--pypi", "demo_pkg<1"],
+        ["--tool", "base-tool", "--tool", "base-tool >=1"],
+        ["--conda", "r-demo", "--cran", "demo"],
+    ] {
+        let run = world.plan("one", &requests);
+        let message = refused(&run, 2);
+        assert!(message.contains("two requests"), "{message}");
+        assert_eq!(names(&world.path("project")), [] as [&str; 0]);
+    }
+}
+
+#[test]
+fn scenario_a_result_that_is_not_for_these_bytes() {
+    let world = World::new(&base(), &[pkg("extra", "1.0"), pkg("other", "1.0")]);
+    world.prepare("one", &["--conda", "extra"]);
+    world.prepare("other", &["--conda", "other"]);
+    let result = fs::read(world.check_file("one")).expect("read result");
+    let mut of_another_outcome: Value = serde_json::from_slice(&result).expect("parse result");
+    of_another_outcome["outcome"] = "failed".into();
+
+    let refuse = |bytes: &[u8]| {
+        write_file(&world.check_file("one"), bytes);
+        let run = world.activate("one");
+        let message = refused(&run, 1).to_string();
+        assert_eq!(
+            names(&world.path("project")),
+            [".install-one", ".install-other"]
+        );
+        message
+    };
+    let other = fs::read(world.check_file("other")).expect("read result");
+    assert!(refuse(&other).contains("not a passed check"));
+    assert!(refuse(of_another_outcome.to_string().as_bytes()).contains("not a passed check"));
+    assert!(refuse(b"").contains("invalid"));
+
+    let generation = world.install_dir("one").join("gen");
+    let archive = generation.join("custom-pkgs/default/extra-1.0-0.conda");
+    let bytes = fs::read(&archive).expect("read archive");
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    fs::remove_file(&archive).expect("delete archive");
+    fs::write(&archive, changed).expect("change one byte");
+    assert!(refuse(&result).contains("not a passed check"));
+    fs::write(&archive, bytes).expect("write archive");
+
+    let more = generation.join("more");
+    symlink("/etc/hosts", &more).expect("symlink");
+    assert!(refuse(&result).contains("not a regular file"));
+    fs::remove_file(more).expect("delete symlink");
+
+    write_file(&world.check_file("one"), &result);
+    passed(world.activate("one"));
+}
+
+#[test]
+fn scenario_two_installs_from_one_generation() {
+    let world = World::new(&base(), &[pkg("extra", "1.0"), pkg("other", "1.0")]);
+    world.prepare("one", &["--conda", "extra"]);
+    world.prepare("two", &["--conda", "other"]);
+    passed(world.activate("two"));
+    let before = snapshot(&world.path("project"));
+    let run = world.activate("one");
+    let message = refused(&run, 1);
+    assert!(message.contains("run this install again"), "{message}");
+    assert_eq!(snapshot(&world.path("project")), before);
+
+    world.install("again", &["--conda", "extra"]);
+    assert_eq!(
+        names(&world.path("project/gen-2/custom-pkgs/default")),
+        ["extra-1.0-0.conda", "other-1.0-0.conda"]
+    );
+}
+
+type Routes = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+/// An HTTP server that gives HTTP 404 for a path that `routes` does not have.
+fn serve(routes: &Routes) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let address = listener.local_addr().expect("local addr").to_string();
+    let routes = Arc::clone(routes);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept");
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            let body = routes.lock().expect("routes").get(path).cloned();
+            let status = if body.is_some() {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let body = body.unwrap_or_default();
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/vnd.pypi.simple.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            // A client can close a connection that it does not need.
+            stream
+                .write_all(header.as_bytes())
+                .and_then(|()| stream.write_all(&body))
+                .ok();
+        }
+    });
+    address
+}
+
+/// The file name and the bytes of a wheel with one empty module, and its `METADATA`.
+fn wheel(name: &str, version: &str, requires: &[&str]) -> (String, Vec<u8>, String) {
+    let module = name.replace('-', "_");
+    let info = format!("{module}-{version}.dist-info");
+    let mut metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+    for requirement in requires {
+        metadata.push_str(&format!("Requires-Dist: {requirement}\n"));
+    }
+    // The same bytes for a version in each call.
+    let options =
+        zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (path, content) in [
+        (format!("{module}.py"), String::new()),
+        (format!("{info}/METADATA"), metadata.clone()),
+        (
+            format!("{info}/WHEEL"),
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+                .to_string(),
+        ),
+        (
+            format!("{info}/RECORD"),
+            format!("{module}.py,,\n{info}/METADATA,,\n{info}/WHEEL,,\n{info}/RECORD,,\n"),
+        ),
+    ] {
+        zip.start_file(path, options).expect("start file");
+        zip.write_all(content.as_bytes()).expect("write file");
+    }
+    let bytes = zip.finish().expect("finish wheel").into_inner();
+    (
+        format!("{module}-{version}-py3-none-any.whl"),
+        bytes,
+        metadata,
+    )
+}
+
+/// Publish the versions of a wheel in the index of `routes`.
+fn publish_wheels(routes: &Routes, project: &str, versions: &[&str], requires: &[&str]) {
+    let mut routes = routes.lock().expect("routes");
+    let mut files = Vec::new();
+    for version in versions {
+        let (name, bytes, metadata) = wheel(project, version, requires);
+        let digest = |bytes: &[u8]| hex(&compute_bytes_digest::<Sha256>(bytes));
+        files.push(json!({
+            "filename": name,
+            "url": format!("/files/{name}"),
+            "hashes": { "sha256": digest(&bytes) },
+            "core-metadata": { "sha256": digest(metadata.as_bytes()) },
+        }));
+        routes.insert(format!("/files/{name}.metadata"), metadata.into_bytes());
+        routes.insert(format!("/files/{name}"), bytes);
+    }
+    let index = json!({ "meta": { "api-version": "1.1" }, "name": project, "files": files });
+    routes.insert(
+        format!("/simple/{project}/"),
+        index.to_string().into_bytes(),
+    );
+}
+
+/// A Python that starts, and does not import a module.
+fn python() -> Pkg {
+    let mut python = pkg("python", "3.12.16").arch();
+    for file in ["bin/python3.12", "bin/python"] {
+        python.files.push((file.to_string(), STARTS.to_string()));
+    }
+    python
+}
+
+#[test]
+fn a_wheel_of_the_first_install_keeps_its_version() {
+    let mut packages = base();
+    packages.push(python());
+    let world = World::new(&packages, &[pkg("extra", "1.0")]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "demo", &["1.0"], &[]);
+    let check = world.install("one", &["--pypi", "Demo[fast]>=1"]);
+    assert_eq!(check.doc["environments"][0]["packages"], json!(["demo"]));
+    assert_eq!(
+        json!(world.project_file("gen-1")["pypi-dependencies"]),
+        json!({ "demo": { "version": ">=1", "extras": ["fast"] } })
+    );
+
+    publish_wheels(&routes, "demo", &["1.0", "2.0"], &[]);
+    routes
+        .lock()
+        .expect("routes")
+        .remove("/files/demo-1.0-py3-none-any.whl");
+    fs::remove_dir_all(world.path("cache")).expect("delete cache");
+    world.install("two", &["--conda", "extra"]);
+    assert_eq!(
+        names(&world.path("project/gen-2/custom-pkgs/default")),
+        ["demo-1.0-py3-none-any.whl", "extra-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn a_wheel_that_requires_a_moved_conda_package_is_checked() {
+    let lib = |version| pkg("lib", version).pypi_name("lib-on-pypi");
+    let world = World::new(&[python(), lib("1.0")], &[lib("2.0")]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    for (name, requires) in [
+        ("needs-lib", "lib-on-pypi>=1"),
+        ("tests-with-lib", "lib-on-pypi>=1 ; extra == \"dev\""),
+    ] {
+        publish_wheels(&routes, name, &["1.0"], &[requires]);
+        world.add_base_wheel(&address, name, &[requires]);
+    }
+    let check = world.install("one", &["--conda", "lib >=2"]);
+    assert_eq!(
+        check.doc["environments"][0]["packages"],
+        json!(["lib", "needs-lib", "tests-with-lib"])
+    );
+}
+
+#[test]
+fn a_conda_package_with_a_dist_info_without_a_record_is_installed() {
+    let mut owner = pkg("vtk-base", "1.0");
+    owner.files.push((
+        "lib/python3.12/site-packages/vtk-1.0.dist-info/METADATA".to_string(),
+        "Name: vtk\n".to_string(),
+    ));
+    let world = World::new(&base(), &[owner, pkg("vtk", "1.0").depends(&["vtk-base"])]);
+    let check = world.install("one", &["--conda", "vtk"]);
+    assert_eq!(
+        check.doc["environments"][0]["packages"],
+        json!(["vtk", "vtk-base"])
+    );
+}
+
+#[test]
+fn the_archive_of_a_build_is_readable_with_each_mode_that_the_build_gave() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    passed(world.plan("one", &["--cran", "demo"]));
+    passed(world.build("one"));
+    let out = world.install_dir("one").join("build/out");
+    set_mode(&out.join("r-demo-0.1-0.conda"), 0o600);
+    passed(world.lock("one"));
+    passed(world.check("one"));
+    passed(world.activate("one"));
+    let archive = world.path("project/gen-1/custom-pkgs/default/r-demo-0.1-0.conda");
+    assert_eq!(fs::metadata(archive).expect("stat").mode() & 0o777, 0o644);
+}
+
+#[test]
+fn a_file_of_a_build_that_is_too_large_is_refused_before_the_copy() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    passed(world.plan("one", &["--cran", "demo"]));
+    let install = world.install_dir("one");
+    // A sparse file, thus the test uses no disk.
+    fs::File::create(install.join("build/out/r-demo-0.1-0.conda"))
+        .and_then(|file| file.set_len((1 << 30) + 1))
+        .expect("make the file");
+    let run = world.lock("one");
+    let message = refused(&run, 1);
+    assert!(message.contains("more than 1073741824 bytes"), "{message}");
+    assert_eq!(names(&install.join("built")), [] as [&str; 0]);
+}
+
+#[test]
+fn the_input_of_the_build_has_no_credential() {
+    let world = World::new(&base(), &[]);
+    let address = serve(&Routes::default());
+    world.write_config(&format!(
+        "r2_channel = \"http://alice:s3cret@{address}/own\""
+    ));
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    passed(world.plan("one", &["--cran", "demo"]));
+    let input = world.install_dir("one").join("build/in");
+    let text: String = snapshot(&input)
+        .keys()
+        .map(|path| fs::read_to_string(path).expect("read input"))
+        .collect();
+    assert!(text.contains(&format!("http://{address}/own")), "{text}");
+    assert!(
+        !text.contains("s3cret") && !text.contains("alice"),
+        "{text}"
+    );
+    assert_eq!(
+        fs::metadata(&input).expect("stat").permissions().mode() & 0o777,
+        0o755
+    );
+}

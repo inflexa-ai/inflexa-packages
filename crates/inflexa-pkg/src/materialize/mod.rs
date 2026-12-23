@@ -415,7 +415,7 @@ fn resolve_target_prefix(environment: &str, explicit_prefix: Option<PathBuf>) ->
 
 // `materialize` only creates a prefix: each generation is built fresh (`ARCHITECTURE.md`), so it
 // never reads or reconciles the files of an earlier run.
-fn refuse_existing_prefix(target_prefix: &Path) -> Result<()> {
+pub(crate) fn refuse_existing_prefix(target_prefix: &Path) -> Result<()> {
     let is_empty_dir = match fs::symlink_metadata(target_prefix) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(source) => {

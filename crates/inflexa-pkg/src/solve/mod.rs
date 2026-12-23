@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rattler_conda_types::{GenericVirtualPackage, RepoDataRecord, Subdir};
+use rattler_conda_types::{Channel, GenericVirtualPackage, RepoDataRecord, Subdir};
 use rattler_lock::{
     Channel as LockChannel, CondaPackageData, LockFile, LockFileBuilder, PlatformData, PypiIndexes,
     PypiPackageData,
@@ -25,6 +25,7 @@ pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, build_gateway, conda_root, solve_conda};
+pub(crate) use crate::solve::pypi::pypi_names;
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
 pub use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, Moved, Requirement, RequirementSource, SolveConflict,
@@ -42,6 +43,45 @@ pub struct SolveRequest {
     pub manifest: ProjectManifest,
     pub platforms: Option<Vec<Subdir>>,
     pub cache_dir: Option<PathBuf>,
+    pub installed: InstalledProject,
+}
+
+/// What earlier installs put into the project. Empty for a solve from the base alone.
+#[derive(Debug, Clone, Default)]
+pub struct InstalledProject {
+    /// The packages that the project built, with their place in `custom-pkgs/default/` as their
+    /// URL. This channel comes before each other channel of `default` and of the named
+    /// environments, and the lock of a named environment has the place in its own folder.
+    pub private_channel: Option<Channel>,
+    pub environments: Vec<InstalledEnv>,
+}
+
+/// The solver prefers each version of these packages to the version of the base.
+#[derive(Debug, Clone)]
+pub struct InstalledEnv {
+    pub environment: String,
+    pub platform: Subdir,
+    pub conda: Vec<RepoDataRecord>,
+    pub pypi: Vec<PypiPackageData>,
+}
+
+impl InstalledProject {
+    fn records(
+        &self,
+        environment: &str,
+        platform: Subdir,
+    ) -> (&[RepoDataRecord], &[PypiPackageData]) {
+        self.environments
+            .iter()
+            .find(|env| env.environment == environment && env.platform == platform)
+            .map_or((&[], &[]), |env| (&env.conda, &env.pypi))
+    }
+}
+
+fn own_archive_url(url: &Url, environment: &str) -> Url {
+    let name = url.path_segments().and_then(|mut path| path.next_back());
+    name.and_then(|name| url.join(&format!("../{environment}/{name}")).ok())
+        .unwrap_or_else(|| url.clone())
 }
 
 struct TargetPlatform {
@@ -89,6 +129,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         config: &request.config,
         manifest: &request.manifest,
         cache_dir,
+        installed: &request.installed,
     };
     let default_solved = solver
         .env_or_hint(
@@ -166,6 +207,7 @@ struct ProjectSolver<'a> {
     config: &'a ChannelConfig,
     manifest: &'a ProjectManifest,
     cache_dir: &'a Path,
+    installed: &'a InstalledProject,
 }
 
 impl ProjectSolver<'_> {
@@ -202,19 +244,34 @@ impl ProjectSolver<'_> {
         for target in self.targets {
             let (base_conda, base_pypi) =
                 extract_env_records(self.base_lock, "default", target.data.subdir)?;
-            let conda_out = solve_conda(
+            let (previous_conda, previous_pypi) =
+                self.installed.records(env_name, target.data.subdir);
+            let private_channel = self.installed.private_channel.as_ref();
+            let mut conda_out = solve_conda(
                 self.gateway,
                 &CondaSolveInput {
                     environment: env_name,
                     subdir: target.data.subdir,
                     channels: &self.config.default.conda_channels,
                     r2_channel: self.config.default.r2_channel.as_ref(),
+                    private_channel,
                     virtual_packages: &target.virtual_packages,
                     base_records: &base_conda,
+                    previous_records: previous_conda,
                     requested: requested_conda,
                 },
             )
             .await?;
+            if let Some(private) = private_channel {
+                let own = private.base_url.to_string();
+                for record in &mut conda_out.records {
+                    if record.channel.as_ref() == Some(&own) {
+                        // The index of the private channel is a temporary folder.
+                        record.channel = None;
+                        record.url = own_archive_url(&record.url, env_name);
+                    }
+                }
+            }
 
             dropped.extend(conda_out.dropped);
             moved.extend(conda_out.moved);
@@ -238,6 +295,7 @@ impl ProjectSolver<'_> {
                     indexes: &self.config.default.pypi_indexes,
                     conda_records: &conda_out.records,
                     base_packages: &base_pypi,
+                    previous_packages: previous_pypi,
                     requested: requested_pypi,
                     cache_dir: self.cache_dir,
                 })
@@ -276,6 +334,7 @@ impl ProjectSolver<'_> {
                     names.join(", ")
                 )));
             }
+            let (previous_conda, _) = self.installed.records("tools", target.data.subdir);
             let conda_out = solve_conda(
                 self.gateway,
                 &CondaSolveInput {
@@ -283,8 +342,10 @@ impl ProjectSolver<'_> {
                     subdir: target.data.subdir,
                     channels: &self.config.tools.conda_channels,
                     r2_channel: None,
+                    private_channel: None,
                     virtual_packages: &target.virtual_packages,
                     base_records: &base_conda,
+                    previous_records: previous_conda,
                     requested,
                 },
             )

@@ -17,13 +17,19 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
-    let out = Command::new(bin)
-        .arg(subcommand)
-        .arg("--json")
-        .args(args)
-        .output()
-        .expect("run inflexa-pkg --json");
+    run_json_in(subcommand, args, |_| {})
+}
+
+/// `set_up` changes the environment of the command.
+pub fn run_json_in<I, S>(subcommand: &str, args: I, set_up: impl FnOnce(&mut Command)) -> JsonRun
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"));
+    command.args(subcommand.split(' ')).arg("--json").args(args);
+    set_up(&mut command);
+    let out = command.output().expect("run inflexa-pkg --json");
     let stdout = String::from_utf8(out.stdout).expect("stdout is UTF-8");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
@@ -43,7 +49,8 @@ where
 pub fn assert_valid(subcommand: &str, doc: &Value) {
     let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
     let out = Command::new(bin)
-        .args([subcommand, "--json-schema"])
+        .args(subcommand.split(' '))
+        .arg("--json-schema")
         .output()
         .expect("run inflexa-pkg --json-schema");
     assert_eq!(out.status.code(), Some(0), "--json-schema must exit 0");
