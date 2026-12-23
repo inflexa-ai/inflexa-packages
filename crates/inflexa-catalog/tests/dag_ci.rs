@@ -3279,7 +3279,7 @@ fn lock_channel_holds_the_conda_forge_records_of_the_runtime_only() {
         .expect_err("platform without packages");
     assert!(
         err.to_string()
-            .contains("platform `linux-aarch64` is absent"),
+            .contains("platform `linux-aarch64` of environment `default` is absent"),
         "{err}"
     );
 }

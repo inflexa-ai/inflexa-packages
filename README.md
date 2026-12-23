@@ -13,7 +13,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
 - `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, and publish-manifest validation (`verify-manifest`).
-- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`).
+- `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `images/`: the `Dockerfile` of the `runtime` and `provisioner` container images, their checks, and the offline check fixture (`images/smoke/`).
 - `scripts/base-catalog/`: the build, the check, the tests, and the publication of the SquashFS base catalog image, and the fixture of the tests (`scripts/base-catalog/smoke/`).
@@ -33,20 +33,34 @@ cargo run --locked -p inflexa-pkg -- solve \
 
 Pass `--config channels.toml` to configure channels or set `[default].r2_channel = "https://packages.inflexa.dev"`. If the configuration omits `r2_channel` or sets an empty value, `solve` skips the R2 channel. If an R2 channel returns HTTP 404 for a subdir, `solve` uses an empty subdir. Run `inflexa-pkg --help` to list the documented exit codes.
 
+## Run `inflexa-pkg fetch`
+
+`inflexa-pkg fetch` downloads each archive that one environment of a solved lockfile has and the base catalog does not have. The output directory is the `--custom-pkgs` of `materialize` for the same lockfile and the same environment:
+
+```sh
+cargo run --locked -p inflexa-pkg -- fetch \
+  --lock project.lock \
+  --base-lock pixi.lock \
+  --env default \
+  --out custom-pkgs/default
+```
+
+Use one directory for each environment, because `materialize` installs each archive of the directory. The SHA-256 of the lockfile decides each archive. `fetch` refuses a PyPI package that has only a source archive. If a download fails, `fetch` does not make the output directory.
+
 ## Run `inflexa-pkg materialize`
 
-`inflexa-pkg materialize` assembles one flat prefix offline from a solved lockfile, an immutable `pkg-cache/`, and optional `custom-pkgs/` archives:
+`inflexa-pkg materialize` assembles one flat prefix offline from a solved lockfile, an immutable `pkg-cache/`, and optional `.conda`, `.tar.bz2`, and `.whl` archives in `custom-pkgs/`:
 
 ```bash
 cargo run --locked -p inflexa-pkg -- materialize \
   --lock project.lock \
   --pkg-cache /pkg-cache \
-  --custom-pkgs custom-pkgs \
+  --custom-pkgs custom-pkgs/default \
   --env default \
   --prefix /opt/env
 ```
 
-Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. In this symlink mode, `materialize` copies each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path. A program is an ELF file with `PT_INTERP` or of the type `ET_EXEC`. A script starts with `#!` and has an execute bit. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package. `materialize` only makes a new prefix. If `--prefix` exists and is not an empty directory, `materialize` exits with code `2` and writes nothing.
+Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. In this symlink mode, `materialize` copies each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path. A program is an ELF file with `PT_INTERP` or of the type `ET_EXEC`. A script starts with `#!` and has an execute bit. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. An archive in `custom-pkgs/` that the lockfile names comes before a package of `pkg-cache/`. An unpacked package has no SHA-256 of its archive. Thus, if the lockfile has another SHA-256 than the base catalog for the same name, version, and build, `materialize` cannot see the difference. Always give the directory that `fetch` made. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package. `materialize` only makes a new prefix. If `--prefix` exists and is not an empty directory, `materialize` exits with code `2` and writes nothing.
 
 ## Run `inflexa-pkg sbom`
 

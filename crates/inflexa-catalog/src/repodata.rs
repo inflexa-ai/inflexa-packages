@@ -383,7 +383,7 @@ pub fn reconcile_archive_against_published(
     ))
 }
 
-pub(crate) fn reqwest_error_kind(err: &reqwest::Error) -> &'static str {
+fn reqwest_error_kind(err: &reqwest::Error) -> &'static str {
     if err.is_timeout() {
         "Timeout"
     } else if err.is_connect() {

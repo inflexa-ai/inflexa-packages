@@ -67,6 +67,9 @@ pub enum PkgError {
     #[error("extract error: {}", Sanitized(.0))]
     Extract(String),
 
+    #[error("fetch error: {}", Sanitized(.0))]
+    Fetch(String),
+
     #[error("missing resolved license for {}:\n{}", format_missing_count(.0.len()), format_missing_licenses(.0))]
     MissingLicense(Vec<String>),
 
@@ -100,6 +103,7 @@ impl PkgError {
             | Self::Solve(_)
             | Self::Materialize(_)
             | Self::Extract(_)
+            | Self::Fetch(_)
             | Self::Sbom(_)
             | Self::ElfAudit(_)
             | Self::LoadCheck(_) => EXIT_ERROR,
@@ -119,6 +123,7 @@ impl PkgError {
             | Self::Solve(_)
             | Self::Materialize(_)
             | Self::Extract(_)
+            | Self::Fetch(_)
             | Self::MissingLicense(_)
             | Self::Sbom(_)
             | Self::ElfAudit(_)

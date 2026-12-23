@@ -8071,3 +8071,76 @@ fn scenario_an_archive_of_the_lock_comes_before_a_cached_package_with_other_byte
     );
     assert!(!refused.exists());
 }
+
+#[test]
+fn scenario_materialize_takes_the_directory_that_fetch_writes() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    let python = cached_conda_package(&archives, &pkg_cache, &python_spec(subdir));
+    let (tool_archive, mut tool) = build_conda_archive(
+        &archives,
+        &conda_spec(
+            "tool",
+            "1.0",
+            "0",
+            "noarch",
+            NoArchType::generic(),
+            vec![regular_file("share/tool.txt", b"tool")],
+            Vec::new(),
+        ),
+    );
+    tool.url = Url::from_file_path(&tool_archive).expect("tool URL");
+    let (wheel, wheel_name) = build_wheel_archive(
+        &archives,
+        &wheel_spec(
+            "demo",
+            "1.0",
+            wheel_files(&[("demo.py", b"demo")]),
+            Vec::new(),
+        ),
+    );
+    let sha256 = compute_file_digest::<Sha256>(&wheel).expect("wheel sha256");
+    let demo = PypiPackageData::Distribution(Box::new(PypiDistributionData {
+        name: "demo".parse().expect("name"),
+        version: "1.0".parse().expect("version"),
+        location: Verbatim::from(UrlOrPath::Url(
+            Url::from_file_path(&wheel).expect("wheel URL"),
+        )),
+        index_url: None,
+        hash: Some(PackageHashes::Sha256(sha256)),
+        requires_dist: Vec::new(),
+        requires_python: None,
+    }));
+    let base_lock = work.path().join("base.lock");
+    lock_with(&base_lock, subdir, vec![python.clone()], Vec::new());
+    let lock = work.path().join("project.lock");
+    lock_with(&lock, subdir, vec![python, tool], vec![demo]);
+
+    let custom_pkgs = work.path().join("custom-pkgs/default");
+    let out = Command::new(bin())
+        .args(["fetch", "--lock"])
+        .arg(&lock)
+        .arg("--base-lock")
+        .arg(&base_lock)
+        .arg("--out")
+        .arg(&custom_pkgs)
+        .output()
+        .expect("run fetch");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_of(&out));
+    assert!(custom_pkgs.join(wheel_name).is_file());
+
+    let prefix = work.path().join("prefix");
+    let out = run_materialize(&lock, &pkg_cache, Some(&custom_pkgs), &prefix, work.path());
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_of(&out));
+    for (path, content) in [
+        ("share/tool.txt", "tool"),
+        ("lib/python3.12/site-packages/demo.py", "demo"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(prefix.join(path)).expect("installed file"),
+            content
+        );
+    }
+}

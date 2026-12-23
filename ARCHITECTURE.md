@@ -71,7 +71,7 @@ Each project environment directory holds immutable generations:
 - `gen-<N>/project.toml`: packages requested for that project.
 - `gen-<N>/project.lock`: full SAT-solved lockfile for that project.
 - `gen-<N>/envs/<name>.lock`: optional named per-project environments (Tier 3).
-- `gen-<N>/custom-pkgs/`: private `.conda` or wheel archives built or fetched for that project only.
+- `gen-<N>/custom-pkgs/<env>/`: private `.conda`, `.tar.bz2`, or wheel archives built or fetched for that project only, in one directory for each environment.
 - An atomic pointer swap promotes `gen-<N>`. Active sandboxes on `gen-<N-1>` never change while a provisioner writes `gen-<N>`.
 
 ### Conflict resolution ladder in `inflexa-pkg solve`

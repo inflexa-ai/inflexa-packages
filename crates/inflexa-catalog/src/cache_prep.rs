@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use inflexa_pkg::error::create_dir_all_with_mode;
+use inflexa_pkg::fetch::{ArchiveSource, copy_verified};
 use inflexa_pkg::lockfile::normalize_lexical_path;
 use inflexa_pkg::materialize::conda::{
     CondaIndexExpectation, CondaPackageDir, CondaReadOptions, read_conda_info_file_bounded_opt,
@@ -15,8 +16,7 @@ use inflexa_pkg::materialize::pypi::{
     WheelEnvTarget, WheelFilenameTarget, validate_wheel_filename,
 };
 use rattler_conda_types::{Subdir, Version};
-use rattler_digest::Sha256;
-use rattler_digest::digest::Digest;
+use rattler_digest::{Sha256, parse_digest_from_hex};
 use rattler_lock::{CondaPackageData, LockFile, PypiPackageData};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -39,14 +39,12 @@ use crate::r_sources::is_valid_sha256;
 use crate::rendered::parse_rendered;
 use crate::repodata::{
     REPODATA_TIMEOUT_SECS, ReconcileOutcome, ReproducibilityFinding, fetch_subdir_repodata,
-    index_subdir_repodata, reconcile_archive_against_published, reqwest_error_kind,
+    index_subdir_repodata, reconcile_archive_against_published,
 };
 use crate::{CatalogError, Result, read_file_bounded};
 
 const HTTP_DOWNLOAD_TIMEOUT_SECS: u64 = 60;
 const DOWNLOAD_WORKERS: usize = 8;
-const IO_CHUNK_BYTES: usize = 128 * 1024;
-const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB compressed archive cap
 const MAX_RECIPE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_GLIBC_VERSION: (u16, u16) = (2, 28);
@@ -171,11 +169,14 @@ pub async fn fetch_verified_archive(
     lock_dir: &Path,
     local_channel_maps: &[(String, PathBuf)],
 ) -> Result<PathBuf> {
-    if !is_valid_sha256(expected_sha256) {
-        return Err(CatalogError::Dag(format!(
-            "invalid expected sha256 digest: {expected_sha256:?}"
-        )));
-    }
+    let expected = is_valid_sha256(expected_sha256)
+        .then(|| parse_digest_from_hex::<Sha256>(expected_sha256))
+        .flatten()
+        .ok_or_else(|| {
+            CatalogError::Dag(format!(
+                "invalid expected sha256 digest: {expected_sha256:?}"
+            ))
+        })?;
     create_dir_all_with_mode(store_dir, 0o755)?;
     let dest = store_dir.join(format!("{expected_sha256}{ext}"));
 
@@ -195,124 +196,24 @@ pub async fn fetch_verified_archive(
 
     let mut last_error = "no source URLs provided".to_string();
     for url in urls {
-        let local_src = if url.starts_with("http://") || url.starts_with("https://") {
-            None
-        } else {
-            match resolve_local_archive(url, lock_dir, local_channel_maps) {
-                Ok(p) => p,
-                Err(err) => {
-                    last_error = err.to_string();
-                    continue;
-                }
-            }
-        };
-
-        let mut tmp = tempfile::Builder::new()
-            .prefix(&format!(".{}-", &expected_sha256[..12]))
-            .tempfile_in(store_dir)
-            .map_err(|source| CatalogError::Io {
-                path: store_dir.display().to_string(),
-                source,
-            })?;
-
-        let attempt_res: Result<()> = async {
-            let mut hasher = Sha256::new();
-            let mut total: u64 = 0;
-
-            if let Some(src_path) = local_src {
-                let mut in_fh = File::open(&src_path).map_err(|source| CatalogError::Io {
-                    path: src_path.display().to_string(),
-                    source,
-                })?;
-                let mut buf = vec![0u8; IO_CHUNK_BYTES];
-                loop {
-                    let n = in_fh.read(&mut buf).map_err(|source| CatalogError::Io {
-                        path: src_path.display().to_string(),
-                        source,
-                    })?;
-                    if n == 0 {
-                        break;
-                    }
-                    total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                    if total > MAX_DOWNLOAD_BYTES {
-                        return Err(CatalogError::Dag(format!(
-                            "archive exceeds {MAX_DOWNLOAD_BYTES} bytes"
-                        )));
-                    }
-                    hasher.update(&buf[..n]);
-                    tmp.as_file_mut()
-                        .write_all(&buf[..n])
-                        .map_err(|source| CatalogError::Io {
-                            path: tmp.path().display().to_string(),
-                            source,
-                        })?;
-                }
-            } else {
-                let mut resp = client.get(url).send().await.map_err(|err| {
-                    CatalogError::Dag(format!(
-                        "{}: {}",
-                        redact_channel_url(url),
-                        reqwest_error_kind(&err)
-                    ))
-                })?;
-                if resp.status() != reqwest::StatusCode::OK {
-                    return Err(CatalogError::Dag(format!(
-                        "{}: HTTP {}",
-                        redact_channel_url(url),
-                        resp.status().as_u16()
-                    )));
-                }
-                while let Some(chunk) = resp.chunk().await.map_err(|err| {
-                    CatalogError::Dag(format!(
-                        "{}: {}",
-                        redact_channel_url(url),
-                        reqwest_error_kind(&err)
-                    ))
-                })? {
-                    total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                    if total > MAX_DOWNLOAD_BYTES {
-                        return Err(CatalogError::Dag(format!(
-                            "archive from {} exceeds {MAX_DOWNLOAD_BYTES} bytes",
-                            redact_channel_url(url)
-                        )));
-                    }
-                    hasher.update(&chunk);
-                    tmp.as_file_mut()
-                        .write_all(&chunk)
-                        .map_err(|source| CatalogError::Io {
-                            path: tmp.path().display().to_string(),
-                            source,
-                        })?;
-                }
-            }
-
-            let got_sha = hex::encode(hasher.finalize());
-            if got_sha != expected_sha256 {
-                return Err(CatalogError::Dag(format!(
-                    "sha256 mismatch for {} (expected {expected_sha256}, got {got_sha})",
-                    redact_channel_url(url)
-                )));
-            }
-            tmp.as_file_mut()
-                .flush()
-                .map_err(|source| CatalogError::Io {
-                    path: tmp.path().display().to_string(),
-                    source,
-                })?;
-            set_mode_0644(tmp.path())?;
-            Ok(())
-        }
-        .await;
-
-        match attempt_res {
-            Ok(()) => {
-                persist_atomic(tmp, &dest)?;
-                return Ok(dest);
+        let local;
+        let source = match resolve_local_archive(url, lock_dir, local_channel_maps) {
+            Ok(None) => ArchiveSource::Http { client, url },
+            Ok(Some(path)) => {
+                local = path;
+                ArchiveSource::File(&local)
             }
             Err(err) => {
                 last_error = err.to_string();
-                drop(tmp);
+                continue;
             }
+        };
+        match copy_verified(source, &redact_channel_url(url), &expected, store_dir).await {
+            Ok(tmp) => {
+                persist_atomic(tmp, &dest)?;
+                return Ok(dest);
+            }
+            Err(err) => last_error = err.to_string(),
         }
     }
 
