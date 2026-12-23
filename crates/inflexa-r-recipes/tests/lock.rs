@@ -975,6 +975,33 @@ async fn a_user_install_finds_a_repository_that_a_locked_package_names() {
     assert_eq!(report.moved, ["r-npkg 1.0 -> 2.0: mine needs npkg >=2.0"]);
 }
 
+/// Spec: "A GitHub root has the name of its DESCRIPTION" and "A root that the
+/// lock has".
+#[tokio::test]
+async fn the_json_report_has_each_package_of_the_closure() {
+    let mut world = locked_world().await;
+    world.release(CRAN, "helper", "1.0-2", "");
+    world.fake.add_github(
+        "me/Repo",
+        COMMIT,
+        "Package: Mine\nTitle: T\nVersion: 0.1\nDescription: D.\nLicense: MIT\nImports: dep, helper\n",
+    );
+    let report = world
+        .install(&["root"], &[&format!("me/Repo@{COMMIT}")])
+        .await;
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    assert_eq!(
+        json["packages"],
+        serde_json::json!([
+            { "name": "r-bdep", "version": "1.0", "kind": "locked", "root": null },
+            { "name": "r-dep", "version": "1.0", "kind": "locked", "root": null },
+            { "name": "r-helper", "version": "1.0_2", "kind": "noarch", "root": null },
+            { "name": "r-mine", "version": "0.1", "kind": "noarch", "root": "github" },
+            { "name": "r-root", "version": "1.0_1", "kind": "locked", "root": "cran" },
+        ])
+    );
+}
+
 /// Spec: "An install that works without the lock works with it". The locked
 /// version of `strict` does not permit the version of `dep` that `mine` needs.
 #[tokio::test]

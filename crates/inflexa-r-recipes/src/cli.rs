@@ -82,6 +82,10 @@ pub struct GenerateArgs {
     /// The directory that receives `r-<name>/recipe.yaml`
     #[arg(long, default_value = "recipes")]
     pub out: PathBuf,
+
+    /// Print the report as one JSON document, with each package of the closure
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub async fn run_args<I, T>(args: I) -> Result<Option<String>>
@@ -103,8 +107,13 @@ where
     };
     match cli.command {
         Commands::Generate(args) => {
+            let json = args.json;
             let report = execute_generate(args).await?;
-            Ok(Some(report.to_string()))
+            Ok(Some(if json {
+                report.to_json()
+            } else {
+                report.to_string()
+            }))
         }
         Commands::Lock(args) => {
             let request = LockRequest {
