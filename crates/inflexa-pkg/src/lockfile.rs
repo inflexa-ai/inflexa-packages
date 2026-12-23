@@ -188,7 +188,7 @@ pub fn require_env_records(
             )));
         }
         return Err(PkgError::Lock(format!(
-            "platform `{subdir}` is absent from lockfile"
+            "platform `{subdir}` of environment `{env_name}` is absent from lockfile"
         )));
     };
 

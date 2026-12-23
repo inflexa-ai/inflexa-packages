@@ -21,6 +21,8 @@ pub struct Cli {
 pub enum Commands {
     /// Resolve `project.toml` against a base `pixi.lock` with Tier 1-4 conflict resolution
     Solve(SolveArgs),
+    /// Download the archives of one environment of a lockfile that the base catalog does not have
+    Fetch(FetchArgs),
     /// Assemble `/opt/env` or `/opt/tools` offline from a solved lockfile, `pkg-cache/`, and `custom-pkgs/`
     Materialize(MaterializeArgs),
     /// Extract verified `.conda`, `.tar.bz2`, and `.whl` archives into an unpacked `pkg-cache/` directory
@@ -102,6 +104,32 @@ pub struct SolveArgs {
     /// Optional cache directory for repodata and PyPI metadata
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct FetchArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    /// Path to the solved lockfile (`project.lock` or `envs/<name>.lock`)
+    #[arg(long, default_value = "project.lock")]
+    pub lock: PathBuf,
+
+    /// Path to the base lockfile; an archive of its `default` or `tools` is not downloaded
+    #[arg(long, default_value = "pixi.lock")]
+    pub base_lock: PathBuf,
+
+    /// Environment name in the lockfile (`default`, `tools`, or a named environment)
+    #[arg(long, default_value = "default")]
+    pub env: String,
+
+    /// Target platform subdir (defaults to the current host platform)
+    #[arg(long)]
+    pub platform: Option<String>,
+
+    /// Output directory for `materialize --custom-pkgs` (must not already exist unless empty)
+    #[arg(long, required_unless_present = "json_schema")]
+    pub out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

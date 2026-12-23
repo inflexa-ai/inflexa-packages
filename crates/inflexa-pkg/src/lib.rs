@@ -6,6 +6,7 @@ pub mod elf_audit;
 pub mod error;
 pub mod exceptions;
 pub mod extract;
+pub mod fetch;
 pub mod load_check;
 pub mod lockfile;
 pub mod materialize;
@@ -21,13 +22,15 @@ use clap::Parser;
 use clap::error::ErrorKind;
 
 use crate::cli::{
-    Cli, Commands, ElfAuditArgs, ExtractArgs, LoadCheckArgs, MaterializeArgs, SbomArgs, SolveArgs,
+    Cli, Commands, ElfAuditArgs, ExtractArgs, FetchArgs, LoadCheckArgs, MaterializeArgs, SbomArgs,
+    SolveArgs,
 };
 use crate::config::{ChannelConfig, parse_supported_platform};
 use crate::elf_audit::{ElfAuditRequest, ElfAuditResult};
 use crate::error::{EXIT_OK, PkgError, Result};
 use crate::exceptions::{Exception, read_exceptions};
 use crate::extract::{ExtractRequest, ExtractResult, ExtractSource, ExtractSummary};
+use crate::fetch::{FetchRequest, FetchResult, FetchSummary};
 use crate::load_check::{LoadCheckRequest, LoadCheckResult};
 use crate::materialize::{MaterializeRequest, MaterializeResult, MaterializeSummary};
 use crate::output::{CliOutput, emit, error_json, render_schema};
@@ -84,6 +87,17 @@ where
                     .then(|| output_path.display().to_string());
                 SolveResult::from_run(run, stale_lock)
             })
+        }
+        Commands::Fetch(args) => {
+            let output = args.output_args;
+            if output.json_schema {
+                return schema_output::<FetchResult>();
+            }
+            emit(
+                output.json,
+                execute_fetch(args).await,
+                FetchResult::from_run,
+            )
         }
         Commands::Materialize(args) => {
             let output = args.output_args;
@@ -145,6 +159,12 @@ fn schema_output<T: schemars::JsonSchema>() -> CliOutput {
         stderr: String::new(),
         code: EXIT_OK,
     }
+}
+
+fn parse_cli_platform(raw: Option<&str>) -> Result<Option<rattler_conda_types::Subdir>> {
+    raw.map(parse_supported_platform)
+        .transpose()
+        .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))
 }
 
 fn parse_cli_platforms(
@@ -237,14 +257,23 @@ async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
     solve::solve_project(request).await
 }
 
+async fn execute_fetch(args: FetchArgs) -> Result<FetchSummary> {
+    let platform = parse_cli_platform(args.platform.as_deref())?;
+    let out_dir = args
+        .out
+        .ok_or_else(|| PkgError::Usage("`--out` is required".to_string()))?;
+    fetch::fetch_archives(FetchRequest {
+        lock_path: args.lock,
+        base_lock_path: args.base_lock,
+        environment: args.env,
+        platform,
+        out_dir,
+    })
+    .await
+}
+
 async fn execute_materialize(args: MaterializeArgs) -> Result<MaterializeSummary> {
-    let platform = match args.platform.as_deref() {
-        Some(raw) => Some(
-            parse_supported_platform(raw)
-                .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))?,
-        ),
-        None => None,
-    };
+    let platform = parse_cli_platform(args.platform.as_deref())?;
 
     let pkg_cache_dir = args
         .pkg_cache
@@ -262,13 +291,7 @@ async fn execute_materialize(args: MaterializeArgs) -> Result<MaterializeSummary
 }
 
 async fn execute_extract(args: ExtractArgs) -> Result<ExtractSummary> {
-    let platform = match args.platform.as_deref() {
-        Some(raw) => Some(
-            parse_supported_platform(raw)
-                .map_err(|err| PkgError::Usage(format!("invalid --platform {err}")))?,
-        ),
-        None => None,
-    };
+    let platform = parse_cli_platform(args.platform.as_deref())?;
 
     let out_dir = args
         .out

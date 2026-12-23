@@ -84,6 +84,7 @@ impl From<inflexa_pkg::error::PkgError> for CatalogError {
             | PkgError::Solve(_)
             | PkgError::Materialize(_)
             | PkgError::Extract(_)
+            | PkgError::Fetch(_)
             | PkgError::MissingLicense(_)
             | PkgError::Sbom(_)
             | PkgError::ElfAudit(_)

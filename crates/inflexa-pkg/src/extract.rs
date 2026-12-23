@@ -747,7 +747,7 @@ fn ensure_regular_archive_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_out_dir(raw: PathBuf) -> Result<PathBuf> {
+pub(crate) fn resolve_out_dir(raw: PathBuf) -> Result<PathBuf> {
     if raw.as_os_str().is_empty() {
         return Err(PkgError::Usage("`--out` must not be empty".to_string()));
     }
@@ -778,7 +778,7 @@ fn resolve_out_dir(raw: PathBuf) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-fn refuse_non_empty_out_dir(out_dir: &Path) -> Result<()> {
+pub(crate) fn refuse_non_empty_out_dir(out_dir: &Path) -> Result<()> {
     let is_empty_dir = match fs::symlink_metadata(out_dir) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(source) => {
@@ -800,7 +800,7 @@ fn refuse_non_empty_out_dir(out_dir: &Path) -> Result<()> {
         return Ok(());
     }
     Err(PkgError::Usage(format!(
-        "`--out` `{}` already exists and is not an empty directory; `extract` writes only into a fresh directory",
+        "`--out` `{}` already exists and is not an empty directory; the command writes only into a fresh directory",
         out_dir.display()
     )))
 }
