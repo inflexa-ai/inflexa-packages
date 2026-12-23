@@ -7,15 +7,13 @@ use std::str::FromStr;
 
 use rattler_conda_types::Subdir;
 use serde::Deserialize;
-use uv_normalize::PackageName;
 
 use crate::config::{DEFAULT_BIOCONDA_CHANNEL, DEFAULT_CONDA_FORGE_CHANNEL, is_supported_platform};
 use crate::error::{PkgError, Result, read_file_bounded};
 use crate::load_check::{
-    CHILD_OUTPUT_INDENT, CheckFailure, PrefixReader, conda_files, is_init_module_file,
-    python_module_stem,
+    CHILD_OUTPUT_INDENT, CheckFailure, PrefixReader, conda_files, installed_wheel_file,
+    is_init_module_file, python_module_stem, wheel_name,
 };
-use crate::lockfile::normalize_lexical_path;
 
 const MAX_EXCEPTIONS_BYTES: usize = 4 * 1024 * 1024;
 const TRACEBACK_HEADER: &str = "Traceback (most recent call last):";
@@ -283,25 +281,18 @@ impl Installed {
             installed.packages.insert(name);
         }
         for dist_info in reader.dist_infos(unread) {
-            let name = dist_info
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.split('-').next())
-                .and_then(|name| PackageName::from_str(name).ok());
-            let Some(name) = name.filter(|name| named.contains(name.as_ref())) else {
+            let name = wheel_name(&dist_info);
+            let Some(name) = name.filter(|name| named.contains(name.as_str())) else {
                 continue;
             };
-            installed.packages.insert(name.to_string());
+            installed.packages.insert(name.clone());
             match reader.wheel_files(&dist_info) {
                 Ok(paths) => {
                     for path in paths {
-                        // `RECORD` names a file from `site-packages`, also one in `bin/`.
-                        let file = normalize_lexical_path(&dist_info.join("..").join(path));
-                        if let Ok(file) = file.strip_prefix(reader.roots.prefix)
-                            && files.contains(file)
-                        {
-                            let owners = installed.wheel_owners.entry(file.to_path_buf());
-                            owners.or_default().push(name.to_string());
+                        let file = installed_wheel_file(reader.roots.prefix, &dist_info, &path);
+                        if let Some(file) = file.filter(|file| files.contains(file.as_path())) {
+                            let owners = installed.wheel_owners.entry(file);
+                            owners.or_default().push(name.clone());
                         }
                     }
                 }
