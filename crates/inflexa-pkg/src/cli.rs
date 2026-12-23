@@ -181,6 +181,10 @@ pub struct LoadCheckArgs {
     #[arg(long)]
     pub pkg_cache: Option<PathBuf>,
 
+    /// `check-exceptions.toml`: accept each failure that has a row, and fail for each row that has no failure
+    #[arg(long)]
+    pub exceptions: Option<PathBuf>,
+
     /// R namespaces loaded per `Rscript` process; one process for all hits the DLL cap of R
     #[arg(long, default_value_t = DEFAULT_R_BATCH_SIZE)]
     pub r_batch_size: usize,
@@ -202,4 +206,8 @@ pub struct ElfAuditArgs {
     /// Read-only `pkg-cache/` that `materialize` linked the prefix to in symlink mode; symlinks into it are permitted
     #[arg(long)]
     pub pkg_cache: Option<PathBuf>,
+
+    /// `check-exceptions.toml`: accept each failure that has a row, and fail for each row that has no failure
+    #[arg(long)]
+    pub exceptions: Option<PathBuf>,
 }

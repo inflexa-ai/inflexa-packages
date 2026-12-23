@@ -105,3 +105,22 @@ A wheel whose build did not make its extension has no entry for the extension in
 #### Scenario: A cache root that overlaps a prefix is a usage error
 - **WHEN** `inflexa-pkg load-check --prefix <prefix> --pkg-cache <path>` runs and `<path>` is `<prefix>`, a parent directory of `<prefix>`, or a directory inside `<prefix>`
 - **THEN** `inflexa-pkg load-check` exits with code `2` before it reads the prefix and names `<path>` and `<prefix>`
+
+### Requirement: `load-check` reads the exceptions file of `elf-audit`
+`inflexa-pkg load-check` SHALL take one optional `--exceptions <file>` with the file, the reader, and the rules that the `pkg-elf-audit` specification defines. The `file` of a `load-check` row SHALL be a program in `bin/`, or a `.py` file or an extension of a Python module in `lib/pythonX.Y/site-packages`, and it names the program or the module that `load-check` runs. When Python can import the module from another file too (such as `docs/conf/__init__.py` beside `docs/conf.py`), the row SHALL be refused, because the failure can be of the other file.
+
+The check SHALL compare the `detail` of the failure and the `failure` of the row without the frames of each Python traceback, without the indent of the output of the child process, and without empty lines. The path of the file in the last frame SHALL stay, without its line number, because CPython names the file of a `SyntaxError` only there. A frame is a line that starts with `  File "`, with four spaces, or with `  [Previous line repeated `, directly after a header or another frame. A header is the line `Traceback (most recent call last):`, also with a text before it that ends with `: `. Thus an exception line that has the form of a frame does not count. Each other line counts. Thus a person can copy the `detail` of the JSON result into `failure`, a change of a line number in a traceback does not change the row, and a new line of the output does, such as an error of the dynamic loader or a different exception.
+
+The `detail` SHALL have each fact that a row must compare. It SHALL keep the indent of the first line of the output, because an indented traceback has its exception in an indented line. When `load-check` does not keep the complete output (a timeout, a read error, or an output longer than the head and the tail), the `detail` SHALL have the first dynamic-loader error of each stream, from `error while loading shared libraries` or `symbol lookup error` to the end of its line (4096 bytes at most). No other line of the part that is not kept counts, such as a second loader error or an error of `dlopen` (`ImportError: libx.so.1: cannot open shared object file`). A timeout SHALL give no other line of the output, because a program that waits for input can print the same prompt until the timeout.
+
+#### Scenario: A copy of the detail is the failure of a row
+- **WHEN** the `failure` of a row is the complete `detail` that `load-check --json` printed for a program that stops with a signal, or for a module that stops with a traceback
+- **THEN** the row accepts the failure
+
+#### Scenario: A new line in the output is a changed failure
+- **WHEN** a program that has a row prints `error while loading shared libraries: libssl.so.3` before the lines of the row, in the middle of an output that is longer than the head and the tail, or before it reaches the time limit of a row `process timed out after 30s`
+- **THEN** the row does not accept the failure, and the check exits with code `1`
+
+#### Scenario: A row does not cover the same output with another library
+- **WHEN** a row is a copy of a `detail` with `ImportError: liba.so.1` in an indented traceback, or with a `SyntaxError` in the file `a.py`, and the program or the module then fails for `libssl.so.3` or in the file `b.py`
+- **THEN** the row does not accept the failure, and the check exits with code `1`

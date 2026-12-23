@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod elf_audit;
 pub mod error;
+pub mod exceptions;
 pub mod extract;
 pub mod load_check;
 pub mod lockfile;
@@ -23,6 +24,7 @@ use crate::cli::{
 use crate::config::{ChannelConfig, parse_supported_platform};
 use crate::elf_audit::{ElfAuditRequest, ElfAuditResult};
 use crate::error::{EXIT_OK, PkgError, Result};
+use crate::exceptions::{Exception, read_exceptions};
 use crate::extract::{ExtractRequest, ExtractResult, ExtractSource, ExtractSummary};
 use crate::load_check::{LoadCheckRequest, LoadCheckResult};
 use crate::materialize::{MaterializeRequest, MaterializeResult, MaterializeSummary};
@@ -160,14 +162,20 @@ fn parse_cli_platforms(
     Ok(Some(parsed))
 }
 
+fn read_optional_exceptions(path: Option<&Path>) -> Result<Vec<Exception>> {
+    path.map_or_else(|| Ok(Vec::new()), read_exceptions)
+}
+
 async fn execute_load_check(args: LoadCheckArgs) -> Result<load_check::LoadCheckSummary> {
-    let request =
+    let mut request =
         LoadCheckRequest::new(args.prefixes, args.pkg_cache, args.r_batch_size, args.jobs)?;
+    request.exceptions = read_optional_exceptions(args.exceptions.as_deref())?;
     load_check::run_load_check(request).await
 }
 
 fn execute_elf_audit(args: ElfAuditArgs) -> Result<elf_audit::ElfAuditSummary> {
-    let request = ElfAuditRequest::new(args.prefixes, args.pkg_cache)?;
+    let mut request = ElfAuditRequest::new(args.prefixes, args.pkg_cache)?;
+    request.exceptions = read_optional_exceptions(args.exceptions.as_deref())?;
     elf_audit::audit_prefixes(&request)
 }
 

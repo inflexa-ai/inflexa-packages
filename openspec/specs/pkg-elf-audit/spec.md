@@ -157,3 +157,32 @@ One predicate exemption SHALL apply to active `DT_RPATH`/`DT_RUNPATH` entries, a
 #### Scenario: A cache root that overlaps a prefix is a usage error
 - **WHEN** `inflexa-pkg elf-audit --prefix <prefix> --pkg-cache <path>` runs and `<path>` is `<prefix>`, a parent directory of `<prefix>`, or a directory inside `<prefix>`
 - **THEN** `inflexa-pkg elf-audit` exits with code `2` before it reads the prefix and names `<path>` and `<prefix>`
+
+### Requirement: The exceptions file has one row for each accepted failure
+`inflexa-pkg elf-audit` SHALL take one optional `--exceptions <file>`, the committed `check-exceptions.toml` that `load-check` also reads. The file is the decision of the maintainers for failures of the packages that others build, such as a plugin for hardware that the image does not have: it holds the failures that a person examined and accepted, and it makes the audit stop on each new one. Each `[[exception]]` row SHALL have `check` (`elf-audit` or `load-check`), `platform`, `prefix`, `package`, `file` (relative to the prefix), `failure`, and `reason`, and no other key. A row SHALL be for one failure of one file, with no wildcard. For `elf-audit`, `failure` is the complete `detail` of the failure.
+
+A failure whose prefix, platform, package, file, and text match a row SHALL be accepted: it is not in `failures`, and it is in `accepted` of its prefix. Each other failure SHALL stay. A row whose package is in the prefix and whose failure does not occur SHALL be a failure itself, also when the file has a different failure. A row SHALL be refused, and the failure of its file SHALL stay, when the package does not have the file, when a conda package that has the file does not come from `conda-forge` or `bioconda` (that is a package that we build, and it gets a fix), or when no conda record names the platform of the prefix. The owner of a file is the conda package whose record lists it, whatever package the row names, and then the wheel whose `RECORD` lists it. A row for another check, prefix, or platform, or for a package that the prefix does not have, SHALL have no effect. A `conda-meta` record or a `RECORD` that the check cannot read SHALL be a failure beside the other failures. A wheel that `materialize` builds from a source archive has the same files as a wheel of its authors, thus the check does not know it: the tests of `inflexa-catalog` refuse its `elf-audit` row in the committed file (specification `catalog-lockfile`). An invalid file (an unknown key, a platform that is not supported, a relative prefix, a file outside the prefix, an empty failure or reason, or two rows for one failure) SHALL be an error with exit code `2` before the audit. Without `--exceptions`, the audit SHALL accept no failure.
+
+#### Scenario: A row for each failure passes the two checks with one file
+- **WHEN** a prefix has a conda library and a library of a wheel that need the absent `libgone.so.1`, a program that stops with a signal, and a Python module that does not import, and `elf-audit` and `load-check` run with one file that has a row for each of these failures
+- **THEN** each of the two checks exits with code `0`, gives its failures in `accepted`, and prints their count
+
+#### Scenario: A failure without a row and a row without a failure stop the check
+- **WHEN** one of the rows is absent, or the `failure` of one row has another text than the failure of its file
+- **THEN** the check exits with code `1`. In the first case it reports the failure. In the second case it reports the failure and also the row that has none
+
+#### Scenario: A row for another platform or prefix or an absent package covers nothing
+- **WHEN** a row has the other platform, another prefix, or a package that the prefix does not have
+- **THEN** the failure of the file stays, and the row adds no failure
+
+#### Scenario: A row never covers a package that we build or a file of another package
+- **WHEN** a row names a package that does not have the file, or a conda package that has the file comes from `https://packages.inflexa.dev` or from a local channel, also when a wheel of the row lists the file too
+- **THEN** the check exits with code `1`, reports the failure of the file, and reports the refused row with the reason
+
+#### Scenario: An unreadable record is a failure beside the other failures
+- **WHEN** a file of `conda-meta` is not a valid record, and a failure of the prefix has no row
+- **THEN** the check exits with code `1`, and reports the record and the failure
+
+#### Scenario: An invalid exceptions file is an error before the result
+- **WHEN** the file has two rows for one failure, an empty reason, a path outside the prefix, a platform that is not supported, an unknown key, or does not exist
+- **THEN** the check gives the outcome `error` and names the problem

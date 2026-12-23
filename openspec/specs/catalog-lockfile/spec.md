@@ -28,6 +28,17 @@ Defines multi-architecture (`linux-64` and `linux-aarch64`) `pixi.lock` generati
 - **WHEN** `check-lock` inspects a file that `rattler_lock` cannot parse
 - **THEN** `check-lock` fails with a non-zero exit code and escapes control characters in the parse error
 
+### Requirement: Each row of `check-exceptions.toml` is for an upstream package of `pixi.lock`
+The tests of `inflexa-catalog` SHALL read the committed `check-exceptions.toml` with the reader of `inflexa-pkg` and compare each row with the committed `pixi.lock`. A row SHALL be refused when its prefix is not `/opt/env` (the environment `default`) or `/opt/tools` (the environment `tools`), when that environment does not have the package at the platform of the row, when a conda package of that name comes from `https://packages.inflexa.dev` (also when a PyPI package has the same name), or when an `elf-audit` row is for a PyPI package that the lock takes as a source archive. We compile the libraries of such a package, thus they get a fix. A `load-check` row for such a package SHALL be permitted, because its Python files are the ones of its authors.
+
+#### Scenario: Each committed exception is for an upstream package of the lock
+- **WHEN** the tests of `inflexa-catalog` read the committed `check-exceptions.toml` and `pixi.lock`
+- **THEN** each row names a package that its environment has at its platform and that we do not build
+
+#### Scenario: An exception needs an upstream package of the lock at its platform
+- **WHEN** a row names a package that only another environment or another platform has, a prefix that is not one of the catalog, a package of `https://packages.inflexa.dev`, or, for `elf-audit`, a package that the lock takes as a source archive
+- **THEN** the validation fails, and it names the file, the package, the platform, and the problem
+
 ### Requirement: Pull-request CI enforces `r-sources.toml` pins and `pixi.lock` freshness
 GitHub Actions CI SHALL run `inflexa-catalog check-r-sources`, `pixi lock --check`, and `inflexa-catalog check-lock` on every pull request without committing lockfile changes back from CI. R packages join `pixi.toml` and `pixi.lock` once the R2 channel exists (#7).
 

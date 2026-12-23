@@ -75,13 +75,19 @@ cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --pkg-cache /pk
 cargo run --locked -p inflexa-pkg -- load-check --prefix /opt/env --pkg-cache /pkg-cache
 ```
 
+`check-exceptions.toml` holds the failures of the two checks in the packages of `pixi.lock` that a person examined and accepted. Give the file with `--exceptions` to both commands. Run them as the user of the `runtime` image (uid 1000), because a search path below `/root` fails only for a user that cannot read `/root`. Each row is for one failure of one file on one platform. A failure without a row fails the check. A row without its failure also fails the check, thus an old row cannot stay in the file. When the check prints such a row, delete it or correct it. To write a row, copy the `detail` of the failure from the JSON result into `failure`. A package of our channel never has a row, because we can correct the package. A wheel that we build from a source archive that we did not change can have a row of `load-check`, but not of `elf-audit`:
+
+```bash
+cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --prefix /opt/tools --exceptions check-exceptions.toml
+```
+
 ## Read the result as JSON
 
 Each `inflexa-pkg` subcommand accepts `--json`. With `--json`, stdout holds one JSON document and one newline, and the human text goes to stderr. `--help` and `--version` still print text. The exit code does not change. Each document has `"schema": 1` and an `outcome`. A failure that the tool can explain is a result:
 
 - `solve` gives `conflict` with exit code `3`. The `conflict` object names the requirements of the conflict (`chain`), the derivation of the solver (`reason`), and a `suggestion`.
 - `load-check` and `elf-audit` give `failed` with exit code `1` and a list of `failures`.
-- A failed `elf-audit` result can also hold `notes`, the facts of the run that can explain some failures. Each note has an `id` and a `text`, and stderr shows its `text` on a `note:` line.
+- Each prefix of a `load-check` or `elf-audit` result has `accepted`, the failures that a row of `--exceptions` accepts.
 - Each other failure gives `error` with a `class` (`usage`, `io`, or `network`), the `message` of stderr, and an optional `target`.
 
 A `solve` result also lists each unused catalog package that Tier 2 dropped, with the requirements that forced the drop (`needed_by`). The result lists each base package that the solve moved to a different version (`moved`), with the requirements that forced the move. When a different version of the forcing project package keeps the base version of the moved package, the move gives that requirement with `==<version>` as `pin`, with the `suggestion` `pin-base`. To get the JSON Schema of the result of a subcommand, run the subcommand with `--json-schema` and no other argument:
