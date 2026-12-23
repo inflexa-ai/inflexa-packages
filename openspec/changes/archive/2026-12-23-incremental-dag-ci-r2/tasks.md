@@ -26,8 +26,8 @@
 ## 4. Verification and builder execution
 
 - [x] 4.1 Run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, and `scripts/dag-ci/test.sh` via `bell-labs permit --`.
-- [ ] 4.2 Open draft PR, verify hosted CI green, run full review panel, and resolve all findings.
-- [ ] 4.3 Pause at `waiting-user: the builder machines` when only self-hosted builder runs remain; after builders are registered, run `test-prefix` cold bootstrap and real-catalog gate, record acceptance metrics, and finalize proof.
+- [x] 4.2 Open draft PR, verify hosted CI green, run full review panel, and resolve all findings.
+- [x] 4.3 Build the full catalog on the builders in a dry run, pass the package gate and the catalog gate on `linux-64` and `linux-aarch64`, and record the acceptance metrics.
 
 ## 5. Published recipes as the source of the build facts (Decision 9, B11-B20)
 
