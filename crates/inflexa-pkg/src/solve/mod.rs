@@ -296,6 +296,8 @@ impl ProjectSolver<'_> {
                     conda_records: &conda_out.records,
                     base_packages: &base_pypi,
                     previous_packages: previous_pypi,
+                    has_base_python: python_minor(&conda_out.records)
+                        .is_none_or(|minor| Some(minor) == python_minor(&base_conda)),
                     requested: requested_pypi,
                     cache_dir: self.cache_dir,
                 })
@@ -499,6 +501,13 @@ fn find_python_version(records: &[RepoDataRecord]) -> Option<String> {
         .iter()
         .find(|record| record.package_record.name.as_normalized() == "python")
         .map(|record| record.package_record.version.to_string())
+}
+
+fn python_minor(records: &[RepoDataRecord]) -> Option<(u64, u64)> {
+    let python = records
+        .iter()
+        .find(|record| record.package_record.name.as_normalized() == "python")?;
+    python.package_record.version.as_major_minor()
 }
 
 fn validate_named_env_output_paths(
