@@ -2092,6 +2092,43 @@ fn scenario_a_compiled_package_needs_an_unknown_library() {
     }
 }
 
+/// The package of the channel is not sufficient, and no build can work. Each solve writes its lock
+/// through a link, thus the lock stays when `plan` deletes its folder.
+#[test]
+fn a_build_that_cannot_work_is_refused_before_a_solve_with_the_builds() {
+    let world = World::new(
+        &r_base(),
+        &[demo(OUR_R, &["r-lib"]), for_our_r(pkg("r-lib", "2.0"))],
+    );
+    world.builds(
+        &[
+            ("r-demo", "1.0", "arch", json!("cran")),
+            ("r-lib", "2.0", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "1.0").depends(&["r-lib >=2.0"]),
+            pkg("r-lib", "2.0"),
+        ],
+    );
+    world.set_report("r-demo", "unmapped", json!(["rust"]));
+    world.script(
+        "inflexa-r-recipes",
+        r#"for name in planned-channels planned-builds; do
+  mkdir "$root/$name"
+  ln -s "$root/$name" "$root/project/.install-one/$name"
+done
+cat "$root/report.json"
+"#,
+    );
+    let plan = world.plan("one", &["--cran", "demo"]);
+    let message = refused(&plan, 2);
+    assert!(message.contains("`r-demo` 1.0 needs rust"), "{message}");
+    assert!(names(&world.path("project")).is_empty());
+    let has_lock = |folder: &str| world.path(folder).join("project.lock").exists();
+    assert!(has_lock("planned-channels"));
+    assert!(!has_lock("planned-builds"));
+}
+
 #[test]
 fn a_recipe_that_excludes_a_request_stops_in_the_plan() {
     // The channel has the package too, thus the last solve and not the first one gives the error.
@@ -2888,6 +2925,79 @@ fn a_commit_that_a_request_does_not_permit_is_not_replaced_by_the_same_version_o
     let run = world.plan("two", &["--conda", "r-lib >=2.0"]);
     assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
     assert_eq!(run.doc["outcome"], "conflict");
+}
+
+/// The requests of the project that the chain of a conflict names.
+fn requests_of_the_chain(run: &JsonRun) -> Vec<String> {
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let chain = run.doc["conflict"]["chain"].as_array().expect("chain");
+    let links = chain.iter().filter(|link| link["source"] == "project");
+    let text = |link: &Value, field: &str| link[field].as_str().expect("text").to_string();
+    links
+        .map(|link| format!("{} {}", text(link, "name"), text(link, "specifier")))
+        .collect()
+}
+
+/// `r-new` needs `r-dep >=2.0`. The chain has the request of the commit exactly when the same project
+/// without this request can have `r-new`.
+#[test]
+fn a_chain_has_the_request_of_a_commit_that_the_project_keeps() {
+    for (first, forge, is_possible_without) in [
+        (&[][..], &["2.0"][..], true),
+        (&[], &[], false),
+        (&[], &["1.0", "2.0"], true),
+        (&["1.0"], &["2.0"], true),
+        (&["2.0"], &["1.0", "3.0"], true),
+        // The first channel with the package hides the other one.
+        (&["1.5"], &["2.0"], false),
+        (&["1.0", "1.5"], &["2.0"], false),
+    ] {
+        let case = format!("{first:?}, {forge:?}");
+        let world = World::new(&r_base(), &[pkg("r-new", "1.0").depends(&["r-dep >=2.0"])]);
+        for subdir in ["noarch", PLATFORM] {
+            world.write_index("first", subdir, serde_json::Map::new());
+        }
+        for (channel, versions) in [("first", first), ("forge", forge)] {
+            for version in versions {
+                world.publish(channel, &pkg("r-dep", version).origin("the channel"));
+            }
+        }
+        let config = world.text("channels.toml");
+        let of_forge = format!("[\"{}\"]", world.url("forge"));
+        let both = format!("[\"{}\", \"{}\"]", world.url("first"), world.url("forge"));
+        write_file(
+            &world.path("channels.toml"),
+            config.replacen(&of_forge, &both, 1),
+        );
+        world.builds(
+            &[("r-dep", "1.0", "noarch", json!("github"))],
+            &[pkg("r-dep", "1.0").origin("the commit")],
+        );
+        world.install("one", &["--github", "me/dep"]);
+        let plan = world.plan("two", &["--conda", "r-new"]);
+        let expected = match is_possible_without {
+            true => &["r-dep ==1.0", "r-new *"][..],
+            false => &["r-new *"],
+        };
+        assert_eq!(requests_of_the_chain(&plan), expected, "{case}");
+
+        let project = world.text("project/gen-1/project.toml");
+        let without: Vec<&str> = project
+            .lines()
+            .filter(|line| !line.contains("r-dep"))
+            .collect();
+        write_file(
+            &world.path("project/gen-1/project.toml"),
+            without.join("\n"),
+        );
+        let without = world.plan("three", &["--conda", "r-new"]);
+        assert_eq!(
+            without.code == 0,
+            is_possible_without,
+            "{case}: {}",
+            without.doc
+        );
+    }
 }
 
 #[test]
