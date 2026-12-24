@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use flate2::read::{GzDecoder, MultiGzDecoder};
+use inflexa_catalog::dag_common::GIT_LOW_SPEED;
 use inflexa_catalog::r_lock::{PUBLISHED_SUBDIRS, published_channel_url};
 use inflexa_pkg::bounded::{Bounded, Budget, PastLimit, TarRefusal, refuse_records};
 use inflexa_pkg::repodata::records_of;
@@ -440,15 +441,6 @@ fn read_file_bounded(url: &Url, max_bytes: usize) -> FetchResult<Vec<u8>> {
 /// largest `[[git]]` source of the catalog, cosmosR (2860 KiB), takes 3 s
 /// (2026-12-14).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// `git` stops a transfer that stays under 1000 bytes a second for 60
-/// seconds. It has no such limit by default, and a dropped run kills it.
-const GIT_LOW_SPEED: [&str; 4] = [
-    "-c",
-    "http.lowSpeedLimit=1000",
-    "-c",
-    "http.lowSpeedTime=60",
-];
 
 /// Each output stream is bounded, as each HTTP read is, and the command
 /// stops at `GIT_TIMEOUT`: the timeout drops the child, which kills it.

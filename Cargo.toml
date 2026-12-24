@@ -20,7 +20,7 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 cyclonedx-bom = "0.9"
 deb822-fast = "0.2"
 filetime = "0.2"
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 flickzeug = "=0.6.0"
 fs-err = "3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

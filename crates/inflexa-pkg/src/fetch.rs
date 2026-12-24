@@ -30,7 +30,7 @@ use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const COPY_CHUNK_BYTES: usize = 128 * 1024;
-pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
+pub const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
 
 /// The environments whose packages are in `pkg-cache/` of the base image. `base.lock` also has
 /// `build`, whose packages are not there.

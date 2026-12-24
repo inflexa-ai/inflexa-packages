@@ -31,6 +31,7 @@ use inflexa_catalog::repodata::{
     PROBE_TIMEOUT_SECS, REPODATA_TIMEOUT_SECS, check_expected_archives_in_repodata,
     fetch_channel_index, probe_channel, validate_repodata_file,
 };
+use inflexa_catalog::sources::{DEFAULT_FETCH_SOURCES_OPTS, fetch_sources, pair_sources};
 use inflexa_catalog::{CatalogError, Result};
 
 fn main() -> ExitCode {
@@ -314,6 +315,26 @@ struct VerifyManifestArgs {
     write_specs: Option<PathBuf>,
     #[arg(long)]
     platform: Option<String>,
+    /// The directory that `fetch-sources` wrote
+    #[arg(long, requires_all = ["sources_manifest", "write_sources"])]
+    sources_dir: Option<PathBuf>,
+    /// The manifest of the sources, as `<sha256>:<path>`
+    #[arg(long, requires = "sources_dir")]
+    sources_manifest: Option<String>,
+    /// Receives `<sha256>\t<path>\t<key>` for the source of each archive to upload
+    #[arg(long, requires = "sources_dir")]
+    write_sources: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct FetchSourcesArgs {
+    #[arg(long = "recipes-dir", required = true)]
+    recipes_dirs: Vec<PathBuf>,
+    /// A new directory
+    #[arg(long)]
+    out_dir: PathBuf,
+    #[arg(long)]
+    manifest_out: PathBuf,
 }
 
 #[derive(Parser)]
@@ -754,6 +775,19 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             }
             Ok(())
         }
+        "fetch-sources" => {
+            let Some(a) = parse_sub_args::<FetchSourcesArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let count = run_async(fetch_sources(
+                &a.recipes_dirs,
+                &a.out_dir,
+                &a.manifest_out,
+                &DEFAULT_FETCH_SOURCES_OPTS,
+            ))?;
+            println!("fetch-sources: {count} source archive(s)");
+            Ok(())
+        }
         "verify-manifest" => {
             let Some(a) = parse_sub_args::<VerifyManifestArgs>(&cmd, args.collect())? else {
                 return Ok(());
@@ -814,6 +848,20 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                     }
                     fs::write(&paths_out, body).map_err(|source| CatalogError::Io {
                         path: paths_out.display().to_string(),
+                        source,
+                    })?;
+                }
+                if let (Some(sources_dir), Some(sources_manifest), Some(sources_out)) =
+                    (a.sources_dir, a.sources_manifest, a.write_sources)
+                {
+                    let uploads =
+                        pair_sources(&sources_dir, &sources_manifest, verified.to_upload.keys())?;
+                    let body: String = uploads
+                        .iter()
+                        .map(|up| format!("{}\t{}\t{}\n", up.sha256, up.path.display(), up.key))
+                        .collect();
+                    fs::write(&sources_out, body).map_err(|source| CatalogError::Io {
+                        path: sources_out.display().to_string(),
                         source,
                     })?;
                 }
@@ -1008,7 +1056,8 @@ Usage:
   inflexa-catalog collect-wave --plan <path> --wave <n> --results-dir <dir> --output-dir <dir> --intra-channel <dir> --reproducibility-out <path>
   inflexa-catalog skipped-recipes --plan <path> --wave <n> --results-dir <dir> [--upstream-failures <path>]
   inflexa-catalog check-build-complete --plan <path> --results-dir <dir> [--reconciled-manifest-out <path>] [--upstream-failures <path>] [--failures-out <path>]
-  inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-paths <path>] [--write-specs <path> --platform <plat>]
+  inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-paths <path>] [--write-specs <path> --platform <plat>] [--sources-dir <dir> --sources-manifest <sha256:path> --write-sources <path>]
+  inflexa-catalog fetch-sources --recipes-dir <dir>... --out-dir <new-dir> --manifest-out <path>
   inflexa-catalog write-manifest --packages-dir <dir> --out <path> --subdir <sd>...
   inflexa-catalog fetch-cache --lock <path> --cache-dir <dir> --run-archives-dir <dir> --platform <plat> --env <name>... [--local-channel-map <c=h>...] [--built-packages-dir <dir>... --built-channel <url>...] [--sdist-plan-out <path>] [--sdist-rows-out <path>] [--conda-lock-dir <dir>]
   inflexa-catalog verify-built-wheel --out-dir <dir> --name <n> --version <v> --platform <plat> [--python-version <maj.min>] [--glibc <maj.min>]

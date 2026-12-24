@@ -9,6 +9,7 @@ pub mod precheck;
 pub mod r_lock;
 pub mod r_sources;
 pub mod repodata;
+pub mod sources;
 
 use std::fmt;
 use std::fs::File;

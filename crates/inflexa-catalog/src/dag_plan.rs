@@ -16,7 +16,7 @@ use crate::lock::MAX_LOCK_BYTES;
 use crate::repodata::{LiveArchiveRecord, REPODATA_TIMEOUT_SECS, fetch_channel_index};
 use crate::{CatalogError, Result, read_file_bounded};
 
-const MAX_RECIPE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_RECIPE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_PLAN_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
