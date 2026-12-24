@@ -287,15 +287,17 @@ const R_LICENSE_FORMS: &[(&str, &str, &[&str])] = &[
     (
         "LGPL",
         "LGPL-2.0-or-later",
-        &["LGPL-2", "LGPL-2.1", "LGPL-3"],
+        &["LGPL-2", "LGPL-2.1", "LGPL-3", "GPL-3"],
     ),
     ("LGPL-2", "LGPL-2.0-only", &["LGPL-2"]),
     ("LGPL-2.1", "LGPL-2.1-only", &["LGPL-2.1"]),
-    ("LGPL-3", "LGPL-3.0-only", &["LGPL-3"]),
+    // The LGPL 3 is a list of permissions that adds to the GPL 3, thus its
+    // text is not complete without the GPL 3 text.
+    ("LGPL-3", "LGPL-3.0-only", &["LGPL-3", "GPL-3"]),
     ("LGPL (>= 2)", "LGPL-2.0-or-later", &["LGPL-2"]),
     ("LGPL (>= 2.0)", "LGPL-2.0-or-later", &["LGPL-2"]),
     ("LGPL (>= 2.1)", "LGPL-2.1-or-later", &["LGPL-2.1"]),
-    ("LGPL (>= 3)", "LGPL-3.0-or-later", &["LGPL-3"]),
+    ("LGPL (>= 3)", "LGPL-3.0-or-later", &["LGPL-3", "GPL-3"]),
     ("AGPL-3", "AGPL-3.0-only", &["AGPL-3"]),
     ("AGPL (>= 3)", "AGPL-3.0-or-later", &["AGPL-3"]),
     ("AGPL-3.0-only", "AGPL-3.0-only", &["AGPL-3"]),
@@ -1036,6 +1038,24 @@ mod tests {
                 format!("{R_LICENSE_DIR}LGPL-2"),
                 format!("{R_LICENSE_DIR}LGPL-2.1"),
                 format!("{R_LICENSE_DIR}LGPL-3"),
+                format!("{R_LICENSE_DIR}GPL-3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_lgplv3_package_has_the_text_of_the_gplv3() {
+        let without_gpl: Vec<&str> = R_LICENSE_FORMS
+            .iter()
+            .filter(|(_, _, texts)| texts.contains(&"LGPL-3") && !texts.contains(&"GPL-3"))
+            .map(|(form, _, _)| *form)
+            .collect();
+        assert!(without_gpl.is_empty(), "no GPL-3 text: {without_gpl:?}");
+        assert_eq!(
+            mapped("LGPL (>= 3)", "pkg").1,
+            [
+                format!("{R_LICENSE_DIR}LGPL-3"),
+                format!("{R_LICENSE_DIR}GPL-3"),
             ]
         );
     }
