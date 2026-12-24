@@ -122,13 +122,6 @@ pub struct PublishedPin {
 }
 
 impl PublishedPin {
-    pub fn new(channel: &str, subdir: &str, file: &str, sha256: String) -> Self {
-        Self {
-            url: format!("{PUBLISHED_HOST}/{channel}/{subdir}/{file}"),
-            sha256,
-        }
-    }
-
     /// The channel and the file name of a valid pin.
     pub fn parts(&self) -> Option<(&str, &str)> {
         let path = self.url.strip_prefix(PUBLISHED_HOST)?.strip_prefix('/')?;
@@ -146,9 +139,8 @@ impl PublishedPin {
     }
 }
 
-/// The `repodata.json.zst` of a subdir of a published channel.
-pub fn published_index_url(channel: &str, subdir: &str) -> String {
-    format!("{PUBLISHED_HOST}/{channel}/{subdir}/repodata.json.zst")
+pub fn published_channel_url(channel: &str) -> String {
+    format!("{PUBLISHED_HOST}/{channel}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -995,8 +995,19 @@ async fn the_json_report_has_each_package_of_the_closure() {
         serde_json::json!([
             { "name": "r-bdep", "version": "1.0", "kind": "locked", "root": null },
             { "name": "r-dep", "version": "1.0", "kind": "locked", "root": null },
-            { "name": "r-helper", "version": "1.0_2", "kind": "noarch", "root": null },
-            { "name": "r-mine", "version": "0.1", "kind": "noarch", "root": "github" },
+            {
+                "name": "r-helper", "version": "1.0_2", "kind": "noarch", "root": null,
+                "requirements": { "host": ["r-base ==4.6.2"], "run": ["r-base ==4.6.2"] },
+                "unmapped": []
+            },
+            {
+                "name": "r-mine", "version": "0.1", "kind": "noarch", "root": "github",
+                "requirements": {
+                    "host": ["r-base ==4.6.2", "r-dep", "r-helper"],
+                    "run": ["r-base ==4.6.2", "r-dep", "r-helper"]
+                },
+                "unmapped": []
+            },
             { "name": "r-root", "version": "1.0_1", "kind": "locked", "root": "cran" },
         ])
     );

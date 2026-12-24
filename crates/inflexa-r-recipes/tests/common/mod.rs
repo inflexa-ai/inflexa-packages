@@ -4,7 +4,7 @@
 
 #![allow(dead_code, reason = "each test binary uses a part of the helpers")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
@@ -14,6 +14,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use inflexa_r_recipes::fetch::{Fetch, FetchError};
 use inflexa_r_recipes::resolve::Origin;
+use rattler_conda_types::{Channel, RepoData, RepoDataRecord};
 use tempfile::TempDir;
 
 pub const SEEDMATCHR_COMMIT: &str = "2fc0c4fba31e7306377488ac8b4c81d6445df5e2";
@@ -297,7 +298,8 @@ impl FakeFetch {
             for subdir in ["linux-64", "noarch"] {
                 fake.documents.insert(
                     format!("https://conda.anaconda.org/{channel}/{subdir}/repodata.json.zst"),
-                    zstd::encode_all(&b"{}"[..], 1).expect("zstd"),
+                    zstd::encode_all(&br#"{"packages": {}, "packages.conda": {}}"#[..], 1)
+                        .expect("zstd"),
                 );
             }
         }
@@ -487,6 +489,29 @@ impl Fetch for FakeFetch {
                 "an index package has no source tree".to_string(),
             )),
         }
+    }
+
+    /// The records of the `repodata.json.zst` documents.
+    async fn published_records(
+        &self,
+        channel: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<RepoDataRecord>, FetchError> {
+        let api = |err: String| FetchError::Api(err);
+        let base = format!("https://conda.anaconda.org/{channel}");
+        let mut records = Vec::new();
+        for subdir in ["linux-64", "noarch"] {
+            let index =
+                url::Url::parse(&format!("{base}/{subdir}/repodata.json.zst")).expect("a URL");
+            let bytes = zstd::decode_all(self.get(&index, usize::MAX).await?.as_slice())
+                .map_err(|err| api(err.to_string()))?;
+            let repodata: RepoData =
+                serde_json::from_slice(&bytes).map_err(|err| api(err.to_string()))?;
+            let channel = Channel::from_url(url::Url::parse(&base).expect("a URL"));
+            records.extend(repodata.into_repo_data_records(&channel));
+        }
+        records.retain(|record| names.contains(record.package_record.name.as_normalized()));
+        Ok(records)
     }
 }
 

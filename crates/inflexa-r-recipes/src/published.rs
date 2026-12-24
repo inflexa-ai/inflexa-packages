@@ -8,20 +8,16 @@ mod patch;
 mod template;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Component, Path};
 use std::str::FromStr;
 
-use inflexa_catalog::r_lock::{
-    BIOCONDA, CONDA_FORGE, PUBLISHED_SUBDIRS, PublishedPin, published_index_url,
-};
+use inflexa_catalog::r_lock::{BIOCONDA, CONDA_FORGE, PublishedPin, published_channel_url};
 use inflexa_pkg::bounded::Bounded;
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
-use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 use crate::error::{RecipeError, Result};
 use crate::fetch::{
@@ -40,11 +36,6 @@ const MAX_INFO_BYTES: usize = 256 * 1024 * 1024;
 /// The files of `info/recipe/`. The largest set of the compiled closure,
 /// `r-nanonext`, is 49 KiB (2026-12-21).
 const MAX_RECIPE_BYTES: usize = 1024 * 1024;
-/// A `repodata.json.zst`, compressed and expanded. `conda-forge/linux-64` is
-/// 63 MiB and 460 MiB (2026-12-21).
-const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
-const MAX_EXPANDED_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
 const TEMPLATE: &str = "meta.yaml.template";
 pub const SCRIPT: &str = "build.sh";
 /// The license text of the copied files, as conda-forge names it.
@@ -52,58 +43,6 @@ const LICENSE: &str = "recipe-scripts-license.txt";
 /// `LICENSE` of https://github.com/bioconda/bioconda-recipes: its archives
 /// ship no license of the recipe.
 static BIOCONDA_LICENSE: &str = include_str!("published/bioconda-recipes-license.txt");
-
-/// The records of the R packages of a `repodata.json`: the rest of
-/// conda-forge does not stay in memory.
-#[derive(Default)]
-struct RRecords(Vec<(String, Record)>);
-
-#[derive(Deserialize)]
-struct Record {
-    name: String,
-    version: String,
-    build_number: u64,
-    #[serde(default)]
-    timestamp: Option<u64>,
-    sha256: String,
-}
-
-impl<'de> Deserialize<'de> for RRecords {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct Files;
-        impl<'de> Visitor<'de> for Files {
-            type Value = RRecords;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the records of a repodata.json by file name")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<RRecords, A::Error> {
-                let mut records = Vec::new();
-                while let Some(file) = map.next_key::<String>()? {
-                    if is_r_package(&file) {
-                        records.push((file, map.next_value()?));
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(RRecords(records))
-            }
-        }
-        deserializer.deserialize_map(Files)
-    }
-}
-
-/// Each compiled package of the closure has a `.conda` archive on both
-/// channels, thus the `.tar.bz2` records stay out.
-#[derive(Deserialize)]
-struct Repodata {
-    #[serde(default, rename = "packages.conda")]
-    archives: RRecords,
-}
 
 /// Whether `DESCRIPTION`, and not the published recipe, decides a requirement
 /// with this name. A conda name has no case.
@@ -124,7 +63,7 @@ fn r_name<'a>(channel: &str, name: &'a str) -> Option<&'a str> {
 
 /// The version, whether the channel is conda-forge, the build number, and the
 /// timestamp: the largest one is the newest.
-type Rank = (Version, bool, u64, Option<u64>);
+type Rank = (Version, bool, u64, Option<i64>);
 
 /// The newest published archive of each R package of `names` (lowercase R
 /// names), by R name. conda-forge wins for the same version.
@@ -134,38 +73,44 @@ pub async fn newest(
 ) -> Result<BTreeMap<String, PublishedPin>> {
     let mut newest: BTreeMap<String, (Rank, PublishedPin)> = BTreeMap::new();
     for channel in [CONDA_FORGE, BIOCONDA] {
-        for subdir in PUBLISHED_SUBDIRS {
-            let index = published_index_url(channel, subdir);
-            let failed = |err| map_fetch_error(&index, err);
-            let bytes = fetch
-                .get(&url(index.clone()), MAX_INDEX_BYTES)
-                .await
-                .map_err(failed)?;
-            let expanded =
-                zstd::Decoder::new(bytes.as_slice()).map_err(|err| failed(from_io(err)))?;
-            let reader = BufReader::new(Bounded::new(expanded, MAX_EXPANDED_INDEX_BYTES));
-            let repodata: Repodata = serde_json::from_reader(reader)
-                .map_err(|err| failed(FetchError::Api(err.to_string())))?;
-            for (file, record) in repodata.archives.0 {
-                let Some(r_name) = r_name(channel, &record.name) else {
-                    continue;
-                };
-                let pin = PublishedPin::new(channel, subdir, &file, record.sha256);
-                let Ok(version) = Version::from_str(&record.version) else {
-                    continue;
-                };
-                if !names.contains(r_name) || pin.parts().is_none() {
-                    continue;
-                }
-                let key = (
-                    version,
-                    channel == CONDA_FORGE,
-                    record.build_number,
-                    record.timestamp,
-                );
-                if newest.get(r_name).is_none_or(|(best, _)| *best < key) {
-                    newest.insert(r_name.to_string(), (key, pin));
-                }
+        let prefixes: &[&str] = if channel == BIOCONDA {
+            &["r-", "bioconductor-"]
+        } else {
+            &["r-"]
+        };
+        let conda_names = names
+            .iter()
+            .flat_map(|name| prefixes.iter().map(move |prefix| format!("{prefix}{name}")))
+            .collect();
+        let records = fetch
+            .published_records(channel, &conda_names)
+            .await
+            .map_err(|err| map_fetch_error(&published_channel_url(channel), err))?;
+        for record in records {
+            let package = &record.package_record;
+            let (Some(r_name), Some(sha256)) = (
+                r_name(channel, package.name.as_normalized()),
+                package.sha256,
+            ) else {
+                continue;
+            };
+            let pin = PublishedPin {
+                url: record.url.to_string(),
+                sha256: hex::encode(sha256),
+            };
+            // Each compiled package of the closure has a `.conda` archive on
+            // both channels, thus the `.tar.bz2` records stay out.
+            if pin.parts().is_none() {
+                continue;
+            }
+            let key = (
+                package.version.version().clone(),
+                channel == CONDA_FORGE,
+                package.build_number,
+                package.timestamp.map(|time| time.timestamp_millis()),
+            );
+            if newest.get(r_name).is_none_or(|(best, _)| *best < key) {
+                newest.insert(r_name.to_string(), (key, pin));
             }
         }
     }
@@ -179,6 +124,9 @@ pub async fn newest(
 pub enum Published {
     Usable(Box<PublishedRecipe>),
     Unusable(String),
+    /// The archive is the one of the pin, but its recipe is not one that we can read. A catalog
+    /// must correct it, and a user cannot.
+    Refused(RecipeError),
 }
 
 /// The recipe of one published archive.
@@ -236,7 +184,10 @@ pub async fn fetch_recipe(
     let (channel, file) = pin
         .parts()
         .ok_or_else(|| refuse("not a pin of a published archive".to_string()))?;
-    let (index, files) = read_archive(path).map_err(|err| refuse(err.to_string()))?;
+    let (index, files) = match read_archive(path) {
+        Ok(read) => read,
+        Err(err) => return Ok(Published::Refused(refuse(err.to_string()))),
+    };
     let Some(r_name) =
         r_name(channel, &index.name).filter(|name| Some(*name) == conda_name.strip_prefix("r-"))
     else {
@@ -245,6 +196,28 @@ pub async fn fetch_recipe(
             index.name
         )));
     };
+    let recipe = read_recipe(
+        conda_name,
+        r_name,
+        channel,
+        file,
+        index.version,
+        files,
+        &refuse,
+    );
+    Ok(recipe.unwrap_or_else(Published::Refused))
+}
+
+/// The recipe in the files of the archive `file` of `channel`.
+fn read_recipe(
+    conda_name: &str,
+    r_name: &str,
+    channel: &str,
+    file: &str,
+    version: Version,
+    files: BTreeMap<String, Vec<u8>>,
+    refuse: &impl Fn(String) -> RecipeError,
+) -> Result<Published> {
     let Some(template) = files.get(TEMPLATE) else {
         return Ok(Published::Unusable(format!(
             "{file} has no info/recipe/{TEMPLATE}"
@@ -267,7 +240,7 @@ pub async fn fetch_recipe(
     }
     Ok(Published::Usable(Box::new(PublishedRecipe {
         conda_name: conda_name.to_string(),
-        version: index.version,
+        version,
         bioconda: channel == BIOCONDA,
         declared,
         files,

@@ -1,6 +1,12 @@
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::str::FromStr;
 
-use crate::error::{Result, write_atomic};
+use rattler_conda_types::{Channel, MatchSpec, PackageName, RepoDataRecord, Subdir};
+use rattler_repodata_gateway::{ChannelRelationsMode, GatewayError, RepoData, Source};
+
+use crate::error::{PkgError, Result, write_atomic};
+use crate::solve::{build_gateway, map_gateway_error};
 
 /// The records of one subdir, by the file name of the archive.
 pub type RepodataRecords = serde_json::Map<String, serde_json::Value>;
@@ -30,4 +36,43 @@ pub fn write_repodata(
         &channel_dir.join(subdir).join("repodata.json"),
         &doc.to_string(),
     )
+}
+
+/// The records of the packages `names` in `subdirs`, for each channel in the order of `channels`.
+/// A subdir that a channel does not have has no record.
+pub async fn records_of(
+    channels: &[Channel],
+    subdirs: &[Subdir],
+    names: &BTreeSet<String>,
+    cache_dir: &Path,
+) -> Result<Vec<Vec<RepoDataRecord>>> {
+    let specs = names
+        .iter()
+        .map(|name| {
+            PackageName::from_str(name)
+                .map(MatchSpec::from)
+                .map_err(|err| PkgError::Usage(format!("`{name}` is not a package name: {err}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let gateway = build_gateway(cache_dir)?;
+    let mut found = Vec::with_capacity(channels.len());
+    for channel in channels {
+        let mut records = Vec::new();
+        for subdir in subdirs {
+            let answer = gateway
+                .query([Source::Channel(channel.clone())], [*subdir], specs.clone())
+                .channel_relations(ChannelRelationsMode::Disabled)
+                .recursive(false)
+                .await;
+            match answer {
+                Ok(answer) => {
+                    records.extend(answer.repodata.iter().flat_map(RepoData::iter).cloned());
+                }
+                Err(GatewayError::SubdirNotFoundError(_)) => {}
+                Err(err) => return Err(map_gateway_error(err, &channel.canonical_name())),
+            }
+        }
+        found.push(records);
+    }
+    Ok(found)
 }

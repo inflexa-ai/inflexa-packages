@@ -21,7 +21,7 @@ use crate::fetch::{
     scan_tarball, url,
 };
 use crate::published::{self, Copied, Published, Taken};
-use crate::recipe::Recipe;
+use crate::recipe::{Recipe, SolverRequirements};
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
@@ -89,6 +89,17 @@ pub struct ClosurePackage {
     pub kind: PackageKind,
     /// The flag of the command line that names the package.
     pub root: Option<RootFlag>,
+    #[serde(flatten)]
+    pub recipe: Option<RecipeFacts>,
+}
+
+/// What a caller must know about a recipe before it builds the recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecipeFacts {
+    pub requirements: SolverRequirements,
+    /// The rules that its `SystemRequirements` matched without a
+    /// `conda-forge` counterpart.
+    pub unmapped: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -189,8 +200,8 @@ pub(crate) struct Built {
     pub(crate) sha256: Option<String>,
     pub(crate) pin: Option<PublishedPin>,
     recipe: Recipe,
-    /// The matched rules without a conda-forge counterpart, by R package.
-    unmapped: BTreeMap<String, Vec<String>>,
+    /// The matched rules without a conda-forge counterpart.
+    unmapped: Vec<String>,
     /// The files of the published recipe that the script needs.
     files: BTreeMap<String, Vec<u8>>,
     /// What the report tells about the published recipe.
@@ -206,8 +217,9 @@ pub(crate) enum Known<'a> {
     /// The package gets a new row, with the newest published archive by
     /// lowercase R name.
     NewRow(&'a BTreeMap<String, PublishedPin>),
-    /// An ad hoc package.
-    Nothing,
+    /// An ad hoc package, with the same archives. A user cannot correct a
+    /// published recipe, thus one that is not usable is only a note.
+    AdHoc(&'a BTreeMap<String, PublishedPin>),
 }
 
 /// An explicit source of the catalog or of the command line.
@@ -457,6 +469,7 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
 /// Generate the recipes of the packages that the request selects.
 pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<GenerateReport> {
     let mut roots = BTreeMap::new();
+    let newest;
     let (mut run, packages) = match &request.packages {
         Packages::Catalog(lock) => (
             Run::new(fetch, &lock.bioconductor)?,
@@ -486,7 +499,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             let closure;
             (closure, roots) =
                 ad_hoc_closure(&mut run, cran_roots, bioc_roots, github_roots).await?;
-            let mut packages: Vec<(crate::resolve::Package, Known<'_>)> = Vec::new();
+            let mut live = Vec::new();
             for (key, package) in closure.packages {
                 if run.is_locked(&key) {
                     run.report.locked.push(format!("r-{key}"));
@@ -495,6 +508,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                         version: package.version,
                         kind: PackageKind::Locked,
                         root: roots.get(&key).copied(),
+                        recipe: None,
                     });
                     continue;
                 }
@@ -504,8 +518,18 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                         from.r_version, package.r_version
                     ));
                 }
-                packages.push((package, Known::Nothing));
+                live.push(package);
             }
+            newest = if live.is_empty() {
+                BTreeMap::new()
+            } else {
+                let names = live.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+                published::newest(fetch, &names).await?
+            };
+            let packages: Vec<(crate::resolve::Package, Known<'_>)> = live
+                .into_iter()
+                .map(|package| (package, Known::AdHoc(&newest)))
+                .collect();
             (run, packages)
         }
     };
@@ -538,6 +562,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                     name: conda_name.clone(),
                     version,
                     kind: PackageKind::Skipped,
+                    recipe: None,
                 });
                 run.report.skipped.push(conda_name);
                 continue;
@@ -553,9 +578,17 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                 PackageKind::Arch
             },
             root: root_of(&built.conda_name),
+            recipe: Some(RecipeFacts {
+                requirements: built.recipe.requirements.for_solver(),
+                unmapped: built.unmapped.clone(),
+            }),
         });
         let path = write_recipe(&request.out_dir, &built)?;
-        run.report.unmapped.extend(built.unmapped);
+        if !built.unmapped.is_empty() {
+            run.report
+                .unmapped
+                .insert(built.package.name.clone(), built.unmapped);
+        }
         if !built.notes.is_empty() {
             run.report.published.insert(built.package.name, built.notes);
         }
@@ -827,19 +860,25 @@ async fn generate_package(
         && !override_
             .as_ref()
             .is_some_and(|override_| override_.replaces_published);
-    let FromPublished { taken, notes, pin } = if takes_published {
+    let FromPublished {
+        taken,
+        mut notes,
+        pin,
+    } = if takes_published {
         take_published(run, known, &conda_name, &package, archive.as_deref()).await?
     } else {
         FromPublished::default()
     };
     drop(archive);
-    let rules = match &taken {
-        Some(_) => Mapped::default(),
-        None => description
-            .system_requirements
-            .as_deref()
-            .map(crate::sysreqs::map_system_requirements)
-            .unwrap_or_default(),
+    let rules = match (&taken, description.system_requirements.as_deref()) {
+        (Some(_), _) | (None, None) => Mapped::default(),
+        (None, Some(text)) => {
+            let mapped = crate::sysreqs::map_system_requirements(text);
+            if mapped == Mapped::default() {
+                notes.push(format!("no rule knows its SystemRequirements: {text}"));
+            }
+            mapped
+        }
     };
     let recipe = build_recipe(
         &PackageFacts {
@@ -864,11 +903,6 @@ async fn generate_package(
         .into_iter()
         .filter(|rule| !covered.contains(&rule.as_str()))
         .collect();
-    let unmapped = if unmapped.is_empty() {
-        BTreeMap::new()
-    } else {
-        BTreeMap::from([(package.name.clone(), unmapped)])
-    };
     Ok(Outcome::Built(Box::new(Built {
         conda_name,
         version: package.version.clone(),
@@ -892,31 +926,58 @@ async fn take_published(
     package: &crate::resolve::Package,
     archive: Option<&TempPath>,
 ) -> Result<FromPublished> {
-    let (pin, is_new) = match known {
-        Known::Row(row) => (row.published.as_ref(), false),
-        Known::NewRow(newest) => (newest.get(&package.name.to_ascii_lowercase()), true),
-        Known::Nothing => (None, false),
+    let pin = match known {
+        Known::Row(row) => row.published.as_ref(),
+        Known::NewRow(newest) | Known::AdHoc(newest) => {
+            newest.get(&package.name.to_ascii_lowercase())
+        }
     };
     let Some(pin) = pin else {
         return Ok(FromPublished::default());
     };
-    let path = temp_path(run, &format!("{conda_name}.conda"))?;
-    match published::fetch_recipe(run.fetch, pin, conda_name, &path).await? {
-        Published::Usable(recipe) => {
-            let mut taken = recipe.take(package, archive.map(|path| &**path))?;
-            Ok(FromPublished {
+    let reason = match read_published(run, known, pin, conda_name, package, archive).await {
+        Ok(Ok(mut taken)) => {
+            return Ok(FromPublished {
                 notes: std::mem::take(&mut taken.notes),
                 taken: Some(taken),
                 pin: Some(pin.clone()),
-            })
+            });
         }
-        Published::Unusable(reason) if is_new => Ok(FromPublished {
+        Ok(Err(reason)) => reason,
+        Err(err) => return Err(err),
+    };
+    match known {
+        Known::Row(_) => Err(RecipeError::source(format!(
+            "{conda_name}: the pinned archive has no usable recipe: {reason}"
+        ))),
+        Known::NewRow(_) | Known::AdHoc(_) => Ok(FromPublished {
             notes: vec![format!("no published recipe is pinned: {reason}")],
             ..FromPublished::default()
         }),
-        Published::Unusable(reason) => Err(RecipeError::source(format!(
-            "{conda_name}: the pinned archive has no usable recipe: {reason}"
-        ))),
+    }
+}
+
+/// The parts of the published recipe that apply, or why it has no recipe.
+async fn read_published(
+    run: &Run<'_>,
+    known: Known<'_>,
+    pin: &PublishedPin,
+    conda_name: &str,
+    package: &crate::resolve::Package,
+    archive: Option<&TempPath>,
+) -> Result<std::result::Result<Taken, String>> {
+    let path = temp_path(run, &format!("{conda_name}.conda"))?;
+    let refused = match published::fetch_recipe(run.fetch, pin, conda_name, &path).await? {
+        Published::Usable(recipe) => match recipe.take(package, archive.map(|path| &**path)) {
+            Ok(taken) => return Ok(Ok(taken)),
+            Err(err) => err,
+        },
+        Published::Unusable(reason) => return Ok(Err(reason)),
+        Published::Refused(err) => err,
+    };
+    match (known, refused) {
+        (Known::AdHoc(_), RecipeError::Source(reason)) => Ok(Err(reason)),
+        (_, err) => Err(err),
     }
 }
 
@@ -1051,7 +1112,7 @@ fn verify_description(
 ) -> Result<()> {
     let record = match known {
         Known::Row(_) => "r-lock.json",
-        Known::NewRow(_) | Known::Nothing => "the index",
+        Known::NewRow(_) | Known::AdHoc(_) => "the index",
     };
     if !description.name.eq_ignore_ascii_case(&package.name)
         || description.version != package.version
