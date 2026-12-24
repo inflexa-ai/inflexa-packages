@@ -69,6 +69,9 @@ pub struct UrlSource {
 pub struct GitSource {
     pub git: String,
     pub rev: String,
+    /// The patches of the recipe directory, in the order to apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -319,6 +322,7 @@ mod tests {
             source: vec![Source::Git(GitSource {
                 git: "https://git.bioconductor.org/packages/DEP".to_string(),
                 rev: "251eef42dac5d6e648742ab8b79b8322d6218533".to_string(),
+                patches: Vec::new(),
             })],
             build: Build {
                 number: 0,

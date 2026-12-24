@@ -168,12 +168,21 @@ impl World {
 
     /// An ad hoc run for CRAN roots, without a lock.
     async fn ad_hoc(&self, roots: &[&str]) -> Result<GenerateReport, RecipeError> {
+        self.ad_hoc_with_github(roots, &[]).await
+    }
+
+    async fn ad_hoc_with_github(
+        &self,
+        cran: &[&str],
+        github: &[&str],
+    ) -> Result<GenerateReport, RecipeError> {
+        let names = |roots: &[&str]| roots.iter().map(ToString::to_string).collect();
         let request = GenerateRequest {
             sources_path: None,
             lock_path: None,
-            cran_roots: roots.iter().map(|root| root.to_string()).collect(),
+            cran_roots: names(cran),
             bioc_roots: Vec::new(),
-            github_roots: Vec::new(),
+            github_roots: names(github),
             channel: None,
             out_dir: self.out(),
         };
@@ -1132,6 +1141,212 @@ async fn a_patch_that_does_not_apply_to_another_version_is_left_out() {
         "{report}"
     );
     assert!(!report.contains("Hunk content"), "{report}");
+}
+
+/// The patch that an override gives to a package whose installed objects hold a path of the build.
+const AT_FIRST_USE: &str = "compute-at-first-use.patch";
+const TBB_URL: &str = "{{ cran_mirror }}/src/contrib/RcppParallel_{{ version }}.tar.gz";
+
+/// `RcppParallel` with the lines `flags` in the file that the patch of the override changes.
+fn rcpp_parallel(files: &'static [(&'static str, &'static str)]) -> Source<'static> {
+    Source {
+        name: "RcppParallel",
+        version: "6.2.2",
+        fields: "",
+        files,
+    }
+}
+
+const TBB_FILES: &[(&str, &str)] = &[
+    ("src/x.c", "int x(void) { return 0; }\n"),
+    (
+        "R/tbb-autodetected.R.in",
+        "\nTBB_ENABLED <- @TBB_ENABLED@\nTBB_LIB  <- \"@TBB_LIB@\"\nTBB_INC  <- \"@TBB_INC@\"\nTBB_CXXFLAGS <- \"@TBB_CXXFLAGS@\"\n\nTBB_NAME <- \"@TBB_NAME@\"\n",
+    ),
+];
+const OLD_TBB_FILES: &[(&str, &str)] = &[
+    ("src/x.c", "int x(void) { return 0; }\n"),
+    (
+        "R/tbb-autodetected.R.in",
+        "\nTBB_ENABLED <- @TBB_ENABLED@\nTBB_LIB  <- \"old\"\nTBB_INC  <- \"@TBB_INC@\"\nTBB_CXXFLAGS <- \"@TBB_CXXFLAGS@\"\n\nTBB_NAME <- \"@TBB_NAME@\"\n",
+    ),
+];
+const OTHER_TBB_FILES: &[(&str, &str)] = &[
+    ("src/x.c", "int x(void) { return 0; }\n"),
+    ("R/tbb-autodetected.R.in", "tbb <- list()\n"),
+];
+
+/// Spec: "The patch goes into the recipe".
+#[tokio::test]
+async fn the_patch_of_an_override_comes_after_the_published_patches() {
+    let mut world = World::new(&[rcpp_parallel(TBB_FILES)]);
+    let template = Template {
+        source: "  patches:\n    - fix.patch\n",
+        ..cran_template(TBB_URL, "6.2.2")
+    };
+    world.pin(
+        "r-rcppparallel",
+        "conda-forge/linux-64/r-rcppparallel-6.2.2-r46_0.conda",
+        named_archive(
+            "r-rcppparallel",
+            "6.2.2",
+            &template.text(),
+            &[SCRIPT, LICENSE, ("fix.patch", FIX)],
+        ),
+    );
+    let report = world.run().await.expect("generates").to_string();
+    assert_eq!(
+        world.recipe("r-rcppparallel")["source"][0]["patches"],
+        serde_json::json!(["fix.patch", AT_FIRST_USE])
+    );
+    let patch = world.out().join("r-rcppparallel").join(AT_FIRST_USE);
+    let patch = std::fs::read_to_string(patch).expect("the patch");
+    assert!(patch.contains("+delayedAssign(\"TBB_LIB\""), "{patch}");
+    assert!(!report.contains(AT_FIRST_USE), "{report}");
+}
+
+/// Spec: "A patch that does not apply stops the catalog".
+#[tokio::test]
+async fn a_patch_of_an_override_that_does_not_apply_fails_a_run_of_the_catalog() {
+    World::new(&[rcpp_parallel(OTHER_TBB_FILES)])
+        .refused(
+            "rcppparallel",
+            &["RcppParallel: ", AT_FIRST_USE, "does not apply to 6.2.2"],
+        )
+        .await;
+}
+
+/// Spec: "The patch applies to the result of the published patches".
+#[tokio::test]
+async fn the_patch_of_an_override_applies_to_the_result_of_the_published_patches() {
+    const LINE: &str =
+        "--- a/R/tbb-autodetected.R.in\n+++ b/R/tbb-autodetected.R.in\n@@ -3,2 +3,2 @@\n";
+    let to_ours = format!(
+        "{LINE}-TBB_LIB  <- \"old\"\n+TBB_LIB  <- \"@TBB_LIB@\"\n TBB_INC  <- \"@TBB_INC@\"\n"
+    );
+    let from_ours = format!(
+        "{LINE}-TBB_LIB  <- \"@TBB_LIB@\"\n+TBB_LIB  <- \"old\"\n TBB_INC  <- \"@TBB_INC@\"\n"
+    );
+    for (files, published, applies) in [
+        (OLD_TBB_FILES, to_ours, true),
+        (TBB_FILES, from_ours, false),
+    ] {
+        let mut world = World::new(&[rcpp_parallel(files)]);
+        let template = Template {
+            source: "  patches:\n    - fix.patch\n",
+            ..cran_template(TBB_URL, "6.2.2")
+        };
+        world.pin(
+            "r-rcppparallel",
+            "conda-forge/linux-64/r-rcppparallel-6.2.2-r46_0.conda",
+            named_archive(
+                "r-rcppparallel",
+                "6.2.2",
+                &template.text(),
+                &[SCRIPT, LICENSE, ("fix.patch", &published)],
+            ),
+        );
+        if applies {
+            world.run().await.expect("generates");
+            assert_eq!(
+                world.recipe("r-rcppparallel")["source"][0]["patches"],
+                serde_json::json!(["fix.patch", AT_FIRST_USE])
+            );
+        } else {
+            world
+                .refused("rcppparallel", &[AT_FIRST_USE, "does not apply to 6.2.2"])
+                .await;
+        }
+    }
+}
+
+/// Spec: "A published file with the name of the patch".
+#[tokio::test]
+async fn a_published_file_with_the_name_of_the_patch_of_an_override_is_refused() {
+    let mut world = World::new(&[rcpp_parallel(TBB_FILES)]);
+    let source = format!("  patches:\n    - {AT_FIRST_USE}\n");
+    let template = Template {
+        source: &source,
+        ..cran_template(TBB_URL, "6.2.2")
+    };
+    world.pin(
+        "r-rcppparallel",
+        "conda-forge/linux-64/r-rcppparallel-6.2.2-r46_0.conda",
+        named_archive(
+            "r-rcppparallel",
+            "6.2.2",
+            &template.text(),
+            &[SCRIPT, LICENSE, (AT_FIRST_USE, FIX)],
+        ),
+    );
+    world
+        .refused(
+            "rcppparallel",
+            &[
+                "RcppParallel: ",
+                "the published recipe has a file with this name",
+            ],
+        )
+        .await;
+}
+
+/// Spec: "A user gets another version without the patch".
+#[tokio::test]
+async fn an_ad_hoc_package_takes_the_patch_when_it_applies_and_else_tells_that_it_is_absent() {
+    for (files, applies) in [(TBB_FILES, true), (OTHER_TBB_FILES, false)] {
+        let world = catalog(&[rcpp_parallel(files)], &[]);
+        let report = world.ad_hoc(&["RcppParallel"]).await.expect("generates");
+        let has_file = world
+            .files("r-rcppparallel")
+            .contains(&AT_FIRST_USE.to_string());
+        assert_eq!(has_file, applies);
+        let recipe = world.recipe("r-rcppparallel");
+        let patches = &recipe["source"][0]["patches"];
+        assert_eq!(patches == &serde_json::json!([AT_FIRST_USE]), applies);
+        assert_eq!(patches.is_null(), !applies);
+        assert_eq!(
+            report.to_string().contains(
+                "note RcppParallel: the package installs without the patch compute-at-first-use.patch of the catalog: it does not apply to 6.2.2"
+            ),
+            !applies,
+            "{report}"
+        );
+    }
+}
+
+/// Spec: "A user gets another commit without the patch".
+#[tokio::test]
+async fn a_git_source_takes_the_patch_at_the_commit_of_the_catalog_only() {
+    const COMMIT: &str = "ad5929686e005ae91d8452187a3a1d8c0563fdd5";
+    let mut world = catalog(&[], &[]);
+    let description =
+        "Package: Azimuth\nTitle: T\nVersion: 0.5.1\nDescription: D.\nLicense: GPL-3\n";
+    world.fake.add_github("me/azimuth", COMMIT, description);
+    world.sources = format!(
+        "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"me/azimuth\"\ncommit = \"{COMMIT}\"\n"
+    );
+    world.packages = vec![serde_json::json!({
+        "name": "Azimuth",
+        "version": "0.5.1",
+        "source": { "github": { "repo": "me/azimuth", "commit": COMMIT } },
+    })];
+    world.run().await.expect("generates");
+    let source = world.recipe("r-azimuth")["source"][0].clone();
+    assert_eq!(source["rev"], COMMIT);
+    assert_eq!(source["patches"], serde_json::json!([AT_FIRST_USE]));
+    assert_eq!(world.files("r-azimuth"), [AT_FIRST_USE, "recipe.yaml"]);
+
+    let root = format!("me/azimuth@{COMMIT}");
+    let report = world.ad_hoc_with_github(&[], &[&root]).await;
+    let report = report.expect("generates").to_string();
+    assert!(world.recipe("r-azimuth")["source"][0]["patches"].is_null());
+    assert_eq!(world.files("r-azimuth"), ["recipe.yaml"]);
+    assert!(
+        report.contains(
+            "note Azimuth: the package installs without the patch compute-at-first-use.patch of the catalog: it is for the commit of the catalog"
+        ),
+        "{report}"
+    );
 }
 
 /// Two patches of one line: the second one applies to the result of the first.

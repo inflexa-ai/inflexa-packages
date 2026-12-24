@@ -1,0 +1,21 @@
+--- a/R/client-lib.R
++++ b/R/client-lib.R
+@@ -1,6 +1,5 @@
+-client <- new.env(parent = emptyenv())
+-
+-local({
++delayedAssign("client", local({
++  client <- new.env(parent = emptyenv())
+   ext <- .Platform$dynlib.ext
+   arch <- .Platform$r_arch
+   safe_md5sum <- function(path) {
+@@ -42,7 +41,8 @@
+       }
+     }
+   }
+-})
++  client
++}))
+ 
+ # This is really only here for testing
+ 

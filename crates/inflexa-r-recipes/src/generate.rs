@@ -22,12 +22,13 @@ use crate::fetch::{
     channel_versions, gunzip_bounded, is_commit_sha, map_fetch_error, parse_github_ref,
     scan_tarball, url,
 };
+use crate::published::patch::SourceTree;
 use crate::published::{self, Copied, Published, Taken};
 use crate::recipe::{Recipe, SolverRequirements};
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
-use crate::sysreqs::Mapped;
+use crate::sysreqs::{Mapped, PATCH_FILE};
 use inflexa_catalog::r_sources::is_valid_r_name;
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
@@ -867,6 +868,32 @@ async fn generate_package(
     } else {
         FromPublished::default()
     };
+    let mut patches = taken
+        .as_ref()
+        .and_then(|taken| taken.copied.as_ref())
+        .map_or_else(Vec::new, |copied| copied.patches.clone());
+    let patch = match override_.as_ref().and_then(|override_| override_.patch) {
+        Some(patch) => {
+            let copied = taken.as_ref().and_then(|taken| taken.copied.as_ref());
+            match patch_refusal(
+                &package,
+                archive.as_deref().map(|path| &**path),
+                copied,
+                patch,
+                known,
+            )? {
+                None => {
+                    patches.push(PATCH_FILE.to_string());
+                    Some(patch)
+                }
+                Some(note) => {
+                    notes.push(note);
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     drop(archive);
     let rules = match (&taken, description.system_requirements.as_deref()) {
         (Some(_), _) | (None, None) => Mapped::default(),
@@ -886,6 +913,7 @@ async fn generate_package(
             needs_compilation: description.needs_compilation,
             mapped: &rules,
             published: taken.as_ref(),
+            patches,
             license: &description.license,
             title: &description.title,
             description: &description.description,
@@ -901,6 +929,13 @@ async fn generate_package(
         .into_iter()
         .filter(|rule| !covered.contains(&rule.as_str()))
         .collect();
+    let mut files = taken
+        .and_then(|taken| taken.copied)
+        .map(|Copied { files, .. }| files)
+        .unwrap_or_default();
+    if let Some(patch) = patch {
+        files.insert(PATCH_FILE.to_string(), patch.as_bytes().to_vec());
+    }
     Ok(Outcome::Built(Box::new(Built {
         conda_name,
         version: package.version.clone(),
@@ -909,12 +944,63 @@ async fn generate_package(
         pin,
         recipe,
         unmapped,
-        files: taken
-            .and_then(|taken| taken.copied)
-            .map(|Copied { files, .. }| files)
-            .unwrap_or_default(),
+        files,
         notes,
     })))
+}
+
+/// Why the patch of an override stays out of the recipe of an ad hoc package, and `None` when it
+/// goes in. A user cannot correct a patch, thus the package installs without it. For a package of
+/// the catalog, a patch that does not apply is an error. The generator does not read the tree of a
+/// git source: there, `rattler-build` stops at the commit of the catalog when the patch does not
+/// apply.
+fn patch_refusal(
+    package: &crate::resolve::Package,
+    archive: Option<&Path>,
+    copied: Option<&Copied>,
+    patch: &str,
+    known: Known<'_>,
+) -> Result<Option<String>> {
+    let is_ad_hoc = matches!(known, Known::AdHoc(_));
+    let refusal = match archive {
+        None if is_ad_hoc => {
+            "it is for the commit of the catalog, and this is a commit of the user".to_string()
+        }
+        None => return Ok(None),
+        Some(archive) => match applies(package, archive, copied, patch) {
+            Ok(()) => return Ok(None),
+            Err(detail) => format!("it does not apply to {}: {detail}", package.r_version),
+        },
+    };
+    if !is_ad_hoc {
+        return Err(RecipeError::source(format!(
+            "{}: {PATCH_FILE} of the generator: {refusal}",
+            package.name
+        )));
+    }
+    Ok(Some(format!(
+        "the package installs without the patch {PATCH_FILE} of the catalog: {refusal}. An object of the package can hold a path of the build that does not exist"
+    )))
+}
+
+/// Whether `patch` applies after the patches of the published recipe.
+fn applies(
+    package: &crate::resolve::Package,
+    archive: &Path,
+    copied: Option<&Copied>,
+    patch: &str,
+) -> std::result::Result<(), String> {
+    let mut tree = SourceTree::unpack(archive, &package.name)?;
+    if let Some(Copied { patches, files }) = copied {
+        if files.contains_key(PATCH_FILE) {
+            return Err("the published recipe has a file with this name".to_string());
+        }
+        for file in patches {
+            let published = files.get(file);
+            tree.apply(published.ok_or_else(|| format!("there is no patch file {file}"))?)?;
+        }
+    }
+    tree.apply(patch.as_bytes())
 }
 
 async fn take_published(

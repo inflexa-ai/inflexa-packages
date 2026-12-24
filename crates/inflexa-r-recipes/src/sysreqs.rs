@@ -200,6 +200,7 @@ pub fn map_system_requirements(text: &str) -> Mapped {
 }
 
 /// An explicit, per-package change on top of the rules, with its reason.
+#[derive(Default)]
 pub struct Override {
     /// The environment variables of the build, as `(name, value)`. The shell
     /// expands a value such as `$PWD`.
@@ -210,6 +211,22 @@ pub struct Override {
     pub covers: &'static [&'static str],
     /// Whether the override replaces the published recipe of the package.
     pub replaces_published: bool,
+    /// The text of a patch for the source, which goes into the recipe directory as `PATCH_FILE`.
+    pub patch: Option<&'static str>,
+}
+
+/// The one kind of patch that an override has: an object that the package computes while it
+/// installs, from a folder of the build, becomes a `delayedAssign`. R stores the result of the
+/// first form in compressed code, where a conda install cannot correct the path. It stores the
+/// expression of the second form, and computes it at the first use. `inflexa-catalog
+/// check-build-paths` finds each such object.
+pub const PATCH_FILE: &str = "compute-at-first-use.patch";
+
+fn patch_override(patch: &'static str) -> Override {
+    Override {
+        patch: Some(patch),
+        ..Override::default()
+    }
 }
 
 const V8_RELEASE: &str = "https://github.com/jeroen/build-v8-static/releases/download/12.4.254.21";
@@ -236,6 +253,7 @@ fn v8_override() -> Override {
         ],
         covers: &["v8"],
         replaces_published: true,
+        patch: None,
         sources: vec![
             Source::Conditional(crate::recipe::Conditional {
                 condition: "linux and x86_64".to_string(),
@@ -264,9 +282,7 @@ fn v8_override() -> Override {
 fn arrow_override() -> Override {
     Override {
         script_env: vec![("LIBARROW_BUILD", "false"), ("LIBARROW_BINARY", "false")],
-        sources: Vec::new(),
-        covers: &[],
-        replaces_published: false,
+        ..Override::default()
     }
 }
 
@@ -275,6 +291,10 @@ pub fn override_for(r_package: &str) -> Option<Override> {
     match r_package.to_ascii_lowercase().as_str() {
         "v8" => Some(v8_override()),
         "arrow" => Some(arrow_override()),
+        "azimuth" => Some(patch_override(include_str!("sysreqs/azimuth.patch"))),
+        "infercnv" => Some(patch_override(include_str!("sysreqs/infercnv.patch"))),
+        "processx" => Some(patch_override(include_str!("sysreqs/processx.patch"))),
+        "rcppparallel" => Some(patch_override(include_str!("sysreqs/rcppparallel.patch"))),
         _ => None,
     }
 }

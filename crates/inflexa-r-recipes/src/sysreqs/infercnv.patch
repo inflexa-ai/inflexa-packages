@@ -1,0 +1,19 @@
+--- a/R/inferCNV_BayesNet.R
++++ b/R/inferCNV_BayesNet.R
+@@ -995,6 +995,7 @@
+ # Command line arguments #
+ ##########################
+ # pargs <- optparse::OptionParser()
++delayedAssign("pargs", local({
+ pargs <- argparse::ArgumentParser()
+ pargs$add_argument(c("-f", "--infercnv_dir"),
+                    type="character",
+@@ -1042,6 +1043,8 @@
+                    metavar="Plot_Probabilities",
+                    help=paste("Plot the posterior probabilites for each CNV and each cell line in each cnv.",
+                               "[Default %default]"))
++pargs
++}))
+ 
+ # Function to run the mixture model for given expression data
+ # Runs on each cnv seperately. Then seperate by tumor subgroup.

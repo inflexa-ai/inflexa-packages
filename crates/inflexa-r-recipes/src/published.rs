@@ -4,7 +4,7 @@
 //! the patches. This module pins the archives, reads a recipe as data, and
 //! tells which parts of it apply to our source.
 
-mod patch;
+pub(crate) mod patch;
 mod template;
 
 use std::collections::{BTreeMap, BTreeSet};
