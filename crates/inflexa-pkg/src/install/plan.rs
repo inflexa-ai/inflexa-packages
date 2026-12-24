@@ -6,24 +6,28 @@ use std::process::Stdio;
 use std::str::FromStr;
 
 use rattler_conda_types::{Channel, RepoDataRecord, Subdir, Version};
+use rattler_lock::LockFile;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use super::build::{BuildInput, RECIPES_DIR};
-use super::channels::{Installed, planned_packages, versions_of, write_build_channels};
+use super::build::{BuildInput, RECIPES_DIR, RecipeInput};
+use super::channels::{Installed, is_own, planned_packages, versions_of, write_build_channels};
 use super::sources::{self, Recipe, Requirements, Sources};
 use super::{
-    InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Root, Source, active_generation,
-    create_dir, generation_name, solve_into, write_json,
+    InstallDir, MovedForBuild, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Root, Source,
+    active_generation, create_dir, generation_name, solve_into, write_json,
 };
 use crate::config::ChannelConfig;
-use crate::error::{EXIT_NETWORK, EXIT_USAGE, PkgError, Result, write_atomic};
+use crate::error::{
+    EXIT_NETWORK, EXIT_USAGE, PkgError, Result, sanitize_single_line, write_atomic,
+};
 use crate::lockfile::{
     extract_env_records, read_lockfile, require_env_records, strip_url_credentials,
 };
 use crate::output::Report;
 use crate::project::ProjectFile;
+use crate::solve::{HostSolveInput, HostSolver, SolveConflict};
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
 
@@ -116,6 +120,7 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         generation: active + 1,
         platform: request.platform,
         builds: Vec::new(),
+        moved: BTreeMap::new(),
         roots: Vec::new(),
     };
     let mut project = if active > 0 {
@@ -145,8 +150,8 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         add_once(&mut tools, project.request_tool(spec)?)?;
     }
     let installed = Installed::read(dir, &plan)?;
-    let base = read_lockfile(&request.base_lock)?;
-    let (base, _) = extract_env_records(&base, "default", plan.platform)?;
+    let base_lock = read_lockfile(&request.base_lock)?;
+    let (base, _) = extract_env_records(&base_lock, "default", plan.platform)?;
     let of_base: BTreeMap<String, Version> = versions_of(&base).collect();
 
     create_dir(&dir.build_in())?;
@@ -172,91 +177,66 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         sources::in_channels(&not_pinned, &channels, plan.platform, &base, &cache_dir).await?
     };
     let r_versions = installed.r_versions(&base);
-    // The R packages that the solve moves. When no request needs a package of the project any more,
-    // the package is absent, or it goes back to the version of the base.
-    let moves = |attempt: &Attempt<'_>| -> BTreeSet<String> {
-        let versions: BTreeMap<String, Version> = versions_of(&attempt.records).collect();
-        let is_moved = |(name, old): &(&String, &Version)| {
-            let of_base = of_base.get(*name);
-            match versions.get(*name) {
-                Some(new) => new != *old && Some(new) != of_base,
-                None => of_base.is_some(),
-            }
-        };
-        let moved = r_versions.iter().filter(is_moved);
-        moved.map(|(name, _)| name.clone()).collect()
+    let inputs = Inputs {
+        request,
+        installed: &installed,
+        base_lock: &base_lock,
+        of_base: &of_base,
+        recipes: &recipes,
+        in_channels: &in_channels,
+        r_versions: &r_versions,
     };
-    // The moves that no request and no requirement of a used recipe explains.
-    let unexplained = |attempt: &Attempt<'_>| {
-        let mut names = moves(attempt);
-        names.retain(|name| !conda.contains(name) && !attempt.sources.has(name));
-        names
+    let requests = Requested {
+        plan: plan.clone(),
+        project,
+        conda,
     };
-    // A package of a channel can have a looser requirement than its release on CRAN.
-    let is_complete = |attempt: &Attempt<'_>| attempt.sources.are_satisfied(&attempt.records);
-    let sources = sources::sources(&recipes, &in_channels, &conda, &r_versions);
-    let first = if sources.of_channels.is_empty() {
-        None
-    } else {
-        sources::refuse_unmapped(&sources.builds)?;
-        let folder = dir.root().join("planned-channels");
-        Some(attempt(request, &plan, &project, &installed, sources, folder).await)
+    let (attempt, hosts) = match inputs.decide(&requests).await {
+        Err(PkgError::Conflict(conflict)) => {
+            let hint = inputs.hint(&conflict, requests).await;
+            let hint = hint.or_else(|| conflict.hint.clone());
+            return Err(PkgError::Conflict(Box::new(conflict.with_hint(hint))));
+        }
+        decided => decided?,
     };
     let Attempt {
         sources,
         for_solver,
         records,
         folder,
-    } = match first {
-        Some(Err(err)) if !matches!(err, PkgError::Conflict(_)) => return Err(err),
-        Some(Ok(first)) if is_complete(&first) && unexplained(&first).is_empty() => first,
-        first => {
-            let sources = sources::sources(&recipes, &BTreeSet::new(), &conda, &r_versions);
-            let refused = sources::refuse_unmapped(&sources.builds);
-            let (first, refused) = match (first, refused) {
-                // No build can correct the conflict with the packages of the channel.
-                (Some(Err(conflict)), Err(_)) => return Err(conflict),
-                (None, Err(refused)) => return Err(refused),
-                (Some(Ok(first)), Err(refused)) if !is_complete(&first) => return Err(refused),
-                (Some(Ok(first)), refused) => (Some(first), refused),
-                (None | Some(Err(_)), Ok(())) => (None, Ok(())),
-            };
-            let folder = dir.root().join("planned-builds");
-            let second = attempt(request, &plan, &project, &installed, sources, folder).await;
-            match (first, second) {
-                // Another request moves these packages, and not the package of a channel.
-                (Some(first), Ok(second))
-                    if is_complete(&first) && unexplained(&first).is_subset(&moves(&second)) =>
-                {
-                    first
-                }
-                (_, second) => {
-                    refused?;
-                    second?
-                }
-            }
-        }
-    };
+    } = attempt;
     let planned = dir.root().join("planned");
     fs::rename(&folder, &planned).map_err(|source| PkgError::Io {
         path: folder.display().to_string(),
         source,
     })?;
-    // `host` of a recipe is not in the solve. Thus the lock can have a version that `host` does not
-    // permit, and a channel with this version hides the other ones. And a package that the project
-    // built can be absent in the lock, although `host` needs it.
-    let names: BTreeSet<String> = versions_of(&records).map(|(name, _)| name).collect();
-    let is_absent =
-        |record: &&RepoDataRecord| !names.contains(record.package_record.name.as_normalized());
-    let own = for_solver.private.values().map(|package| &package.record);
-    let is_permitted = |record: &&RepoDataRecord| {
-        let package = &record.package_record;
-        let (name, version) = (package.name.as_normalized(), package.version.version());
-        !sources.builds.iter().any(|of| of.name() == name) && sources.permits(name, version)
+    plan.builds = sources::build_order(&sources.builds, &hosts)?;
+    let is_of_channel = |record: &&RepoDataRecord| {
+        let name = record.package_record.name.as_normalized();
+        !sources.builds.iter().any(|of| of.name() == name)
     };
-    let available = records.iter().chain(own.filter(is_absent));
-    let available: Vec<&RepoDataRecord> = available.filter(is_permitted).collect();
-    plan.builds = sources::build_order(&sources, &available)?;
+    let of_lock: BTreeMap<String, Version> = versions_of(&records).collect();
+    let mut of_recipes = Vec::new();
+    for PlannedBuild { name, .. } in &plan.builds {
+        let host = &hosts[name];
+        let moved = versions_of(host).filter_map(|(name, of_build)| {
+            let of_lock = of_lock.get(&name).filter(|of| **of != of_build)?.clone();
+            Some(MovedForBuild {
+                name,
+                of_lock,
+                of_build,
+            })
+        });
+        plan.moved.insert(name.clone(), moved.collect());
+        let host: Vec<&RepoDataRecord> = host.iter().filter(is_of_channel).collect();
+        let folder = format!("hosts/{name}");
+        let channels =
+            write_build_channels(&dir.build_in(), &folder, &host, &for_solver, plan.platform)?;
+        of_recipes.push(RecipeInput {
+            name: name.clone(),
+            channels,
+        });
+    }
 
     let is_built = |name: &str| plan.builds.iter().any(|build| build.name == name);
     for recipe in recipes.iter().filter(|recipe| !is_built(recipe.name())) {
@@ -267,14 +247,22 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         })?;
     }
     if !plan.builds.is_empty() {
-        let mut channels_of_build =
-            write_build_channels(&dir.build_in(), &available, &for_solver, plan.platform)?;
+        // For the packages that are not in the plan: the ones of the `build` section, and the ones
+        // that a package adds to a build (`run_exports`).
+        let locked: Vec<&RepoDataRecord> = records.iter().filter(is_of_channel).collect();
+        let mut channels_of_build = write_build_channels(
+            &dir.build_in(),
+            "locked",
+            &locked,
+            &for_solver,
+            plan.platform,
+        )?;
         for channel in channels {
             channels_of_build.push(strip_url_credentials(channel.base_url.url()).to_string());
         }
         BuildInput {
             platform: plan.platform,
-            recipes: plan.builds.iter().map(|build| build.name.clone()).collect(),
+            recipes: of_recipes,
             channels: channels_of_build,
         }
         .write(&dir.build_in())?;
@@ -286,6 +274,30 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     })
 }
 
+/// What an install asks for.
+#[derive(Clone)]
+struct Requested {
+    /// Without its builds.
+    plan: Plan,
+    project: ProjectFile,
+    /// The names of the requests for `default`.
+    conda: BTreeSet<String>,
+}
+
+/// What each solve of one install has in common.
+struct Inputs<'a> {
+    request: &'a PlanRequest,
+    installed: &'a Installed,
+    base_lock: &'a LockFile,
+    of_base: &'a BTreeMap<String, Version>,
+    recipes: &'a [Recipe],
+    /// The names of the recipes that a channel makes unnecessary.
+    in_channels: &'a BTreeSet<String>,
+    r_versions: &'a BTreeMap<String, Version>,
+}
+
+type Hosts = BTreeMap<String, Vec<RepoDataRecord>>;
+
 /// One solve of the project, with each R package from its place in `sources`.
 struct Attempt<'a> {
     sources: Sources<'a>,
@@ -294,41 +306,240 @@ struct Attempt<'a> {
     folder: PathBuf,
 }
 
-async fn attempt<'a>(
-    request: &PlanRequest,
-    plan: &Plan,
-    project: &ProjectFile,
-    installed: &Installed,
-    sources: Sources<'a>,
-    folder: PathBuf,
-) -> Result<Attempt<'a>> {
-    let dir = &request.dir;
-    let builds = sources.builds.iter();
-    let plan = Plan {
-        builds: builds.map(|recipe| recipe.build.clone()).collect(),
-        ..plan.clone()
-    };
-    let planned = planned_packages(dir, &plan, &sources.builds)?;
-    let mut for_solver = installed.clone();
-    for_solver.select(&plan, planned);
-    solve_into(
-        &folder,
-        &request.base_lock,
-        project.manifest()?,
-        request.config.clone(),
-        &request.cache_dir,
-        plan.platform,
-        for_solver.for_solver(&dir.root().join("private"), plan.platform)?,
-    )
-    .await?;
-    let lock = read_lockfile(&folder.join(PROJECT_LOCK))?;
-    let records = require_env_records(&lock, "default", plan.platform)?.conda;
-    Ok(Attempt {
-        sources,
-        for_solver,
-        records,
-        folder,
-    })
+impl<'a> Inputs<'a> {
+    async fn decide(&self, requests: &Requested) -> Result<(Attempt<'a>, Hosts)> {
+        let attempt = self.select(requests, true).await?;
+        let hosts = self.hosts(&attempt).await?;
+        Ok((attempt, hosts))
+    }
+
+    /// The packages of the channels when they are sufficient, else a build for each recipe.
+    async fn select(&self, requests: &Requested, keeps: bool) -> Result<Attempt<'a>> {
+        let Self {
+            recipes,
+            in_channels,
+            r_versions,
+            of_base,
+            ..
+        } = *self;
+        let conda = &requests.conda;
+        // The R packages that the solve moves. When no request needs a package of the project any
+        // more, the package is absent, or it goes back to the version of the base.
+        let moves = |attempt: &Attempt<'_>| -> BTreeSet<String> {
+            let versions: BTreeMap<String, Version> = versions_of(&attempt.records).collect();
+            let is_moved = |(name, old): &(&String, &Version)| {
+                let of_base = of_base.get(*name);
+                match versions.get(*name) {
+                    Some(new) => new != *old && Some(new) != of_base,
+                    None => of_base.is_some(),
+                }
+            };
+            let moved = r_versions.iter().filter(is_moved);
+            moved.map(|(name, _)| name.clone()).collect()
+        };
+        // The moves that no request and no requirement of a used recipe explains.
+        let unexplained = |attempt: &Attempt<'_>| {
+            let mut names = moves(attempt);
+            names.retain(|name| !conda.contains(name) && !attempt.sources.has(name));
+            names
+        };
+        // A package of a channel can have a looser requirement than its release on CRAN.
+        let is_complete = |attempt: &Attempt<'_>| {
+            let locked = versions_of(&attempt.records).collect();
+            attempt.sources.are_satisfied(&locked)
+        };
+        let sources = sources::sources(recipes, in_channels, conda, r_versions);
+        let first = if sources.of_channels.is_empty() {
+            None
+        } else {
+            sources::refuse_unmapped(&sources.builds)?;
+            let attempt = self.attempt(requests, sources, "planned-channels", keeps);
+            Some(attempt.await)
+        };
+        let first = match first {
+            Some(Err(err)) if !matches!(err, PkgError::Conflict(_)) => return Err(err),
+            Some(Ok(first)) if is_complete(&first) && unexplained(&first).is_empty() => {
+                return Ok(first);
+            }
+            first => first,
+        };
+        let sources = sources::sources(recipes, &BTreeSet::new(), conda, r_versions);
+        let refused = sources::refuse_unmapped(&sources.builds);
+        let (first, refused) = match (first, refused) {
+            // No build can correct the conflict with the packages of the channel.
+            (Some(Err(conflict)), Err(_)) => return Err(conflict),
+            (None, Err(refused)) => return Err(refused),
+            (Some(Ok(first)), Err(refused)) if !is_complete(&first) => return Err(refused),
+            (Some(Ok(first)), refused) => (Some(first), refused),
+            (None | Some(Err(_)), Ok(())) => (None, Ok(())),
+        };
+        let second = self
+            .attempt(requests, sources, "planned-builds", keeps)
+            .await;
+        match (first, second) {
+            // Another request moves these packages, and not the package of a channel.
+            (Some(first), Ok(second))
+                if is_complete(&first) && unexplained(&first).is_subset(&moves(&second)) =>
+            {
+                Ok(first)
+            }
+            (_, second) => {
+                refused?;
+                second
+            }
+        }
+    }
+
+    /// Without `keeps`, a channel can replace each package that the project built.
+    async fn attempt(
+        &self,
+        requests: &Requested,
+        sources: Sources<'a>,
+        folder: &str,
+        keeps: bool,
+    ) -> Result<Attempt<'a>> {
+        let request = self.request;
+        let dir = &request.dir;
+        let builds = sources.builds.iter();
+        let plan = Plan {
+            builds: builds.map(|recipe| recipe.build.clone()).collect(),
+            ..requests.plan.clone()
+        };
+        let planned = planned_packages(dir, &plan, &sources.builds)?;
+        let mut for_solver = self.installed.clone();
+        for_solver.select(&plan, planned);
+        if !keeps {
+            for_solver.are_replaceable = true;
+        }
+        let folder = dir.root().join(folder);
+        solve_into(
+            &folder,
+            &request.base_lock,
+            requests.project.manifest()?,
+            request.config.clone(),
+            &request.cache_dir,
+            plan.platform,
+            for_solver.for_solver(&dir.root().join("private"), plan.platform)?,
+        )
+        .await?;
+        let lock = read_lockfile(&folder.join(PROJECT_LOCK))?;
+        let records = require_env_records(&lock, "default", plan.platform)?.conda;
+        Ok(Attempt {
+            sources,
+            for_solver,
+            records,
+            folder,
+        })
+    }
+
+    /// The requests for packages of a channel that solve a conflict with packages that the project
+    /// built. A hint is never false, because `plan` ran the install with these requests.
+    async fn hint(&self, conflict: &SolveConflict, mut requests: Requested) -> Option<String> {
+        if conflict.root.environment != "default" {
+            return None;
+        }
+        let free = self.select(&requests, false).await.ok()?;
+        let generation = requests.plan.generation;
+        let is_own = |record: &&RepoDataRecord| is_own(&record.url, generation, "default");
+        let is_replaced = |old: &&RepoDataRecord| {
+            let name = &old.package_record.name;
+            let new = free
+                .records
+                .iter()
+                .find(|of| of.package_record.name == *name);
+            new.is_some_and(|new| !is_own(&new))
+        };
+        let names: Vec<String> = self
+            .installed
+            .default_records()
+            .filter(is_own)
+            .filter(is_replaced)
+            .map(|record| record.package_record.name.as_normalized().to_string())
+            .filter(|name| !requests.conda.contains(name))
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        for name in &names {
+            requests.project.request_conda(None, name).ok()?;
+            requests.conda.insert(name.clone());
+            requests.plan.roots.push(Root {
+                name: name.clone(),
+                source: Source::Conda,
+            });
+        }
+        self.decide(&requests).await.ok()?;
+        let arguments: Vec<String> = names.iter().map(|of| format!("--conda {of}")).collect();
+        Some(format!(
+            "the project built {}, and only a request replaces a package that the project built: add `{}` to the install",
+            names
+                .iter()
+                .map(|of| format!("`{of}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            arguments.join(" ")
+        ))
+    }
+
+    /// The packages that each build gets, by the name of its recipe.
+    async fn hosts(&self, attempt: &Attempt<'_>) -> Result<Hosts> {
+        let Attempt {
+            sources,
+            for_solver,
+            records,
+            ..
+        } = attempt;
+        let request = self.request;
+        let mut hosts = BTreeMap::new();
+        if sources.builds.is_empty() {
+            return Ok(hosts);
+        }
+        let build_of = |record: &&RepoDataRecord| {
+            let name = record.package_record.name.as_normalized();
+            sources.builds.iter().find(|of| of.name() == name)
+        };
+        let own = for_solver.private.values().map(|package| &package.record);
+        let (own, builds) = own.partition::<Vec<_>, _>(|record| build_of(record).is_none());
+        let is_planned = |record: &&RepoDataRecord| {
+            build_of(record)
+                .is_some_and(|of| of.has_version(record.package_record.version.version()))
+        };
+        let cache_dir = request.cache_dir.join("solve");
+        let solver = HostSolver::new(HostSolveInput {
+            base_lock: self.base_lock,
+            subdir: request.platform,
+            channels: &request.config.default,
+            cache_dir: &cache_dir,
+            lock: records.iter().collect(),
+            own,
+            builds: builds.into_iter().filter(is_planned).collect(),
+        })
+        .await?;
+        for recipe in &sources.builds {
+            let host = solver.solve(&recipe.host).await?.map_err(|reason| {
+                let reason: Vec<String> = reason.lines().map(sanitize_single_line).collect();
+                PkgError::Install(format!(
+                    "the project cannot build `{}` {}: no packages satisfy its `host`: {}",
+                    recipe.build.name,
+                    recipe.build.version,
+                    reason.join("\n")
+                ))
+            })?;
+            // `rattler-build` gives the package that this install builds to each build after it.
+            for record in &host {
+                let of_host = &record.package_record.version;
+                let build = build_of(&record).filter(|of| !of.has_version(of_host.version()));
+                if let Some(Recipe { build, .. }) = build {
+                    return Err(PkgError::Install(format!(
+                        "the project keeps `{}` {of_host}, which the build of `{}` {} permits, but this install builds {} for another package",
+                        build.name, recipe.build.name, recipe.build.version, build.version
+                    )));
+                }
+            }
+            hosts.insert(recipe.build.name.clone(), host);
+        }
+        Ok(hosts)
+    }
 }
 
 fn add_once(names: &mut BTreeSet<String>, name: String) -> Result<()> {
@@ -469,7 +680,7 @@ async fn run_generator(
     })?;
     refuse_other_base(&report.packages, of_base)?;
     for line in &report.report {
-        eprintln!("{}", crate::error::sanitize_single_line(line));
+        eprintln!("{}", sanitize_single_line(line));
     }
     Ok(report.packages)
 }

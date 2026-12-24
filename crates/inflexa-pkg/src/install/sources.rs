@@ -21,7 +21,7 @@ use crate::repodata::records_of;
 pub(super) struct Recipe {
     pub(super) build: PlannedBuild,
     pub(super) root: Option<Source>,
-    host: Vec<MatchSpec>,
+    pub(super) host: Vec<MatchSpec>,
     run: Vec<MatchSpec>,
     /// `run` as the recipe has it.
     depends: Vec<String>,
@@ -40,25 +40,18 @@ fn parse(requirement: &str) -> Result<MatchSpec> {
         .map_err(|err| PkgError::Install(format!("the requirement `{requirement}`: {err}")))
 }
 
-fn permits<'a>(
-    mut specs: impl Iterator<Item = &'a MatchSpec>,
-    name: &str,
-    version: &Version,
-) -> bool {
-    specs.all(|spec| {
-        let of = spec.version.as_ref();
-        exact_name(spec) != Some(name) || of.is_none_or(|of| of.matches(version))
-    })
+/// Whether a package with the name of `need` can have this version.
+fn permits(need: &MatchSpec, version: &Version) -> bool {
+    need.version.as_ref().is_none_or(|of| of.matches(version))
 }
 
 fn exact_name(spec: &MatchSpec) -> Option<&str> {
     spec.name.as_exact().map(PackageName::as_normalized)
 }
 
-/// The name in a requirement of a record.
-fn name_of_requirement(requirement: &str) -> &str {
-    let end = requirement.find([' ', '=', '<', '>', '!', '~', '[']);
-    &requirement[..end.unwrap_or(requirement.len())]
+/// Whether `requirement`, one of a record, is for the package `name`.
+fn is_for(requirement: &str, name: &str) -> bool {
+    PackageName::normalized_name_from_matchspec_str(requirement) == name
 }
 
 impl Recipe {
@@ -83,7 +76,7 @@ impl Recipe {
         &self.build.name
     }
 
-    fn has_version(&self, version: &Version) -> bool {
+    pub(super) fn has_version(&self, version: &Version) -> bool {
         Version::from_str(&self.build.version).is_ok_and(|own| own == *version)
     }
 
@@ -136,37 +129,22 @@ impl<'a> Sources<'a> {
         self.all().any(|recipe| recipe.name() == name)
     }
 
-    /// Each requirement, with the name of the package that has it. The install does not build a
-    /// package of a channel, thus its `host` does not count.
-    fn needs(&self) -> impl Iterator<Item = (&'a str, &'a MatchSpec)> {
-        let of_builds = self.builds.iter().copied();
-        let of_builds = of_builds.flat_map(|of| of.needs().map(|need| (of.name(), need)));
-        let of_channels = self.of_channels.iter().copied();
-        let of_channels = of_channels.flat_map(|of| of.run.iter().map(|need| (of.name(), need)));
-        of_builds.chain(of_channels)
-    }
-
     /// Whether `locked` satisfies the `run` requirements of each package of a channel that it has in
     /// the version of the recipe.
-    pub(super) fn are_satisfied(&self, locked: &[RepoDataRecord]) -> bool {
-        let versions: BTreeMap<&str, &Version> = locked
-            .iter()
-            .map(|record| &record.package_record)
-            .map(|package| (package.name.as_normalized(), package.version.version()))
-            .collect();
+    pub(super) fn are_satisfied(&self, locked: &BTreeMap<String, Version>) -> bool {
         let is_locked = |of: &&&Recipe| {
-            let version = versions.get(of.name());
+            let version = locked.get(of.name());
             version.is_some_and(|version| of.has_version(version))
         };
-        self.of_channels.iter().filter(is_locked).all(|of| {
-            let mut versions = versions.iter();
-            versions.all(|(name, version)| permits(of.run.iter(), name, version))
+        let mut needs = self
+            .of_channels
+            .iter()
+            .filter(is_locked)
+            .flat_map(|of| &of.run);
+        needs.all(|need| {
+            let version = exact_name(need).and_then(|name| locked.get(name));
+            version.is_none_or(|version| permits(need, version))
         })
-    }
-
-    /// Whether `version` of the package `name` satisfies each requirement.
-    pub(super) fn permits(&self, name: &str, version: &Version) -> bool {
-        permits(self.needs().map(|(_, need)| need), name, version)
     }
 }
 
@@ -183,7 +161,7 @@ pub(super) fn sources<'a>(
     let by_name: BTreeMap<&str, &Recipe> = recipes.iter().map(|of| (of.name(), of)).collect();
     let missing = |spec: &MatchSpec| {
         let need = *by_name.get(exact_name(spec)?)?;
-        let is_permitted = |version| permits(std::iter::once(spec), need.name(), version);
+        let is_permitted = |version| permits(spec, version);
         let is_given =
             conda.contains(need.name()) || project.get(need.name()).is_some_and(is_permitted);
         (!is_given).then_some(need)
@@ -245,7 +223,7 @@ pub(super) async fn in_channels(
         let mut of_r = package
             .depends
             .iter()
-            .filter(|spec| name_of_requirement(spec) == "r-base")
+            .filter(|spec| is_for(spec, "r-base"))
             .peekable();
         of_r.peek().is_some()
             && of_r.all(|spec| {
@@ -280,47 +258,41 @@ pub(super) async fn in_channels(
         .collect())
 }
 
-/// The builds in an order in which each one comes after each build that it needs, also through the
-/// packages of `available`, the ones that `plan` gives to the builds. A package of a channel that
-/// only `host` of a recipe names is not in `available`.
+/// The builds in an order in which each one comes after each build whose package is in its `host`.
 pub(super) fn build_order(
-    sources: &Sources<'_>,
-    available: &[&RepoDataRecord],
+    builds: &[&Recipe],
+    hosts: &BTreeMap<String, Vec<RepoDataRecord>>,
 ) -> Result<Vec<PlannedBuild>> {
-    let mut needs: BTreeMap<&str, Vec<&str>> = available
-        .iter()
-        .map(|record| {
-            let package = &record.package_record;
-            let depends = package.depends.iter();
-            let names = depends.map(|spec| name_of_requirement(spec)).collect();
-            (package.name.as_normalized(), names)
-        })
-        .collect();
-    for (name, need) in sources.needs() {
-        needs.entry(name).or_default().extend(exact_name(need));
-    }
-    let is_build = |name: &str| sources.builds.iter().any(|recipe| recipe.name() == name);
+    let names: BTreeSet<&str> = builds.iter().map(|recipe| recipe.name()).collect();
     let mut order = Vec::new();
-    for recipe in &sources.builds {
+    for recipe in builds {
         let name = recipe.name();
         let mut found = BTreeSet::from([name]);
         let mut next = vec![name];
         while let Some(by) = next.pop() {
-            for need in needs.get(by).into_iter().flatten() {
-                if *need == name {
+            let host = &hosts[by];
+            for package in host.iter().map(|record| &record.package_record) {
+                let need = package.name.as_normalized();
+                if need == name {
+                    // A package of the host can be the one that needs it.
+                    let needs = |of: &&RepoDataRecord| {
+                        let mut depends = of.package_record.depends.iter();
+                        depends.any(|depend| is_for(depend, name))
+                    };
+                    let between = host.iter().find(needs).filter(|_| by == name);
+                    let by = between.map_or(by, |of| of.package_record.name.as_normalized());
                     return Err(PkgError::Install(format!(
                         "the project cannot build `{name}` {}: it needs `{by}`, and `{by}` needs `{name}`. Request another version of one of the two packages",
                         recipe.build.version
                     )));
                 }
-                if found.insert(need) {
+                if names.contains(need) && found.insert(need) {
                     next.push(need);
                 }
             }
         }
         // A build needs more builds than each one that it needs.
-        let count = found.iter().filter(|name| is_build(name)).count();
-        order.push((count, recipe.build.clone()));
+        order.push((found.len(), recipe.build.clone()));
     }
     order.sort_by(|(a, first), (b, second)| (a, &first.name).cmp(&(b, &second.name)));
     Ok(order.into_iter().map(|(_, build)| build).collect())

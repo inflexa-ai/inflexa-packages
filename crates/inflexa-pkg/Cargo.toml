@@ -41,6 +41,7 @@ tokio = { workspace = true, features = ["process", "time", "io-util"] }
 toml.workspace = true
 url.workspace = true
 walkdir.workspace = true
+yaml_serde.workspace = true
 uv-cache.workspace = true
 uv-client.workspace = true
 uv-configuration.workspace = true

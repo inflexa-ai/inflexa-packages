@@ -36,8 +36,11 @@ pub struct CondaSolveInput<'a> {
     pub r2_channel: Option<&'a Channel>,
     /// It comes before each other channel.
     pub private_channel: Option<&'a Channel>,
-    /// The `previous_records` that no channel can replace with the same version.
+    /// The `previous_records` that the project built. A channel replaces one of them only with a newer
+    /// version, and the base only with its own version.
     pub kept: Option<&'a BTreeMap<PackageName, Version>>,
+    /// The rule of `kept` does not hold.
+    pub are_replaceable: bool,
     pub virtual_packages: &'a [GenericVirtualPackage],
     pub base_records: &'a [RepoDataRecord],
     /// Each one is preferred to the base record of its name.
@@ -304,13 +307,23 @@ struct CondaRoot<'a> {
 }
 
 impl<'a> CondaRoot<'a> {
-    /// Whether the package of the project counts, and not this one with its version. `locked` has the
-    /// package of the project, thus it is a candidate. It hides no channel: strict priority reads only
-    /// the records of the channels.
+    /// Whether the package of the project counts, and not this one of a channel, which has the same
+    /// version or an older one. `locked` has the package of the project, thus it is a candidate. It
+    /// hides no channel: strict priority reads only the records of the channels.
     fn is_kept(&self, record: &RepoDataRecord) -> bool {
         let package = &record.package_record;
+        let version = package.version.version();
+        let is_of_base = || {
+            let base = self.base_versions.get(&package.name);
+            base.is_some_and(|base| base.version() == version)
+        };
         let kept = self.input.kept.and_then(|kept| kept.get(&package.name));
-        kept.is_some_and(|kept| kept == package.version.version())
+        if self.input.are_replaceable {
+            let private = self.input.private_channel;
+            let private = private.map(|channel| channel.base_url.to_string());
+            return kept == Some(version) && record.channel == private;
+        }
+        kept.is_some_and(|kept| version == kept || (version < kept && !is_of_base()))
     }
 
     /// The conflict of `items`, which cannot solve.
@@ -421,14 +434,7 @@ impl<'a> CondaRoot<'a> {
                 }
                 RootSpec::Project(index) => self.input.requested[*index].clone(),
                 RootSpec::Base(name) => MatchSpec::from(name.clone()),
-                RootSpec::Pinned(name) => {
-                    let mut spec = MatchSpec::from(name.clone());
-                    spec.version = Some(VersionSpec::Exact(
-                        EqualityOperator::Equals,
-                        self.base_versions[name].version().clone(),
-                    ));
-                    spec
-                }
+                RootSpec::Pinned(name) => pinned(name, self.base_versions[name].version()),
             })
             .collect();
         let is_candidate = |record: &RepoDataRecord| {
@@ -442,8 +448,10 @@ impl<'a> CondaRoot<'a> {
         match run_resolvo(
             repodata,
             &self.locked,
+            &[],
             self.input.virtual_packages,
             &specs,
+            Vec::new(),
             is_candidate,
         ) {
             Ok(records) => Ok(Ok(records)),
@@ -634,7 +642,7 @@ fn preserve_base_purls(solved: &mut [RepoDataRecord], base_records: &[RepoDataRe
     }
 }
 
-async fn build_sources(
+pub(super) async fn build_sources(
     gateway: &Gateway,
     r2_channel: Option<&Channel>,
     channels: &[Channel],
@@ -742,11 +750,23 @@ fn build_specs(requested: &[MatchSpec], unused_names: &[PackageName]) -> Vec<Mat
     specs
 }
 
-fn run_resolvo(
+pub(super) fn pinned(name: &PackageName, version: &Version) -> MatchSpec {
+    let mut spec = MatchSpec::from(name.clone());
+    spec.version = Some(VersionSpec::Exact(
+        EqualityOperator::Equals,
+        version.clone(),
+    ));
+    spec
+}
+
+/// `more` are candidates beside the ones of the channels. A package of `constraints` can be absent.
+pub(super) fn run_resolvo(
     repodata: &[RepoData],
     locked_records: &[&RepoDataRecord],
+    more: &[&RepoDataRecord],
     virtual_packages: &[GenericVirtualPackage],
     specs: &[MatchSpec],
+    constraints: Vec<MatchSpec>,
     is_candidate: impl Fn(&RepoDataRecord) -> bool,
 ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
     let available = repodata
@@ -756,10 +776,10 @@ fn run_resolvo(
         available_packages: available,
         locked_packages: locked_records.to_vec(),
         pinned_packages: Vec::new(),
-        additional_packages: Vec::new(),
+        additional_packages: more.to_vec(),
         virtual_packages: virtual_packages.to_vec(),
         specs: specs.to_vec(),
-        constraints: Vec::new(),
+        constraints,
         timeout: None,
         channel_priority: ChannelPriority::Strict,
         exclude_newer: None,
@@ -772,7 +792,7 @@ fn run_resolvo(
     Ok(result.records)
 }
 
-fn keep_maximal_unused(
+pub(super) fn keep_maximal_unused(
     kept: &mut Vec<PackageName>,
     candidates: &[PackageName],
     is_solvable: &dyn Fn(&[PackageName]) -> Result<bool>,
@@ -949,6 +969,7 @@ mod tests {
                 r2_channel: None,
                 private_channel: None,
                 kept: None,
+                are_replaceable: false,
                 virtual_packages: &[],
                 base_records,
                 previous_records: &[],

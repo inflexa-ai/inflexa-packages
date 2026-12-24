@@ -9,6 +9,8 @@ build:
       mkdir -p "$PREFIX/bin"
       printf '#!/bin/sh\nkill -9 $$\n' > "$PREFIX/bin/crash"
       chmod 755 "$PREFIX/bin/crash"
+requirements:
+  host: [_r-mutex]
 about:
   license: Apache-2.0
   summary: A package that does not load

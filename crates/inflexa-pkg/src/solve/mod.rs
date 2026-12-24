@@ -1,6 +1,7 @@
 mod conda;
 mod explain;
 mod hint;
+mod host;
 mod pypi;
 mod result;
 
@@ -28,6 +29,7 @@ use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, conda_root, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
+pub(crate) use crate::solve::host::{HostSolveInput, HostSolver};
 pub(crate) use crate::solve::pypi::pypi_names;
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
 pub use crate::solve::result::{
@@ -57,8 +59,10 @@ pub struct InstalledProject {
     /// environments, and the lock of a named environment has the place in its own folder.
     pub private_channel: Option<Channel>,
     /// The packages of `default` that the project built and that no request replaces. No channel
-    /// gives one of them in the version that the project has.
+    /// gives one of them in the same version or in an older one.
     pub kept: BTreeMap<PackageName, Version>,
+    /// The rule of `kept` does not hold: `plan` finds the packages that a request could replace.
+    pub are_replaceable: bool,
     pub environments: Vec<InstalledEnv>,
 }
 
@@ -262,6 +266,7 @@ impl ProjectSolver<'_> {
                     r2_channel: self.config.default.r2_channel.as_ref(),
                     private_channel,
                     kept: (env_name == "default").then_some(&self.installed.kept),
+                    are_replaceable: self.installed.are_replaceable,
                     virtual_packages: &target.virtual_packages,
                     base_records: &base_conda,
                     previous_records: previous_conda,
@@ -353,6 +358,7 @@ impl ProjectSolver<'_> {
                     r2_channel: None,
                     private_channel: None,
                     kept: None,
+                    are_replaceable: false,
                     virtual_packages: &target.virtual_packages,
                     base_records: &base_conda,
                     previous_records: previous_conda,

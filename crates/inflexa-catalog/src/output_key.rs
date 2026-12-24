@@ -6,11 +6,14 @@
 
 use std::path::{Path, PathBuf};
 
+use inflexa_pkg::rendered::parse_rendered;
 use walkdir::WalkDir;
 
 use crate::dag_common::{is_valid_platform, sha256_bytes, sha256_file};
-use crate::rendered::{MAX_RENDERED_BYTES, parse_rendered};
 use crate::{CatalogError, Result, read_file_bounded};
+
+/// The render of one wave holds each package of each environment of its recipes.
+pub(crate) const MAX_RENDERED_BYTES: usize = 512 * 1024 * 1024;
 
 /// The inputs that are the same for each recipe of a build.
 #[derive(Debug, Clone)]
@@ -45,7 +48,9 @@ pub fn output_keys(
         }
     }
     let text = read_file_bounded(rendered, MAX_RENDERED_BYTES)?;
-    let outputs = parse_rendered(&text, &rendered.display().to_string())?;
+    let outputs = parse_rendered(&text).map_err(|err| {
+        CatalogError::Dag(format!("invalid render {}: {err}", rendered.display()))
+    })?;
 
     let mut common = vec![
         format!("image {}", inputs.image),

@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages strangers rebuild)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages strangers rebuild channel)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -45,12 +45,15 @@ fail() {
   exit 1
 }
 
-# recipe <folder> <name> <version> [<need> [<seen>]]: a package that keeps the version of <seen> that
-# its build saw, which is <need> when it is absent.
+# recipe <folder> <name> <version> [<need> [<seen> [<run>]]]: a package that keeps the version of
+# <seen> that its build saw. <seen> and <run> are <need> when they are absent.
 recipe() {
-  local need="${4:-}" seen="${5:-${4:-}}"
-  mkdir "${tmp}/context/recipes/$1"
-  cat >"${tmp}/context/recipes/$1/recipe.yaml" <<EOF
+  local need="${4:-}" seen="${5:-${4:-}}" run="${6:-${4:-}}"
+  # `lock` refuses an archive with an empty `host`. This package of the base is small.
+  local host="${need:+r-${need}}"
+  host="${host:-_r-mutex}"
+  mkdir -p "${tmp}/context/$1"
+  cat >"${tmp}/context/$1/recipe.yaml" <<EOF
 package:
   name: r-$2
   version: "$3"
@@ -62,8 +65,8 @@ build:
       echo "$3" > "\$PREFIX/share/$2/version"
       ${seen:+cp \$PREFIX/share/${seen}/version \$PREFIX/share/$2/saw}
 requirements:
-  host: [${need:+r-${need}}]
-  run: [${need:+r-${need}}]
+  host: [${host}]
+  run: [${run:+r-${run}}]
 about:
   license: Apache-2.0
 EOF
@@ -74,11 +77,20 @@ build_images() {
   cp -- "${pkg_bin}" "${tmp}/context/inflexa-pkg"
   cp -- "${recipes_bin}" "${tmp}/context/inflexa-r-recipes"
   cp -R -- "${root}/r-lock.json" "${root}/check-exceptions.toml" "${here}/recipes" "${here}/fake-generate.sh" "${tmp}/context/"
-  recipe zdep-old zdep 1.0
-  recipe zdep-new zdep 1.1
-  recipe x x 1.0 zdep
-  recipe aother aother 1.0 x zdep
-  recipe direct direct 1.0 zdep
+  recipe recipes/zdep-old zdep 1.0
+  recipe recipes/zdep-new zdep 1.1
+  recipe recipes/x x 1.0 zdep
+  recipe recipes/aother aother 1.0 x zdep
+  recipe recipes/direct direct 1.0 zdep
+  # The channel has `r-mid` in an older version than its recipe, and `r-zdep` in a newer version
+  # than the project.
+  recipe recipes/demo demo 1.0 headers zdep zdep
+  recipe recipes/headers headers 2.0 mid
+  recipe recipes/mid mid 2.0 "zdep >=1.1" zdep
+  echo "headers mid zdep-new" >"${tmp}/context/recipes/demo/closure"
+  recipe channel/headers headers 2.0 "" "" "mid, r-base"
+  recipe channel/mid mid 1.0 "" "" "zdep, r-base"
+  recipe channel/zdep zdep 1.1 "" "" base
   cat >"${tmp}/context/Dockerfile" <<EOF
 FROM ${DEFAULT_RUNTIME_IMAGE} AS runtime
 COPY --chmod=0755 inflexa-pkg /usr/local/bin/
@@ -86,8 +98,12 @@ COPY check-exceptions.toml /usr/local/share/inflexa/
 FROM ${DEFAULT_PROVISIONER_IMAGE} AS provisioner
 COPY --chmod=0755 inflexa-pkg inflexa-r-recipes /usr/local/bin/
 COPY r-lock.json /usr/local/share/inflexa/
+FROM provisioner AS channel
+COPY channel /tmp/channel
+RUN rattler-build build --no-config --recipe-dir /tmp/channel --output-dir /tmp/out && chmod -R a+rX /tmp/out
 FROM provisioner AS hostile
 COPY recipes /recipes
+COPY --from=channel /tmp/out /channel
 COPY --chmod=0755 fake-generate.sh /usr/local/bin/inflexa-r-recipes
 EOF
   docker build --quiet --target runtime --tag "${runtime}" "${tmp}/context"
@@ -275,6 +291,20 @@ case_rebuild() {
   GITHUB_TOKEN=canary install rebuild-second rebuild --cran aother --cran direct --cran zdep-new
   saw="$(use rebuild/gen-2 default bash -c 'cd /opt/env/share && cat zdep/version direct/saw aother/saw x/saw' | tr '\n' ' ')"
   [[ "${saw}" == "1.1 1.1 1.1 1.0 " ]] || fail "the versions of zdep, and of zdep in direct, aother, and x: ${saw}"
+}
+
+# Only the solver knows that the build of `demo` can have the `r-zdep` of the project: the recipe of
+# `r-mid` does not permit it, and the package of the channel does.
+case_channel() {
+  local image="${hostile}" saw
+  cat >"${tmp}/channels.toml" <<EOF
+[default]
+conda_channels = ["file:///channel", "https://conda.anaconda.org/conda-forge"]
+EOF
+  GITHUB_TOKEN=canary install channel-first channel --cran zdep-old
+  GITHUB_TOKEN=canary install channel-second channel --config "${tmp}/channels.toml" --cran demo
+  saw="$(use channel/gen-2 default bash -c 'cd /opt/env/share && cat zdep/version demo/saw' | tr '\n' ' ')"
+  [[ "${saw}" == "1.0 1.0 " ]] || fail "the versions of zdep, and of zdep in demo: ${saw}"
 }
 
 case "$(docker version --format '{{.Server.Arch}}')" in

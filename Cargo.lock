@@ -2555,6 +2555,7 @@ dependencies = [
  "uv-types",
  "uv-workspace",
  "walkdir",
+ "yaml_serde",
  "zip",
  "zstd",
 ]

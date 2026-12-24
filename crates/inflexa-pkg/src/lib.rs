@@ -13,6 +13,7 @@ pub mod lockfile;
 pub mod materialize;
 pub mod output;
 pub mod project;
+pub mod rendered;
 pub mod repodata;
 pub mod sbom;
 pub mod solve;

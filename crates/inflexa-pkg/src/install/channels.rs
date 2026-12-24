@@ -37,6 +37,8 @@ pub(super) struct Installed {
     /// The packages of `default` that the project built before and that this install keeps, when the
     /// solver does not need another version.
     kept: BTreeMap<PackageName, Version>,
+    /// A channel can replace the packages of `kept`, as with a request for each one.
+    pub(super) are_replaceable: bool,
 }
 
 impl Installed {
@@ -66,6 +68,7 @@ impl Installed {
             environments,
             names,
             kept: BTreeMap::new(),
+            are_replaceable: false,
         })
     }
 
@@ -152,6 +155,7 @@ impl Installed {
         Ok(InstalledProject {
             private_channel,
             kept: self.kept.clone(),
+            are_replaceable: self.are_replaceable,
             environments: self.environments.clone(),
         })
     }
@@ -325,15 +329,17 @@ fn add_packages(
     Ok(())
 }
 
-/// Write the channels of the build below `dir`, with the highest priority first: the packages of
-/// `records` that the project built, with their archives, and then the other ones, one channel for
-/// each place that they come from. The result has the path of each channel in `dir`.
+/// Write channels of the build to `folder` in `input`, with the highest priority first: the packages
+/// of `records` that the project built, with their archives, and then the other ones, one channel for
+/// each place that they come from. The result has the path of each channel in `input`.
 pub(super) fn write_build_channels(
-    dir: &Path,
+    input: &Path,
+    folder: &str,
     records: &[&RepoDataRecord],
     installed: &Installed,
     platform: Subdir,
 ) -> Result<Vec<String>> {
+    let dir = input.join(folder);
     let archives: BTreeMap<&Url, &Path> = installed
         .private
         .values()
@@ -356,7 +362,7 @@ pub(super) fn write_build_channels(
         for (subdir, records) in subdirs {
             write_repodata(&dir.join("private"), &subdir, None, records)?;
         }
-        channels.push("private".to_string());
+        channels.push(format!("{folder}/private"));
     }
 
     let mut sources: BTreeMap<Url, BTreeMap<String, RepodataRecords>> = BTreeMap::new();
@@ -377,7 +383,7 @@ pub(super) fn write_build_channels(
             let base_url = format!("{channel}{subdir}/");
             write_repodata(&dir.join(&name), &subdir, Some(&base_url), records)?;
         }
-        channels.push(name);
+        channels.push(format!("{folder}/{name}"));
     }
     Ok(channels)
 }

@@ -22,10 +22,18 @@ const BUILDER: &str = "rattler-build";
 #[serde(deny_unknown_fields)]
 pub(super) struct BuildInput {
     pub(super) platform: Subdir,
-    /// The names of the recipes. Each one comes after the recipes of the packages that it needs.
-    pub(super) recipes: Vec<String>,
-    /// A URL, or the path of a channel in the input folder. The first one has the highest
-    /// priority.
+    /// Each one comes after the recipes of the packages that it needs.
+    pub(super) recipes: Vec<RecipeInput>,
+    /// The channels of each recipe, after its own ones: a URL, or a path in the input folder. The
+    /// first one has the highest priority.
+    pub(super) channels: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecipeInput {
+    pub(super) name: String,
+    /// The channels with the `host` that the plan solved, and with nothing else.
     pub(super) channels: Vec<String>,
 }
 
@@ -86,20 +94,25 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
     .map(OsString::from)
     .into();
     args.push(work.path().into());
-    for channel in channels {
-        let channel = if channel.contains("://") {
-            channel
-        } else {
-            local_channel(&input.join(channel))?.base_url.to_string()
-        };
-        args.extend(["--channel".into(), channel.into()]);
-    }
-    // One run for each recipe. In one run for all of them, the builder does not see that a recipe
-    // needs another one through a package of a channel. The output folder is the first channel of
-    // each run, thus a build gets the packages before it.
-    for recipe in recipes {
+    // One run for each recipe, because each one has its own channels. The output folder is the first
+    // channel of each run, thus a build gets the packages before it.
+    for RecipeInput {
+        name: recipe,
+        channels: of_recipe,
+    } in recipes
+    {
+        let mut of_run: Vec<OsString> = Vec::new();
+        for channel in of_recipe.iter().chain(&channels) {
+            let channel = if channel.contains("://") {
+                channel.clone()
+            } else {
+                local_channel(&input.join(channel))?.base_url.to_string()
+            };
+            of_run.extend(["--channel".into(), channel.into()]);
+        }
         let status = Command::new(BUILDER)
             .args(&args)
+            .args(of_run)
             .arg("--recipe")
             .arg(input.join(RECIPES_DIR).join(&recipe).join("recipe.yaml"))
             .stdin(Stdio::null())
