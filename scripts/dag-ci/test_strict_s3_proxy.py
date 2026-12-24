@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,6 +27,25 @@ class StrictS3ProxyTests(unittest.TestCase):
         for bad_im in (None, "", "*", '""', '"""', 'W/"abc"', '"a", "b"', '"a""b"', "abc"):
             reason = proxy.check_strict_rules("PUT", path, host, bucket, bad_im, None)
             self.assertIsNotNone(reason, f"expected rejection for If-Match={bad_im!r}")
+
+    def test_source_put_requires_if_none_match_star(self) -> None:
+        bucket = "inflexa-test"
+        path = f"/{bucket}/noarch/a-1-0.source.tar.gz"
+        self.assertIsNone(proxy.check_strict_rules("PUT", path, "127.0.0.1:9000", bucket, None, "*"))
+        for if_match in (None, '"etag"'):
+            self.assertIsNotNone(proxy.check_strict_rules("PUT", path, "127.0.0.1:9000", bucket, if_match, None))
+
+    def test_a_fault_applies_to_the_first_matching_requests_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "faults"
+            faults = proxy.Faults(path)
+            self.assertIsNone(faults.take("PUT", "/b/README.txt"))
+            path.write_text("PUT README.txt 403 2\nGET .source.tar.gz reset 1\n", encoding="utf-8")
+            self.assertIsNone(faults.take("GET", "/b/README.txt"))
+            self.assertIsNone(faults.take("PUT", "/b/noarch/a-1-0.source.tar.gz"))
+            self.assertEqual([faults.take("PUT", "/b/README.txt?x=1") for _ in range(3)], ["403", "403", None])
+            self.assertEqual(faults.take("GET", "/b/noarch/a-1-0.source.tar.gz"), "reset")
+            self.assertIsNone(faults.take("GET", "/b/noarch/a-1-0.source.tar.gz"))
 
     def test_conda_put_requires_if_none_match_star_and_path_style(self) -> None:
         bucket = "inflexa-test"

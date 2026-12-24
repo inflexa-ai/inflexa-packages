@@ -579,6 +579,7 @@ fn the_publication_needs_the_success_of_each_job() {
             ..PUBLISHES
         }
         .results(&workflow);
+        assert_eq!(results["publish-dry-run"], "skipped");
         assert_eq!(results["publish"], "success", "arm64_waits {arm64_waits}");
         assert_eq!(
             results["smoke-live"], "success",
@@ -589,6 +590,7 @@ fn the_publication_needs_the_success_of_each_job() {
             "plan",
             "build-inflexa-pkg-amd64",
             "build-inflexa-pkg-arm64",
+            "sources",
             "precheck",
             "build-amd64",
             arm64,
@@ -653,7 +655,11 @@ fn the_later_jobs_of_a_dry_run_run_after_a_failed_recipe() {
             ..PUBLISHES
         }
         .results(&workflow);
-        for job in ["catalog-gate-amd64", "catalog-gate-arm64"] {
+        for job in [
+            "catalog-gate-amd64",
+            "catalog-gate-arm64",
+            "publish-dry-run",
+        ] {
             assert_eq!(results[job], "success", "arm64_waits {arm64_waits}: {job}");
         }
 
@@ -665,8 +671,42 @@ fn the_later_jobs_of_a_dry_run_run_after_a_failed_recipe() {
             ..PUBLISHES
         }
         .results(&workflow);
-        for job in ["build-arm64", "catalog-gate-amd64", "catalog-gate-arm64"] {
+        for job in [
+            "build-arm64",
+            "catalog-gate-amd64",
+            "catalog-gate-arm64",
+            "publish-dry-run",
+        ] {
             assert_eq!(results[job], "skipped", "arm64_waits {arm64_waits}: {job}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_download_of_the_sources_stops_the_publication_and_no_build() {
+    let workflow = Sandbox::new().workflow;
+    for mode in ["dry-run", "production"] {
+        for (arm64_waits, arm64) in [("false", "build-arm64-now"), ("true", "build-arm64")] {
+            let results = Dispatch {
+                mode,
+                arm64_waits,
+                results: &[("sources", "failure")],
+                ..PUBLISHES
+            }
+            .results(&workflow);
+            for (job, expected) in [
+                ("build-amd64", "success"),
+                (arm64, "success"),
+                ("catalog-gate-amd64", "success"),
+                ("catalog-gate-arm64", "success"),
+                ("publish", "skipped"),
+                ("publish-dry-run", "skipped"),
+            ] {
+                assert_eq!(
+                    results[job], expected,
+                    "{mode}, arm64_waits {arm64_waits}: {job}"
+                );
+            }
         }
     }
 }
@@ -1352,5 +1392,65 @@ fn only_the_search_for_records_can_read_the_runs() {
                 .collect()
         });
         assert_eq!(permissions, expected, "{name:?}");
+    }
+}
+
+/// Scenario: A dry run of the publication writes nothing.
+#[test]
+fn a_dry_run_runs_the_script_of_the_publication_without_a_secret() {
+    let sandbox = Sandbox::new();
+    let dry_run = &sandbox.workflow["jobs"]["publish-dry-run"];
+    assert!(dry_run["environment"].is_null());
+    let text = yaml_serde::to_string(dry_run).expect("text of the job");
+    assert!(!text.contains("secrets."), "{text}");
+
+    let publish_step = "Verify manifests & publish write-once archives to R2";
+    let dry_run_step = "Verify manifests & print each object of the publication";
+    let script = |job: &str, name: &str| {
+        let mut steps = sandbox.steps(job).iter();
+        let step = steps.find(|step| step["name"].as_str() == Some(name));
+        step.unwrap_or_else(|| panic!("{job} has no step `{name}`"))["run"].clone()
+    };
+    assert_eq!(
+        script("publish", publish_step),
+        script("publish-dry-run", dry_run_step)
+    );
+
+    sandbox.script(
+        "scripts/dag-ci/publish.sh",
+        r#"#!/usr/bin/env bash
+echo " $* " > "${RUNNER_TEMP}/publish-args"
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--effective-manifest-out" ]]; then echo a > "$2"; fi
+  # The artifact of a run without packages has no folder `sources`, because an upload drops an empty one.
+  if [[ "$1" == "--sources-dir" && ! -d "$2" ]]; then exit 1; fi
+  shift
+done
+"#,
+    );
+    for (prefix, expected) in [("", None), ("ci/x", Some(" --prefix ci/x "))] {
+        let env = [
+            ("PUBLISH_MODE", "dry-run"),
+            ("TEST_PREFIX", prefix),
+            ("NOARCH_MANIFEST_SHA256", "digest"),
+            ("X64_MANIFEST_SHA256", "digest"),
+            ("ARM64_MANIFEST_SHA256", "digest"),
+            ("AMD64_RECONCILED_SHA256", "digest"),
+            ("ARM64_RECONCILED_SHA256", "digest"),
+            ("SOURCES_MANIFEST_SHA256", "sources-digest"),
+        ];
+        let run = sandbox.run("publish-dry-run", dry_run_step, &env);
+        assert_eq!(run.code, Some(0), "{}", run.text);
+        let args = fs::read_to_string(sandbox.temp("publish-args")).expect("publish arguments");
+        let sources = format!("{}/stage/sources-art", sandbox.temp("").display());
+        for arg in [
+            " --publish-mode dry-run ".to_string(),
+            format!(" --sources-dir {sources}/sources "),
+            format!(" --sources-manifest sources-digest:{sources}/manifest-sources.sha256 "),
+        ] {
+            assert!(args.contains(&arg), "{arg}: {args}");
+        }
+        assert_eq!(args.contains(" --prefix "), expected.is_some(), "{args}");
+        assert!(expected.is_none_or(|arg| args.contains(arg)), "{args}");
     }
 }

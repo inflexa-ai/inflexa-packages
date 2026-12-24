@@ -11,8 +11,12 @@ name: Packages DAG CI & R2 Publish
 #   finds a file that it depends on.
 # - `precheck` solves the environments of each planned recipe on a GitHub-hosted runner, for both
 #   arches. No builder starts before it passes. It reports each failure in one run.
-# - `plan`, `precheck`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `build-arm64-now`,
-#   `passed-gates`, `catalog-gate-*`, `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
+# - `sources` gets the source archive of each planned package on a GitHub-hosted runner, beside the
+#   builds. `publish` writes each source before the first package. In `dry-run` mode, `publish-dry-run`
+#   does the checks of `publish.sh` and prints each object, with no credentials.
+# - `plan`, `precheck`, `sources`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `build-arm64-now`,
+#   `passed-gates`, `catalog-gate-*`, `publish`, `publish-dry-run`, and `smoke-live` run on
+#   `workflow_dispatch` only. Builders share
 #   per-builder non-canceling concurrency groups, verify SHA-256 digests of the
 #   hosted static musl `inflexa-pkg` and `inflexa-catalog` artifacts, keep
 #   archive-only branch-scoped caches (a run that publishes has zero build-output caches, C295), and
@@ -429,6 +433,52 @@ jobs:
           name: dag-plan
           path: ${{ runner.temp }}/plan/
           if-no-files-found: error
+          retention-days: 1
+
+  # No build needs this job, thus the download adds no time to a run.
+  sources:
+    name: Get the source archive of each planned package
+    needs: [plan, build-inflexa-pkg-amd64]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      manifest_sha256: ${{ steps.sources.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dag-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inflexa-pkg-linux-64
+          path: ${{ runner.temp }}/bin
+
+      - name: Get each source and write the manifest
+        id: sources
+        env:
+          INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          catalog_bin="${RUNNER_TEMP}/bin/inflexa-catalog"
+          printf '%s  %s\n' "${INFLEXA_CATALOG_SHA256}" "${catalog_bin}" | sha256sum --check --quiet
+          chmod 0755 "${catalog_bin}"
+          mkdir "${RUNNER_TEMP}/art-sources"
+          manifest="${RUNNER_TEMP}/art-sources/manifest-sources.sha256"
+          "${catalog_bin}" fetch-sources \
+            --recipes-dir "${RUNNER_TEMP}/plan/recipes-linux-64" \
+            --recipes-dir "${RUNNER_TEMP}/plan/recipes-linux-aarch64" \
+            --out-dir "${RUNNER_TEMP}/art-sources/sources" \
+            --manifest-out "${manifest}"
+          echo "manifest_sha256=$(sha256sum "${manifest}" | awk '{print $1}')" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-sources
+          path: ${{ runner.temp }}/art-sources/
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 1
 
   precheck:
@@ -1082,24 +1132,25 @@ jobs:
 
   publish:
     name: Publish verified .conda archives to R2
-    needs: [plan, build-amd64, build-arm64, build-arm64-now, catalog-gate-amd64, catalog-gate-arm64, build-inflexa-pkg-amd64]
+    needs: [plan, sources, build-amd64, build-arm64, build-arm64-now, catalog-gate-amd64, catalog-gate-arm64, build-inflexa-pkg-amd64]
     # One of the two arm64 builds is always skipped, and an `if` without a status function is false after
     # a skipped job. Thus this `if` names the result of each job.
     if: >-
       ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_mode != 'dry-run'
-      && needs.plan.result == 'success' && needs.build-inflexa-pkg-amd64.result == 'success' && needs.build-amd64.result == 'success'
+      && needs.plan.result == 'success' && needs.sources.result == 'success' && needs.build-inflexa-pkg-amd64.result == 'success' && needs.build-amd64.result == 'success'
       && (needs.build-arm64.result == 'success' || needs.build-arm64-now.result == 'success')
       && needs.catalog-gate-amd64.result == 'success' && needs.catalog-gate-arm64.result == 'success' }}
     environment: r2-publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     concurrency:
       group: packages-r2-publish
       cancel-in-progress: false
     outputs:
       effective_manifest_sha256: ${{ steps.publish.outputs.effective_manifest_sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &publish_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1112,12 +1163,14 @@ jobs:
       - name: Install SHA-256-locked rattler-build and rattler-index without credentials
         run: bash scripts/dag-ci/install-publish-tools.sh "${RUNNER_TEMP}/publish-tools"
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &publish_binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: inflexa-pkg-linux-64
           path: ${{ runner.temp }}/bin
 
-      - name: Verify hosted static inflexa-catalog binary digest without credentials
+      - &publish_binary_digest
+        name: Verify hosted static inflexa-catalog binary digest without credentials
         env:
           INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
         run: |
@@ -1125,25 +1178,35 @@ jobs:
           printf '%s  %s\n' "${INFLEXA_CATALOG_SHA256}" "${RUNNER_TEMP}/bin/inflexa-catalog" | sha256sum --check --quiet
           chmod 0755 "${RUNNER_TEMP}/bin/inflexa-catalog"
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &publish_plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dag-plan
           path: ${{ runner.temp }}/plan
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &publish_noarch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packages-noarch
           path: ${{ runner.temp }}/stage/noarch-art
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &publish_linux_64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packages-linux-64
           path: ${{ runner.temp }}/stage/linux-64-art
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &publish_linux_aarch64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packages-linux-aarch64
           path: ${{ runner.temp }}/stage/linux-aarch64-art
+
+      - &publish_sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-sources
+          path: ${{ runner.temp }}/stage/sources-art
 
       - name: Verify manifests & publish write-once archives to R2
         id: publish
@@ -1156,15 +1219,19 @@ jobs:
           ARM64_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256 }}
           AMD64_RECONCILED_SHA256: ${{ needs.build-amd64.outputs.reconciled_manifest_sha256 }}
           ARM64_RECONCILED_SHA256: ${{ needs.build-arm64.outputs.reconciled_manifest_sha256 || needs.build-arm64-now.outputs.reconciled_manifest_sha256 }}
+          SOURCES_MANIFEST_SHA256: ${{ needs.sources.outputs.manifest_sha256 }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           S3_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
+        run: &publish_script |
           set -euo pipefail
           unset S3_ENDPOINT_URL
           pkg_stage="${RUNNER_TEMP}/packages"
-          mkdir -p "${pkg_stage}"
+          sources_dir="${RUNNER_TEMP}/stage/sources-art/sources"
+          # An artifact drops an empty folder, thus a run without new packages has no `sources`.
+          mkdir -p "${pkg_stage}" "${sources_dir}"
+          df -h "${RUNNER_TEMP}"
           for sd in noarch linux-64 linux-aarch64; do
             src_sd="${RUNNER_TEMP}/stage/${sd}-art/${sd}"
             if [[ -d "${src_sd}" && -n "$(find "${src_sd}" -maxdepth 1 -type f -name '*.conda' -print -quit)" ]]; then
@@ -1174,7 +1241,7 @@ jobs:
           done
 
           prefix_args=()
-          if [[ "${PUBLISH_MODE}" == "test-prefix" ]]; then
+          if [[ -n "${TEST_PREFIX}" ]]; then
             prefix_args=(--prefix "${TEST_PREFIX}")
           fi
 
@@ -1183,7 +1250,7 @@ jobs:
 
           bash scripts/dag-ci/publish.sh r2 \
             --publish-mode "${PUBLISH_MODE}" \
-            "${prefix_args[@]}" \
+            ${prefix_args[@]+"${prefix_args[@]}"} \
             --channel "${CHANNEL_URL}" \
             --reproducibility-out "${RUNNER_TEMP}/publish-reproducibility.json" \
             --effective-manifest-out "${eff_manifest}" \
@@ -1194,6 +1261,8 @@ jobs:
             --manifest "${ARM64_MANIFEST_SHA256}:${RUNNER_TEMP}/stage/linux-aarch64-art/manifest-linux-aarch64.sha256" \
             --reconciled-manifest "${AMD64_RECONCILED_SHA256}:${RUNNER_TEMP}/stage/linux-64-art/manifest-reconciled-amd64.sha256" \
             --reconciled-manifest "${ARM64_RECONCILED_SHA256}:${RUNNER_TEMP}/stage/linux-aarch64-art/manifest-reconciled-arm64.sha256" \
+            --sources-dir "${sources_dir}" \
+            --sources-manifest "${SOURCES_MANIFEST_SHA256}:${RUNNER_TEMP}/stage/sources-art/manifest-sources.sha256" \
             --inflexa-catalog "${RUNNER_TEMP}/bin/inflexa-catalog" \
             --rattler-build "${RUNNER_TEMP}/publish-tools/.pixi/envs/default/bin/rattler-build" \
             --rattler-index "${RUNNER_TEMP}/publish-tools/.pixi/envs/default/bin/rattler-index"
@@ -1216,6 +1285,36 @@ jobs:
           path: ${{ runner.temp }}/manifest-effective/
           if-no-files-found: error
           retention-days: 1
+
+  # The script of `publish` in a job without the environment and its secrets. It also runs after a failed
+  # recipe, for the packages that the builds made.
+  publish-dry-run:
+    name: Check the packages and their sources, and print each object
+    needs: [plan, sources, build-amd64, build-arm64, build-arm64-now, build-inflexa-pkg-amd64]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish_mode == 'dry-run' && needs.sources.result == 'success' && needs.build-amd64.outputs.has_noarch != '' && (needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256) != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *publish_checkout
+      - *publish_binaries
+      - *publish_binary_digest
+      - *publish_plan
+      - *publish_noarch
+      - *publish_linux_64
+      - *publish_linux_aarch64
+      - *publish_sources
+      - name: Verify manifests & print each object of the publication
+        env:
+          PUBLISH_MODE: dry-run
+          TEST_PREFIX: ${{ inputs.test_prefix }}
+          CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
+          NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
+          X64_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.linux_64_manifest_sha256 }}
+          ARM64_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256 }}
+          AMD64_RECONCILED_SHA256: ${{ needs.build-amd64.outputs.reconciled_manifest_sha256 }}
+          ARM64_RECONCILED_SHA256: ${{ needs.build-arm64.outputs.reconciled_manifest_sha256 || needs.build-arm64-now.outputs.reconciled_manifest_sha256 }}
+          SOURCES_MANIFEST_SHA256: ${{ needs.sources.outputs.manifest_sha256 }}
+        run: *publish_script
 
   smoke-live:
     name: Smoke-test published public channel anonymously (${{ matrix.arch }})

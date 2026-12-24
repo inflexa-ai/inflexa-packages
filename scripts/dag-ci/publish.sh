@@ -10,14 +10,55 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 
 readonly SUBDIRS=(noarch linux-64 linux-aarch64)
+readonly CHANNEL_README="${SCRIPT_DIR}/channel-readme.txt"
+readonly SOURCE_UPLOADS=8
+
+# put_object <file> <sha256> <key> [<curl option>...]: write one object, and print the HTTP status.
+# The signature holds the sha256, thus the store refuses other bytes.
+put_object() {
+  local file="$1" sha256="$2" key="$3" answer
+  shift 3
+  # curl 8.5.0 truncates the output before a retry, and stops when it is /dev/null.
+  answer="$(mktemp "${PUBLISH_TMP_DIR}/answer.XXXXXXXXXX")"
+  curl --config "${PUBLISH_CURL_CONFIG}" --output "${answer}" --write-out '%{http_code}' \
+    --header "x-amz-content-sha256: ${sha256}" "$@" \
+    --upload-file "${file}" "${PUBLISH_BUCKET_URL}/${key}"
+}
+
+# Internal worker that `xargs -P` starts for one source, `<sha256>\t<path>\t<key>`.
+if [[ "${1:-}" == "_upload-source" ]]; then
+  IFS=$'\t' read -r sha256 path key <<<"$2"
+  status="$(put_object "${path}" "${sha256}" "${key}" --header "If-None-Match: *")" || status="000"
+  if [[ "${status}" == "200" ]]; then
+    exit 0
+  elif [[ "${status}" != "412" ]]; then
+    echo "error: the upload of ${key} failed (HTTP ${status})" >&2
+    exit 1
+  fi
+  stored="$(mktemp "${PUBLISH_TMP_DIR}/stored.XXXXXXXXXX")"
+  if ! curl --config "${PUBLISH_CURL_CONFIG}" --fail --output "${stored}" "${PUBLISH_BUCKET_URL}/${key}"; then
+    echo "error: ${key} is in the channel already, and the download for the comparison failed" >&2
+    exit 1
+  fi
+  stored_sha256="$(sha256_of "${stored}")"
+  rm -f -- "${stored}"
+  if [[ "${stored_sha256}" != "${sha256}" ]]; then
+    echo "error: ${key} is in the channel already with other bytes (stored ${stored_sha256}, this run ${sha256}); see 'The channel has another source' in README.md" >&2
+    exit 1
+  fi
+  echo "publish.sh: ${key} is in the channel already"
+  exit 0
+fi
 
 usage() {
   cat >&2 <<'EOF'
 usage: publish.sh <r2|s3-local> \
-  --publish-mode <test-prefix|production> \
+  --publish-mode <dry-run|test-prefix|production> \
   --packages-dir <dir> \
   --manifest <sha256>:<path> [--manifest <sha256>:<path> ...] \
   [--reconciled-manifest <sha256>:<path> ...] \
+  --sources-dir <dir> \
+  --sources-manifest <sha256>:<path> \
   --rattler-build <abs-path> \
   --rattler-index <abs-path> \
   [--inflexa-catalog <abs-path>] \
@@ -26,6 +67,9 @@ usage: publish.sh <r2|s3-local> \
   [--effective-manifest-out <path>] \
   [--plan <plan.json>] \
   [--prefix <test-prefix>]
+
+`dry-run` does each check and prints each object that a publication writes. It needs no credentials
+and no --rattler-* flag.
 EOF
   exit 2
 }
@@ -42,6 +86,8 @@ publish_mode=""
 packages_dir=""
 manifests=()
 reconciled_manifests=()
+sources_dir=""
+sources_manifest=""
 rattler_build_bin=""
 rattler_index_bin=""
 inflexa_catalog_arg=""
@@ -57,6 +103,8 @@ while [[ $# -gt 0 ]]; do
     --packages-dir) packages_dir="${2:-}"; shift 2 ;;
     --manifest) manifests+=("${2:-}"); shift 2 ;;
     --reconciled-manifest) reconciled_manifests+=("${2:-}"); shift 2 ;;
+    --sources-dir) sources_dir="${2:-}"; shift 2 ;;
+    --sources-manifest) sources_manifest="${2:-}"; shift 2 ;;
     --rattler-build) rattler_build_bin="${2:-}"; shift 2 ;;
     --rattler-index) rattler_index_bin="${2:-}"; shift 2 ;;
     --inflexa-catalog) inflexa_catalog_arg="${2:-}"; shift 2 ;;
@@ -76,23 +124,25 @@ done
 
 inflexa_catalog_bin="$(resolve_inflexa_catalog_bin "${inflexa_catalog_arg}")"
 
-if [[ "${publish_mode}" != "test-prefix" && "${publish_mode}" != "production" ]]; then
-  echo "error: --publish-mode must be 'test-prefix' or 'production'" >&2
+case "${publish_mode}" in
+  dry-run | test-prefix | production) ;;
+  *)
+    echo "error: --publish-mode must be 'dry-run', 'test-prefix', or 'production'" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "${publish_mode}" == "test-prefix" && -z "${prefix}" ]]; then
+  echo "error: --prefix is required and must be non-empty when --publish-mode is test-prefix" >&2
   exit 1
 fi
-
-if [[ "${publish_mode}" == "test-prefix" ]]; then
-  if [[ -z "${prefix}" ]]; then
-    echo "error: --prefix is required and must be non-empty when --publish-mode is test-prefix" >&2
-    exit 1
-  fi
+if [[ "${publish_mode}" == "production" && -n "${prefix}" ]]; then
+  echo "error: --prefix must be empty when --publish-mode is production" >&2
+  exit 1
+fi
+if [[ -n "${prefix}" ]]; then
   # Single-owner prefix validator in Rust (C294 Rule 5, KF27).
   "${inflexa_catalog_bin}" validate-prefix "${prefix}" >/dev/null
-else
-  if [[ -n "${prefix}" ]]; then
-    echo "error: --prefix must be empty when --publish-mode is production" >&2
-    exit 1
-  fi
 fi
 
 if [[ -z "${packages_dir}" || ! -d "${packages_dir}" ]]; then
@@ -105,65 +155,77 @@ if [[ "${#manifests[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-if [[ -z "${rattler_build_bin}" || "${rattler_build_bin}" != /* || ! -f "${rattler_build_bin}" || ! -x "${rattler_build_bin}" ]]; then
-  echo "error: --rattler-build must be an absolute path to an executable binary" >&2
+if [[ -z "${sources_dir}" || ! -d "${sources_dir}" ]]; then
+  echo "error: --sources-dir must be an existing directory" >&2
   exit 1
 fi
 
-if [[ -z "${rattler_index_bin}" || "${rattler_index_bin}" != /* || ! -f "${rattler_index_bin}" || ! -x "${rattler_index_bin}" ]]; then
-  echo "error: --rattler-index must be an absolute path to an executable binary" >&2
+if [[ -z "${sources_manifest}" ]]; then
+  echo "error: --sources-manifest <sha256>:<path> is required" >&2
   exit 1
 fi
 
-if [[ -z "${R2_BUCKET:-}" ]]; then
-  echo "error: R2_BUCKET must be set" >&2
-  exit 1
-fi
-if [[ ! "${R2_BUCKET}" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
-  echo "error: R2_BUCKET is not a valid bucket name" >&2
-  exit 1
-fi
+if [[ "${publish_mode}" != "dry-run" ]]; then
+  if [[ -z "${rattler_build_bin}" || "${rattler_build_bin}" != /* || ! -f "${rattler_build_bin}" || ! -x "${rattler_build_bin}" ]]; then
+    echo "error: --rattler-build must be an absolute path to an executable binary" >&2
+    exit 1
+  fi
 
-s3_region="${S3_REGION:-auto}"
-if [[ ! "${s3_region}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
-  echo "error: S3_REGION has invalid format" >&2
-  exit 1
-fi
+  if [[ -z "${rattler_index_bin}" || "${rattler_index_bin}" != /* || ! -f "${rattler_index_bin}" || ! -x "${rattler_index_bin}" ]]; then
+    echo "error: --rattler-index must be an absolute path to an executable binary" >&2
+    exit 1
+  fi
 
-if [[ -z "${S3_ACCESS_KEY_ID:-}" || "${S3_ACCESS_KEY_ID}" =~ [[:space:][:cntrl:]] ]]; then
-  echo "error: S3_ACCESS_KEY_ID must be set without whitespace or control characters" >&2
-  exit 1
-fi
-if [[ -z "${S3_SECRET_ACCESS_KEY:-}" || "${S3_SECRET_ACCESS_KEY}" =~ [[:space:][:cntrl:]] ]]; then
-  echo "error: S3_SECRET_ACCESS_KEY must be set without whitespace or control characters" >&2
-  exit 1
-fi
+  if [[ -z "${R2_BUCKET:-}" ]]; then
+    echo "error: R2_BUCKET must be set" >&2
+    exit 1
+  fi
+  if [[ ! "${R2_BUCKET}" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
+    echo "error: R2_BUCKET is not a valid bucket name" >&2
+    exit 1
+  fi
 
-endpoint=""
-if [[ "${backend_mode}" == "r2" ]]; then
-  if [[ -n "${S3_ENDPOINT_URL:-}" ]]; then
-    echo "error: S3_ENDPOINT_URL must not be set in r2 mode" >&2
+  s3_region="${S3_REGION:-auto}"
+  if [[ ! "${s3_region}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+    echo "error: S3_REGION has invalid format" >&2
     exit 1
   fi
-  if [[ -z "${R2_ACCOUNT_ID:-}" ]]; then
-    echo "error: R2_ACCOUNT_ID must be set" >&2
+
+  if [[ -z "${S3_ACCESS_KEY_ID:-}" || "${S3_ACCESS_KEY_ID}" =~ [[:space:][:cntrl:]] ]]; then
+    echo "error: S3_ACCESS_KEY_ID must be set without whitespace or control characters" >&2
     exit 1
   fi
-  if [[ ! "${R2_ACCOUNT_ID}" =~ ^[0-9a-f]{32}$ ]]; then
-    echo "error: R2_ACCOUNT_ID must be a 32-character lowercase hex Cloudflare account ID" >&2
+  if [[ -z "${S3_SECRET_ACCESS_KEY:-}" || "${S3_SECRET_ACCESS_KEY}" =~ [[:space:][:cntrl:]] ]]; then
+    echo "error: S3_SECRET_ACCESS_KEY must be set without whitespace or control characters" >&2
     exit 1
   fi
-  endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-else
-  if [[ -z "${S3_ENDPOINT_URL:-}" ]]; then
-    echo "error: S3_ENDPOINT_URL must be set in s3-local mode" >&2
-    exit 1
+
+  endpoint=""
+  if [[ "${backend_mode}" == "r2" ]]; then
+    if [[ -n "${S3_ENDPOINT_URL:-}" ]]; then
+      echo "error: S3_ENDPOINT_URL must not be set in r2 mode" >&2
+      exit 1
+    fi
+    if [[ -z "${R2_ACCOUNT_ID:-}" ]]; then
+      echo "error: R2_ACCOUNT_ID must be set" >&2
+      exit 1
+    fi
+    if [[ ! "${R2_ACCOUNT_ID}" =~ ^[0-9a-f]{32}$ ]]; then
+      echo "error: R2_ACCOUNT_ID must be a 32-character lowercase hex Cloudflare account ID" >&2
+      exit 1
+    fi
+    endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+  else
+    if [[ -z "${S3_ENDPOINT_URL:-}" ]]; then
+      echo "error: S3_ENDPOINT_URL must be set in s3-local mode" >&2
+      exit 1
+    fi
+    if [[ ! "${S3_ENDPOINT_URL}" =~ ^http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}$ ]]; then
+      echo "error: S3_ENDPOINT_URL in s3-local mode must target loopback http://127.0.0.1:<port>" >&2
+      exit 1
+    fi
+    endpoint="${S3_ENDPOINT_URL}"
   fi
-  if [[ ! "${S3_ENDPOINT_URL}" =~ ^http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}$ ]]; then
-    echo "error: S3_ENDPOINT_URL in s3-local mode must target loopback http://127.0.0.1:<port>" >&2
-    exit 1
-  fi
-  endpoint="${S3_ENDPOINT_URL}"
 fi
 
 packages_abs="$(real_dir "${packages_dir}")"
@@ -198,14 +260,32 @@ if [[ -n "${effective_manifest_out}" ]]; then
 fi
 
 verified_list="${tmp_dir}/verified-archives.txt"
+sources_list="${tmp_dir}/sources.tsv"
 "${inflexa_catalog_bin}" verify-manifest \
   --packages-dir "${packages_abs}" \
   --write-paths "${verified_list}" \
+  --sources-dir "${sources_dir}" \
+  --sources-manifest "${sources_manifest}" \
+  --write-sources "${sources_list}" \
   ${extra_verify_flags[@]+"${extra_verify_flags[@]}"} \
   "${manifest_flags[@]}"
 
 if [[ ! -s "${verified_list}" ]]; then
   echo "publish.sh: zero new archives to publish; zero writes performed"
+  exit 0
+fi
+
+# Each key is the key in the bucket.
+key_root="${prefix:+${prefix}/}"
+source_uploads="${tmp_dir}/source-uploads.tsv"
+awk -F'\t' -v OFS='\t' -v root="${key_root}" '{ $3 = root $3; print }' "${sources_list}" > "${source_uploads}"
+
+if [[ "${publish_mode}" == "dry-run" ]]; then
+  echo "publish.sh: dry run, zero writes performed. A publication writes these objects, and then the index:"
+  awk -F'\t' -v root="${key_root}" '
+    { print $3; sub(/\.source\.tar\.gz$/, ".conda", $3); archives = archives $3 "\n" }
+    END { print root "README.txt"; printf "%s", archives }
+  ' "${source_uploads}"
   exit 0
 fi
 
@@ -251,6 +331,35 @@ while IFS= read -r archive_path; do
   [[ -z "${archive_path}" ]] && continue
   verified_archives+=("${archive_path}")
 done < "${verified_list}"
+
+# `rattler-build publish` also indexes the channel, thus each source is up before it starts.
+export PUBLISH_BUCKET_URL="${endpoint}/${bucket}"
+export PUBLISH_TMP_DIR="${tmp_dir}"
+export PUBLISH_CURL_CONFIG="${tmp_dir}/curl.conf"
+install -m 0600 /dev/null "${PUBLISH_CURL_CONFIG}"
+curl_user="${access_key}:${secret_key}"
+curl_user="${curl_user//\\/\\\\}"
+cat > "${PUBLISH_CURL_CONFIG}" <<EOF
+silent
+show-error
+retry = 3
+retry-all-errors
+connect-timeout = 30
+speed-limit = 1000
+speed-time = 60
+aws-sigv4 = "aws:amz:${s3_region}:s3"
+user = "${curl_user//\"/\\\"}"
+EOF
+
+echo "publish.sh: uploading the source of each archive"
+tr '\n' '\0' < "${source_uploads}" \
+  | xargs -0 -P "${SOURCE_UPLOADS}" -n 1 bash "${SCRIPT_DIR}/publish.sh" _upload-source
+readme_status="$(put_object "${CHANNEL_README}" "$(sha256_of "${CHANNEL_README}")" "${key_root}README.txt" \
+  --header "Content-Type: text/plain; charset=utf-8")" || readme_status="000"
+if [[ "${readme_status}" != "200" ]]; then
+  echo "error: the upload of ${key_root}README.txt failed (HTTP ${readme_status})" >&2
+  exit 1
+fi
 
 echo "publish.sh: uploading ${#verified_archives[@]} verified .conda archive(s) (mode=${publish_mode})"
 # Write-once upload: NEVER pass --force; rattler-build sends `If-None-Match: *`.

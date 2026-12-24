@@ -13,6 +13,8 @@ source "${SCRIPT_DIR}/common.sh"
 
 readonly MINIO_IMAGE="cgr.dev/chainguard/minio:latest@sha256:3614fc2e165a6ac257b6481a0ce244522e3caeff331dae97ce80620cf1720486"
 readonly PYTHON_SLIM_IMAGE="python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+# The curl of the hosted runner. A later curl hides its faults.
+readonly CURL_IMAGE="buildpack-deps:noble-curl@sha256:02a8f5c7f6c0ffcc3241a0eb1680adead4a96b9ddec0917a1b0ec0642333f8c7"
 
 runtime_image="${DEFAULT_RUNTIME_IMAGE}"
 provisioner_image="${DEFAULT_PROVISIONER_IMAGE}"
@@ -2060,8 +2062,25 @@ policy = json.dumps({
 assert sigv4_req("PUT", f"/{bucket}", query="policy=", body=policy) in (200, 204)
 PY
 
+# write_sources <dir> <name>-<version>...: write a source for each package into <dir>, and its manifest to <dir>.sha256.
+write_sources() {
+  local dir="$1" name
+  shift
+  mkdir -p "${dir}"
+  for name in "$@"; do
+    echo "source of ${name}" > "${dir}/${name}.source.tar.gz"
+    printf '%s  %s\n' "$(sha256_of "${dir}/${name}.source.tar.gz")" "${name}.source.tar.gz"
+  done > "${dir}.sha256"
+}
+pub_sources="${tmp_root}/pub-sources"
+write_sources "${pub_sources}" dag-base-1.0.0 dag-mid-1.0.0 dag-top-1.0.0 dag-inc.pkg-1.0.0 dag-repro-child-1.0.0
+pub_source_args=(--sources-dir "${pub_sources}" --sources-manifest "$(sha256_of "${pub_sources}.sha256"):${pub_sources}.sha256")
+
 # Helper to run publish.sh against MinIO + strict_s3_proxy on Linux natively or inside Linux container on macOS.
+# The last value of a flag wins, thus a case can give other sources or another --rattler-build.
+publish_secret_key="${TEST_SECRET_KEY}"
 proxy_log="${tmp_root}/proxy.jsonl"
+proxy_faults="${tmp_root}/proxy-faults"
 proxy_port_file="${tmp_root}/proxy.port"
 touch "${proxy_log}"
 
@@ -2070,6 +2089,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     --upstream "http://127.0.0.1:${minio_port}" \
     --bucket "${TEST_BUCKET}" \
     --log-file "${proxy_log}" \
+    --faults-file "${proxy_faults}" \
     --port-file "${proxy_port_file}" &
   proxy_pid=$!
   wait_for_port_file "${proxy_port_file}" pid "${proxy_pid}" 15
@@ -2081,8 +2101,9 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     R2_BUCKET="${TEST_BUCKET}" \
     S3_REGION="auto" \
     S3_ACCESS_KEY_ID="${TEST_ACCESS_KEY}" \
-    S3_SECRET_ACCESS_KEY="${TEST_SECRET_KEY}" \
+    S3_SECRET_ACCESS_KEY="${publish_secret_key}" \
       bash "${SCRIPT_DIR}/publish.sh" s3-local \
+        "${pub_source_args[@]}" \
         --inflexa-catalog "${inflexa_catalog_linux_bin}" \
         --rattler-build "${rattler_build_bin}" \
         --rattler-index "${rattler_index_bin}" \
@@ -2100,6 +2121,7 @@ else
       --upstream "http://127.0.0.1:9000" \
       --bucket "${TEST_BUCKET}" \
       --log-file "${proxy_log}" \
+      --faults-file "${proxy_faults}" \
       --port-file "${proxy_port_file}")"
   wait_for_port_file "${proxy_port_file}" container "${proxy_cid}" 15
   proxy_port="$(cat "${proxy_port_file}")"
@@ -2115,9 +2137,10 @@ else
       -e "R2_BUCKET=${TEST_BUCKET}" \
       -e "S3_REGION=auto" \
       -e "S3_ACCESS_KEY_ID=${TEST_ACCESS_KEY}" \
-      -e "S3_SECRET_ACCESS_KEY=${TEST_SECRET_KEY}" \
-      "${PYTHON_SLIM_IMAGE}" \
+      -e "S3_SECRET_ACCESS_KEY=${publish_secret_key}" \
+      "${CURL_IMAGE}" \
       bash /dag-ci/publish.sh s3-local \
+        "${pub_source_args[@]}" \
         --inflexa-catalog /usr/local/bin/inflexa-catalog \
         --rattler-build "${rattler_build_bin}" \
         --rattler-index "${rattler_index_bin}" \
@@ -2135,6 +2158,7 @@ from pathlib import Path
 port, bucket, log_path = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 cases = [
     ("PUT", f"/{bucket}/noarch/a-1-0.conda", {"Host": f"127.0.0.1:{port}"}, b"x"),
+    ("PUT", f"/{bucket}/noarch/a-1-0.source.tar.gz", {"Host": f"127.0.0.1:{port}"}, b"x"),
     ("PUT", f"/{bucket}/noarch/repodata.json", {"Host": f"127.0.0.1:{port}"}, b"{}"),
     ("PUT", f"/{bucket}/noarch/repodata.json", {"Host": f"127.0.0.1:{port}", "If-Match": "*"}, b"{}"),
     ("PUT", f"/{bucket}/noarch/repodata.json", {"Host": f"127.0.0.1:{port}", "If-Match": "W/\"abc\""}, b"{}"),
@@ -2151,7 +2175,7 @@ for method, path, headers, body in cases:
     finally:
         conn.close()
 entries = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-assert len(entries) == 6 and all(e["status"] == 400 and e["rejected_reason"] for e in entries), entries
+assert len(entries) == 7 and all(e["status"] == 400 and e["rejected_reason"] for e in entries), entries
 '
 if [[ "$(uname -s)" == "Linux" ]]; then
   python3 -I -c "${proxy_http_check}" "${proxy_port}" "${TEST_BUCKET}" "${proxy_log}"
@@ -2245,6 +2269,24 @@ if run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/run1 \
 fi
 grep -q "planned locked archive" "${tmp_root}/p1-cf12.err"
 
+# Phase 1 negative 7: a package with the source of another version only, and a source with other bytes than its manifest.
+write_sources "${tmp_root}/no-mid-sources" dag-base-1.0.0 dag-mid-1.0.1 dag-top-1.0.0
+if run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/run1 \
+  --sources-dir "${tmp_root}/no-mid-sources" \
+  --sources-manifest "$(sha256_of "${tmp_root}/no-mid-sources.sha256"):${tmp_root}/no-mid-sources.sha256" \
+  --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>"${tmp_root}/p1-no-source.err"; then
+  echo "error: a package without a source must fail Phase 1" >&2; exit 1
+fi
+grep -q "has no source: dag-mid-1.0.0.source.tar.gz is absent" "${tmp_root}/p1-no-source.err"
+
+cp -R "${pub_sources}" "${tmp_root}/bad-sources"
+echo "other bytes" >> "${tmp_root}/bad-sources/dag-mid-1.0.0.source.tar.gz"
+if run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/run1 --sources-dir "${tmp_root}/bad-sources" \
+  --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" 2>"${tmp_root}/p1-bad-source.err"; then
+  echo "error: a source with other bytes than its manifest must fail Phase 1" >&2; exit 1
+fi
+grep -q "source sha256 mismatch for dag-mid-1.0.0.source.tar.gz" "${tmp_root}/p1-bad-source.err"
+
 # Assert ZERO S3 requests were sent during all Phase 1 negative checks!
 if [[ -s "${proxy_log}" ]]; then
   echo "error: Phase 1 failures leaked S3 requests:" >&2
@@ -2252,13 +2294,32 @@ if [[ -s "${proxy_log}" ]]; then
   exit 1
 fi
 
+# A dry run needs no credentials, and prints each object that a publication writes.
+env -u R2_BUCKET -u R2_ACCOUNT_ID -u S3_ACCESS_KEY_ID -u S3_SECRET_ACCESS_KEY -u S3_ENDPOINT_URL \
+  bash "${SCRIPT_DIR}/publish.sh" r2 --publish-mode dry-run --prefix ci-smoke/run1 \
+  "${pub_source_args[@]}" --inflexa-catalog "${inflexa_catalog_bin}" \
+  --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}" > "${tmp_root}/publish-dry-run.log"
+python3 -I - "${tmp_root}/publish-dry-run.log" "${pub1_manifest}" <<'PY'
+import sys
+from pathlib import Path
+printed = [l for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.startswith("ci-smoke/run1/")]
+archives = sorted("ci-smoke/run1/" + l.split("  ")[1] for l in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines())
+sources = [a.removesuffix(".conda") + ".source.tar.gz" for a in archives]
+assert len(archives) == 3, archives
+assert sorted(printed[:3]) == sorted(sources) and printed[3] == "ci-smoke/run1/README.txt", printed
+assert sorted(printed[4:]) == archives, printed
+PY
+
 # KF19: Empty manifest exits 0 with zero S3 writes.
 empty_pub_dir="${tmp_root}/pub-empty-pkgs"
 mkdir -p "${empty_pub_dir}"
 empty_pub_manifest="${tmp_root}/pub-empty.sha256"
 : > "${empty_pub_manifest}"
 empty_pub_sha="$(sha256_of "${empty_pub_manifest}")"
+write_sources "${tmp_root}/no-sources"
 run_publish_s3_local \
+  --sources-dir "${tmp_root}/no-sources" \
+  --sources-manifest "$(sha256_of "${tmp_root}/no-sources.sha256"):${tmp_root}/no-sources.sha256" \
   --publish-mode test-prefix \
   --prefix ci-smoke/empty \
   --packages-dir "${empty_pub_dir}" \
@@ -2292,6 +2353,78 @@ assert len(root_puts) == 1 and root_puts[0]["if_none_match"] == "*", root_puts
 PY
 : > "${proxy_log}"
 
+# assert_no_package_put <why>: no package and no index went to the channel since the last reset of the log.
+assert_no_package_put() {
+  if ! python3 -I - "${proxy_log}" <<'PY'
+import json, sys
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+puts = [e["path"] for e in entries if e["method"] == "PUT"]
+assert any(p.endswith(".source.tar.gz") for p in puts), entries
+assert not [p for p in puts if p.endswith(".conda") or "repodata" in p or "/shards/" in p], puts
+PY
+  then
+    echo "error: $1" >&2
+    exit 1
+  fi
+}
+crash_args=(--publish-mode test-prefix --prefix ci-smoke/crash --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}")
+
+# A source that the store refuses stops the run before the first package.
+publish_secret_key="another-secret-key"
+if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/source-403.log" 2>&1; then
+  echo "error: a refused source must stop the publication" >&2; exit 1
+fi
+publish_secret_key="${TEST_SECRET_KEY}"
+grep -q "the upload of ci-smoke/crash/noarch/dag-mid-.*\.source\.tar\.gz failed (HTTP 403)" "${tmp_root}/source-403.log"
+assert_no_package_put "a package went up after a refused source"
+
+# A note that the store refuses also stops it. One source loses its answer, and one gets HTTP 503: a second request is
+# sufficient for each.
+: > "${proxy_log}"
+printf '%s\n' "PUT .source.tar.gz reset 1" "PUT .source.tar.gz 503 1" "PUT README.txt 403 1" > "${proxy_faults}"
+if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/note-403.log" 2>&1; then
+  echo "error: a refused note must stop the publication" >&2; exit 1
+fi
+grep -q "the upload of ci-smoke/crash/README.txt failed (HTTP 403)" "${tmp_root}/note-403.log" || { cat "${tmp_root}/note-403.log" >&2; exit 1; }
+[[ "$(grep -c "\.source\.tar\.gz is in the channel already$" "${tmp_root}/note-403.log")" -eq 1 ]]
+assert_no_package_put "a package went up after a refused note"
+
+# A stored source that the run cannot read stops it.
+: > "${proxy_log}"
+echo "GET .source.tar.gz 403 99" > "${proxy_faults}"
+if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/no-comparison.log" 2>&1; then
+  echo "error: a source without a comparison must stop the publication" >&2; exit 1
+fi
+rm -f -- "${proxy_faults}"
+grep -q "error: ci-smoke/crash/noarch/dag-mid-.* is in the channel already, and the download for the comparison failed" "${tmp_root}/no-comparison.log"
+assert_no_package_put "a package went up after a source without a comparison"
+
+# A run that stops between the sources and the packages leaves only sources. The next run takes them.
+: > "${proxy_log}"
+if run_publish_s3_local "${crash_args[@]}" --rattler-build /bin/false >"${tmp_root}/crash.log" 2>&1; then
+  echo "error: the stopped publication must fail" >&2; exit 1
+fi
+assert_no_package_put "the stopped publication wrote a package"
+
+# A stored source with other bytes stops the run, which names the object.
+write_sources "${tmp_root}/new-sources" dag-mid-1.0.0 dag-top-1.0.0
+echo "source of dag-base, a later revision" > "${tmp_root}/new-sources/dag-base-1.0.0.source.tar.gz"
+printf '%s  dag-base-1.0.0.source.tar.gz\n' "$(sha256_of "${tmp_root}/new-sources/dag-base-1.0.0.source.tar.gz")" >> "${tmp_root}/new-sources.sha256"
+: > "${proxy_log}"
+if run_publish_s3_local "${crash_args[@]}" \
+  --sources-dir "${tmp_root}/new-sources" \
+  --sources-manifest "$(sha256_of "${tmp_root}/new-sources.sha256"):${tmp_root}/new-sources.sha256" \
+  >"${tmp_root}/other-bytes.log" 2>&1; then
+  echo "error: a stored source with other bytes must stop the publication" >&2; exit 1
+fi
+grep -q "error: ci-smoke/crash/${native_platform}/dag-base-.*\.source\.tar\.gz is in the channel already with other bytes" "${tmp_root}/other-bytes.log"
+assert_no_package_put "a package went up after a stored source with other bytes"
+
+run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/after-crash.log"
+[[ "$(grep -c "\.source\.tar\.gz is in the channel already$" "${tmp_root}/after-crash.log")" -eq 3 ]]
+: > "${proxy_log}"
+
 # Phase 2 positive publish #1 into `test-prefix` (`ci-smoke/run1`) with matching `--plan` (CF12).
 good_cf12_plan="${tmp_root}/good-cf12-plan.json"
 first_sha="$(head -n 1 "${pub1_manifest}" | awk '{print $1}')"
@@ -2322,6 +2455,29 @@ repodata_puts = [e for e in entries if e["method"] == "PUT" and "repodata" in e[
 assert repodata_puts, "expected repodata PUTs"
 for e in repodata_puts:
     assert e["if_none_match"] == "*" or e["if_match"], f"repodata PUT missing ETag precondition: {e}"
+puts = [e["path"] for e in entries if e["method"] == "PUT"]
+sources = [p for p in puts if p.endswith(".source.tar.gz")]
+assert sorted(sources) == sorted(e["path"].removesuffix(".conda") + ".source.tar.gz" for e in conda_puts), puts
+note = next(p for p in puts if p.endswith("/ci-smoke/run1/README.txt"))
+assert puts[: len(sources) + 1] == [*sources, note], f"each source and the note must come first: {puts}"
+PY
+
+# Anyone gets each source and the note, and the index holds the packages only.
+python3 -I - "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/run1" "${pub1_manifest}" "${pub_sources}" "${SCRIPT_DIR}/channel-readme.txt" <<'PY'
+import json, sys, urllib.request
+from pathlib import Path
+root, manifest, sources, readme = sys.argv[1], *map(Path, sys.argv[2:])
+get = lambda key: urllib.request.urlopen(f"{root}/{key}", timeout=15).read()
+archives = [l.split("  ")[1] for l in manifest.read_text(encoding="utf-8").splitlines()]
+for archive in archives:
+    package = Path(archive).name.rsplit("-", 1)[0]
+    assert get(archive.removesuffix(".conda") + ".source.tar.gz") == (sources / f"{package}.source.tar.gz").read_bytes(), archive
+assert get("README.txt") == readme.read_bytes()
+indexed = []
+for subdir in ("noarch", "linux-64", "linux-aarch64"):
+    index = json.loads(get(f"{subdir}/repodata.json"))
+    indexed += [f"{subdir}/{f}" for f in {**index["packages"], **index["packages.conda"]}]
+assert sorted(indexed) == sorted(archives), indexed
 PY
 
 # Write-once duplicate check: re-publishing identical archives without --force MUST fail with HTTP 412!
