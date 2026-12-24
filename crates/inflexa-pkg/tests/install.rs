@@ -18,7 +18,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use common::write_file;
+use common::{write_executable, write_file};
 use json::{JsonRun, run_json_in};
 use rattler_conda_types::compression_level::CompressionLevel;
 use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
@@ -307,11 +307,8 @@ done
 
     fn script(&self, name: &str, body: &str) {
         let path = self.path("bin").join(name);
-        write_file(
-            &path,
-            format!("#!/bin/sh\nset -eu\nroot='{}'\n{body}", self.root.display()),
-        );
-        set_mode(&path, 0o755);
+        let text = format!("#!/bin/sh\nset -eu\nroot='{}'\n{body}", self.root.display());
+        write_executable(&path, &text);
     }
 
     /// `fields` are more lines of `[default]`.

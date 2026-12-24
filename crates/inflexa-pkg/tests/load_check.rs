@@ -14,14 +14,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 #[cfg(unix)]
-use common::{RestoreMode, running_as_root};
-
-#[cfg(unix)]
-fn write_executable(path: &Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    write_file(path, content);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
-}
+use common::{RestoreMode, running_as_root, write_executable};
 
 fn write_prefix_record(prefix: &Path, name: &str, version: &str, build: &str, paths: &[&str]) {
     let entries: Vec<serde_json::Value> = paths
