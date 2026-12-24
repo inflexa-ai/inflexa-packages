@@ -1114,6 +1114,41 @@ if bash "${SCRIPT_DIR}/gate.sh" packages \
 fi
 grep -q "strict channel priority" "${tmp_root}/run-conflict.log" || { cat "${tmp_root}/run-conflict.log" >&2; exit 1; }
 
+# The channel has `dag-base` 1.0.0 and 2.0.0, and `dag-mid`, which needs 1.0.0. A new package that needs
+# `dag-mid` and `dag-base` 2.0.0 builds, and the gate must refuse it.
+old_conflict_recipes="${tmp_root}/old-conflict-recipes"
+old_conflict_out="${tmp_root}/old-conflict-out"
+old_conflict_chan="${tmp_root}/old-conflict-channel"
+mkdir -p "${old_conflict_recipes}" "${old_conflict_chan}/noarch" "${old_conflict_chan}/${native_platform}"
+pc_recipe dag-base "-" "-" arch
+sed 's/version: "1.0.0"/version: "2.0.0"/' "${pc_recipes}/dag-base/recipe.yaml" > "${tmp_root}/dag-base-2.yaml"
+mv -- "${tmp_root}/dag-base-2.yaml" "${pc_recipes}/dag-base/recipe.yaml"
+pc_recipe pc-old-conflict "-" $'dag-mid ==1.0.0\n  - dag-base >=2'
+mv -- "${pc_recipes}/dag-base" "${pc_recipes}/pc-old-conflict" "${old_conflict_recipes}/"
+kg_build "$(stage_recipes "${old_conflict_recipes}")" "${old_conflict_out}" "${tmp_root}/old-conflict-build.log" \
+  --noarch-build-platform "${native_platform}" || { cat "${tmp_root}/old-conflict-build.log" >&2; exit 1; }
+cp -- "${build1_out}"/noarch/dag-mid-1.0.0-*.conda "${old_conflict_chan}/noarch/"
+cp -- "${build1_out}/${native_platform}"/dag-base-1.0.0-*.conda "${old_conflict_chan}/${native_platform}/"
+mv -- "${old_conflict_out}/${native_platform}"/dag-base-2.0.0-*.conda "${old_conflict_chan}/${native_platform}/"
+run_index_channel_fs "${rattler_index_bin}" "${old_conflict_chan}" "${runtime_image}"
+grep '  noarch/pc-old-conflict-' "${old_conflict_out}/manifest.sha256" > "${tmp_root}/old-conflict.sha256"
+if bash "${SCRIPT_DIR}/gate.sh" packages \
+  --lock "${REPO_ROOT}/pixi.lock" \
+  --exceptions "${REPO_ROOT}/check-exceptions.toml" \
+  --packages-dir "${old_conflict_out}" \
+  --manifest "$(sha256_of "${tmp_root}/old-conflict.sha256"):${tmp_root}/old-conflict.sha256" \
+  --platform "${native_platform}" \
+  --channel "file://${old_conflict_chan}" \
+  --cache-dir "${pixi_cache}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/old-conflict.log" 2>&1; then
+  echo "error: the gate passed a new package that conflicts with an old one" >&2
+  exit 1
+fi
+# The message names the old package only when each requirement alone has a candidate.
+grep -q "dag-mid 1.0.0 would require" "${tmp_root}/old-conflict.log" || { cat "${tmp_root}/old-conflict.log" >&2; exit 1; }
+
 # KF33 / C293 Rule 4 kernel test: multi-hop relative symlink chain (`a/b/sub -> ../..`,
 # `a/b/escape -> sub/../../etc/passwd`) MUST be caught by `check-links.py` inside the real
 # Linux container kernel!

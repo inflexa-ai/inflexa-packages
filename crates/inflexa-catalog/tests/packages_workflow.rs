@@ -79,6 +79,10 @@ impl Sandbox {
     }
 
     fn run(&self, job: &str, name: &str, env: &[(&str, &str)]) -> StepRun {
+        self.run_in(self.root.path(), job, name, env)
+    }
+
+    fn run_in(&self, dir: &Path, job: &str, name: &str, env: &[(&str, &str)]) -> StepRun {
         let mut steps = self.steps(job).iter();
         let step = steps
             .find(|step| step["name"].as_str() == Some(name))
@@ -88,7 +92,7 @@ impl Sandbox {
         let path = std::env::var("PATH").expect("PATH");
         let out = Command::new("bash")
             .args(["-e", "-c", step["run"].as_str().expect("run")])
-            .current_dir(self.root.path())
+            .current_dir(dir)
             .env_clear()
             .env(
                 "PATH",
@@ -217,10 +221,16 @@ fn each_catalog_gate_reads_the_builds_of_its_platform_only() {
             ),
         ]
         .map(|(name, value)| (name.to_string(), value));
-        assert_eq!(env, BTreeMap::from(expected), "{arch}");
+        let mut expected = BTreeMap::from(expected);
+        for (name, field) in [("PASSED_RECORD", "record"), ("PASSED_RUN", "run")] {
+            let field = format!("{}_{field}", platform.replace('-', "_"));
+            expected.insert(name.to_string(), output("passed-gates", &field));
+        }
+        assert_eq!(env, expected, "{arch}");
         let mut expected: Vec<&str> = vec!["plan"];
         expected.extend(needs);
         expected.push(&binaries);
+        expected.push("passed-gates");
         let needs: Vec<String> = yaml_serde::from_value(job["needs"].clone()).expect("needs");
         assert_eq!(needs, expected, "{arch}");
     }
@@ -791,12 +801,24 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
 }
 
 #[test]
-fn the_plan_tells_if_arm64_waits() {
-    // The last `plan.json` does not have the number.
-    for (counts, arm64_waits) in [
-        (r#"{"noarch": 0}"#, "false"),
-        (r#"{"noarch": 1}"#, "true"),
-        ("{}", "true"),
+fn the_plan_tells_if_arm64_waits_and_counts_the_packages_of_the_lock() {
+    for (plan, arm64_waits, planned_locked) in [
+        (
+            r#""counts": {"noarch": 0}, "planned_locked_archives": []"#,
+            "false",
+            "0",
+        ),
+        (
+            r#""counts": {"noarch": 1}, "planned_locked_archives": [{}, {}]"#,
+            "true",
+            "2",
+        ),
+        // A `plan.json` without the number.
+        (
+            r#""counts": {}, "planned_locked_archives": []"#,
+            "true",
+            "0",
+        ),
     ] {
         let sandbox = Sandbox::new();
         sandbox.script("path/cargo", "#!/bin/sh\nexit 0\n");
@@ -805,18 +827,380 @@ fn the_plan_tells_if_arm64_waits() {
             r#"#!/bin/sh
 [ "$1" = "dag-plan" ] || exit 0
 mkdir -p "${{RUNNER_TEMP}}/plan"
-echo '{{"has_work": true, "counts": {counts}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
+echo '{{"has_work": true, {plan}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
 "#
         );
         sandbox.script("target/release/inflexa-catalog", &catalog);
         let env = [("PUBLISH_MODE", "dry-run"), ("TEST_PREFIX", "")];
         let step = "Validate dispatch parameters and plan absent DAG";
         let run = sandbox.run("plan", step, &env);
-        assert_eq!(run.code, Some(0), "{counts}: {}", run.text);
-        let line = format!("\narm64_waits={arm64_waits}\n");
-        assert!(run.outputs.contains(&line), "{counts}: {}", run.outputs);
-        let output = sandbox.workflow["jobs"]["plan"]["outputs"]["arm64_waits"].as_str();
-        assert_eq!(output, Some("${{ steps.plan.outputs.arm64_waits }}"));
+        assert_eq!(run.code, Some(0), "{plan}: {}", run.text);
+        for (name, value) in [
+            ("arm64_waits", arm64_waits),
+            ("planned_locked", planned_locked),
+        ] {
+            let line = format!("\n{name}={value}\n");
+            assert!(run.outputs.contains(&line), "{plan}: {}", run.outputs);
+            let output = sandbox.workflow["jobs"]["plan"]["outputs"][name].as_str();
+            let expected = format!("${{{{ steps.plan.outputs.{name} }}}}");
+            assert_eq!(output, Some(expected.as_str()));
+        }
+    }
+}
+
+/// A `gh` that answers from the files of `temp/api`. A run or a list without a file is an error of the API.
+const GH_STUB: &str = r#"#!/bin/sh
+echo "$2" >> "${RUNNER_TEMP}/api-calls"
+case "$2" in
+  *artifacts\?name=*)
+    name="${2#*name=}"
+    sed "s/@NAME@/${name%%&*}/g" "${RUNNER_TEMP}/api/artifacts"
+    ;;
+  */actions/runs/*) cat "${RUNNER_TEMP}/api/run-${2##*/}" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+const X64_BINARIES: &str = "1111111111111111111111111111111111111111111111111111111111111111 2222222222222222222222222222222222222222222222222222222222222222";
+const ARM64_BINARIES: &str = "3333333333333333333333333333333333333333333333333333333333333333 4444444444444444444444444444444444444444444444444444444444444444";
+
+const FIND_RECORDS: &str = "Make the key of the inputs and look for its record";
+
+/// A checkout with one file of each kind, and a GitHub API without records.
+struct Records<'a> {
+    sandbox: Sandbox,
+    planned_locked: &'a str,
+    binaries: [&'a str; 2],
+}
+
+impl Records<'_> {
+    fn new() -> Self {
+        let records = Self {
+            sandbox: Sandbox::new(),
+            planned_locked: "0",
+            binaries: [X64_BINARIES, ARM64_BINARIES],
+        };
+        records.sandbox.script("path/gh", GH_STUB);
+        // The digest in the key must be a real one.
+        let sha256sum = "#!/bin/sh\nexec openssl dgst -sha256 -r\n";
+        records.sandbox.script("path/sha256sum", sha256sum);
+        fs::create_dir_all(records.sandbox.temp("api")).expect("api");
+        records.api("artifacts", r#"{"artifacts": []}"#);
+        records.git(&["init", "--quiet", "--initial-branch=main"]);
+        for file in [
+            "pixi.lock",
+            "check-exceptions.toml",
+            "scripts/dag-ci/gate.sh",
+            "scripts/dag-ci/common.sh",
+            "images/Dockerfile",
+            ".github/workflows/packages.yml",
+            "r-sources.toml",
+            "r-lock.json",
+            "crates/inflexa-pkg/src/main.rs",
+            "openspec/specs/a/spec.md",
+            "README.md",
+        ] {
+            records.write(file, "first");
+        }
+        records.commit();
+        records
+    }
+
+    fn api(&self, name: &str, text: &str) {
+        fs::write(self.sandbox.temp("api").join(name), text).expect("write api answer");
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.sandbox.root.path().join("repo").join(file);
+        fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        fs::write(path, text).expect("write file");
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let repo = self.sandbox.root.path().join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        let out = Command::new("git")
+            .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("run git");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {error}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(&self) -> String {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--allow-empty", "--message=a"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn outputs(&self) -> BTreeMap<String, String> {
+        let run = self.run();
+        assert_eq!(run.code, Some(0), "{}", run.text);
+        run.outputs
+            .lines()
+            .map(|line| line.split_once('=').expect("an output"))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn run(&self) -> StepRun {
+        let env = [
+            ("GITHUB_REPOSITORY", "owner/repo"),
+            ("PLANNED_LOCKED", self.planned_locked),
+            ("LINUX_64_BINARIES", self.binaries[0]),
+            ("LINUX_AARCH64_BINARIES", self.binaries[1]),
+        ];
+        let repo = self.sandbox.root.path().join("repo");
+        let sandbox = &self.sandbox;
+        sandbox.run_in(&repo, "passed-gates", FIND_RECORDS, &env)
+    }
+}
+
+fn answer(id: u32, event: &str, path: &str, head_sha: &str) -> String {
+    format!(
+        r#"{{"event": "{event}", "path": "{path}", "head_branch": "main", "head_sha": "{head_sha}", "html_url": "https://example.com/{id}"}}"#
+    )
+}
+
+const WORKFLOW: &str = ".github/workflows/packages.yml";
+
+#[test]
+fn a_changed_input_of_the_catalog_gate_changes_its_key() {
+    let changed_binaries = [
+        X64_BINARIES.replace('1', "a"),
+        X64_BINARIES.replace('2', "a"),
+    ];
+    let mut records = Records::new();
+    let first = records.outputs();
+    for platform in ["linux_64", "linux_aarch64"] {
+        let name = platform.replace("linux_", "linux-");
+        let record = &first[&format!("{platform}_record")];
+        let key = record.strip_prefix(&format!("catalog-gate-passed-{name}-"));
+        let key = key.unwrap_or_else(|| panic!("name of the record: {record}"));
+        assert!(
+            key.len() == 64 && key.chars().all(|c| c.is_ascii_hexdigit()),
+            "{record}"
+        );
+        assert_eq!(first[&format!("{platform}_run")], "");
+    }
+
+    for file in [
+        "r-sources.toml",
+        "r-lock.json",
+        "crates/inflexa-pkg/src/main.rs",
+        "openspec/specs/a/spec.md",
+        "README.md",
+    ] {
+        records.write(file, "second");
+        records.commit();
+        assert_eq!(records.outputs(), first, "{file}");
+    }
+
+    let mut seen = BTreeSet::from([first["linux_64_record"].clone()]);
+    for file in [
+        "pixi.lock",
+        "check-exceptions.toml",
+        "scripts/dag-ci/gate.sh",
+        "scripts/dag-ci/common.sh",
+        "images/Dockerfile",
+        ".github/workflows/packages.yml",
+        "a/new/file",
+    ] {
+        records.write(file, "second");
+        records.commit();
+        let record = records.outputs()["linux_64_record"].clone();
+        assert!(seen.insert(record), "{file}");
+    }
+
+    let before = records.outputs();
+    for binaries in &changed_binaries {
+        records.binaries[0] = binaries;
+        let after = records.outputs();
+        assert!(seen.insert(after["linux_64_record"].clone()), "{binaries}");
+        let arm64 = "linux_aarch64_record";
+        assert_eq!(after[arm64], before[arm64], "{binaries}");
+    }
+}
+
+#[test]
+fn only_a_dispatch_of_this_workflow_in_the_history_of_the_commit_counts_as_a_pass() {
+    let records = Records::new();
+    let earlier = records.git(&["rev-parse", "HEAD"]);
+    records.git(&["switch", "--quiet", "--create", "other"]);
+    let other = records.commit();
+    records.git(&["switch", "--quiet", "main"]);
+    records.write("r-lock.json", "second");
+    let head = records.commit();
+    let absent = "0123456789012345678901234567890123456789";
+
+    let runs = |expected: &str, case: &str| {
+        let outputs = records.outputs();
+        assert_eq!(outputs["linux_64_run"], expected, "{case}");
+        assert_eq!(outputs["linux_aarch64_run"], expected, "{case}");
+        assert_ne!(outputs["linux_64_record"], "", "{case}");
+    };
+    let row = |name: &str, expired: bool, id: u32| {
+        format!(r#"{{"name": "{name}", "expired": {expired}, "workflow_run": {{"id": {id}}}}}"#)
+    };
+    let list = |rows: &[String]| {
+        let rows = rows.join(",");
+        records.api("artifacts", &format!(r#"{{"artifacts": [{rows}]}}"#));
+    };
+    list(&[row("@NAME@", false, 7)]);
+    for (case, event, path, sha, counts) in [
+        (
+            "an earlier commit",
+            "workflow_dispatch",
+            WORKFLOW,
+            earlier.as_str(),
+            true,
+        ),
+        (
+            "the same commit",
+            "workflow_dispatch",
+            WORKFLOW,
+            &head,
+            true,
+        ),
+        // A dispatch of a tag with the name `main` also has `main` as its branch.
+        (
+            "a commit outside the history",
+            "workflow_dispatch",
+            WORKFLOW,
+            &other,
+            false,
+        ),
+        (
+            "a commit that does not exist here",
+            "workflow_dispatch",
+            WORKFLOW,
+            absent,
+            false,
+        ),
+        ("a pull request", "pull_request", WORKFLOW, &head, false),
+        ("a push", "push", WORKFLOW, &head, false),
+        (
+            "a different workflow",
+            "workflow_dispatch",
+            ".github/workflows/ci.yml",
+            &head,
+            false,
+        ),
+    ] {
+        records.api("run-7", &answer(7, event, path, sha));
+        runs(if counts { "https://example.com/7" } else { "" }, case);
+    }
+
+    records.api("run-7", &answer(7, "workflow_dispatch", WORKFLOW, &head));
+    list(&[row("@NAME@", true, 7)]);
+    runs("", "an expired record");
+    list(&[row("catalog-gate-passed-linux-64-0", false, 7)]);
+    runs("", "a record with a different key");
+
+    // A record that does not count does not hide one that counts.
+    records.api("run-7", &answer(7, "pull_request", WORKFLOW, &head));
+    records.api("run-8", &answer(8, "workflow_dispatch", WORKFLOW, &head));
+    list(&[row("@NAME@", false, 7), row("@NAME@", false, 8)]);
+    runs("https://example.com/8", "a second record");
+
+    fs::remove_file(records.sandbox.temp("api/run-8")).expect("remove run");
+    runs("", "the API refuses the run");
+    fs::remove_file(records.sandbox.temp("api/artifacts")).expect("remove artifacts");
+    runs("", "the API refuses the list");
+}
+
+/// A commit and its revert can come to `main` together. The first one is then in the history of each later
+/// commit, and its workflow can write a record with any name.
+#[test]
+fn a_run_with_other_input_files_does_not_count_as_a_pass() {
+    let records = Records::new();
+    let record =
+        r#"{"artifacts": [{"name": "@NAME@", "expired": false, "workflow_run": {"id": 7}}]}"#;
+    records.api("artifacts", record);
+    for file in [WORKFLOW, "scripts/dag-ci/gate.sh"] {
+        records.write(file, "forged");
+        let forged = records.commit();
+        records.write(file, "first");
+        records.commit();
+        records.api("run-7", &answer(7, "workflow_dispatch", WORKFLOW, &forged));
+        let outputs = records.outputs();
+        assert_eq!(outputs["linux_64_run"], "", "{file}");
+        assert_eq!(outputs["linux_aarch64_run"], "", "{file}");
+    }
+}
+
+#[test]
+fn a_failed_search_leaves_no_output() {
+    let mut records = Records::new();
+    let one_digest = &ARM64_BINARIES[..64];
+    for binaries in ["", " ", "a b", one_digest] {
+        records.binaries = [X64_BINARIES, binaries];
+        let run = records.run();
+        assert_eq!(run.code, Some(1), "{binaries:?}: {}", run.text);
+        assert!(run.text.contains("digest"), "{binaries:?}: {}", run.text);
+        assert_eq!(run.outputs, "", "{binaries:?}");
+    }
+
+    // The key of the second platform fails.
+    records.binaries = [X64_BINARIES, ARM64_BINARIES];
+    let sha256sum = r#"#!/bin/sh
+[ -e "${RUNNER_TEMP}/second" ] && exit 3
+touch "${RUNNER_TEMP}/second"
+exec openssl dgst -sha256 -r
+"#;
+    records.sandbox.script("path/sha256sum", sha256sum);
+    let run = records.run();
+    assert_eq!(run.code, Some(3), "{}", run.text);
+    assert_eq!(run.outputs, "");
+}
+
+/// GitHub gives an empty string for a name that does not exist, thus a wrong name shows no error.
+#[test]
+fn passed_gates_connects_each_platform_to_its_own_values() {
+    let sandbox = Sandbox::new();
+    let job = &sandbox.workflow["jobs"]["passed-gates"];
+    let step = sandbox
+        .steps("passed-gates")
+        .iter()
+        .find(|step| step["name"].as_str() == Some(FIND_RECORDS))
+        .expect("the step of the search");
+    assert_eq!(step["id"].as_str(), Some("records"));
+    let env: BTreeMap<String, String> = yaml_serde::from_value(step["env"].clone()).expect("env");
+    let binaries = |job: &str| {
+        format!(
+            "${{{{ needs.{job}.outputs.sha256 }}}} ${{{{ needs.{job}.outputs.catalog_sha256 }}}}"
+        )
+    };
+    let expected = [
+        ("GH_TOKEN", "${{ github.token }}".to_string()),
+        (
+            "PLANNED_LOCKED",
+            "${{ needs.plan.outputs.planned_locked }}".to_string(),
+        ),
+        ("LINUX_64_BINARIES", binaries("build-inflexa-pkg-amd64")),
+        (
+            "LINUX_AARCH64_BINARIES",
+            binaries("build-inflexa-pkg-arm64"),
+        ),
+    ];
+    let expected = expected.map(|(name, value)| (name.to_string(), value));
+    assert_eq!(env, BTreeMap::from(expected));
+
+    let outputs: BTreeMap<String, String> =
+        yaml_serde::from_value(job["outputs"].clone()).expect("outputs");
+    let names: BTreeSet<String> = Records::new().outputs().into_keys().collect();
+    assert_eq!(names, outputs.keys().cloned().collect());
+    for (name, value) in outputs {
+        assert_eq!(value, format!("${{{{ steps.records.outputs.{name} }}}}"));
     }
 }
 
@@ -872,5 +1256,101 @@ fn the_publication_takes_the_manifests_of_the_arm64_build_that_ran() {
             });
             assert_eq!(digest, Term::Text(ran.to_string()), "{name}");
         }
+    }
+}
+
+#[test]
+fn a_lock_with_a_package_of_the_run_has_no_record() {
+    for planned_locked in ["1", ""] {
+        let mut records = Records::new();
+        records.planned_locked = planned_locked;
+        assert_eq!(records.outputs(), BTreeMap::new(), "{planned_locked:?}");
+        let calls = records.sandbox.temp("api-calls");
+        assert!(!calls.exists(), "{planned_locked:?}");
+    }
+}
+
+#[test]
+fn a_catalog_gate_omits_its_checks_only_for_a_run_that_passed() {
+    const GATE: &str = "Run offline real-catalog gate (materialize, <=10% share, check-links, elf-audit, ldd, load-check)";
+    const RECORD: &str = "Record the pass";
+    const NAME_RUN: &str = "Name the run that passed with the same inputs";
+    let sandbox = Sandbox::new();
+    for job in ["catalog-gate-amd64", "catalog-gate-arm64"] {
+        // `passed-gates` failed, no earlier pass, an earlier pass.
+        for (record, passed_run) in [("", ""), ("a", ""), ("a", "https://example.com/7")] {
+            for gate_passed in [true, false] {
+                let case = format!("{job}, {record:?}, {passed_run:?}, gate {gate_passed}");
+                let lookup = |token: &str| match token {
+                    "always()" => Term::Bool(true),
+                    "env.PASSED_RUN" => Term::Text(passed_run.to_string()),
+                    "env.PASSED_RECORD" => Term::Text(record.to_string()),
+                    _ => panic!("unknown name: {token}"),
+                };
+                let mut failed = false;
+                let mut ran = Vec::new();
+                for step in sandbox.steps(job) {
+                    let condition = step["if"].as_str().unwrap_or("always()");
+                    let implicit_success = !step["if"].is_null() && !condition.contains("always()");
+                    let after_failure = failed && (implicit_success || step["if"].is_null());
+                    if after_failure || !Expression::eval(condition, &lookup).holds() {
+                        continue;
+                    }
+                    let name = step["name"].as_str().or(step["uses"].as_str());
+                    let name = name.expect("name of a step");
+                    failed |= name == GATE && !gate_passed;
+                    ran.push(name);
+                }
+                if passed_run.is_empty() {
+                    assert!(ran.contains(&GATE), "{case}: {ran:?}");
+                    let records = gate_passed && !record.is_empty();
+                    assert_eq!(ran.contains(&RECORD), records, "{case}: {ran:?}");
+                } else {
+                    assert_eq!(ran, [NAME_RUN], "{case}");
+                }
+            }
+        }
+        let last = sandbox.steps(job).last().expect("last step");
+        assert_eq!(last["name"].as_str(), Some(RECORD), "{job}");
+        assert_eq!(last["with"]["retention-days"].as_u64(), Some(30), "{job}");
+        let name = last["with"]["name"].as_str();
+        assert_eq!(name, Some("${{ env.PASSED_RECORD }}"), "{job}");
+
+        let run = "https://example.com/7";
+        let env = [("PLATFORM", "linux-64"), ("PASSED_RUN", run)];
+        assert_eq!(sandbox.run(job, NAME_RUN, &env).code, Some(0), "{job}");
+        let summary = fs::read_to_string(sandbox.temp("summary")).expect("summary");
+        assert!(summary.contains(run), "{job}: {summary}");
+    }
+}
+
+#[test]
+fn the_catalog_gates_run_when_the_search_for_records_fails() {
+    let workflow = Sandbox::new().workflow;
+    for result in ["failure", "cancelled", "skipped"] {
+        let results = Dispatch {
+            results: &[("passed-gates", result)],
+            ..PUBLISHES
+        }
+        .results(&workflow);
+        for job in ["catalog-gate-amd64", "catalog-gate-arm64", "publish"] {
+            assert_eq!(results[job], "success", "passed-gates {result}: {job}");
+        }
+    }
+}
+
+#[test]
+fn only_the_search_for_records_can_read_the_runs() {
+    let workflow = Sandbox::new().workflow;
+    for (name, job) in workflow["jobs"].as_mapping().expect("jobs") {
+        let permissions: Option<BTreeMap<String, String>> =
+            yaml_serde::from_value(job["permissions"].clone()).expect("permissions");
+        let expected = (name.as_str() == Some("passed-gates")).then(|| {
+            BTreeMap::from([("contents", "read"), ("actions", "read")])
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        });
+        assert_eq!(permissions, expected, "{name:?}");
     }
 }

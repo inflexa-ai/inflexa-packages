@@ -16,7 +16,7 @@ The `plan` job SHALL tell in the output `arm64_waits` if `plan.json` has a new `
 - **THEN** `build-arm64` runs after `build-amd64`, and `build-arm64-now` is skipped
 
 ### Requirement: A full pass of the catalog gate counts for 30 days for the same inputs
-The hosted `passed-gates` job SHALL make one key for each platform from the platform, the SHA-256 digests of `inflexa-pkg` and `inflexa-catalog` of the platform, and the mode, blob, and path of each file of the commit except `r-sources.toml`, `r-lock.json`, `crates/`, `openspec/`, and `*.md`. It SHALL search for an artifact with this key in its name. Only an artifact that did not expire, of a `workflow_dispatch` run of `packages.yml` in this repository, on `main` or on the branch of the run, SHALL count. When one counts, the catalog gate of the platform SHALL omit its checks, give the URL of the run that passed in its summary, and succeed. In each other case, also when the search fails, the gate SHALL run in full. A gate that ran in full and passed SHALL write the artifact, with a retention of 30 days, when `passed-gates` succeeded and gave its key. Without a key, the gate SHALL write nothing. When `pixi.lock` names a package that this run builds (`planned_locked_archives`), the job SHALL NOT search and the gate SHALL NOT write an artifact. Only `passed-gates` SHALL have the permission `actions: read`.
+The hosted `passed-gates` job SHALL make one key for each platform from the platform, the SHA-256 digests of `inflexa-pkg` and `inflexa-catalog` of the platform, and the mode, blob, and path of each file of the commit except `r-sources.toml`, `r-lock.json`, `crates/`, `openspec/`, and `*.md`. It SHALL fail without an output when a digest is not 64 hexadecimal characters. It SHALL search for an artifact with exactly this name. It SHALL write its outputs in its last command, so that a failure leaves none. Only an artifact that did not expire, of a `workflow_dispatch` run of `packages.yml` in this repository at the commit of the run or at an ancestor of it with the same input files, SHALL count. The input files SHALL be equal because an ancestor can have a workflow that a later commit reverted. A branch name SHALL NOT count, because a tag can have the name `main`. When one counts, the catalog gate of the platform SHALL omit its checks, give the URL of the run that passed in its summary, and succeed. In each other case, also when the search fails, the gate SHALL run in full. A gate that ran in full and passed SHALL write the artifact, with a retention of 30 days, when `passed-gates` succeeded and gave its key. Without a key, the gate SHALL write nothing. When `pixi.lock` names a package that this run builds (`planned_locked_archives`), the job SHALL NOT search and the gate SHALL NOT write an artifact. Only `passed-gates` SHALL have the permission `actions: read`.
 
 #### Scenario: The same inputs passed before
 - **WHEN** a dispatch of `main` passed the full gate 29 days ago, and the commit differs in `r-sources.toml` and `r-lock.json` only
@@ -27,7 +27,7 @@ The hosted `passed-gates` job SHALL make one key for each platform from the plat
 - **THEN** the key is different, and the gate runs in full
 
 #### Scenario: A record that does not count
-- **WHEN** the only artifact with the key is from a pull request run, a different workflow, a different branch, or a fork with a branch of the same name, or it expired
+- **WHEN** the only artifact with the key is from a pull request run, a different workflow, a commit whose input files differ, or a commit outside the history of the current commit, for example of a tag with the name `main`, or it expired
 - **THEN** the gate runs in full
 
 #### Scenario: The lock names a package of this run
@@ -39,8 +39,8 @@ The hosted `passed-gates` job SHALL make one key for each platform from the plat
 - **THEN** the gate runs in full, and it writes an artifact only when `passed-gates` succeeded
 
 #### Scenario: A new package that conflicts with an old one
-- **WHEN** a new package needs an old package of the channel, and the two need different versions of a third package
-- **THEN** `gate.sh packages` fails
+- **WHEN** a new package needs an old package of the channel, the two need different versions of a third package, and the channel has the two versions
+- **THEN** `gate.sh packages` fails, and its message names the old package
 
 ### Requirement: The jobs that build the same binaries share one Rust cache
 The `test`, `build-inflexa-pkg-amd64`, and `build-inflexa-pkg-arm64` jobs SHALL build the same cargo packages and use the same `shared-key` of `rust-cache`, so that a dispatch of a new branch restores the cache that `main` has from its last push. A pull request SHALL NOT save these caches, because the caches of the pull requests fill the limit of the repository and evict the cache of `main`. `plan` and `project-install` SHALL use one more `shared-key`, because their builds have the same dependencies.
