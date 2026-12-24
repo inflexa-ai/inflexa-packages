@@ -34,23 +34,24 @@ plan ────────────────┤            │         
 
 ### Rules
 
-`file:line` is `missing` until the build. The tests of W1 to W9 go into `crates/inflexa-catalog/tests/packages_workflow.rs`. They evaluate the real `if` and `needs` of `packages.yml` with a small evaluator, also the implicit `success()` of GitHub.
+The tests of W1 to W9 go into `crates/inflexa-catalog/tests/packages_workflow.rs`. They evaluate the real `if` and `needs` of `packages.yml` with a small evaluator, also the implicit `success()` of GitHub.
 
-| Rule | Enforced by | Test |
-| --- | --- | --- |
-| W1. `linux-aarch64` waits for `build-amd64` when the plan has one or more new `noarch` packages. | `if` of `build-arm64` and `build-arm64-now`, missing | Plan with 1 and 379: only `build-arm64` runs, and `build-amd64` is an ancestor. |
-| W2. `linux-aarch64` does not wait when the plan has no new `noarch` package. | the same, missing | Plan with 0: only `build-arm64-now` runs, and `build-amd64` is not an ancestor. |
-| W3. Never do two arm64 jobs run. An absent number selects the job that waits. | the same, missing | Plan with 0, 1, and an empty value. |
-| W4. No builder starts before the pre-check passes, also for `build-arm64-now`. | `needs`, missing | Pre-check failed, cancelled, skipped: no build job runs. |
-| W5. `publish` runs only when `plan`, `build-inflexa-pkg-amd64`, `build-amd64`, one arm64 build, and the TWO catalog gates have the result `success`. | `if` of `publish`, missing | Each of these jobs with each of the results failed, cancelled, skipped: `publish` and `smoke-live` do not run. |
-| W6. `smoke-live` runs only after a successful `publish`. | `if` of `smoke-live`, missing | The same table. |
-| W7. The catalog gate runs in full when no passed gate with equal inputs exists, or when the search for it fails. | steps of `catalog-gate-*`, missing | No record, a failed search, a failed `passed-gates` job: the gate step runs. |
-| W8. The catalog gate runs in full when `pixi.lock` names a package that this run builds. | `passed-gates`, from `planned_locked_archives` of `plan.json`, missing | Count 1: no search, no record, the gate step runs. |
-| W9. Only a gate that passed in full writes a record, and only when `passed-gates` gave a key. | order and `if` of the last step, missing | Gate step failed or omitted: no record. |
-| W10. A run accepts a record only from a `workflow_dispatch` run of `packages.yml`, on its own branch or `main`, in this repo. | filter in `passed-gates`, missing | Records of another branch, of a fork with a branch `main`, of a `pull_request` run, and of a different workflow: refused. |
-| W11. The package gate finds a conflict between a new package and an old one of the channel. | `gate.sh packages` (no change) | New fixture in `scripts/dag-ci/test.sh`: the old package comes from the channel. |
-| W13. `build-arm64-now` reads no artifact and no output of `build-amd64`. `build-arm64` always gets the `noarch` handoff and the list of failures. | `if` of the two downloads and `env` of the two jobs, missing | The steps that run in each of the two jobs, and the arguments of `build.sh` for a handoff with packages, without packages, and no handoff. |
-| W12. The jobs that build the same binaries use one Rust cache. | `shared-key`, missing | Equal key, equal cargo packages. |
+| Rule | Enforced by | Test | Findings |
+| --- | --- | --- | --- |
+| W1. `linux-aarch64` waits for `build-amd64` when the plan has one or more new `noarch` packages. | `build-arm64.if`, `build-arm64-now.if`, `plan.outputs.arm64_waits` | Plan with 1 and 379: only `build-arm64` runs, and `build-amd64` is an ancestor. | K1 |
+| W2. `linux-aarch64` does not wait when the plan has no new `noarch` package. | the same lines | Plan with 0: only `build-arm64-now` runs, and `build-amd64` is not an ancestor. |  |
+| W3. Never do two arm64 jobs run. An absent answer of the plan selects the job that waits. | the same lines | `false`, `true`, and an absent output, with the null rule of GitHub. `plan.json` with 0, 1, and no number. | K1 |
+| W4. No builder starts before the pre-check passes, also for `build-arm64-now`. | `build-amd64.needs`, `build-arm64-now.needs` | Pre-check failed, cancelled, skipped: no build job runs. |  |
+| W5. `publish` runs only when `plan`, `build-inflexa-pkg-amd64`, `build-amd64`, one arm64 build, and the TWO catalog gates have the result `success`. | `publish.if` | Each of these jobs with each of the results failed, cancelled, skipped: `publish` and `smoke-live` do not run. | K5, K11 |
+| W6. `smoke-live` runs only after a successful `publish`. | `smoke-live.if` | The same table. |  |
+| W7. The catalog gate runs in full when no passed gate with equal inputs exists, or when the search for it fails. | `if` of the steps of `catalog-gate-*` | No record, a failed search, a failed `passed-gates` job: the gate step runs. | 81-01, K3, K4 |
+| W8. The catalog gate runs in full when `pixi.lock` names a package that this run builds. | `PLANNED_LOCKED` in `passed-gates` | Count 1: no search, no record, the gate step runs. | K3 |
+| W9. Only a gate that passed in full writes a record, and only when `passed-gates` gave a key. A failed `passed-gates` gives no output. | step `Record the pass` | Gate step failed or omitted: no record. | 81-02, F2 |
+| W10. A run accepts a record only from a `workflow_dispatch` run of `packages.yml` in this repo, at its own commit or at an ancestor of it with the same input files. A tag can have the name `main`, and an ancestor can have a reverted workflow. | `find_run` in `passed-gates` | Records of a commit outside the history, of an unknown commit, of a `pull_request` or `push` run, of a different workflow, and an expired one: refused. A commit with a changed workflow or `gate.sh` and its revert: refused. | F1, 81-04, K12 |
+| W11. The package gate finds a conflict between a new package and an old one of the channel. | `gate.sh packages` (no change) | Fixture in `scripts/dag-ci/test.sh`: the channel has the two versions, and the message names the old package. | 81-03, K2 |
+| W13. `build-arm64-now` reads no artifact and no output of `build-amd64`. `build-arm64` always gets the `noarch` handoff and the list of failures. | `if` of the two downloads, `build-arm64-now.env` | The steps that run in each of the two jobs, and the arguments of `build.sh` for a handoff with packages, without packages, and no handoff. | K10 |
+| W12. The jobs that build the same binaries use one Rust cache. | `shared-key` and `save-if` | Equal key, equal cargo packages. | K6 |
+| W14. Each value of `passed-gates` is the one of its platform, and each `needs.<job>.outputs.<name>` of the workflow exists. | `passed-gates.env`, `passed-gates.outputs` | The exact `env` and `outputs`. A digest that is not 64 hexadecimal characters stops the job. | K3, K5 |
 
 ### `publish` for each result of one gate
 
@@ -67,7 +68,7 @@ The gate JOB always runs. Only its steps are omitted, and its summary gives the 
 | Copy | Key | Writer | Invalid when | Maximum age |
 | --- | --- | --- | --- | --- |
 | Record of a passed gate (artifact, no content that a run uses) | platform + digest of the commit files (below) + SHA-256 of `inflexa-pkg` and `inflexa-catalog` | the catalog gate, after a full pass | one byte of an input changes | 30 days (`retention-days`), see question 2 |
-| Rust cache | command, OS, arch, `rustc`, `Cargo.lock` | the first job without an exact hit | GitHub evicts it, or a new Rust release | a miss costs time only |
+| Rust cache | command, OS, arch, `rustc`, `Cargo.lock` | a push to `main` or a dispatch, without an exact hit | GitHub evicts it, or a new Rust release | a miss costs time only |
 
 **The files in the key:** each file of the commit, but not `r-sources.toml`, `r-lock.json`, `crates/`, `openspec/`, and `*.md`. A new file is thus an input without a change of the workflow. The two digests cover `crates/`: the binaries are reproducible (runs 51334121262 and 51364746454 differ only in test files, and their two binaries have equal digests). So the gate runs again after a change of `pixi.lock`, `gate.sh`, `common.sh` (the digest of the `runtime` image is there), `images/`, `check-exceptions.toml`, `packages.yml`, the Rust compiler, or the code of the two programs.
 
@@ -77,7 +78,7 @@ The gate JOB always runs. Only its steps are omitted, and its summary gives the 
 | --- | --- |
 | `build-amd64` and `build-arm64-now` | Different builders, different artifacts, no shared input but the plan. |
 | `build-arm64-now` and `catalog-gate-arm64` | The gate needs the build, thus never together. |
-| Two runs on one builder | As today: the concurrency group of the builder. |
+| Two runs on one builder | As today: the concurrency group of the builder. A gate with a record also waits for the builder, and then prints one line. A different `runs-on` for this case is not worth a second place that decides, because two dispatches at the same time are rare. |
 | Two runs that write the same record | Two artifacts with one name in two runs. Each one is a full pass. |
 
 ### Access
@@ -86,6 +87,7 @@ The gate JOB always runs. Only its steps are omitted, and its summary gives the 
 | --- | --- | --- |
 | `passed-gates` (hosted) | read the artifact list, `actions: read` | yes |
 | The builders | that permission | no |
+| A person with write access | a record that does not come from a full gate: a tag, a branch, or a reverted commit | no (W10) |
 | A pull request or a fork | write a record that `main` accepts | no (W10) |
 
 ### The catalog gate: the decision

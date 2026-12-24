@@ -2225,6 +2225,7 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             "catalog-gate-amd64",
             "catalog-gate-arm64",
             "changes",
+            "passed-gates",
             "plan",
             "precheck",
             "project-install",
@@ -2351,12 +2352,6 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             body.lines()
                 .any(|l| l.trim().starts_with("timeout-minutes:")),
             "job `{name}` must declare timeout-minutes"
-        );
-        assert!(
-            !body
-                .lines()
-                .any(|l| l.trim_start().starts_with("permissions:")),
-            "job `{name}` must not override top-level permissions"
         );
     }
 

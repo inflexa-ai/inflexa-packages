@@ -12,7 +12,7 @@ name: Packages DAG CI & R2 Publish
 # - `precheck` solves the environments of each planned recipe on a GitHub-hosted runner, for both
 #   arches. No builder starts before it passes. It reports each failure in one run.
 # - `plan`, `precheck`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `build-arm64-now`,
-#   `catalog-gate-*`, `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
+#   `passed-gates`, `catalog-gate-*`, `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
 #   per-builder non-canceling concurrency groups, verify SHA-256 digests of the
 #   hosted static musl `inflexa-pkg` and `inflexa-catalog` artifacts, keep
 #   archive-only branch-scoped caches (a run that publishes has zero build-output caches, C295), and
@@ -342,6 +342,7 @@ jobs:
       channel_url: ${{ steps.plan.outputs.channel_url }}
       has_work: ${{ steps.plan.outputs.has_work }}
       arm64_waits: ${{ steps.plan.outputs.arm64_waits }}
+      planned_locked: ${{ steps.plan.outputs.planned_locked }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -409,10 +410,12 @@ jobs:
 
           has_work="$(jq -r '.has_work' "${RUNNER_TEMP}/plan/plan.json")"
           arm64_waits="$(jq -r '.counts.noarch != 0' "${RUNNER_TEMP}/plan/plan.json")"
+          planned_locked="$(jq -r '.planned_locked_archives | length' "${RUNNER_TEMP}/plan/plan.json")"
           {
             echo "channel_url=${channel_url}"
             echo "has_work=${has_work}"
             echo "arm64_waits=${arm64_waits}"
+            echo "planned_locked=${planned_locked}"
           } >> "${GITHUB_OUTPUT}"
           {
             echo "### DAG CI Plan (${PUBLISH_MODE})"
@@ -841,12 +844,98 @@ jobs:
       HAS_NOARCH: ""
     steps: *build_arm64_steps
 
+  # The packages of a run are no input of a catalog gate, unless `pixi.lock` names one of them. Thus a pass
+  # of the full gate counts for 30 days for the same inputs. Its record is an artifact with the key of the
+  # inputs in its name.
+  passed-gates:
+    name: Look for a pass of each catalog gate with the same inputs
+    needs: [plan, build-inflexa-pkg-amd64, build-inflexa-pkg-arm64]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      linux_64_record: ${{ steps.records.outputs.linux_64_record }}
+      linux_64_run: ${{ steps.records.outputs.linux_64_run }}
+      linux_aarch64_record: ${{ steps.records.outputs.linux_aarch64_record }}
+      linux_aarch64_run: ${{ steps.records.outputs.linux_aarch64_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Make the key of the inputs and look for its record
+        id: records
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLANNED_LOCKED: ${{ needs.plan.outputs.planned_locked }}
+          LINUX_64_BINARIES: ${{ needs.build-inflexa-pkg-amd64.outputs.sha256 }} ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
+          LINUX_AARCH64_BINARIES: ${{ needs.build-inflexa-pkg-arm64.outputs.sha256 }} ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "${PLANNED_LOCKED}" != "0" ]]; then
+            echo "pixi.lock names a package that this run builds, thus each catalog gate runs in full"
+            exit 0
+          fi
+
+          for digest in ${LINUX_64_BINARIES} ${LINUX_AARCH64_BINARIES}; do
+            [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::not a digest: ${digest}"; exit 1; }
+          done
+          [[ "$(wc -w <<<"${LINUX_64_BINARIES} ${LINUX_AARCH64_BINARIES}")" -eq 4 ]] \
+            || { echo "::error::the digest of a binary is absent"; exit 1; }
+
+          # Each file is an input, thus a new file needs no change here. The exceptions are the lists of the R
+          # packages, the documents, and `crates/`: the digests of the two binaries stand for the code.
+          inputs=(. ':(exclude)r-sources.toml' ':(exclude)r-lock.json' ':(exclude)crates' ':(exclude)openspec' ':(exclude)*.md')
+
+          # find_run <record>: print the URL of a run that wrote the record. Each workflow run can upload an
+          # artifact with this name. Thus the run must be a dispatch of this workflow, at a commit of the
+          # history of HEAD (a tag can have the name `main`), with the inputs of HEAD (a later commit can
+          # revert a workflow that writes a false name).
+          find_run() {
+            local ids id run sha url
+            ids="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=$1&per_page=10" \
+              | jq -r --arg name "$1" '.artifacts[] | select(.name == $name and (.expired | not)) | .workflow_run.id')" \
+              || return 1
+            for id in ${ids}; do
+              run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}" | jq -r '
+                select(.event == "workflow_dispatch" and .path == ".github/workflows/packages.yml")
+                | [.head_sha, .html_url] | @tsv')" || return 1
+              IFS=$'\t' read -r sha url <<<"${run}"
+              if [[ -n "${sha}" ]] && git merge-base --is-ancestor "${sha}" HEAD \
+                && git diff --quiet "${sha}" HEAD -- "${inputs[@]}"; then
+                echo "${url}"
+                return 0
+              fi
+            done
+          }
+
+          files="$(git ls-files --stage -- "${inputs[@]}")"
+          outputs=()
+          for platform in linux-64 linux-aarch64; do
+            binaries="${LINUX_64_BINARIES}"
+            if [[ "${platform}" == "linux-aarch64" ]]; then binaries="${LINUX_AARCH64_BINARIES}"; fi
+            key="$(printf '%s\n' "${platform}" "${binaries}" "${files}" | sha256sum | awk '{print $1}')"
+            record="catalog-gate-passed-${platform}-${key}"
+            if ! run_url="$(find_run "${record}")"; then
+              echo "::warning::the search for ${record} failed, thus the catalog gate of ${platform} runs in full"
+              run_url=""
+            fi
+            echo "${record}: ${run_url:-no earlier pass}"
+            outputs+=("${platform//-/_}_record=${record}" "${platform//-/_}_run=${run_url}")
+          done
+          # A failure before this line leaves no output, and then each gate runs in full.
+          printf '%s\n' "${outputs[@]}" >> "${GITHUB_OUTPUT}"
+
   # The gate of one platform needs only the builds of its packages, thus the gate of linux-64 does not
   # wait for build-arm64. The outputs of a build job are set only when its build step completed, also
   # after a failed recipe or gate in a dry run.
   catalog-gate-amd64:
     name: Real-catalog runtime gate (linux-64)
-    needs: [plan, build-amd64, build-inflexa-pkg-amd64]
+    needs: [plan, build-amd64, build-inflexa-pkg-amd64, passed-gates]
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.build-amd64.outputs.has_noarch != '' }}
     runs-on: ["self-hosted", "inflexa-builder"]
     timeout-minutes: 120
@@ -860,27 +949,39 @@ jobs:
       INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
       NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
       ARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.linux_64_manifest_sha256 }}
+      PASSED_RECORD: ${{ needs.passed-gates.outputs.linux_64_record }}
+      PASSED_RUN: ${{ needs.passed-gates.outputs.linux_64_run }}
     steps: &catalog_gate_steps
+      - name: Name the run that passed with the same inputs
+        if: env.PASSED_RUN != ''
+        run: |
+          echo "The catalog gate of ${PLATFORM} passed with the same inputs in ${PASSED_RUN}." | tee -a "${GITHUB_STEP_SUMMARY}"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.PASSED_RUN == ''
         with:
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PASSED_RUN == ''
         with:
           name: inflexa-pkg-${{ env.PLATFORM }}
           path: ${{ runner.temp }}/bin
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PASSED_RUN == ''
         with:
           name: packages-noarch
           path: ${{ runner.temp }}/built/noarch-art
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PASSED_RUN == ''
         with:
           name: packages-${{ env.PLATFORM }}
           path: ${{ runner.temp }}/built/arch-art
 
       - name: Run offline real-catalog gate (materialize, <=10% share, check-links, elf-audit, ldd, load-check)
+        if: env.PASSED_RUN == ''
         run: |
           set -euo pipefail
           pkg_bin="${RUNNER_TEMP}/bin/inflexa-pkg"
@@ -920,7 +1021,7 @@ jobs:
             --out-dir "${RUNNER_TEMP}/catalog-gate"
 
       - name: Summarize catalog gate metrics
-        if: always()
+        if: always() && env.PASSED_RUN == ''
         run: |
           set -euo pipefail
           {
@@ -936,7 +1037,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && env.PASSED_RUN == ''
         with:
           name: catalog-gate-${{ env.PLATFORM }}
           path: |
@@ -948,9 +1049,20 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # Without a record, the next run does the gate again, thus a failed upload does not fail the gate.
+      - name: Record the pass
+        if: env.PASSED_RUN == '' && env.PASSED_RECORD != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PASSED_RECORD }}
+          path: ${{ runner.temp }}/catalog-gate/load-check.json
+          if-no-files-found: error
+          retention-days: 30
+
   catalog-gate-arm64:
     name: Real-catalog runtime gate (linux-aarch64)
-    needs: [plan, build-amd64, build-arm64, build-arm64-now, build-inflexa-pkg-arm64]
+    needs: [plan, build-amd64, build-arm64, build-arm64-now, build-inflexa-pkg-arm64, passed-gates]
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.build-amd64.outputs.has_noarch != '' && (needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256) != '' }}
     runs-on: ["self-hosted", "inflexa-builder-arm64"]
     timeout-minutes: 120
@@ -964,6 +1076,8 @@ jobs:
       INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
       NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
       ARCH_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256 }}
+      PASSED_RECORD: ${{ needs.passed-gates.outputs.linux_aarch64_record }}
+      PASSED_RUN: ${{ needs.passed-gates.outputs.linux_aarch64_run }}
     steps: *catalog_gate_steps
 
   publish:
