@@ -2212,7 +2212,23 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             .replace(&format!("steps: &{anchor}"), "steps:")
             .replace(&format!("    steps: *{anchor}\n"), &steps);
     }
-    let jobs = parse_workflow_jobs(&workflow);
+    let mut jobs = parse_workflow_jobs(&workflow);
+    // `publish-dry-run` takes steps of `publish` through YAML aliases.
+    let anchors: Vec<(String, String)> = parse_job_steps(&jobs["publish"])
+        .into_iter()
+        .filter_map(|step| {
+            let (anchor, rest) = step.strip_prefix("      - &")?.split_once('\n')?;
+            let step = format!("      - {}", rest.trim_start());
+            Some((anchor.to_string(), step))
+        })
+        .collect();
+    let dry_run = jobs
+        .get_mut("publish-dry-run")
+        .expect("publish-dry-run job");
+    for (anchor, step) in &anchors {
+        *dry_run = dry_run.replace(&format!("      - *{anchor}\n"), step);
+    }
+    assert!(!dry_run.contains("- *"), "unknown alias: {dry_run}");
     let job_names: Vec<&str> = jobs.keys().map(String::as_str).collect();
     assert_eq!(
         job_names,
@@ -2230,7 +2246,9 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             "precheck",
             "project-install",
             "publish",
+            "publish-dry-run",
             "smoke-live",
+            "sources",
             "test",
         ],
         "unexpected jobs in packages.yml"
@@ -2341,11 +2359,13 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             .collect();
         assert_eq!(
             checkout_steps.len(),
-            1,
-            "job `{name}` must have one actions/checkout step"
+            usize::from(name != "sources"),
+            "job `{name}` must have one actions/checkout step, and `sources` needs no file of the repository"
         );
         assert!(
-            checkout_steps[0].contains("persist-credentials: false"),
+            checkout_steps
+                .iter()
+                .all(|step| step.contains("persist-credentials: false")),
             "job `{name}` checkout must set persist-credentials: false"
         );
         assert!(
@@ -2670,10 +2690,25 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             vec![],
             "invalid format",
         ),
+        (
+            "missing sources rejected",
+            vec!["--publish-mode", "production", "--sources-dir", ""],
+            vec![],
+            "--sources-dir must be an existing directory",
+        ),
+        (
+            "missing manifest of the sources rejected",
+            vec!["--publish-mode", "production", "--sources-manifest", ""],
+            vec![],
+            "--sources-manifest <sha256>:<path> is required",
+        ),
     ] {
         let mut cmd = Command::new("bash");
         cmd.arg(&pub_script)
             .arg("r2")
+            .arg("--sources-dir")
+            .arg(&pkg_dir)
+            .args(["--sources-manifest", &manifest_arg])
             .args(&extra_args)
             .args(["--packages-dir"])
             .arg(&pkg_dir)

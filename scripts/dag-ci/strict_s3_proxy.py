@@ -4,11 +4,15 @@
 Fronts a real local MinIO instance and enforces invariants strictly harder than
 S3/R2 (never looser):
   1. Path-style addressing only (`/<bucket>/...`); rejects virtual-host Host headers.
-  2. Every `.conda` `PUT` MUST carry `If-None-Match: *` (atomic write-once).
+  2. Every `.conda` and `.source.tar.gz` `PUT` MUST carry `If-None-Match: *` (atomic write-once).
   3. Every repodata or CEP-16 shard `PUT` (`repodata.json`, `repodata.json.zst`,
      `repodata_shards.msgpack.zst`, `shards/*.msgpack.zst`) MUST carry either
      `If-None-Match: *` or a single strong quoted ETag in `If-Match` (`^"[^"]+"$`).
   4. Records every request (accepted or rejected) as JSONL to `--log-file`.
+
+A line `<method> <path suffix> <fault> <count>` of `--faults-file` gives a fault to the first
+`<count>` requests that match it. The fault is an HTTP status, which the store does not see, or
+`reset`: the store gets the request, and the client gets no answer.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import signal
 import sys
 import threading
 import urllib.parse
+from collections import Counter
 from pathlib import Path
 
 REPODATA_BASENAMES = {
@@ -52,9 +57,9 @@ def check_strict_rules(
 
     if method == "PUT":
         base = posixpath.basename(path_only)
-        if base.endswith(".conda"):
+        if base.endswith((".conda", ".source.tar.gz")):
             if (if_none_match or "").strip() != "*":
-                return f"missing required If-None-Match: * on .conda PUT ({path_only})"
+                return f"missing required If-None-Match: * on write-once PUT ({path_only})"
         elif base in REPODATA_BASENAMES or (
             "/shards/" in path_only and base.endswith(".msgpack.zst")
         ):
@@ -71,12 +76,32 @@ def check_strict_rules(
     return None
 
 
+class Faults:
+    def __init__(self, path: Path | None) -> None:
+        self._path = path
+        self._used: Counter[str] = Counter()
+        self._lock = threading.Lock()
+
+    def take(self, method: str, raw_path: str) -> str | None:
+        if self._path is None or not self._path.exists():
+            return None
+        path_only = urllib.parse.urlsplit(raw_path).path
+        with self._lock:
+            for line in self._path.read_text(encoding="utf-8").splitlines():
+                line_method, suffix, fault, count = line.split()
+                if method == line_method and path_only.endswith(suffix) and self._used[line] < int(count):
+                    self._used[line] += 1
+                    return fault
+        return None
+
+
 def make_handler(
     upstream_host: str,
     upstream_port: int,
     bucket: str,
     log_file: Path,
     log_lock: threading.Lock,
+    faults: Faults,
 ) -> type[http.server.BaseHTTPRequestHandler]:
     class StrictS3Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -130,10 +155,14 @@ def make_handler(
                 self.headers.get("If-Match"),
                 self.headers.get("If-None-Match"),
             )
+            status = 400
+            fault = faults.take(self.command, self.path) if reason is None else None
+            if fault is not None and fault != "reset":
+                status, reason = int(fault), "fault of the test"
             if reason is not None:
                 payload = (reason + "\n").encode("utf-8")
-                self._record(400, reason)
-                self.send_response(400)
+                self._record(status, reason)
+                self.send_response(status)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Connection", "close")
@@ -156,6 +185,9 @@ def make_handler(
                 resp = conn.getresponse()
                 resp_body = b"" if self.command == "HEAD" else resp.read()
                 self._record(resp.status, None)
+                if fault == "reset":
+                    self.close_connection = True
+                    return
 
                 self.send_response(resp.status, resp.reason)
                 for k, v in resp.getheaders():
@@ -193,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upstream", required=True, help="e.g. http://127.0.0.1:9000")
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--log-file", required=True, type=Path)
+    parser.add_argument("--faults-file", type=Path, default=None)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--port-file", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -211,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         args.bucket,
         args.log_file,
         threading.Lock(),
+        Faults(args.faults_file),
     )
     server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     actual_port = server.server_address[1]
