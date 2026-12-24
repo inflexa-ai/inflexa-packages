@@ -2,8 +2,8 @@ mod json;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,28 +33,38 @@ impl Server {
         let log = Arc::clone(&requests);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.expect("accept");
-                let mut head = Vec::new();
-                let mut byte = [0];
-                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).expect("read") == 1 {
-                    head.push(byte[0]);
-                }
-                let head = String::from_utf8(head).expect("request head is UTF-8");
-                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
-                log.lock().expect("log").push(head);
-                let (status, body) = match routes.get(&path) {
-                    Some(body) => ("200 OK", body.as_slice()),
-                    None => ("404 Not Found", b"".as_slice()),
-                };
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(header.as_bytes()).expect("write header");
-                stream.write_all(body).expect("write body");
+                // `fetch` drops its other downloads after the first failure, thus a client can leave
+                // before the end of its answer. The server must stay for the next request.
+                Self::answer(stream.expect("accept"), &routes, &log).ok();
             }
         });
         Self { origin, requests }
+    }
+
+    fn answer(
+        mut stream: TcpStream,
+        routes: &BTreeMap<String, Vec<u8>>,
+        log: &Mutex<Vec<String>>,
+    ) -> io::Result<()> {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte)?;
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).expect("request head is UTF-8");
+        let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+        log.lock().expect("log").push(head);
+        let (status, body) = match routes.get(&path) {
+            Some(body) => ("200 OK", body.as_slice()),
+            None => ("404 Not Found", b"".as_slice()),
+        };
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(body)
     }
 
     fn paths(&self) -> Vec<String> {
@@ -320,6 +330,28 @@ fn a_base_with_each_archive_gives_an_empty_directory() {
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(run.doc["archives"], 0);
     assert!(project.names("custom-pkgs").is_empty());
+}
+
+#[test]
+fn the_server_answers_after_a_client_that_left() {
+    // More than the buffers of the sockets hold, thus the server still writes when the client leaves.
+    let body = vec![0; 16 * 1024 * 1024];
+    let server = Server::start(&[("/large", &body)]);
+    let request = |path: &str| {
+        let address = server.origin.trim_start_matches("http://");
+        let mut client = TcpStream::connect(address).expect("connect");
+        write!(client, "GET {path} HTTP/1.1\r\n\r\n").expect("write request");
+        client
+    };
+    request("/large")
+        .read_exact(&mut [0])
+        .expect("the start of the answer");
+
+    let mut answer = String::new();
+    request("/absent")
+        .read_to_string(&mut answer)
+        .expect("read answer");
+    assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
 }
 
 #[test]
