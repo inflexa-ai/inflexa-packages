@@ -140,10 +140,6 @@ impl ProjectFile {
             .insert(conda_name.to_string(), version.to_string());
     }
 
-    pub(crate) fn remove_conda(&mut self, conda_name: &str) {
-        self.0.dependencies.remove(conda_name);
-    }
-
     pub(crate) fn request_pypi(&mut self, environment: Option<&str>, spec: &str) -> Result<String> {
         let refused = |detail: &str| PkgError::Usage(format!("`--pypi` {spec:?}: {detail}"));
         let requirement = pep508_rs::Requirement::<url::Url>::from_str(spec)

@@ -45,10 +45,10 @@ fail() {
   exit 1
 }
 
-# recipe <folder> <name> <version> [<need>]: a package that keeps the version of <need> that its
-# build saw.
+# recipe <folder> <name> <version> [<need> [<seen>]]: a package that keeps the version of <seen> that
+# its build saw, which is <need> when it is absent.
 recipe() {
-  local need="${4:-}"
+  local need="${4:-}" seen="${5:-${4:-}}"
   mkdir "${tmp}/context/recipes/$1"
   cat >"${tmp}/context/recipes/$1/recipe.yaml" <<EOF
 package:
@@ -60,7 +60,7 @@ build:
     content: |
       mkdir -p "\$PREFIX/share/$2"
       echo "$3" > "\$PREFIX/share/$2/version"
-      ${need:+cp \$PREFIX/share/${need}/version \$PREFIX/share/$2/saw}
+      ${seen:+cp \$PREFIX/share/${seen}/version \$PREFIX/share/$2/saw}
 requirements:
   host: [${need:+r-${need}}]
   run: [${need:+r-${need}}]
@@ -77,7 +77,7 @@ build_images() {
   recipe zdep-old zdep 1.0
   recipe zdep-new zdep 1.1
   recipe x x 1.0 zdep
-  recipe aother aother 1.0 x
+  recipe aother aother 1.0 x zdep
   recipe direct direct 1.0 zdep
   cat >"${tmp}/context/Dockerfile" <<EOF
 FROM ${DEFAULT_RUNTIME_IMAGE} AS runtime
@@ -172,15 +172,26 @@ case_arguments() {
   refused "is not a folder" --project "${dir}/absent" --base "${tmp}/base"
   refused "has no \`base.lock\`" --project "${dir}" --base "${dir}"
   refused "is not a file" --project "${dir}" --base "${tmp}/base" --config "${dir}/absent.toml"
+  local flags
+  for flags in --build "--env legacy"; do
+    # shellcheck disable=SC2086 # A flag and its value.
+    message="$("${script}" --project "${dir}" --base "${tmp}/base" ${flags} 2>&1)" &&
+      fail "an install with no request succeeds: ${flags}"
+    [[ "${message}" == usage:* ]] || fail "'${flags}' alone starts a container: ${message}"
+  done
   [[ -z "$(ls -A "${dir}")" ]] || fail "a refused argument left: $(ls -A "${dir}")"
 }
 
 case_packages() {
-  install first project --cran dbscan --github "${praise}" --tool seqkit --pypi polars --conda 'numpy >=2.5'
+  # `sodium` needs a system library that only its published recipe names correctly.
+  install first project --build --cran dbscan --cran sodium --github "${praise}" --tool seqkit --pypi polars --conda 'numpy >=2.5'
   [[ "$(jq -c '[.outcome, .generation]' "${tmp}/result.json")" == '["activated",1]' ]] || fail "first: $(cat "${tmp}/result.json")"
   use project/gen-1 default Rscript --vanilla -e '
     r <- dbscan::dbscan(as.matrix(iris[, 1:4]), eps = 0.5, minPts = 5)
-    stopifnot(length(r$cluster) == 150L, max(r$cluster) == 2L, nzchar(praise::praise()))'
+    key <- sodium::keygen()
+    text <- as.raw(1:9)
+    stopifnot(length(r$cluster) == 150L, max(r$cluster) == 2L, nzchar(praise::praise()),
+      identical(sodium::data_decrypt(sodium::data_encrypt(text, key), key), text))'
   use project/gen-1 default python -c '
 import numpy, polars
 assert numpy.__version__ >= "2.5", numpy.__version__
@@ -193,6 +204,7 @@ assert polars.Series([1, 2, 3]).to_numpy().sum() == 6'
   first="$(fingerprint project/gen-1)"
   other="$(fingerprint other)"
   base="$(fingerprint base)"
+  # conda-forge has it, but not always in the version of CRAN of today. Thus no check of its source.
   install second project --cran jsonvalidate
   use project/gen-2 default Rscript --vanilla -e '
     v <- jsonvalidate::json_validator("{\"type\":\"object\",\"required\":[\"a\"]}", engine = "ajv")
@@ -255,14 +267,14 @@ case_strangers() {
   [[ "$(generations strangers)" == "./gen-1 " ]] || fail "a build left: $(generations strangers)"
 }
 
-# `aother` needs `zdep` only through `x`, which has no recipe in the second install, thus the builder
-# can build `aother` before the new `zdep`.
+# `aother` needs `zdep` only through `x`, which has no recipe in the second install, thus only `plan`
+# knows that the new `zdep` comes first.
 case_rebuild() {
   local image="${hostile}" saw
   GITHUB_TOKEN=canary install rebuild-first rebuild --cran zdep-old --cran x
   GITHUB_TOKEN=canary install rebuild-second rebuild --cran aother --cran direct --cran zdep-new
   saw="$(use rebuild/gen-2 default bash -c 'cd /opt/env/share && cat zdep/version direct/saw aother/saw x/saw' | tr '\n' ' ')"
-  [[ "${saw}" == "1.1 1.1 1.0 1.0 " ]] || fail "the versions of zdep, zdep in direct, x in aother, and zdep in x: ${saw}"
+  [[ "${saw}" == "1.1 1.1 1.1 1.0 " ]] || fail "the versions of zdep, and of zdep in direct, aother, and x: ${saw}"
 }
 
 case "$(docker version --format '{{.Server.Arch}}')" in

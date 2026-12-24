@@ -36,6 +36,8 @@ pub struct CondaSolveInput<'a> {
     pub r2_channel: Option<&'a Channel>,
     /// It comes before each other channel.
     pub private_channel: Option<&'a Channel>,
+    /// The `previous_records` that no channel can replace with the same version.
+    pub kept: Option<&'a BTreeMap<PackageName, Version>>,
     pub virtual_packages: &'a [GenericVirtualPackage],
     pub base_records: &'a [RepoDataRecord],
     /// Each one is preferred to the base record of its name.
@@ -421,9 +423,15 @@ impl<'a> CondaRoot<'a> {
             })
             .collect();
         let is_candidate = |record: &RepoDataRecord| {
-            self.selected
-                .get(&record.package_record.name)
-                .is_none_or(|channel| *channel == record.channel)
+            let package = &record.package_record;
+            let kept = self.input.kept.and_then(|kept| kept.get(&package.name));
+            // `locked` has the kept record. Thus it is a candidate, and it hides no channel: strict
+            // priority reads only the records of the channels.
+            kept.is_none_or(|kept| kept != package.version.version())
+                && self
+                    .selected
+                    .get(&package.name)
+                    .is_none_or(|channel| *channel == record.channel)
         };
         match run_resolvo(
             repodata,
@@ -934,6 +942,7 @@ mod tests {
                 channels: &[channel],
                 r2_channel: None,
                 private_channel: None,
+                kept: None,
                 virtual_packages: &[],
                 base_records,
                 previous_records: &[],

@@ -119,6 +119,10 @@ pub struct InstallPlanArgs {
     /// An R package of GitHub, `owner/repo[/subdir][@ref]` (repeatable)
     #[arg(long)]
     pub github: Vec<String>,
+
+    /// Build each new R package, also when a channel has it
+    #[arg(long)]
+    pub build: bool,
 }
 
 #[derive(Debug, Args)]

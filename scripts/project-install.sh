@@ -28,6 +28,7 @@ Requests, at least one, each one can repeat:
   --bioc <name>              an R package of Bioconductor
   --github <owner/repo[/subdir][@ref]>  an R package of GitHub
   --env <name>               put --conda and --pypi into this named environment
+  --build                    build each new R package, also when a channel has it
 
 Set GITHUB_TOKEN for more than a few requests to GitHub. Only the first step gets it.
 EOF
@@ -47,9 +48,11 @@ provisioner_image="${DEFAULT_PROVISIONER_IMAGE}"
 runtime_image="${DEFAULT_RUNTIME_IMAGE}"
 json="false"
 requests=()
+has_request="false"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --json) json="true"; shift; continue ;;
+    --build) requests+=("$1"); shift; continue ;;
     -h | --help) usage ;;
   esac
   [[ $# -ge 2 ]] || usage
@@ -60,12 +63,13 @@ while [[ $# -gt 0 ]]; do
     --config) config="$2" ;;
     --provisioner-image) provisioner_image="$2" ;;
     --runtime-image) runtime_image="$2" ;;
-    --conda | --pypi | --tool | --cran | --bioc | --github | --env) requests+=("$1=$2") ;;
+    --env) requests+=("$1=$2") ;;
+    --conda | --pypi | --tool | --cran | --bioc | --github) requests+=("$1=$2"); has_request="true" ;;
     *) usage ;;
   esac
   shift 2
 done
-[[ -n "${project}" && -n "${base}" && ${#requests[@]} -gt 0 ]] || usage
+[[ -n "${project}" && -n "${base}" && "${has_request}" == true ]] || usage
 [[ "$(id -u)" -ne 0 ]] || refuse "the packages must not run as root: start the script as the owner of the project"
 [[ -d "${project}" ]] || refuse "\`--project ${project}\` is not a folder"
 [[ -f "${base}/base.lock" && -d "${base}/pkg-cache" ]] ||

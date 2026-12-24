@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rattler_conda_types::{Channel, GenericVirtualPackage, RepoDataRecord, Subdir};
+use rattler_conda_types::{
+    Channel, GenericVirtualPackage, PackageName, RepoDataRecord, Subdir, Version,
+};
 use rattler_lock::{
     Channel as LockChannel, CondaPackageData, LockFile, LockFileBuilder, PlatformData, PypiIndexes,
     PypiPackageData,
@@ -54,6 +56,9 @@ pub struct InstalledProject {
     /// URL. This channel comes before each other channel of `default` and of the named
     /// environments, and the lock of a named environment has the place in its own folder.
     pub private_channel: Option<Channel>,
+    /// The packages of `default` that the project built and that no request replaces. No channel
+    /// gives one of them in the version that the project has.
+    pub kept: BTreeMap<PackageName, Version>,
     pub environments: Vec<InstalledEnv>,
 }
 
@@ -256,6 +261,7 @@ impl ProjectSolver<'_> {
                     channels: &self.config.default.conda_channels,
                     r2_channel: self.config.default.r2_channel.as_ref(),
                     private_channel,
+                    kept: (env_name == "default").then_some(&self.installed.kept),
                     virtual_packages: &target.virtual_packages,
                     base_records: &base_conda,
                     previous_records: previous_conda,
@@ -346,6 +352,7 @@ impl ProjectSolver<'_> {
                     channels: &self.config.tools.conda_channels,
                     r2_channel: None,
                     private_channel: None,
+                    kept: None,
                     virtual_packages: &target.virtual_packages,
                     base_records: &base_conda,
                     previous_records: previous_conda,
