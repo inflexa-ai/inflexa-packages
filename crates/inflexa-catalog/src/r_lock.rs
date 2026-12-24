@@ -50,6 +50,11 @@ pub fn conda_version(r_version: &str) -> String {
     r_version.replace('-', "_")
 }
 
+/// The name of the conda package of an R package.
+pub fn conda_name(r_name: &str) -> String {
+    format!("r-{}", r_name.to_ascii_lowercase())
+}
+
 /// One entry of a dependency field, rendered as the suffix of a conda spec.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
@@ -60,7 +65,7 @@ pub struct Dependency {
 
 impl Dependency {
     pub fn conda_spec(&self) -> String {
-        let mut spec = format!("r-{}", self.name.to_ascii_lowercase());
+        let mut spec = conda_name(&self.name);
         if let Some(constraint) = &self.constraint {
             spec.push(' ');
             spec.push_str(constraint);
@@ -210,7 +215,8 @@ impl LockedPackage {
         self.name.to_ascii_lowercase()
     }
 
-    fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
+    /// Without the packages that ship with `r-base`.
+    pub fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
         self.depends
             .iter()
             .chain(&self.imports)

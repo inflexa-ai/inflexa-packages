@@ -1,7 +1,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use common::{FakeFetch, INDEX_URLS, SEEDMATCHR_COMMIT};
@@ -880,21 +880,20 @@ async fn the_channel_skips_the_packages_it_has() {
     );
 }
 
-/// The plan of the DAG CI reads the output of this command: `rtop` (compiled) needs `rmid` (noarch,
-/// live in the channel), and `rmid` needs `rlow` (compiled). Only the recipe of `rmid` has the
-/// second edge.
-#[tokio::test]
-async fn the_build_order_keeps_an_edge_through_a_package_that_the_channel_has() {
+/// `rtop` (compiled) needs `rmid` (noarch), `rmid` needs `rlow` (compiled), and `rlow` needs `rhdr`
+/// (noarch). Each edge is in a different field.
+fn chain_index() -> FakeFetch {
     let mut fake = FakeFetch::empty();
     let mut index = String::new();
-    for (name, imports, compiled) in [
-        ("rlow", "stats", true),
-        ("rmid", "rlow", false),
-        ("rtop", "rmid", true),
+    for (name, needs, compiled) in [
+        ("rhdr", "Imports: stats", false),
+        ("rlow", "LinkingTo: rhdr", true),
+        ("rmid", "Depends: rlow", false),
+        ("rtop", "Imports: rmid", true),
     ] {
         let needs_compilation = if compiled { "yes" } else { "no" };
         let record = format!(
-            "Package: {name}\nVersion: 1.0\nImports: {imports}\nLicense: MIT\nNeedsCompilation: {needs_compilation}\n"
+            "Package: {name}\nVersion: 1.0-2\n{needs}\nLicense: MIT\nNeedsCompilation: {needs_compilation}\n"
         );
         let files: &[(&str, &str)] = if compiled {
             &[("src/x.c", "int x(void) { return 0; }\n")]
@@ -905,12 +904,20 @@ async fn the_build_order_keeps_an_edge_through_a_package_that_the_channel_has() 
         let bytes = common::tarball_gz(name, &description, files);
         index.push_str(&format!("{record}MD5sum: {}\n\n", common::md5_hex(&bytes)));
         fake.documents.insert(
-            format!("https://cran.r-project.org/src/contrib/{name}_1.0.tar.gz"),
+            format!("https://cran.r-project.org/src/contrib/{name}_1.0-2.tar.gz"),
             bytes,
         );
     }
     fake.documents
         .insert(INDEX_URLS[0].to_string(), common::gzip(index.as_bytes()));
+    fake
+}
+
+/// The plan of the DAG CI reads the output of this command. The recipe of `rmid` has the edge to
+/// `rlow`, and `rmid` is live in the channel.
+#[tokio::test]
+async fn the_build_order_keeps_an_edge_through_a_package_that_the_channel_has() {
+    let fake = chain_index();
     let request = GenerateRequest {
         cran_roots: vec!["rtop".to_string()],
         ..request()
@@ -923,15 +930,15 @@ async fn the_build_order_keeps_an_edge_through_a_package_that_the_channel_has() 
     let repodata = serde_json::json!({
         "info": {"subdir": "noarch"},
         "packages": {},
-        "packages.conda": {"r-rmid-1.0-r46_0.conda": {
-            "name": "r-rmid", "version": "1.0", "build": "r46_0", "build_number": 0,
+        "packages.conda": {"r-rmid-1.0_2-r46_0.conda": {
+            "name": "r-rmid", "version": "1.0_2", "build": "r46_0", "build_number": 0,
             "depends": ["r-rlow"], "subdir": "noarch", "sha256": "0".repeat(64)
         }},
         "repodata_version": 1
     });
     std::fs::write(noarch.join("repodata.json"), repodata.to_string()).expect("repodata");
     let channel = format!("file://{}", tmp.path().join("channel").display());
-    let (plan, recipes) = compute_plan(&request.out_dir, &channel, None)
+    let (plan, recipes) = compute_plan(&request.out_dir, &channel, None, None)
         .await
         .expect("plan");
     let plan_dir = tmp.path().join("plan");
@@ -939,9 +946,191 @@ async fn the_build_order_keeps_an_edge_through_a_package_that_the_channel_has() 
     let order = read_build_order(&plan_dir.join("recipes-linux-64")).expect("build order");
     assert_eq!(
         order.waves,
-        [["r-rlow".to_string()], ["r-rtop".to_string()]],
+        [["r-rhdr"], ["r-rlow"], ["r-rtop"]],
         "r-rmid is live, thus it is not in the plan, and its need stays"
     );
+}
+
+/// Each file of `dir` with its content, by its path under `dir`.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).expect("read a directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let text = std::fs::read_to_string(&path).expect("read a file");
+                let name = path.strip_prefix(dir).expect("under the directory");
+                files.insert(name.to_path_buf(), text);
+            }
+        }
+    }
+    files
+}
+
+const CHANNEL: &str = "https://packages.example.test";
+
+/// Make a channel with `version` of each package in its subdirs: at `dir` for `dag-plan`, and at
+/// `CHANNEL` for `generate`.
+fn write_channel(fake: &mut FakeFetch, dir: &Path, version: &str, packages: &[(&str, &[&str])]) {
+    for subdir in ["noarch", "linux-64", "linux-aarch64"] {
+        let mut records = serde_json::Map::new();
+        for (name, subdirs) in packages {
+            if subdirs.contains(&subdir) {
+                let record = serde_json::json!({
+                    "name": name, "version": version, "build": "r46_0", "build_number": 0,
+                    "depends": [], "subdir": subdir, "sha256": "0".repeat(64)
+                });
+                records.insert(format!("{name}-{version}-r46_0.conda"), record);
+            }
+        }
+        let repodata = serde_json::json!({
+            "info": {"subdir": subdir}, "packages": {}, "packages.conda": records,
+            "repodata_version": 1
+        })
+        .to_string();
+        std::fs::create_dir_all(dir.join(subdir)).expect("mkdir");
+        std::fs::write(dir.join(subdir).join("repodata.json"), &repodata).expect("repodata");
+        fake.documents.insert(
+            format!("{CHANNEL}/{subdir}/repodata.json"),
+            repodata.into_bytes(),
+        );
+    }
+}
+
+/// Lock the catalog with the root `rtop`, and give the paths of the sources and of the lock.
+async fn lock_chain(fake: &FakeFetch) -> (PathBuf, PathBuf) {
+    let sources_path = sources_file("bioconductor = \"3.24\"\ncran = [\"rtop\"]\nbioc = []\n");
+    let lock_path = sources_path.with_file_name("r-lock.json");
+    let request = LockRequest {
+        sources_path: sources_path.clone(),
+        lock_path: lock_path.clone(),
+        update: Vec::new(),
+        update_all: false,
+    };
+    lock(&request, fake).await.expect("locks");
+    (sources_path, lock_path)
+}
+
+/// Spec: "The plan is the same without the recipes of the published packages", for each state of the
+/// channel: a package is absent, has an earlier version, is there, or is there for one architecture.
+#[tokio::test]
+async fn the_plan_is_the_same_without_the_recipes_of_the_published_packages() {
+    const NOARCH: [&[&str]; 2] = [&[], &["noarch"]];
+    const COMPILED: [&[&str]; 4] = [
+        &[],
+        &["linux-64"],
+        &["linux-aarch64"],
+        &["linux-64", "linux-aarch64"],
+    ];
+    let mut fake = chain_index();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (sources_path, lock_path) = lock_chain(&fake).await;
+    let request = |out: &str, channel: Option<&str>| GenerateRequest {
+        sources_path: Some(sources_path.clone()),
+        lock_path: Some(lock_path.clone()),
+        channel: channel.map(str::to_string),
+        out_dir: tmp.path().join(out),
+        ..request()
+    };
+    let all = request("all", None);
+    run(&all, &fake).await.expect("generates");
+
+    let mut states = Vec::new();
+    for low in COMPILED {
+        for mid in NOARCH {
+            for top in COMPILED {
+                for hdr in NOARCH {
+                    for version in ["1.0_2", "0.9"] {
+                        states.push((
+                            version,
+                            [
+                                ("r-rhdr", hdr),
+                                ("r-rlow", low),
+                                ("r-rmid", mid),
+                                ("r-rtop", top),
+                            ],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (case, (version, packages)) in states.iter().enumerate() {
+        let channel_dir = tmp.path().join(format!("channel-{case}"));
+        write_channel(&mut fake, &channel_dir, version, packages);
+
+        let new = request(&format!("new-{case}"), Some(CHANNEL));
+        let report = run(&new, &fake).await.expect("generates");
+        let published = |name: &str, subdirs: &[&str]| {
+            *version == "1.0_2"
+                && subdirs.len()
+                    == if ["r-rhdr", "r-rmid"].contains(&name) {
+                        1
+                    } else {
+                        2
+                    }
+        };
+        let expected: Vec<&str> = packages
+            .iter()
+            .filter(|(name, subdirs)| !published(name, subdirs))
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(sorted_names(&report), expected, "{version} {packages:?}");
+
+        let url = format!("file://{}", channel_dir.display());
+        let mut plans = Vec::new();
+        for (out, recipes_dir, r_lock) in [
+            ("plan-all", &all.out_dir, None),
+            ("plan-new", &new.out_dir, Some(lock_path.as_path())),
+        ] {
+            let (plan, recipes) = compute_plan(recipes_dir, &url, None, r_lock)
+                .await
+                .expect("plan");
+            let plan_dir = tmp.path().join(format!("{out}-{case}"));
+            write_plan_outputs(&plan_dir, &plan, &recipes).expect("plan outputs");
+            plans.push(tree(&plan_dir));
+        }
+        assert!(plans[0].contains_key(Path::new("plan.json")));
+        assert_eq!(plans[0], plans[1], "{version} {packages:?}");
+    }
+}
+
+/// Spec: "A published version keeps its kind": `rmid` is `noarch` now, and `rtop` is compiled now.
+#[tokio::test]
+async fn a_published_version_keeps_its_kind() {
+    const BOTH: &[&str] = &["linux-64", "linux-aarch64"];
+    let mut fake = chain_index();
+    let (sources_path, lock_path) = lock_chain(&fake).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let channel_dir = tmp.path().join("channel");
+    write_channel(
+        &mut fake,
+        &channel_dir,
+        "1.0_2",
+        &[
+            ("r-rhdr", &["noarch"]),
+            ("r-rlow", BOTH),
+            ("r-rmid", BOTH),
+            ("r-rtop", &["noarch"]),
+        ],
+    );
+    let new = GenerateRequest {
+        sources_path: Some(sources_path),
+        lock_path: Some(lock_path.clone()),
+        channel: Some(CHANNEL.to_string()),
+        ..request()
+    };
+    let report = run(&new, &fake).await.expect("generates");
+    assert_eq!(sorted_names(&report), Vec::<String>::new());
+
+    let url = format!("file://{}", channel_dir.display());
+    let (plan, _) = compute_plan(&new.out_dir, &url, None, Some(&lock_path))
+        .await
+        .expect("plan");
+    assert!(!plan.has_work, "{:?}", plan.targets);
 }
 
 /// Spec: "Another network error fails the run".

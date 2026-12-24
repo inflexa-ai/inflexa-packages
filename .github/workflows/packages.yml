@@ -399,17 +399,19 @@ jobs:
 
           "${catalog_bin}" check-r-sources --path r-sources.toml
           "${catalog_bin}" check-lock --path pixi.lock
-          # No --channel: dag-plan alone decides which packages the channel has, and it needs the
-          # recipe of each package for the build order.
+          # A package that the channel has gets no recipe. dag-plan takes its dependencies from r-lock.json,
+          # because the build order needs them, and fails when the channel does not have it.
           "${recipes_bin}" generate \
             --sources r-sources.toml \
             --lock r-lock.json \
+            --channel "${channel_url}" \
             --out "${RUNNER_TEMP}/recipes"
 
           "${catalog_bin}" dag-plan \
             --recipes-dir "${RUNNER_TEMP}/recipes" \
             --channel "${channel_url}" \
             --lock pixi.lock \
+            --r-lock r-lock.json \
             --out-dir "${RUNNER_TEMP}/plan"
 
           has_work="$(jq -r '.has_work' "${RUNNER_TEMP}/plan/plan.json")"

@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use inflexa_catalog::r_lock::conda_name;
+
 use crate::dcf::{Dependency, is_base_package};
 use crate::error::{RecipeError, Result};
 use crate::fetch::{BIOCONDUCTOR_URL, CRAN_URL};
@@ -465,7 +467,7 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
 
     Ok(Recipe {
         package: PackageHeader {
-            name: format!("r-{}", package.name.to_ascii_lowercase()),
+            name: conda_name(&package.name),
             version: package.version.clone(),
         },
         source: sources(facts, ctx),

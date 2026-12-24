@@ -5,7 +5,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use inflexa_catalog::r_lock::{LockedPackage, PublishedPin, RLock, bioconductor_archive_url};
+use inflexa_catalog::r_lock::{
+    LockedPackage, PublishedPin, RLock, bioconductor_archive_url, conda_name,
+};
 use inflexa_catalog::r_sources::{GitSource, GithubSource, validate_r_sources_file};
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -502,9 +504,9 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             let mut live = Vec::new();
             for (key, package) in closure.packages {
                 if run.is_locked(&key) {
-                    run.report.locked.push(format!("r-{key}"));
+                    run.report.locked.push(conda_name(&key));
                     run.report.packages.push(ClosurePackage {
-                        name: conda_name(&package),
+                        name: conda_name(&package.name),
                         version: package.version,
                         kind: PackageKind::Locked,
                         root: roots.get(&key).copied(),
@@ -538,7 +540,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
         Some((url, label)) => {
             let names = packages
                 .iter()
-                .map(|(package, _)| conda_name(package))
+                .map(|(package, _)| conda_name(&package.name))
                 .collect();
             channel_versions(fetch, url, &names)
                 .await
@@ -607,10 +609,6 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
     run.report.resolved.sort();
     run.report.archives.sort();
     Ok(run.report)
-}
-
-fn conda_name(package: &crate::resolve::Package) -> String {
-    format!("r-{}", package.name.to_ascii_lowercase())
 }
 
 /// The closure of the ad hoc roots, and the flag of each root by lowercase
@@ -836,7 +834,7 @@ async fn generate_package(
     known: Known<'_>,
     package: crate::resolve::Package,
 ) -> Result<Outcome> {
-    let conda_name = conda_name(&package);
+    let conda_name = conda_name(&package.name);
     let version = Version::from_str(&package.version).map_err(|err| {
         RecipeError::source(format!(
             "{}: {} is not a conda version: {err}",
