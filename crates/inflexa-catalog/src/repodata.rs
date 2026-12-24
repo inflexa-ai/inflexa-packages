@@ -31,6 +31,15 @@ pub struct LiveChannelIndex {
     pub files: BTreeMap<String, BTreeMap<String, LiveArchiveRecord>>,
 }
 
+impl LiveChannelIndex {
+    pub fn has(&self, subdir: &str, name: &str, version: &Version) -> bool {
+        self.versions
+            .get(subdir)
+            .and_then(|names| names.get(name))
+            .is_some_and(|versions| versions.contains(version))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReproducibilityFinding {
     pub subdir: String,

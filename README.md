@@ -289,7 +289,7 @@ scripts/dag-ci/test.sh \
   --inflexa-catalog-bin /abs/path/to/inflexa-catalog
 ```
 
-- `inflexa-catalog dag-plan` compares generated recipes against target channel repodata only, places `noarch` on `linux-64` only, and fails on cycles or lockfile mismatches.
+- `inflexa-catalog dag-plan` compares generated recipes against target channel repodata only, places `noarch` on `linux-64` only, and fails on cycles or lockfile mismatches. `packages.yml` runs `generate` with `--channel`, thus a published package gets no recipe. `--r-lock r-lock.json` gives `dag-plan` the dependencies of these packages for the build order, and `dag-plan` fails when the channel does not have one of them.
 - `scripts/dag-ci/precheck.sh` solves each planned recipe on `linux-64` and `linux-aarch64` without a compiler, and reports each failure in one run.
 - `scripts/dag-ci/build.sh` compiles absent recipes in topological waves inside one ephemeral `provisioner` container per recipe with a read-only archive cache. It validates outputs through `inflexa-pkg extract` and reports a reproducibility finding without overwrite when an archive already exists with a different `sha256`. `linux-aarch64` does a SHA-256 check of each `noarch` handoff archive before it builds.
 - `scripts/dag-ci/gate.sh` builds PyPI sdists fresh in throwaway `provisioner` containers and unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `load-check`, and `compare-ldd.py` inside offline `runtime`. The two checks accept only the rows of `--exceptions`, and one run shows the failures of all checks. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.

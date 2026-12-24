@@ -2241,15 +2241,6 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         plan.contains("--lock r-lock.json"),
         "the plan job must take each R package from the lock"
     );
-    let generate = plan
-        .split_once(" generate \\\n")
-        .and_then(|(_, rest)| rest.split_once("--out "))
-        .expect("the generate command of the plan job")
-        .0;
-    assert!(
-        !generate.contains("--channel"),
-        "dag-plan alone decides what the channel has, and needs the recipe of each package (B1)"
-    );
     for job in ["build-amd64", "build-arm64"] {
         let job = jobs.get(job).expect("builder job");
         assert_eq!(

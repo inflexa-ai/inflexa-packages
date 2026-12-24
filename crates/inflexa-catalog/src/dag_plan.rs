@@ -13,7 +13,10 @@ use crate::dag_common::{
     parse_conda_archive_filename, parse_conda_version, parse_recipe_header, redact_channel_url,
 };
 use crate::lock::MAX_LOCK_BYTES;
-use crate::repodata::{LiveArchiveRecord, REPODATA_TIMEOUT_SECS, fetch_channel_index};
+use crate::r_lock::{RLock, conda_name, conda_version};
+use crate::repodata::{
+    LiveArchiveRecord, LiveChannelIndex, REPODATA_TIMEOUT_SECS, fetch_channel_index,
+};
 use crate::{CatalogError, Result, read_file_bounded};
 
 const MAX_RECIPE_BYTES: usize = 4 * 1024 * 1024;
@@ -26,7 +29,8 @@ pub struct LoadedRecipe {
     pub version_key: Version,
     pub noarch: bool,
     pub deps: BTreeSet<String>,
-    pub dir: PathBuf,
+    /// `None` for a published package, which comes from the lock of the R packages.
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +74,6 @@ pub struct PlanSkipped {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanCounts {
-    pub total_recipes: usize,
     pub noarch: usize,
     #[serde(rename = "linux-64")]
     pub linux_64: usize,
@@ -133,7 +136,7 @@ pub fn load_recipes(recipes_dir: &Path) -> Result<BTreeMap<String, LoadedRecipe>
             return Err(CatalogError::Dag(format!(
                 "duplicate recipe for package {:?}: {} and {}",
                 hdr.name,
-                existing.dir.display(),
+                existing.dir.as_deref().unwrap_or(recipes_dir).display(),
                 recipe_dir.display()
             )));
         }
@@ -146,7 +149,7 @@ pub fn load_recipes(recipes_dir: &Path) -> Result<BTreeMap<String, LoadedRecipe>
                 version_key: hdr.version_key,
                 noarch: hdr.noarch,
                 deps: hdr.deps,
-                dir: recipe_dir,
+                dir: Some(recipe_dir),
             },
         );
     }
@@ -154,11 +157,61 @@ pub fn load_recipes(recipes_dir: &Path) -> Result<BTreeMap<String, LoadedRecipe>
     Ok(recipes)
 }
 
+/// Add each package of `r_lock` that has no recipe. `generate --channel` writes none for a package that
+/// the channel has, and the edges through that package must stay. The lock has the same dependencies as
+/// the recipe.
+fn add_published(
+    recipes: &mut BTreeMap<String, LoadedRecipe>,
+    r_lock: &RLock,
+    live: &LiveChannelIndex,
+) -> Result<()> {
+    for row in &r_lock.packages {
+        let name = conda_name(&row.name);
+        let version = conda_version(&row.version);
+        let version_key = parse_conda_version(&version)?;
+        if let Some(recipe) = recipes.get(&name) {
+            if recipe.version_key != version_key {
+                return Err(CatalogError::Dag(format!(
+                    "the recipe of {name} has the version {}, and the lock has {version}",
+                    recipe.version
+                )));
+            }
+            continue;
+        }
+        let noarch = live.has("noarch", &name, &version_key);
+        let compiled = ["linux-64", "linux-aarch64"]
+            .iter()
+            .all(|subdir| live.has(subdir, &name, &version_key));
+        if !noarch && !compiled {
+            return Err(CatalogError::Dag(format!(
+                "{name} {version} has no recipe, and the channel has it neither in noarch nor in each of linux-64 and linux-aarch64"
+            )));
+        }
+        let deps = row
+            .dependencies()
+            .map(|dep| conda_name(&dep.name))
+            .collect();
+        recipes.insert(
+            name.clone(),
+            LoadedRecipe {
+                name,
+                version,
+                version_key,
+                noarch,
+                deps,
+                dir: None,
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Name of the file in each `recipes-<target>` directory that holds its [`BuildOrder`].
 pub const BUILD_ORDER_FILE: &str = "build-order.json";
 
-/// The build order of one target. `dag-plan` writes it from the graph of all recipes, because
-/// the recipes of one target do not show an edge that goes through a recipe of another target.
+/// The build order of one target. `dag-plan` writes it from the graph of all packages, because
+/// the recipes of one target do not show an edge that goes through a package of another target or of
+/// the channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildOrder {
@@ -192,6 +245,11 @@ pub fn build_order(
         let mut stack: Vec<&String> = recipe.deps.iter().collect();
         while let Some(dep) = stack.pop() {
             let Some(dep_recipe) = recipes.get(dep) else {
+                if dep.starts_with("r-") && dep != "r-base" {
+                    return Err(CatalogError::Dag(format!(
+                        "{name} needs {dep}, which has no recipe and no row of the lock"
+                    )));
+                }
                 continue;
             };
             if needed.insert(dep.clone()) && !targets.contains(dep) {
@@ -426,11 +484,15 @@ pub async fn compute_plan(
     recipes_dir: &Path,
     channel_url: &str,
     lock_path: Option<&Path>,
+    r_lock_path: Option<&Path>,
 ) -> Result<(DagPlan, BTreeMap<String, LoadedRecipe>)> {
     let norm_channel = normalize_channel_url(channel_url)?;
-    let recipes = load_recipes(recipes_dir)?;
+    let mut recipes = load_recipes(recipes_dir)?;
     let client = build_http_client(REPODATA_TIMEOUT_SECS)?;
     let live = fetch_channel_index(&client, &norm_channel).await?;
+    if let Some(path) = r_lock_path {
+        add_published(&mut recipes, &RLock::read(path)?, &live)?;
+    }
 
     let mut absent_noarch = BTreeSet::new();
     let mut absent_x64 = BTreeSet::new();
@@ -440,11 +502,7 @@ pub async fn compute_plan(
     let mut skipped_arm64 = Vec::new();
 
     for (name, rec) in &recipes {
-        let in_noarch = live
-            .versions
-            .get("noarch")
-            .and_then(|m| m.get(name))
-            .is_some_and(|vers| vers.contains(&rec.version_key));
+        let in_noarch = live.has("noarch", name, &rec.version_key);
 
         if rec.noarch {
             if in_noarch {
@@ -454,18 +512,8 @@ pub async fn compute_plan(
                 absent_x64.insert(name.clone());
             }
         } else {
-            let in_x64 = in_noarch
-                || live
-                    .versions
-                    .get("linux-64")
-                    .and_then(|m| m.get(name))
-                    .is_some_and(|vers| vers.contains(&rec.version_key));
-            let in_arm64 = in_noarch
-                || live
-                    .versions
-                    .get("linux-aarch64")
-                    .and_then(|m| m.get(name))
-                    .is_some_and(|vers| vers.contains(&rec.version_key));
+            let in_x64 = in_noarch || live.has("linux-64", name, &rec.version_key);
+            let in_arm64 = in_noarch || live.has("linux-aarch64", name, &rec.version_key);
             if in_x64 {
                 skipped_x64.push(name.clone());
             } else {
@@ -547,7 +595,6 @@ pub async fn compute_plan(
     let plan = DagPlan {
         channel: redact_channel_url(&norm_channel),
         counts: PlanCounts {
-            total_recipes: recipes.len(),
             noarch: order_noarch.len(),
             linux_64: order_x64.len(),
             linux_aarch64: order_arm64.len(),
@@ -643,10 +690,11 @@ pub fn write_plan_outputs(
             source,
         })?;
         for name in list {
-            let rec = recipes.get(name).ok_or_else(|| {
+            let dir = recipes.get(name).and_then(|rec| rec.dir.as_ref());
+            let dir = dir.ok_or_else(|| {
                 CatalogError::Dag(format!("missing recipe {name:?} during staging"))
             })?;
-            copy_dir_tree_no_symlinks(&rec.dir, &target_dir.join(name))?;
+            copy_dir_tree_no_symlinks(dir, &target_dir.join(name))?;
         }
         let order = build_order(&list.iter().cloned().collect(), recipes)?;
         let json = serde_json::to_string_pretty(&order).map_err(|err| {
@@ -923,10 +971,10 @@ pub fn check_plan_dir(
             ))
         })?;
         let expected_dir = recipes_dir.join(name);
-        if rec.dir != expected_dir {
+        if rec.dir.as_ref() != Some(&expected_dir) {
             return Err(CatalogError::Dag(format!(
                 "recipe {name:?} directory {} does not match expected {} (CF45)",
-                rec.dir.display(),
+                rec.dir.as_deref().unwrap_or(recipes_dir).display(),
                 expected_dir.display()
             )));
         }

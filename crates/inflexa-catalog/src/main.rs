@@ -114,6 +114,9 @@ struct DagPlanArgs {
     out_dir: PathBuf,
     #[arg(long)]
     lock: Option<PathBuf>,
+    /// `r-lock.json`, for the packages of the channel that have no recipe
+    #[arg(long)]
+    r_lock: Option<PathBuf>,
 }
 
 #[derive(Parser)]
@@ -559,8 +562,13 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                 return Ok(());
             };
             run_async(async move {
-                let (plan, recipes) =
-                    compute_plan(&a.recipes_dir, &a.channel, a.lock.as_deref()).await?;
+                let (plan, recipes) = compute_plan(
+                    &a.recipes_dir,
+                    &a.channel,
+                    a.lock.as_deref(),
+                    a.r_lock.as_deref(),
+                )
+                .await?;
                 write_plan_outputs(&a.out_dir, &plan, &recipes)?;
                 println!(
                     "planned {} linux-64 ({} noarch) and {} linux-aarch64 recipes",
@@ -996,7 +1004,7 @@ Usage:
   inflexa-catalog branch-slug <ref>
   inflexa-catalog validate-smoke-url [--local-http] [--no-check-exists] <url>
   inflexa-catalog probe-channel --channel <url> --platform <linux-64|linux-aarch64>
-  inflexa-catalog dag-plan --recipes-dir <dir> --channel <url> --out-dir <dir> [--lock <path>]
+  inflexa-catalog dag-plan --recipes-dir <dir> --channel <url> --out-dir <dir> [--lock <path>] [--r-lock <path>]
   inflexa-catalog lock-channel --lock <path> --platform <plat> --out-dir <dir>
   inflexa-catalog build-channels --recipes-dir <dir> --lock <path> --platform <plat> --own-channel <url>... --lock-channel <url> --lock-channel-dir <dir> --out <path>
   inflexa-catalog precheck --plan-dir <dir> --lock <path> --channel <url> --rattler-build <bin> --work-dir <abs-dir> --failures-out <path>

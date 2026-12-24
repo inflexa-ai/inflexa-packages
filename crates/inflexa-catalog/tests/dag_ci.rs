@@ -14,7 +14,9 @@ use inflexa_catalog::dag_common::{
     parse_conda_archive_filename, parse_conda_version, redact_channel_url, sanitize_branch_slug,
     sha256_bytes, sha256_file, validate_smoke_channel_url, validate_test_prefix,
 };
-use inflexa_catalog::dag_plan::{BuildOrder, check_plan_dir, compute_plan, write_plan_outputs};
+use inflexa_catalog::dag_plan::{
+    BuildOrder, check_plan_dir, compute_plan, read_build_order, write_plan_outputs,
+};
 use inflexa_catalog::lock::{RuntimePackage, write_lock_channel};
 use inflexa_catalog::manifest::{
     parse_archive_entry, parse_manifest_line, select_smoke_target, verify_manifests, write_manifest,
@@ -84,7 +86,7 @@ fn write_recipe(recipes_dir: &Path, folder: &str, yaml: &str) {
 /// Plan `recipes` against the channel directory `chan`, and return the output of `dag-plan`,
 /// which holds one `recipes-<target>` directory for each target.
 async fn staged_plan(tmp: &Path, recipes: &Path, chan: &Path) -> PathBuf {
-    let (plan, loaded) = compute_plan(recipes, &format!("file://{}", chan.display()), None)
+    let (plan, loaded) = compute_plan(recipes, &format!("file://{}", chan.display()), None, None)
         .await
         .expect("plan");
     let out = tmp.join("staged-plan");
@@ -368,7 +370,7 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
 
     // 1. Cold bootstrap
     let chan_url = format!("file://{}", chan.display());
-    let (plan, loaded) = compute_plan(&recipes, &chan_url, None)
+    let (plan, loaded) = compute_plan(&recipes, &chan_url, None, None)
         .await
         .expect("cold plan");
     assert_eq!(plan.absent_noarch, vec!["r-mid-noarch"]);
@@ -426,7 +428,7 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
     );
     write_repodata(&chan, "linux-aarch64", &[]);
 
-    let (partial, _) = compute_plan(&recipes, &chan_url, None)
+    let (partial, _) = compute_plan(&recipes, &chan_url, None, None)
         .await
         .expect("partial plan");
     assert!(partial.absent_noarch.is_empty());
@@ -445,7 +447,7 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
         ),
     )
     .expect("write lock");
-    let (plan_lock, _) = compute_plan(&recipes, &chan_url, Some(&lock_ok))
+    let (plan_lock, _) = compute_plan(&recipes, &chan_url, Some(&lock_ok), None)
         .await
         .expect("lock plan");
     assert_eq!(plan_lock.lock_records_checked, 2);
@@ -464,7 +466,7 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
         ),
     )
     .expect("write kf4 lock");
-    let err = compute_plan(&recipes, &chan_url, Some(&lock_kf4))
+    let err = compute_plan(&recipes, &chan_url, Some(&lock_kf4), None)
         .await
         .expect_err("KF4 must fail");
     assert!(
@@ -479,7 +481,7 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
         "r-self",
         "package:\n  name: r-self\n  version: \"1.0.0\"\nrequirements:\n  run:\n  - r-self\n",
     );
-    let err = compute_plan(&self_cycle_dir, &chan_url, None)
+    let err = compute_plan(&self_cycle_dir, &chan_url, None, None)
         .await
         .expect_err("self-cycle must fail");
     assert!(err.to_string().contains("dependency cycle"), "{err}");
@@ -491,7 +493,7 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
         "r-null",
         "package:\n  name: null\n  version: \"1.0.0\"\n",
     );
-    let err = compute_plan(&null_dir, &chan_url, None)
+    let err = compute_plan(&null_dir, &chan_url, None, None)
         .await
         .expect_err("null name must fail");
     assert!(err.to_string().contains("invalid package.name"), "{err}");
@@ -510,10 +512,196 @@ async fn dag_plan_cold_incremental_partial_cycles_nulls_and_lock_checks() {
     );
 
     // 8. Real repo pixi.lock parses cleanly with dag-plan!
-    let (real_plan, _) = compute_plan(&recipes, &chan_url, Some(&repo_root().join("pixi.lock")))
-        .await
-        .expect("real pixi.lock");
+    let (real_plan, _) = compute_plan(
+        &recipes,
+        &chan_url,
+        Some(&repo_root().join("pixi.lock")),
+        None,
+    )
+    .await
+    .expect("real pixi.lock");
     assert_eq!(real_plan.lock_records_checked, 0);
+}
+
+/// Scenario: A package without a recipe is not in the channel.
+#[tokio::test]
+async fn a_package_without_a_recipe_must_be_in_the_channel() {
+    let tmp = TempDir::new().expect("tempdir");
+    let recipes = tmp.path().join("recipes");
+    write_recipe(
+        &recipes,
+        "r-new",
+        "package:\n  name: r-new\n  version: \"1.0\"\nrequirements:\n  run:\n  - r-old\n",
+    );
+    let r_lock = tmp.path().join("r-lock.json");
+    let sha256 = "a".repeat(64);
+    let row = |name: &str, version: &str| {
+        serde_json::json!({
+            "name": name, "version": version, "published": null,
+            "source": {"cran": {"sha256": sha256}}
+        })
+    };
+    let lock = serde_json::json!({
+        "bioconductor": "3.24", "packages": [row("new", "1.0"), row("Old", "2.0-1")]
+    });
+    fs::write(&r_lock, lock.to_string()).expect("write r-lock.json");
+
+    for (case, version, subdirs, planned) in [
+        ("absent", "2.0_1", &[][..], false),
+        ("a different version", "2.0", &["noarch"], false),
+        ("linux-64 only", "2.0_1", &["linux-64"], false),
+        ("linux-aarch64 only", "2.0_1", &["linux-aarch64"], false),
+        ("noarch", "2.0_1", &["noarch"], true),
+        ("compiled", "2.0_1", &["linux-64", "linux-aarch64"], true),
+    ] {
+        let chan = tmp.path().join(case.replace(' ', "-"));
+        let file = format!("r-old-{version}-r46_0.conda");
+        for subdir in subdirs {
+            let record = (file.as_str(), "r-old", version, Some(sha256.as_str()));
+            write_repodata(&chan, subdir, &[record]);
+        }
+        let url = format!("file://{}", chan.display());
+        match compute_plan(&recipes, &url, None, Some(&r_lock)).await {
+            Ok((plan, _)) => {
+                assert!(planned, "{case}");
+                assert_eq!(plan.targets.linux_64, ["r-new"], "{case}");
+
+                // `pixi.lock` names a different build of the published version.
+                let archive = format!("{url}/{}/r-old-2.0_1-other_1.conda", subdirs[0]);
+                let lock = tmp.path().join("pixi.lock");
+                fs::write(
+                    &lock,
+                    format!(
+                        "version: 6\nenvironments:\n  default:\n    channels:\n    - url: {url}\n    packages:\n      linux-64:\n      - conda: {archive}\npackages:\n- conda: {archive}\n  subdir: {}\n  sha256: {sha256}\n",
+                        subdirs[0]
+                    ),
+                )
+                .expect("write pixi.lock");
+                let err = compute_plan(&recipes, &url, Some(&lock), Some(&r_lock))
+                    .await
+                    .expect_err("the plan cannot build it");
+                let expected = "under a different build or subdir";
+                assert!(err.to_string().contains(expected), "{case}: {err}");
+            }
+            Err(err) => {
+                assert!(!planned, "{case}: {err}");
+                let expected =
+                    "r-old 2.0_1 has no recipe, and the channel has it neither in noarch";
+                assert!(err.to_string().contains(expected), "{case}: {err}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_recipes_of_one_package_stop_the_plan() {
+    let tmp = TempDir::new().expect("tempdir");
+    for folder in ["one", "two"] {
+        let yaml = "package:\n  name: r-same\n  version: \"1.0\"\n";
+        write_recipe(tmp.path(), folder, yaml);
+    }
+    let url = format!("file://{}", tmp.path().join("channel").display());
+    let err = compute_plan(tmp.path(), &url, None, None)
+        .await
+        .expect_err("two recipes");
+    let folder = |name: &str| tmp.path().join(name).display().to_string();
+    let expected = format!(
+        "duplicate recipe for package \"r-same\": {} and {}",
+        folder("one"),
+        folder("two")
+    );
+    assert!(err.to_string().contains(&expected), "{err}");
+}
+
+/// Run the command `dag-plan`, with the plan at `out`.
+fn dag_plan_command(recipes: &Path, chan: &Path, r_lock: Option<&Path>, out: &Path) -> String {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"));
+    command
+        .args(["dag-plan", "--recipes-dir"])
+        .arg(recipes)
+        .args(["--channel", &format!("file://{}", chan.display())])
+        .arg("--out-dir")
+        .arg(out);
+    if let Some(path) = r_lock {
+        command.arg("--r-lock").arg(path);
+    }
+    let run = command.output().expect("run dag-plan");
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert_eq!(run.status.success(), stderr.is_empty(), "{stderr}");
+    assert_eq!(run.status.success(), out.join("plan.json").exists());
+    stderr
+}
+
+/// `r-top` needs `r-mid`, which has a row of the lock and no recipe, and `r-mid` needs `r-low`.
+#[test]
+fn the_command_takes_the_edges_of_a_published_package_from_the_lock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let recipes = tmp.path().join("recipes");
+    for (name, needs) in [("r-low", "r-base"), ("r-top", "r-mid")] {
+        write_recipe(
+            &recipes,
+            name,
+            &format!(
+                "package:\n  name: {name}\n  version: \"1.0\"\nrequirements:\n  run:\n  - {needs}\n"
+            ),
+        );
+    }
+    let sha256 = "a".repeat(64);
+    let write_lock = |file: &str, top_version: &str| {
+        let row = |name: &str, version: &str, imports: &[&str]| {
+            serde_json::json!({
+                "name": name, "version": version, "published": null, "imports": imports,
+                "source": {"cran": {"sha256": sha256}}
+            })
+        };
+        let lock = serde_json::json!({
+            "bioconductor": "3.24",
+            "packages": [
+                row("low", "1.0", &["stats"]),
+                row("mid", "1.0", &["low"]),
+                row("top", top_version, &["mid"]),
+            ]
+        });
+        let path = tmp.path().join(file);
+        fs::write(&path, lock.to_string()).expect("write r-lock.json");
+        path
+    };
+    let r_lock = write_lock("r-lock.json", "1.0");
+    let chan = tmp.path().join("channel");
+    let record = ("r-mid-1.0-r46_0.conda", "r-mid", "1.0", None);
+    write_repodata(&chan, "noarch", &[record]);
+
+    let out = tmp.path().join("plan");
+    assert_eq!(dag_plan_command(&recipes, &chan, Some(&r_lock), &out), "");
+    let order = read_build_order(&out.join("recipes-linux-64")).expect("build order");
+    assert_eq!(order.waves, [["r-low"], ["r-top"]]);
+
+    let empty = tmp.path().join("empty");
+    let newer = write_lock("newer-lock.json", "2.0");
+    for (case, chan, r_lock, expected) in [
+        (
+            "no-lock",
+            &chan,
+            None,
+            "r-top needs r-mid, which has no recipe and no row of the lock",
+        ),
+        (
+            "not-published",
+            &empty,
+            Some(&r_lock),
+            "r-mid 1.0 has no recipe, and the channel has it neither in noarch",
+        ),
+        (
+            "other-version",
+            &chan,
+            Some(&newer),
+            "the recipe of r-top has the version 1.0, and the lock has 2.0",
+        ),
+    ] {
+        let out = tmp.path().join(case);
+        let stderr = dag_plan_command(&recipes, chan, r_lock.map(PathBuf::as_path), &out);
+        assert!(stderr.contains(expected), "{case}: {stderr}");
+    }
 }
 
 #[test]
@@ -1157,6 +1345,7 @@ async fn c301_failing_first_regression_probes() {
     let (cf46_plan, cf46_loaded) = compute_plan(
         &cf46_recipes,
         &format!("file://{}", empty_chan.display()),
+        None,
         None,
     )
     .await

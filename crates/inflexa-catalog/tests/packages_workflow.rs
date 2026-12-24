@@ -805,7 +805,7 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
 }
 
 /// Run the step that plans, with a `dag-plan` that writes the fields `plan` into `plan.json`.
-fn run_plan(sandbox: &Sandbox, plan: &str) -> StepRun {
+fn run_plan(sandbox: &Sandbox, plan: &str, mode: &str, prefix: &str) -> StepRun {
     sandbox.script("path/cargo", "#!/bin/sh\nexit 0\n");
     let log = "#!/bin/sh\necho \"$*\" >> \"${RUNNER_TEMP}/commands\"\n";
     sandbox.script("target/release/inflexa-r-recipes", log);
@@ -816,7 +816,7 @@ echo '{{"has_work": true, {plan}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
 "#
     );
     sandbox.script("target/release/inflexa-catalog", &catalog);
-    let env = [("PUBLISH_MODE", "dry-run"), ("TEST_PREFIX", "")];
+    let env = [("PUBLISH_MODE", mode), ("TEST_PREFIX", prefix)];
     let step = "Validate dispatch parameters and plan absent DAG";
     sandbox.run("plan", step, &env)
 }
@@ -842,7 +842,7 @@ fn the_plan_tells_if_arm64_waits_and_counts_the_packages_of_the_lock() {
         ),
     ] {
         let sandbox = Sandbox::new();
-        let run = run_plan(&sandbox, plan);
+        let run = run_plan(&sandbox, plan, "dry-run", "");
         assert_eq!(run.code, Some(0), "{plan}: {}", run.text);
         for (name, value) in [
             ("arm64_waits", arm64_waits),
@@ -858,10 +858,37 @@ fn the_plan_tells_if_arm64_waits_and_counts_the_packages_of_the_lock() {
 }
 
 #[test]
+fn the_plan_step_gives_one_channel_and_one_lock_to_the_two_commands() {
+    for (mode, prefix, channel) in [
+        ("dry-run", "", "https://packages.inflexa.dev"),
+        ("dry-run", "ci/x", "https://packages.inflexa.dev/ci/x"),
+        ("test-prefix", "ci/x", "https://packages.inflexa.dev/ci/x"),
+        ("production", "", "https://packages.inflexa.dev"),
+    ] {
+        let sandbox = Sandbox::new();
+        let plan = r#""counts": {"noarch": 0}, "planned_locked_archives": []"#;
+        let run = run_plan(&sandbox, plan, mode, prefix);
+        assert_eq!(run.code, Some(0), "{mode} {prefix}: {}", run.text);
+        let commands = fs::read_to_string(sandbox.temp("commands")).expect("commands");
+        let temp = sandbox.temp("").display().to_string();
+        let generate = format!(
+            "generate --sources r-sources.toml --lock r-lock.json --channel {channel} --out {temp}/recipes"
+        );
+        let dag_plan = format!(
+            "dag-plan --recipes-dir {temp}/recipes --channel {channel} --lock pixi.lock --r-lock r-lock.json --out-dir {temp}/plan"
+        );
+        for command in [generate, dag_plan] {
+            let found = commands.lines().any(|line| line == command);
+            assert!(found, "{mode} {prefix}: {command}\n{commands}");
+        }
+    }
+}
+
+#[test]
 fn a_plan_without_the_list_of_the_locked_packages_stops_the_run() {
     for list in ["", r#", "planned_locked_archives": null"#] {
         let plan = format!(r#""counts": {{"noarch": 0}}{list}"#);
-        let run = run_plan(&Sandbox::new(), &plan);
+        let run = run_plan(&Sandbox::new(), &plan, "dry-run", "");
         assert_eq!(run.code, Some(5), "{plan}: {}", run.text);
         assert!(
             run.text

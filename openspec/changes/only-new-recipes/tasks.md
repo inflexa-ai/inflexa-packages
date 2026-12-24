@@ -5,10 +5,10 @@
 
 ## 2. Only the recipes that a run can build
 
-- [ ] 2.1 `dag-plan --r-lock`, with the tests N1 and N2.
-- [ ] 2.2 `generate --channel` in `packages.yml`, with the test N4.
-- [ ] 2.3 Measure `generate` with a channel that has all packages but one.
+- [x] 2.1 `dag-plan --r-lock`, with the tests N1 and N2.
+- [x] 2.2 `generate --channel` in `packages.yml`, with the test N4.
+- [x] 2.3 Measure `generate` with a channel that has all packages but one.
 
 ## 3. Documents
 
-- [ ] 3.1 Update `README.md` and `ARCHITECTURE.md`.
+- [x] 3.1 Update `README.md` and `ARCHITECTURE.md`.
