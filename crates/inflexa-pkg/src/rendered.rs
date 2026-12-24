@@ -3,10 +3,8 @@
 
 use serde::Deserialize;
 
-use crate::{CatalogError, Result};
-
-/// The render of one wave holds each package of each environment of its recipes.
-pub const MAX_RENDERED_BYTES: usize = 512 * 1024 * 1024;
+/// The place in the archive.
+pub const RENDERED_RECIPE: &str = "info/recipe/rendered_recipe.yaml";
 
 #[derive(Debug, Deserialize)]
 pub struct SolvedEnvironment {
@@ -16,6 +14,8 @@ pub struct SolvedEnvironment {
 #[derive(Debug, Deserialize)]
 pub struct ResolvedRecord {
     pub name: String,
+    pub version: Option<String>,
+    pub build: Option<String>,
     pub sha256: Option<String>,
     pub channel: Option<String>,
     pub url: Option<String>,
@@ -54,13 +54,12 @@ impl SolvedEnvironments {
 }
 
 /// Read the JSON list of a render, or the YAML document of one archive.
-pub fn parse_rendered(text: &str, label: &str) -> Result<Vec<SolvedOutput>> {
-    let parsed = if text.trim_start().starts_with('[') {
+pub fn parse_rendered(text: &str) -> Result<Vec<SolvedOutput>, String> {
+    if text.trim_start().starts_with('[') {
         serde_json::from_str(text).map_err(|err| err.to_string())
     } else {
         yaml_serde::from_str(text)
             .map(|output| vec![output])
             .map_err(|err| err.to_string())
-    };
-    parsed.map_err(|err| CatalogError::Dag(format!("invalid render {label}: {err}")))
+    }
 }

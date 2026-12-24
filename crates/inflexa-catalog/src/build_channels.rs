@@ -7,11 +7,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use inflexa_pkg::rendered::ResolvedRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::dag_plan::{BuildOrder, MAX_PLAN_BYTES};
 use crate::lock::RuntimePackage;
-use crate::rendered::ResolvedRecord;
 use crate::{CatalogError, Result, read_file_bounded};
 
 const CONDA_FORGE: &str = "conda-forge";

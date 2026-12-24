@@ -8,7 +8,6 @@ pub mod output_key;
 pub mod precheck;
 pub mod r_lock;
 pub mod r_sources;
-pub mod rendered;
 pub mod repodata;
 
 use std::fmt;

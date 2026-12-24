@@ -1,21 +1,31 @@
 #!/bin/sh
-# In place of `inflexa-r-recipes generate`: `--cran=<recipe>` gives the recipe `<recipe>` of the test.
+# In place of `inflexa-r-recipes generate`: `--cran=<recipe>` gives the recipe `<recipe>` of the test,
+# and the ones that its file `closure` names.
 set -eu
 recipes=""
 for arg; do
   case "$arg" in --cran=*) recipes="$recipes ${arg#--cran=}" ;; esac
 done
 while [ "$1" != --out ]; do shift; done
+out="$2"
 packages=""
-for recipe in $recipes; do
-  file="/recipes/$recipe/recipe.yaml"
+# add <recipe> <root>
+add() {
+  file="/recipes/$1/recipe.yaml"
   name="$(sed -n 's/^  name: //p' "$file")"
   version="$(sed -n 's/^  version: "\(.*\)"$/\1/p' "$file")"
-  mkdir -p "$2/$name"
-  cp "$file" "$2/$name/"
-  # At most one requirement, the same one in `host` and `run`.
-  needs="$(sed -n 's/^  host: \[\(..*\)\]$/"\1"/p' "$file")"
-  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":\"cran\",\"requirements\":{\"host\":[$needs],\"run\":[$needs]},\"unmapped\":[]}"
+  mkdir -p "$out/$name"
+  cp "$file" "$out/$name/"
+  # At most one requirement in `host`, and one in `run`.
+  host="$(sed -n 's/^  host: \[\(..*\)\]$/"\1"/p' "$file")"
+  run="$(sed -n 's/^  run: \[\(..*\)\]$/"\1"/p' "$file")"
+  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":$2,\"requirements\":{\"host\":[$host],\"run\":[$run]},\"unmapped\":[]}"
+}
+for recipe in $recipes; do
+  add "$recipe" '"cran"'
+  if [ -f "/recipes/$recipe/closure" ]; then
+    for need in $(cat "/recipes/$recipe/closure"); do add "$need" null; done
+  fi
 done
 [ "${GITHUB_TOKEN:-}" = canary ] || { echo "plan has no token" >&2; exit 1; }
 printf '{"schema":1,"packages":[%s],"report":[]}\n' "$packages"

@@ -10,6 +10,8 @@ build:
       : > "$PREFIX/share/litter/file"
       : > /out/locked/file
       chmod 000 /out/locked
+requirements:
+  host: [_r-mutex]
 about:
   license: Apache-2.0
   summary: A build script that leaves a folder that nobody can delete without a chmod

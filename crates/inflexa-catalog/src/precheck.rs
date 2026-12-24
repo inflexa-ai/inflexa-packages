@@ -17,13 +17,14 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use inflexa_pkg::bounded::Bounded;
 use inflexa_pkg::error::create_dir_all_with_mode;
+use inflexa_pkg::rendered::{ResolvedRecord, SolvedEnvironments};
 use serde::{Deserialize, Serialize};
 
 use crate::build_channels::BuildChannels;
 use crate::dag_common::VALID_PLATFORMS;
 use crate::dag_plan::read_build_order;
 use crate::lock::{RuntimePackage, write_lock_channel};
-use crate::rendered::{MAX_RENDERED_BYTES, ResolvedRecord, SolvedEnvironments};
+use crate::output_key::MAX_RENDERED_BYTES;
 use crate::{CatalogError, Result};
 use inflexa_pkg::repodata::write_repodata;
 

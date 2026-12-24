@@ -10,10 +10,11 @@ mod lock;
 mod plan;
 mod sources;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rattler_conda_types::Subdir;
+use rattler_conda_types::{Subdir, Version};
 use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
 use serde::{Deserialize, Serialize};
 
@@ -85,7 +86,18 @@ pub(crate) struct Plan {
     pub(crate) generation: u64,
     pub(crate) platform: Subdir,
     pub(crate) builds: Vec<PlannedBuild>,
+    /// The packages that a build gets in another version than the lock of the plan has, by the name of
+    /// the recipe: no solution of its `host` has the version of the lock.
+    pub(crate) moved: BTreeMap<String, Vec<MovedForBuild>>,
     pub(crate) roots: Vec<Root>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MovedForBuild {
+    pub(crate) name: String,
+    pub(crate) of_lock: Version,
+    pub(crate) of_build: Version,
 }
 
 /// A request of this install for a package of `default`.

@@ -2,25 +2,28 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-use rattler_conda_types::{RepoDataRecord, Subdir};
+use rattler_conda_types::{RepoDataRecord, Subdir, Version};
 use rattler_digest::Sha256Hash;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::channels::{Installed, built_packages, is_own};
+use super::channels::{Installed, built_packages, is_own, read_environments, versions_of};
 use super::{
-    CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Source,
-    create_dir, solve_into,
+    CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MAX_DOCUMENT_BYTES, MovedForBuild, PROJECT_FILE,
+    PROJECT_LOCK, Plan, PlannedBuild, Source, create_dir, solve_into,
 };
+use crate::archive::OpenArchive;
 use crate::config::ChannelConfig;
-use crate::error::{PkgError, Result};
+use crate::error::{PkgError, Result, sanitize_single_line};
 use crate::fetch::{FetchRequest, FetchSummary, MAX_ARCHIVE_BYTES, fetch_archives};
 use crate::lockfile::{extract_env_records, read_lockfile, require_env_records};
 use crate::materialize::conda::index_custom_conda_archives;
 use crate::output::Report;
 use crate::project::ProjectFile;
-use crate::solve::{Dropped, Moved};
+use crate::rendered::{RENDERED_RECIPE, ResolvedRecord, parse_rendered};
+use crate::solve::{Dropped, InstalledEnv, Moved};
 
 #[derive(Debug, Clone)]
 pub struct LockRequest {
@@ -35,6 +38,23 @@ pub struct LockSummary {
     pub environments: Vec<FetchSummary>,
     pub moved: Vec<Moved>,
     pub dropped: Vec<Dropped>,
+    /// The packages that go below their version in the active generation, also to the one of the base.
+    pub lowered: Vec<Lowered>,
+}
+
+/// A conda package that has a lower version than in the active generation.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Lowered {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub environment: String,
+}
+
+/// An archive of this install.
+struct BuiltArchive {
+    sha256: Option<Sha256Hash>,
+    host: Vec<ResolvedRecord>,
 }
 
 impl Report for LockSummary {
@@ -53,6 +73,12 @@ impl Report for LockSummary {
             out.push_str(&format!(
                 "dropped `{}` {} ({})\n",
                 dropped.name, dropped.version, dropped.environment
+            ));
+        }
+        for lowered in &self.lowered {
+            out.push_str(&format!(
+                "`{}` goes from {} to {} in `{}`: a package that was built with {} can need a new build\n",
+                lowered.name, lowered.from, lowered.to, lowered.environment, lowered.from
             ));
         }
         out
@@ -89,6 +115,14 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let base = read_lockfile(&request.base_lock)?;
     let (base, _) = extract_env_records(&base, "default", plan.platform)?;
     refuse_other_source(&plan, &archives, &records, &base)?;
+    refuse_other_version(&plan, &archives, &records)?;
+    let lowered = match plan.active(dir) {
+        Some(active) => lowered(
+            &read_environments(&active, plan.platform)?,
+            &read_environments(&generation, plan.platform)?,
+        ),
+        None => Vec::new(),
+    };
     for (name, _) in lock.environments() {
         locks.push((name.to_string(), primary.clone()));
     }
@@ -122,6 +156,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         environments,
         moved: solved.moved,
         dropped: solved.dropped,
+        lowered,
     })
 }
 
@@ -129,7 +164,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
 /// the solver, makes sure that the lock has what the user asked for.
 fn refuse_other_source(
     plan: &Plan,
-    built: &BTreeMap<String, Sha256Hash>,
+    built: &BTreeMap<String, BuiltArchive>,
     locked: &[RepoDataRecord],
     base: &[RepoDataRecord],
 ) -> Result<()> {
@@ -141,7 +176,7 @@ fn refuse_other_source(
         let sha256 = record.package_record.sha256;
         let is_own = is_own(&record.url, plan.generation, "default");
         let is_requested = match built.get(&root.name) {
-            Some(archive) if !matches!(root.source, Source::Conda) => sha256 == Some(*archive),
+            Some(archive) if !matches!(root.source, Source::Conda) => sha256 == archive.sha256,
             _ => !is_own,
         };
         if is_requested {
@@ -149,7 +184,8 @@ fn refuse_other_source(
         }
         let is_base =
             |base: &RepoDataRecord| sha256.is_some() && base.package_record.sha256 == sha256;
-        let taken = if sha256.is_some() && sha256 == built.get(&root.name).copied() {
+        let taken = if sha256.is_some() && sha256 == built.get(&root.name).and_then(|of| of.sha256)
+        {
             "a build of this install".to_string()
         } else if is_own {
             "an earlier install of this project".to_string()
@@ -167,9 +203,9 @@ fn refuse_other_source(
 }
 
 /// Copy the archive of each planned package from the output of the build. Code of a stranger wrote
-/// that folder, thus anything that the plan does not have stops the install. The result has the
-/// digest of each archive by the name of its package.
-fn take_built(out: &Path, built: &Path, plan: &Plan) -> Result<BTreeMap<String, Sha256Hash>> {
+/// that folder, thus anything that the plan does not have stops the install. The result has each
+/// archive by the name of its package.
+fn take_built(out: &Path, built: &Path, plan: &Plan) -> Result<BTreeMap<String, BuiltArchive>> {
     let io_error = |path: &Path| {
         let path = path.display().to_string();
         move |source| PkgError::Io { path, source }
@@ -245,16 +281,103 @@ fn take_built(out: &Path, built: &Path, plan: &Plan) -> Result<BTreeMap<String, 
                 package.subdir
             )));
         }
-        archives.extend(package.sha256.map(|sha256| (name.to_string(), sha256)));
+        let archive = BuiltArchive {
+            sha256: package.sha256,
+            host: packages_of_host(&custom.archive_path, name)?,
+        };
+        archives.insert(name.to_string(), archive);
     }
     Ok(archives)
+}
+
+/// The packages of `host` that the builder wrote into the archive.
+fn packages_of_host(archive: &Path, of: &str) -> Result<Vec<ResolvedRecord>> {
+    let invalid = |detail: String| {
+        PkgError::Install(format!(
+            "`{RENDERED_RECIPE}` in the build of `{of}`: {}",
+            sanitize_single_line(&detail)
+        ))
+    };
+    let mut open = OpenArchive::open(archive).map_err(|source| PkgError::Io {
+        path: archive.display().to_string(),
+        source,
+    })?;
+    let rendered = open
+        .info_file(RENDERED_RECIPE, MAX_DOCUMENT_BYTES)
+        .map_err(invalid)?
+        .ok_or_else(|| invalid("the archive does not have it".to_string()))?;
+    let outputs = parse_rendered(&String::from_utf8_lossy(&rendered)).map_err(invalid)?;
+    let hosts = outputs
+        .into_iter()
+        .filter_map(|output| output.finalized_dependencies.host);
+    let packages: Vec<ResolvedRecord> = hosts.flat_map(|host| host.resolved).collect();
+    // Each recipe of an R package needs `r-base`.
+    if packages.is_empty() {
+        return Err(invalid("it has no package of `host`".to_string()));
+    }
+    Ok(packages)
+}
+
+/// Each package that a build used has the version of the new generation, except where `plan` found
+/// that `host` does not permit it. The final lock decides: `plan`, the builder, and `lock` each solve
+/// again. A build can use a package that the generation does not have.
+fn refuse_other_version(
+    plan: &Plan,
+    built: &BTreeMap<String, BuiltArchive>,
+    locked: &[RepoDataRecord],
+) -> Result<()> {
+    let locked: BTreeMap<String, Version> = versions_of(locked).collect();
+    for (of, archive) in built {
+        for used in &archive.host {
+            let Some(of_lock) = locked.get(&used.name) else {
+                continue;
+            };
+            let text = used.version.as_deref().unwrap_or_default();
+            let version = Version::from_str(text).ok();
+            let moved = plan.moved.get(of).into_iter().flatten();
+            let is_moved = |moved: &MovedForBuild| {
+                moved.name == used.name
+                    && moved.of_lock == *of_lock
+                    && version.as_ref() == Some(&moved.of_build)
+            };
+            if version.as_ref() != Some(of_lock) && !moved.into_iter().any(is_moved) {
+                return Err(PkgError::Install(format!(
+                    "the build of `{of}` used `{}` {}, and the new generation has {of_lock}",
+                    used.name,
+                    sanitize_single_line(text)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The packages that go below their version in the active generation. A package that stays can have a
+/// build that used the higher version.
+fn lowered(old: &[InstalledEnv], new: &[InstalledEnv]) -> Vec<Lowered> {
+    let mut lowered = Vec::new();
+    for env in new {
+        let old = old.iter().find(|of| of.environment == env.environment);
+        let old: BTreeMap<String, Version> =
+            versions_of(old.into_iter().flat_map(|of| &of.conda)).collect();
+        let new: BTreeMap<String, Version> = versions_of(&env.conda).collect();
+        for (name, to) in new {
+            if let Some(from) = old.get(&name).filter(|from| **from > to) {
+                lowered.push(Lowered {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    environment: env.environment.clone(),
+                    name,
+                });
+            }
+        }
+    }
+    lowered
 }
 
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test code")]
 mod tests {
-    use std::str::FromStr;
-
     use rattler_conda_types::package::DistArchiveIdentifier;
     use rattler_conda_types::{PackageName, PackageRecord, Version};
     use url::Url;
@@ -306,12 +429,17 @@ mod tests {
                 generation: 2,
                 platform: Subdir::Linux64,
                 builds: Vec::new(),
+                moved: BTreeMap::new(),
                 roots: vec![Root {
                     name: "r-demo".to_string(),
                     source,
                 }],
             };
-            let built = is_built.then(|| ("r-demo".to_string(), Sha256Hash::from([9; 32])));
+            let archive = BuiltArchive {
+                sha256: Some(Sha256Hash::from([9; 32])),
+                host: Vec::new(),
+            };
+            let built = is_built.then(|| ("r-demo".to_string(), archive));
             let result = refuse_other_source(&plan, &built.into_iter().collect(), &[locked], &base);
             let message = result.err().map(|err| err.to_string());
             match (&message, taken) {

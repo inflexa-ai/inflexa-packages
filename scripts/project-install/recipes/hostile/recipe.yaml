@@ -26,6 +26,8 @@ build:
       if (exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null; then echo "opens a connection" >&2; kill -9 $$; fi
       EOF
       chmod 755 "$PREFIX/bin/hostile"
+requirements:
+  host: [_r-mutex]
 about:
   license: Apache-2.0
   summary: A package that tries to leave its container

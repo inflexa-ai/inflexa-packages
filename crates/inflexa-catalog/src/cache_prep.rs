@@ -15,6 +15,7 @@ use inflexa_pkg::materialize::conda::{
 use inflexa_pkg::materialize::pypi::{
     WheelEnvTarget, WheelFilenameTarget, validate_wheel_filename,
 };
+use inflexa_pkg::rendered::{RENDERED_RECIPE, parse_rendered};
 use rattler_conda_types::{Subdir, Version};
 use rattler_digest::{Sha256, parse_digest_from_hex};
 use rattler_lock::{CondaPackageData, LockFile, PypiPackageData};
@@ -36,7 +37,6 @@ use crate::dag_plan::{BUILD_ORDER_FILE, read_build_order};
 use crate::lock::MAX_LOCK_BYTES;
 use crate::r_lock::bioconductor_archive_url;
 use crate::r_sources::is_valid_sha256;
-use crate::rendered::parse_rendered;
 use crate::repodata::{
     REPODATA_TIMEOUT_SECS, ReconcileOutcome, ReproducibilityFinding, fetch_subdir_repodata,
     index_subdir_repodata, reconcile_archive_against_published,
@@ -1035,23 +1035,24 @@ pub fn check_built_environments(
     name: &str,
     channels: &BuildChannels,
 ) -> Result<()> {
-    let rendered = "info/recipe/rendered_recipe.yaml";
     let text = read_conda_info_file_bounded_opt(
         extracted_pkg_dir,
         Path::new("recipe/rendered_recipe.yaml"),
         MAX_RECIPE_BYTES,
         name,
     )
-    .map_err(|err| CatalogError::Dag(format!("invalid {rendered} of {name}: {err}")))?
-    .ok_or_else(|| CatalogError::Dag(format!("built package {name} has no {rendered}")))?;
-    for output in parse_rendered(&text, rendered)? {
+    .map_err(|err| CatalogError::Dag(format!("invalid {RENDERED_RECIPE} of {name}: {err}")))?
+    .ok_or_else(|| CatalogError::Dag(format!("built package {name} has no {RENDERED_RECIPE}")))?;
+    for output in parse_rendered(&text)
+        .map_err(|err| CatalogError::Dag(format!("invalid render {RENDERED_RECIPE}: {err}")))?
+    {
         let host = output.finalized_dependencies.host.as_ref();
         // Each recipe of an R package has r-base in `host`, so an archive without it gives nothing to compare.
         if name.starts_with("r-")
             && !host.is_some_and(|host| host.resolved.iter().any(|record| record.name == "r-base"))
         {
             return Err(CatalogError::Dag(format!(
-                "built package {name} records no host environment with r-base in {rendered}"
+                "built package {name} records no host environment with r-base in {RENDERED_RECIPE}"
             )));
         }
         let foreign = channels.foreign(output.finalized_dependencies.resolved());
