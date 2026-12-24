@@ -47,7 +47,7 @@ The `runtime` image SHALL run `inflexa-pkg materialize` and `inflexa-pkg load-ch
 - **THEN** `inflexa-pkg materialize --prefix /opt/env` exits `0` in symlink mode, `inflexa-pkg load-check --prefix /opt/env --pkg-cache <cache>` exits `0`, and `inflexa-pkg load-check --prefix /opt/env` without `--pkg-cache` exits `1` and names a symlink that escapes the prefix
 
 ### Requirement: Provisioner image built from runtime with a pinned toolchain
-The `provisioner` image SHALL be built from the `runtime` image of the same commit. It SHALL add the `build` environment of `pixi.lock` at `/opt/build` and `inflexa-r-recipes`. It SHALL run as `1000:1000` with `PATH=/opt/env/bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin` and the other `runtime` variables.
+The `provisioner` image SHALL be built from the `runtime` image of the same commit. It SHALL add the `build` environment of `pixi.lock` at `/opt/build`, `inflexa-r-recipes`, and `r-lock.json` of the same commit at `/usr/local/share/inflexa/r-lock.json`. It SHALL run as `1000:1000` with `PATH=/opt/env/bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin` and the other `runtime` variables.
 
 #### Scenario: provisioner is built from runtime
 - **WHEN** CI compares the layer lists of the `provisioner` and `runtime` images of one build
@@ -126,3 +126,10 @@ The `runtime` image SHALL run `inflexa-pkg solve --json` and print one JSON docu
 #### Scenario: runtime solves the fixture project with --json
 - **WHEN** CI runs `inflexa-pkg solve --json` in the `runtime` image with network, as uid `1000` with `--cap-drop ALL`, on the fixture lockfile of `images/smoke/` and a project that adds `lz4-c`, which the fixture lockfile does not hold
 - **THEN** `solve` exits `0`, stdout is one JSON document with `outcome` `solved`, and the solved lockfile holds `lz4-c`
+
+### Requirement: Runtime holds the accepted failures of the checks
+The `runtime` image SHALL hold `check-exceptions.toml` of the same commit at `/usr/local/share/inflexa/check-exceptions.toml`, readable for each user. `inflexa-pkg install check` SHALL read it there when `--exceptions` is absent.
+
+#### Scenario: The files of the images are the ones of the commit
+- **WHEN** CI compares the two files of the images with the repository
+- **THEN** `check-exceptions.toml` of `runtime` and `r-lock.json` of `provisioner` have the same bytes as in the repository

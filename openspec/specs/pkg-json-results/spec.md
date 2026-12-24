@@ -6,7 +6,7 @@ Defines the machine contract of `inflexa-pkg`: the `--json` result and the `--js
 ## Requirements
 
 ### Requirement: `--json` gives one result document on stdout
-Each subcommand (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`) SHALL accept `--json`. With `--json`, stdout SHALL hold exactly one JSON document, the result of the subcommand, followed by one newline, and the human text SHALL go to stderr. Without `--json`, stdout SHALL not change. `--help` and `--version` SHALL print their text on stdout also with `--json`, because they are not a run of a subcommand. The exit code SHALL be the same with and without `--json` for the same input.
+Each subcommand (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, and each step of `install`) SHALL accept `--json`. With `--json`, stdout SHALL hold exactly one JSON document, the result of the subcommand, followed by one newline, and the human text SHALL go to stderr. Without `--json`, stdout SHALL not change. `--help` and `--version` SHALL print their text on stdout also with `--json`, because they are not a run of a subcommand. The exit code SHALL be the same with and without `--json` for the same input.
 
 #### Scenario: Successful subcommand with `--json`
 - **WHEN** a subcommand succeeds with `--json`
@@ -24,6 +24,11 @@ Each result SHALL be a JSON object with the fields `schema` (the number `1`) and
 - `extract`: `extracted` or `error`
 - `load-check` and `elf-audit`: `passed`, `failed`, or `error`
 - `sbom`: `written` or `error`
+- `install plan`: `planned`, `conflict`, or `error`
+- `install build`: `built` or `error`
+- `install lock`: `locked`, `conflict`, or `error`
+- `install check`: `passed`, `failed`, or `error`
+- `install activate`: `activated` or `error`
 
 A result with the outcome `error` SHALL hold only `error`, with the fields `class` (`usage`, `io`, or `network`), `message`, and, when the error names one, `target`. The class SHALL follow the exit code: `usage` for exit `2` and `5`, `network` for exit `4`, and `io` for each other exit code. `message` SHALL be the error text that stderr holds. A configuration error SHALL name the position of an entry and SHALL NOT quote the text of the entry, and a TOML error of the channel configuration SHALL give only its line and column. In the text of a third party, the user information of each URL with `://` SHALL be redacted, as a best effort. A channel SHALL appear by its label. `target` SHALL be the path of an I/O error or the redacted target of a network error.
 
@@ -131,3 +136,10 @@ The `fetch` result with the outcome `fetched` SHALL hold `out` (the path of the 
 #### Scenario: Fetch result gives the path and the counts
 - **WHEN** `fetch --json` downloads two archives
 - **THEN** `outcome` is `fetched`, `archives` is `2`, `bytes` is the sum of the file sizes, and the document validates against `fetch --json-schema`
+
+### Requirement: `install` results
+`planned` SHALL have the number of the next generation and the packages to build, each with its name and version. `built` SHALL have the file names of the archives. `locked` SHALL have the environments, each with the count and the bytes of its archives in `custom-pkgs/`, and the `moved` and `dropped` lists of `solve`. `passed` of `install check` SHALL have the packages that the check loaded in each environment, the reports of `load-check`, and `content`, the sha256 of the new generation. `failed` SHALL be the one of `load-check`, over all environments. `activated` SHALL have the number and the path of the generation. `conflict` SHALL be the one of `solve`. The steps of `install` SHALL have one JSON Schema.
+
+#### Scenario: Each step validates
+- **WHEN** a test runs each step of an install with `--json`, and `plan` also with a conflict
+- **THEN** each document validates against the schema of `install`
