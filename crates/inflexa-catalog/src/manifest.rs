@@ -8,7 +8,7 @@ use walkdir::WalkDir;
 
 use crate::dag_common::{
     VALID_SUBDIRS, is_valid_platform, is_valid_subdir, parse_conda_archive_filename, set_mode_0644,
-    sha256_file,
+    sha256_bytes, sha256_file,
 };
 use crate::r_sources::is_valid_sha256;
 use crate::repodata::{
@@ -99,6 +99,39 @@ pub fn parse_archive_entry(rel: &str, source: &str) -> Result<ParsedArchiveEntry
     })
 }
 
+/// Read the manifest of `<sha256>:<path>` after a check of its digest. Gives its file name and text.
+pub(crate) fn read_verified_manifest(spec: &str, flag_name: &str) -> Result<(String, String)> {
+    let Some((exp_msha, mpath_str)) = spec.split_once(':') else {
+        return Err(CatalogError::Dag(format!(
+            "{flag_name} must have format <sha256>:<path>, got {spec:?}"
+        )));
+    };
+    if !is_valid_sha256(exp_msha) {
+        return Err(CatalogError::Dag(format!(
+            "{flag_name} expected digest must be 64 lowercase hex characters"
+        )));
+    }
+    let mpath = Path::new(mpath_str);
+    if !fs::symlink_metadata(mpath).is_ok_and(|meta| meta.file_type().is_file()) {
+        return Err(CatalogError::Dag(format!(
+            "manifest file does not exist or is not a regular file: {}",
+            mpath.display()
+        )));
+    }
+    let mname = mpath
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(mpath_str);
+    let content = read_file_bounded(mpath, MAX_MANIFEST_BYTES)?;
+    let got_msha = sha256_bytes(content.as_bytes());
+    if got_msha != exp_msha {
+        return Err(CatalogError::Dag(format!(
+            "manifest file sha256 mismatch for {mname} (expected {exp_msha}, got {got_msha})"
+        )));
+    }
+    Ok((mname.to_string(), content))
+}
+
 fn parse_verified_manifest_specs(
     specs: &[String],
     flag_name: &str,
@@ -106,44 +139,7 @@ fn parse_verified_manifest_specs(
 ) -> Result<BTreeMap<String, String>> {
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     for spec in specs {
-        let Some((exp_msha, mpath_str)) = spec.split_once(':') else {
-            return Err(CatalogError::Dag(format!(
-                "{flag_name} must have format <sha256>:<path>, got {spec:?}"
-            )));
-        };
-        if !is_valid_sha256(exp_msha) {
-            return Err(CatalogError::Dag(format!(
-                "{flag_name} expected digest must be 64 lowercase hex characters"
-            )));
-        }
-        let mpath = Path::new(mpath_str);
-        let meta = fs::symlink_metadata(mpath).map_err(|_| {
-            CatalogError::Dag(format!(
-                "manifest file does not exist or is not a regular file: {}",
-                mpath.display()
-            ))
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(CatalogError::Dag(format!(
-                "manifest file does not exist or is not a regular file: {}",
-                mpath.display()
-            )));
-        }
-        let got_msha = sha256_file(mpath)?;
-        if got_msha != exp_msha {
-            let mname = mpath
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(mpath_str);
-            return Err(CatalogError::Dag(format!(
-                "manifest file sha256 mismatch for {mname} (expected {exp_msha}, got {got_msha})"
-            )));
-        }
-        let content = read_file_bounded(mpath, MAX_MANIFEST_BYTES)?;
-        let mname = mpath
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(mpath_str);
+        let (mname, content) = read_verified_manifest(spec, flag_name)?;
         for (idx, raw) in content.lines().enumerate() {
             if raw.trim().is_empty() {
                 continue;

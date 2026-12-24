@@ -2479,6 +2479,8 @@ name = "inflexa-catalog"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
+ "futures-util",
  "hex",
  "inflexa-pkg",
  "rattler_conda_types",
@@ -2488,6 +2490,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "toml",

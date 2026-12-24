@@ -33,7 +33,7 @@ use crate::dag_common::{
     redact_channel_url, set_mode_0600, set_mode_0644, sha256_file, substitute_recipe_context,
     url_filename, yaml_scalar_to_string,
 };
-use crate::dag_plan::{BUILD_ORDER_FILE, read_build_order};
+use crate::dag_plan::{BUILD_ORDER_FILE, MAX_RECIPE_BYTES, read_build_order};
 use crate::lock::MAX_LOCK_BYTES;
 use crate::r_lock::bioconductor_archive_url;
 use crate::r_sources::is_valid_sha256;
@@ -45,7 +45,6 @@ use crate::{CatalogError, Result, read_file_bounded};
 
 const HTTP_DOWNLOAD_TIMEOUT_SECS: u64 = 60;
 const DOWNLOAD_WORKERS: usize = 8;
-const MAX_RECIPE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_GLIBC_VERSION: (u16, u16) = (2, 28);
 

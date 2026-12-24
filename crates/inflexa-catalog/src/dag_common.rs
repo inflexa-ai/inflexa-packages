@@ -16,6 +16,14 @@ use crate::{CatalogError, Result};
 
 pub const VALID_SUBDIRS: [&str; 3] = ["noarch", "linux-64", "linux-aarch64"];
 pub const VALID_PLATFORMS: [&str; 2] = ["linux-64", "linux-aarch64"];
+/// `git` stops a transfer that stays under 1000 bytes a second for 60 seconds. It has no such limit
+/// by default.
+pub const GIT_LOW_SPEED: [&str; 4] = [
+    "-c",
+    "http.lowSpeedLimit=1000",
+    "-c",
+    "http.lowSpeedTime=60",
+];
 const RESERVED_PREFIX_SEGMENTS: [&str; 4] =
     ["noarch", "linux-64", "linux-aarch64", "_smoke-write-probe"];
 
@@ -728,12 +736,20 @@ fn set_unix_mode(_path: &Path, _mode: u32) -> Result<()> {
 
 /// Build an HTTP client whose redirect policy permits only `http://` and `https://` targets.
 pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    let policy = Policy::custom(|attempt| {
+    build_http_client_for(timeout_secs, &["http", "https"])
+}
+
+/// A client that follows a redirect only to a URL with one of `schemes`.
+pub(crate) fn build_http_client_for(
+    timeout_secs: u64,
+    schemes: &'static [&'static str],
+) -> Result<reqwest::Client> {
+    let policy = Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
         }
         let scheme = attempt.url().scheme().to_string();
-        if scheme != "http" && scheme != "https" {
+        if !schemes.contains(&scheme.as_str()) {
             return attempt.error(format!("disallowed redirect scheme: {scheme:?}"));
         }
         attempt.follow()
