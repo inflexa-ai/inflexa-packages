@@ -344,7 +344,7 @@ fn insert(subdirs: &mut BTreeMap<String, RepodataRecords>, record: &RepoDataReco
     Ok(())
 }
 
-fn local_channel(dir: &Path) -> Result<Channel> {
+pub(super) fn local_channel(dir: &Path) -> Result<Channel> {
     let failed = |detail: String| PkgError::Install(format!("`{}`: {detail}", dir.display()));
     let url = Url::from_directory_path(dir).map_err(|()| failed("not absolute".to_string()))?;
     let config = ChannelConfig::default_with_root_dir(dir.to_path_buf());

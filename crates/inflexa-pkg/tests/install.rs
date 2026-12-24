@@ -1889,3 +1889,112 @@ fn the_input_of_the_build_has_no_credential() {
         0o755
     );
 }
+
+/// Code of a package can shut the folders that it writes, and the prefix. `shut` is the script of a
+/// program: `$prefix` is the prefix, and the check must not touch the folder `$outside`.
+fn check_clears_the_prefix_after(shut: &str) {
+    const MAKE: &str = r#"mkdir -p "$prefix/shut/in"; echo 1 > "$prefix/shut/in/file""#;
+    let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+    for (end, is_broken) in [("exit 0", false), ("kill -9 $$", true)] {
+        let world = World::new(&base(), &[]);
+        let outside = world.path("outside");
+        write_file(&outside.join("in/file"), "1\n");
+        set_mode(&outside.join("in/file"), 0o444);
+        set_mode(&outside.join("in"), 0o555);
+        set_mode(&outside, 0o555);
+        let program = format!(
+            "#!/bin/sh\nprefix=$(cd \"$(dirname \"$0\")/..\" && pwd)\noutside='{}'\n{MAKE}\n{shut}\n{end}\n",
+            outside.display()
+        );
+        world.publish("forge", &pkg("shuts", "1.0").program(&program));
+        passed(world.plan("one", &["--conda", "shuts"]));
+        passed(world.build("one"));
+        passed(world.lock("one"));
+        // The second run gets the same place, as the next environment does.
+        for _ in 0..2 {
+            let run = world.check("one");
+            if is_broken {
+                assert_eq!(failed_targets(&run), ["bin/shuts (package `shuts`)"]);
+            } else {
+                passed(run);
+            }
+            let env = world.path("env");
+            assert_eq!(names(&env), [] as [&str; 0]);
+            assert_eq!(mode(&env) & 0o700, 0o700);
+        }
+        assert_eq!(mode(&outside), 0o555);
+        assert_eq!(mode(&outside.join("in")), 0o555);
+        assert_eq!(mode(&outside.join("in/file")), 0o444);
+        assert_eq!(world.text("outside/in/file"), "1\n");
+        set_mode(&outside, 0o755);
+        set_mode(&outside.join("in"), 0o755);
+    }
+}
+
+#[test]
+fn the_check_clears_a_read_only_folder() {
+    check_clears_the_prefix_after(r#"chmod 0555 "$prefix/shut/in" "$prefix/shut""#);
+}
+
+#[test]
+fn the_check_clears_a_folder_without_permissions() {
+    check_clears_the_prefix_after(r#"chmod 0000 "$prefix/shut/in"; chmod 0000 "$prefix/shut""#);
+}
+
+#[test]
+fn the_check_clears_a_read_only_prefix() {
+    check_clears_the_prefix_after(r#"chmod 0555 "$prefix""#);
+}
+
+#[test]
+fn the_check_clears_a_prefix_without_permissions() {
+    check_clears_the_prefix_after(r#"chmod 0000 "$prefix""#);
+}
+
+#[test]
+fn the_check_clears_a_link_and_not_its_target() {
+    check_clears_the_prefix_after(
+        r#"ln "$outside/in/file" "$prefix/shut/hard"; ln -s "$outside" "$prefix/link"; ln -s "$outside" "$prefix/shut/link"; chmod 0555 "$prefix/shut""#,
+    );
+}
+
+#[test]
+fn the_input_folder_of_a_build_can_have_each_character() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    passed(world.plan("one", &["--cran", "demo"]));
+    let mut wrong = Vec::new();
+    for name in ["a b", "a#b", "a?b", "a%41b"] {
+        let input = world.path(name);
+        fs::rename(world.install_dir("one").join("build/in"), &input).expect("move the input");
+        let out = world.install_dir("one").join("build/out");
+        passed(world.step(
+            "build",
+            &[
+                "--in".into(),
+                input.clone().into(),
+                "--out".into(),
+                out.into(),
+            ],
+        ));
+        let args = world.text("build.args");
+        let channels: Vec<PathBuf> = args
+            .lines()
+            .filter(|line| line.starts_with("file://"))
+            .map(|line| url::Url::parse(line).expect("parse URL"))
+            .map(|url| url.to_file_path().expect("a local path"))
+            .filter(|path| !path.starts_with(world.path("forge")))
+            .collect();
+        assert!(!channels.is_empty(), "{args}");
+        let is_found =
+            |of: &PathBuf| of.starts_with(&input) && of.join("noarch/repodata.json").exists();
+        if !channels.iter().all(is_found) {
+            wrong.push((name, channels));
+        }
+        fs::rename(&input, world.install_dir("one").join("build/in")).expect("move back");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

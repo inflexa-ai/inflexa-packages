@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use rattler_conda_types::{MatchSpec, ParseStrictness};
@@ -270,8 +271,37 @@ fn packages_to_check(environment: &InstalledEnv, base: &InstalledEnv) -> BTreeSe
         .collect()
 }
 
+/// Give the owner of `prefix` access to each folder of it again. The code of a package ran there and
+/// can shut each one, also the prefix. A file keeps its mode: it can be a hard link into a cache.
+fn open_folders(prefix: &Path) -> Result<()> {
+    let mut next = vec![prefix.to_path_buf()];
+    while let Some(dir) = next.pop() {
+        let io_error = |source| PkgError::Io {
+            path: dir.display().to_string(),
+            source,
+        };
+        let mode = fs::symlink_metadata(&dir)
+            .map_err(io_error)?
+            .permissions()
+            .mode();
+        if mode & 0o700 != 0o700 {
+            let mode = fs::Permissions::from_mode(mode & 0o7777 | 0o700);
+            fs::set_permissions(&dir, mode).map_err(io_error)?;
+        }
+        for entry in fs::read_dir(&dir).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            // The type of a link is not the one of its target.
+            if entry.file_type().map_err(io_error)?.is_dir() {
+                next.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Delete the content of a prefix. The folder is a mount point, thus it stays.
 fn clear(prefix: &Path) -> Result<()> {
+    open_folders(prefix)?;
     let io_error = |source| PkgError::Io {
         path: prefix.display().to_string(),
         source,
