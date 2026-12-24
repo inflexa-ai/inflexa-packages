@@ -11,8 +11,8 @@ name: Packages DAG CI & R2 Publish
 #   finds a file that it depends on.
 # - `precheck` solves the environments of each planned recipe on a GitHub-hosted runner, for both
 #   arches. No builder starts before it passes. It reports each failure in one run.
-# - `plan`, `precheck`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `catalog-gate-*`,
-#   `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
+# - `plan`, `precheck`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `build-arm64-now`,
+#   `catalog-gate-*`, `publish`, and `smoke-live` run on `workflow_dispatch` only. Builders share
 #   per-builder non-canceling concurrency groups, verify SHA-256 digests of the
 #   hosted static musl `inflexa-pkg` and `inflexa-catalog` artifacts, keep
 #   archive-only branch-scoped caches (a run that publishes has zero build-output caches, C295), and
@@ -326,6 +326,7 @@ jobs:
     outputs:
       channel_url: ${{ steps.plan.outputs.channel_url }}
       has_work: ${{ steps.plan.outputs.has_work }}
+      arm64_waits: ${{ steps.plan.outputs.arm64_waits }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -390,9 +391,11 @@ jobs:
             --out-dir "${RUNNER_TEMP}/plan"
 
           has_work="$(jq -r '.has_work' "${RUNNER_TEMP}/plan/plan.json")"
+          arm64_waits="$(jq -r '.counts.noarch != 0' "${RUNNER_TEMP}/plan/plan.json")"
           {
             echo "channel_url=${channel_url}"
             echo "has_work=${has_work}"
+            echo "arm64_waits=${arm64_waits}"
           } >> "${GITHUB_OUTPUT}"
           {
             echo "### DAG CI Plan (${PUBLISH_MODE})"
@@ -623,11 +626,14 @@ jobs:
           echo "::error::the package gate of linux-64 failed, see the log of the build step"
           exit 1
 
+  # `needs` is static, thus the build of linux-aarch64 is two jobs with the same steps. `build-arm64` waits
+  # for the new noarch packages of build-amd64, and the plan tells if it has one. The output is a word,
+  # because GitHub evaluates an absent output == '0' as true.
   build-arm64:
     name: Build & gate linux-aarch64 packages
     needs: [plan, build-amd64, build-inflexa-pkg-arm64]
     # `has_noarch` is set only when the build step of build-amd64 completed, also after recipe failures in a dry run.
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.build-amd64.outputs.has_noarch != '' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' && needs.build-inflexa-pkg-arm64.result == 'success' && needs.plan.outputs.arm64_waits != 'false' && needs.build-amd64.outputs.has_noarch != '' }}
     runs-on: ["self-hosted", "inflexa-builder-arm64"]
     timeout-minutes: 360
     concurrency:
@@ -636,7 +642,10 @@ jobs:
     outputs:
       linux_aarch64_manifest_sha256: ${{ steps.build.outputs.linux_aarch64_manifest_sha256 }}
       reconciled_manifest_sha256: ${{ steps.build.outputs.reconciled_manifest_sha256 }}
-    steps:
+    env:
+      HAS_NOARCH: ${{ needs.build-amd64.outputs.has_noarch }}
+      NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
+    steps: &build_arm64_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -647,11 +656,13 @@ jobs:
           path: ${{ runner.temp }}/plan
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.HAS_NOARCH != ''
         with:
           name: packages-noarch
           path: ${{ runner.temp }}/noarch-handoff
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.HAS_NOARCH != ''
         with:
           name: build-failures-linux-64
           path: ${{ runner.temp }}/amd64-failures
@@ -666,8 +677,6 @@ jobs:
         env:
           CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
           PUBLISH_MODE: ${{ inputs.publish_mode }}
-          HAS_NOARCH: ${{ needs.build-amd64.outputs.has_noarch }}
-          NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
           INFLEXA_PKG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.sha256 }}
           INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
         run: |
@@ -683,6 +692,10 @@ jobs:
           cache_root="${INFLEXA_BUILDER_CACHE:-/var/cache/inflexa-builder}/${branch_slug}/archives"
           mkdir -p "${out_dir}" "${cache_root}"
 
+          upstream_args=()
+          if [[ -n "${HAS_NOARCH}" ]]; then
+            upstream_args=(--upstream-failures "${RUNNER_TEMP}/amd64-failures/build-failures-linux-64.json")
+          fi
           noarch_args=()
           if [[ "${HAS_NOARCH}" == "true" ]]; then
             noarch_args=(
@@ -709,7 +722,7 @@ jobs:
             --inflexa-pkg-bin "${pkg_bin}" \
             --inflexa-catalog-bin "${catalog_bin}" \
             --parallel-builds 4:4 \
-            --upstream-failures "${RUNNER_TEMP}/amd64-failures/build-failures-linux-64.json" \
+            ${upstream_args[@]+"${upstream_args[@]}"} \
             ${noarch_args[@]+"${noarch_args[@]}"} \
             ${keep_going[@]+"${keep_going[@]}"}; then
             if [[ "${#keep_going[@]}" -eq 0 || "$(jq 'length' "${out_dir}/build-failures.json" 2>/dev/null || echo 0)" -eq 0 ]]; then
@@ -793,6 +806,23 @@ jobs:
         run: |
           echo "::error::the package gate of linux-aarch64 failed, see the log of the build step"
           exit 1
+
+  build-arm64-now:
+    name: Build & gate linux-aarch64 packages (no new noarch package)
+    needs: [plan, precheck, build-inflexa-pkg-arm64]
+    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.arm64_waits == 'false'
+    runs-on: ["self-hosted", "inflexa-builder-arm64"]
+    timeout-minutes: 360
+    concurrency:
+      group: inflexa-builder-arm64
+      cancel-in-progress: false
+    outputs:
+      linux_aarch64_manifest_sha256: ${{ steps.build.outputs.linux_aarch64_manifest_sha256 }}
+      reconciled_manifest_sha256: ${{ steps.build.outputs.reconciled_manifest_sha256 }}
+    env:
+      # Empty: this job does not wait for build-amd64, thus the artifacts of build-amd64 do not exist yet.
+      HAS_NOARCH: ""
+    steps: *build_arm64_steps
 
   # The gate of one platform needs only the builds of its packages, thus the gate of linux-64 does not
   # wait for build-arm64. The outputs of a build job are set only when its build step completed, also
@@ -903,8 +933,8 @@ jobs:
 
   catalog-gate-arm64:
     name: Real-catalog runtime gate (linux-aarch64)
-    needs: [plan, build-amd64, build-arm64, build-inflexa-pkg-arm64]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.build-arm64.outputs.linux_aarch64_manifest_sha256 != '' }}
+    needs: [plan, build-amd64, build-arm64, build-arm64-now, build-inflexa-pkg-arm64]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.build-amd64.outputs.has_noarch != '' && (needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256) != '' }}
     runs-on: ["self-hosted", "inflexa-builder-arm64"]
     timeout-minutes: 120
     concurrency:
@@ -916,13 +946,19 @@ jobs:
       INFLEXA_PKG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.sha256 }}
       INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
       NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
-      ARCH_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 }}
+      ARCH_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256 }}
     steps: *catalog_gate_steps
 
   publish:
     name: Publish verified .conda archives to R2
-    needs: [plan, build-amd64, build-arm64, catalog-gate-amd64, catalog-gate-arm64, build-inflexa-pkg-amd64]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_mode != 'dry-run'
+    needs: [plan, build-amd64, build-arm64, build-arm64-now, catalog-gate-amd64, catalog-gate-arm64, build-inflexa-pkg-amd64]
+    # One of the two arm64 builds is always skipped, and an `if` without a status function is false after
+    # a skipped job. Thus this `if` names the result of each job.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_mode != 'dry-run'
+      && needs.plan.result == 'success' && needs.build-inflexa-pkg-amd64.result == 'success' && needs.build-amd64.result == 'success'
+      && (needs.build-arm64.result == 'success' || needs.build-arm64-now.result == 'success')
+      && needs.catalog-gate-amd64.result == 'success' && needs.catalog-gate-arm64.result == 'success' }}
     environment: r2-publish
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -986,9 +1022,9 @@ jobs:
           CHANNEL_URL: ${{ needs.plan.outputs.channel_url }}
           NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
           X64_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.linux_64_manifest_sha256 }}
-          ARM64_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 }}
+          ARM64_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256 }}
           AMD64_RECONCILED_SHA256: ${{ needs.build-amd64.outputs.reconciled_manifest_sha256 }}
-          ARM64_RECONCILED_SHA256: ${{ needs.build-arm64.outputs.reconciled_manifest_sha256 }}
+          ARM64_RECONCILED_SHA256: ${{ needs.build-arm64.outputs.reconciled_manifest_sha256 || needs.build-arm64-now.outputs.reconciled_manifest_sha256 }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           S3_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -1053,7 +1089,7 @@ jobs:
   smoke-live:
     name: Smoke-test published public channel anonymously (${{ matrix.arch }})
     needs: [plan, publish, build-inflexa-pkg-amd64, build-inflexa-pkg-arm64]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_mode != 'dry-run' && (inputs.publish_mode == 'production' || needs.plan.outputs.has_work == 'true')
+    if: ${{ !cancelled() && needs.publish.result == 'success' && (inputs.publish_mode == 'production' || needs.plan.outputs.has_work == 'true') }}
     strategy:
       fail-fast: false
       matrix:
