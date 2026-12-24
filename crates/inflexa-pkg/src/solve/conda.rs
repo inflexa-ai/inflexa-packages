@@ -304,6 +304,15 @@ struct CondaRoot<'a> {
 }
 
 impl<'a> CondaRoot<'a> {
+    /// Whether the package of the project counts, and not this one with its version. `locked` has the
+    /// package of the project, thus it is a candidate. It hides no channel: strict priority reads only
+    /// the records of the channels.
+    fn is_kept(&self, record: &RepoDataRecord) -> bool {
+        let package = &record.package_record;
+        let kept = self.input.kept.and_then(|kept| kept.get(&package.name));
+        kept.is_some_and(|kept| kept == package.version.version())
+    }
+
     /// The conflict of `items`, which cannot solve.
     async fn conflict(&self, items: &[RootSpec]) -> PkgError {
         let input = self.input;
@@ -358,7 +367,7 @@ impl<'a> CondaRoot<'a> {
         let mut selected = BTreeMap::new();
         for record in self.repodata.iter().flat_map(RepoData::iter) {
             let name = &record.package_record.name;
-            if requested.contains(name) && !selected.contains_key(name) {
+            if requested.contains(name) && !selected.contains_key(name) && !self.is_kept(record) {
                 selected.insert(name.clone(), record.channel.clone());
             }
         }
@@ -424,10 +433,7 @@ impl<'a> CondaRoot<'a> {
             .collect();
         let is_candidate = |record: &RepoDataRecord| {
             let package = &record.package_record;
-            let kept = self.input.kept.and_then(|kept| kept.get(&package.name));
-            // `locked` has the kept record. Thus it is a candidate, and it hides no channel: strict
-            // priority reads only the records of the channels.
-            kept.is_none_or(|kept| kept != package.version.version())
+            !self.is_kept(record)
                 && self
                     .selected
                     .get(&package.name)

@@ -217,6 +217,7 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
                 // No build can correct the conflict with the packages of the channel.
                 (Some(Err(conflict)), Err(_)) => return Err(conflict),
                 (None, Err(refused)) => return Err(refused),
+                (Some(Ok(first)), Err(refused)) if !is_complete(&first) => return Err(refused),
                 (Some(Ok(first)), refused) => (Some(first), refused),
                 (None | Some(Err(_)), Ok(())) => (None, Ok(())),
             };
