@@ -47,6 +47,8 @@ on:
       - "r-sources.toml"
       - "r-lock.json"
       - "images/Dockerfile"
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
     inputs:
       publish_mode:
@@ -99,6 +101,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # The dispatch jobs of a new branch restore this cache of `main`. A pull request saves none, because
+        # the caches of the pull requests fill the limit of the repository, and GitHub deletes this one.
+        with:
+          shared-key: static-binaries
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Install Linux musl build tools
         run: |
@@ -192,6 +199,10 @@ jobs:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # `plan` restores this cache of `main`.
+        with:
+          shared-key: recipe-tools
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       # The glibc of the images (trixie) is newer than the one of the runner.
       - name: Build inflexa-pkg and inflexa-r-recipes
@@ -225,6 +236,8 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: static-binaries
 
       - name: Install Linux musl build tools
         run: |
@@ -281,6 +294,8 @@ jobs:
           targets: aarch64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: static-binaries
 
       - name: Install Linux musl build tools
         run: |
@@ -337,6 +352,8 @@ jobs:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: recipe-tools
 
       - name: Validate dispatch parameters and plan absent DAG
         id: plan
