@@ -346,7 +346,7 @@ case "${subcmd}" in
     mkdir -p -- "${cache_dir}"
     cache_abs="$(real_dir "${cache_dir}")"
 
-    start_gate "check-links elf-audit load-check "
+    start_gate "check-links build-paths elf-audit load-check "
 
     if [[ -n "${out_dir}" ]]; then
       mkdir -p -- "${out_dir}"
@@ -489,6 +489,10 @@ case "${subcmd}" in
     run_check_links "${staged_cache}" "${gate_out}/check-links.json" \
       --mount "${prefix_env}:/opt/env:ro" \
       --prefix /opt/env
+
+    rc=0
+    "${catalog_bin}" check-build-paths --pkg-cache "${staged_cache}" --specs "${verified_specs_file}" || rc=$?
+    record_check build-paths "${rc}"
 
     audit_mounts=(-v "${prefix_env}:/opt/env:ro")
     prefix_args=(--prefix /opt/env)

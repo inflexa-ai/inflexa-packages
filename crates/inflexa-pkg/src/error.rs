@@ -189,7 +189,7 @@ pub(crate) fn redact_url_userinfo(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-pub(crate) fn sanitize_single_line(input: &str) -> String {
+pub fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in redact_url_userinfo(input).chars() {
         if ch.is_control() {
