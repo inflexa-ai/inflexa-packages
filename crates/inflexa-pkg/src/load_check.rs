@@ -595,7 +595,7 @@ async fn check_single_prefix(
     }
     failures.extend(r_disc_failures);
     let r_checked = r_namespaces.len();
-    let r_batches_run = check_r_namespaces(
+    let r_phase = check_r_namespaces(
         roots,
         &r_namespaces,
         request,
@@ -604,7 +604,20 @@ async fn check_single_prefix(
         Arc::clone(&semaphore),
         &mut failures,
     )
-    .await?;
+    .await;
+    let r_batches_run = match r_phase {
+        Err(err) if !failures.is_empty() => {
+            // The code of a module can cause this error, and its own failure must stay in the result.
+            failures.insert(CheckFailure {
+                prefix: prefix.to_path_buf(),
+                category: CheckCategory::R,
+                target: "bin/Rscript".to_string(),
+                detail: err.to_string(),
+            });
+            0
+        }
+        r_phase => r_phase?,
+    };
 
     let (mut cli_binaries, meta_failures) = discover_cli_binaries(roots);
     if let Some(selection) = selection {

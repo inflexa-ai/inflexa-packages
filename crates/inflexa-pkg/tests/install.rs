@@ -2835,44 +2835,69 @@ fn the_input_of_the_build_has_no_credential() {
     );
 }
 
-/// Code of a package can shut the folders that it writes, and the prefix. `shut` is the script of a
-/// program: `$prefix` is the prefix, and the check must not touch the folder `$outside`.
+/// The project `one` with a program that runs `code`: `$prefix` is its prefix, and `$outside` is a shut
+/// folder that the check must not touch.
+fn world_with_code(code: &str, more: &[&str]) -> World {
+    let world = World::new(&base(), &[]);
+    let outside = world.path("outside");
+    let program = format!(
+        "#!/bin/sh\nprefix=$(cd \"$(dirname \"$0\")/..\" && pwd)\noutside='{}'\n{code}\n",
+        outside.display()
+    );
+    world.publish("forge", &pkg("shuts", "1.0").program(&program));
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    passed(world.plan("one", &[&["--conda", "shuts"], more].concat()));
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    write_file(&outside.join("in/file"), "1\n");
+    for path in ["in/file", "in", ""] {
+        set_mode(&outside.join(path), 0o555);
+    }
+    let forbidden = fs::write(outside.join("new"), "");
+    assert!(
+        forbidden.is_err(),
+        "root ignores the modes: run the tests as another user"
+    );
+    world
+}
+
+/// The modes and the content of the folder `$outside`. It is open after this call, thus a failed
+/// assertion leaves no folder that nobody can delete.
+fn outside_of(world: &World) -> (Vec<u32>, Vec<String>) {
+    let outside = world.path("outside");
+    let paths = ["", "in", "in/file"].map(|path| outside.join(path));
+    let modes = paths.iter().filter_map(|path| fs::metadata(path).ok());
+    let modes = modes.map(|of| of.permissions().mode() & 0o777).collect();
+    set_mode(&outside, 0o755);
+    set_mode(&outside.join("in"), 0o755);
+    (modes, names(&outside.join("in")))
+}
+
+fn untouched() -> (Vec<u32>, Vec<String>) {
+    (vec![0o555; 3], vec!["file".to_string()])
+}
+
+const BROKEN: [&str; 1] = ["bin/shuts (package `shuts`)"];
+
+/// Code of a package can shut the folders that it writes, and the prefix.
 fn check_clears_the_prefix_after(shut: &str) {
     const MAKE: &str = r#"mkdir -p "$prefix/shut/in"; echo 1 > "$prefix/shut/in/file""#;
-    let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
     for (end, is_broken) in [("exit 0", false), ("kill -9 $$", true)] {
-        let world = World::new(&base(), &[]);
-        let outside = world.path("outside");
-        write_file(&outside.join("in/file"), "1\n");
-        set_mode(&outside.join("in/file"), 0o444);
-        set_mode(&outside.join("in"), 0o555);
-        set_mode(&outside, 0o555);
-        let program = format!(
-            "#!/bin/sh\nprefix=$(cd \"$(dirname \"$0\")/..\" && pwd)\noutside='{}'\n{MAKE}\n{shut}\n{end}\n",
-            outside.display()
-        );
-        world.publish("forge", &pkg("shuts", "1.0").program(&program));
-        passed(world.plan("one", &["--conda", "shuts"]));
-        passed(world.build("one"));
-        passed(world.lock("one"));
+        let world = world_with_code(&format!("{MAKE}\n{shut}\n{end}"), &[]);
         // The second run gets the same place, as the next environment does.
-        for _ in 0..2 {
-            let run = world.check("one");
+        let runs = [world.check("one"), world.check("one")];
+        assert_eq!(outside_of(&world), untouched());
+        for run in runs {
             if is_broken {
-                assert_eq!(failed_targets(&run), ["bin/shuts (package `shuts`)"]);
+                assert_eq!(failed_targets(&run), BROKEN);
             } else {
                 passed(run);
             }
-            let env = world.path("env");
-            assert_eq!(names(&env), [] as [&str; 0]);
-            assert_eq!(mode(&env) & 0o700, 0o700);
         }
-        assert_eq!(mode(&outside), 0o555);
-        assert_eq!(mode(&outside.join("in")), 0o555);
-        assert_eq!(mode(&outside.join("in/file")), 0o444);
-        assert_eq!(world.text("outside/in/file"), "1\n");
-        set_mode(&outside, 0o755);
-        set_mode(&outside.join("in"), 0o755);
+        let env = world.path("env");
+        assert_eq!(names(&env), [] as [&str; 0]);
+        let mode = fs::metadata(&env).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o700, 0o700);
     }
 }
 
@@ -2887,6 +2912,54 @@ fn the_check_clears_a_folder_without_permissions() {
 }
 
 #[test]
+fn the_check_clears_a_folder_that_nobody_can_list() {
+    check_clears_the_prefix_after(r#"chmod 0333 "$prefix/shut/in""#);
+}
+
+/// Longer than the longest path that a system call takes.
+#[test]
+fn the_check_clears_a_path_without_a_limit() {
+    check_clears_the_prefix_after(
+        r#"name=$(printf '%0200d' 0); cd "$prefix/shut"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+  mkdir "$name" && cd -P "$name" 2>/dev/null
+done"#,
+    );
+}
+
+#[test]
+fn the_check_deletes_nothing_when_the_code_replaces_the_prefix() {
+    const REPLACE: &str = r#"mv "$prefix" "$prefix.old"; ln -s "$outside" "$prefix""#;
+    let world = world_with_code(REPLACE, &[]);
+    let run = world.check("one");
+    assert_eq!(outside_of(&world), untouched());
+    let message = refused(&run, 1);
+    assert!(message.contains("is not a folder any more"), "{message}");
+
+    let world = world_with_code(&format!("{REPLACE}\nkill -9 $$"), &[]);
+    let run = world.check("one");
+    assert_eq!(outside_of(&world), untouched());
+    assert_eq!(failed_targets(&run), BROKEN);
+}
+
+#[test]
+fn a_failed_check_stays_when_the_next_environment_has_no_place() {
+    let code = r#"mkdir -p "$prefix-tools"; chmod 0000 "$prefix-tools"; kill -9 $$"#;
+    let world = world_with_code(code, &["--tool", "seqkit"]);
+    let run = world.check("one");
+    outside_of(&world);
+    set_mode(&world.path("env-tools"), 0o755);
+    assert_eq!(failed_targets(&run), BROKEN);
+    let warning = "warning: the check stopped before its end: ";
+    let warning = run.stderr.lines().find(|line| line.starts_with(warning));
+    assert!(
+        warning.is_some_and(|of| of.contains("env-tools")),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn the_check_clears_a_read_only_prefix() {
     check_clears_the_prefix_after(r#"chmod 0555 "$prefix""#);
 }
@@ -2897,6 +2970,13 @@ fn the_check_clears_a_prefix_without_permissions() {
 }
 
 #[test]
+fn the_check_opens_a_prefix_that_the_code_made_empty() {
+    check_clears_the_prefix_after(
+        r#"mkdir "$prefix.old-$$"; mv "${prefix:?}"/* "$prefix.old-$$"; chmod 0555 "$prefix""#,
+    );
+}
+
+#[test]
 fn the_check_clears_a_link_and_not_its_target() {
     check_clears_the_prefix_after(
         r#"ln "$outside/in/file" "$prefix/shut/hard"; ln -s "$outside" "$prefix/link"; ln -s "$outside" "$prefix/shut/link"; chmod 0555 "$prefix/shut""#,
@@ -2904,7 +2984,7 @@ fn the_check_clears_a_link_and_not_its_target() {
 }
 
 #[test]
-fn the_input_folder_of_a_build_can_have_each_character() {
+fn the_input_folder_of_a_build_can_have_special_characters() {
     let world = World::new(&base(), &[]);
     world.builds(
         &[("r-demo", "0.1", "noarch", json!("cran"))],

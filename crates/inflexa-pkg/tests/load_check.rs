@@ -1419,6 +1419,55 @@ fn scenario_dangling_symlinks_are_findings_and_not_silent_skips() {
     );
 }
 
+/// The code of a module can shut the folder for temporary files, and the next phase of the check needs
+/// it. The error of that phase is a failure of the package only beside another failure.
+#[cfg(unix)]
+#[test]
+fn a_failed_module_stays_when_the_phase_after_it_cannot_start() {
+    if running_as_root() {
+        eprintln!("skipping: mode 000 directories stay writable for root");
+        return;
+    }
+    let phase = "<load-check-r-script>";
+    for (exit, expected, absent) in [
+        (
+            1,
+            &["[python] broken ", "[r] bin/Rscript ", phase][..],
+            None,
+        ),
+        (0, &[phase][..], Some("[r] bin/Rscript ")),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let (prefix, shut) = (tmp.path().join("env"), tmp.path().join("shut"));
+        fs::create_dir(&shut).expect("create shut");
+        write_file(
+            &prefix.join("lib/python3.12/site-packages/broken/__init__.py"),
+            "",
+        );
+        let library = prefix.join("lib/R/library/demo");
+        write_file(&library.join("DESCRIPTION"), "Package: demo\n");
+        write_file(&library.join("NAMESPACE"), "");
+        let python = format!("#!/bin/sh\nchmod 0000 '{}'\nexit {exit}\n", shut.display());
+        write_executable(&prefix.join("bin/python"), &python);
+        write_executable(&prefix.join("bin/Rscript"), "#!/bin/sh\nexit 0\n");
+        let _restore = RestoreMode(vec![shut.clone()]);
+
+        let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+            .args(["load-check", "--prefix"])
+            .arg(&prefix)
+            .env("TMPDIR", &shut)
+            .output()
+            .expect("run load-check");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for part in expected {
+            assert!(stderr.contains(part), "{exit}, {part}: {stderr}");
+        }
+        if let Some(part) = absent {
+            assert!(!stderr.contains(part), "{exit}, {part}: {stderr}");
+        }
+    }
+}
+
 #[cfg(unix)]
 fn run_load_check_cli(prefixes: &[&Path], pkg_cache: Option<&Path>) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"));

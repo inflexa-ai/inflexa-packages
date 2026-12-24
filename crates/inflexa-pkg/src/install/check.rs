@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -74,20 +75,41 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
     }
     let dir = &request.dir;
     let plan = Plan::read(dir)?;
-    let generation = dir.generation();
-    let content = content_digest(&generation)?;
-    let base = read_lockfile(&request.base_lock)?;
-    let exceptions = read_exceptions(&request.exceptions)?;
-
-    let active = match plan.active(dir) {
-        Some(active) => read_environments(&active, plan.platform)?,
-        None => Vec::new(),
-    };
+    let content = content_digest(&dir.generation())?;
 
     let mut environments = Vec::new();
     let mut failed = LoadCheckFailure {
         prefixes: Vec::new(),
         failures: Vec::new(),
+    };
+    let result = check_environments(&request, &plan, &mut environments, &mut failed).await;
+    if !failed.failures.is_empty() {
+        // The code of a broken package can also cause an error of the check after it.
+        if let Err(err) = result {
+            eprintln!("warning: the check stopped before its end: {err}");
+        }
+        return Err(PkgError::LoadCheck(failed));
+    }
+    result?;
+    Ok(CheckSummary {
+        content,
+        environments,
+    })
+}
+
+async fn check_environments(
+    request: &CheckRequest,
+    plan: &Plan,
+    environments: &mut Vec<EnvironmentCheck>,
+    failed: &mut LoadCheckFailure,
+) -> Result<()> {
+    let dir = &request.dir;
+    let generation = dir.generation();
+    let base = read_lockfile(&request.base_lock)?;
+    let exceptions = read_exceptions(&request.exceptions)?;
+    let active = match plan.active(dir) {
+        Some(active) => read_environments(&active, plan.platform)?,
+        None => Vec::new(),
     };
     for environment in read_environments(&generation, plan.platform)? {
         let name = environment.environment.clone();
@@ -139,9 +161,6 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
             Err(PkgError::LoadCheck(failure)) => (failure.prefixes, failure.failures),
             Err(err) => return Err(err),
         };
-        // This run made the content of the prefix, and the next environment can need the place.
-        clear(prefix)?;
-
         // The rows are for the versions of the catalog, and a user cannot change them. Thus only
         // the package and the target count, and a row without a failure is no error.
         let rows: Vec<_> = exceptions
@@ -182,14 +201,10 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
                     failure
                 }));
         }
+        // This run made the content of the prefix, and the next environment can need the place.
+        clear(prefix)?;
     }
-    if !failed.failures.is_empty() {
-        return Err(PkgError::LoadCheck(failed));
-    }
-    Ok(CheckSummary {
-        content,
-        environments,
-    })
+    Ok(())
 }
 
 /// The URL of a package that the project built names its generation, thus only the bytes count.
@@ -271,27 +286,25 @@ fn packages_to_check(environment: &InstalledEnv, base: &InstalledEnv) -> BTreeSe
         .collect()
 }
 
-/// Give the owner of `prefix` access to each folder of it again. The code of a package ran there and
-/// can shut each one, also the prefix. A file keeps its mode: it can be a hard link into a cache.
-fn open_folders(prefix: &Path) -> Result<()> {
+/// Give the owner of `dir` access to it again. The mode of a link is not the one of its target, thus
+/// the caller makes sure that `dir` is a folder.
+fn open_folder(dir: &Path) -> io::Result<()> {
+    let mode = fs::symlink_metadata(dir)?.permissions().mode();
+    if mode & 0o700 == 0o700 {
+        return Ok(());
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o7777 | 0o700))
+}
+
+/// Open each folder of `prefix`. A file keeps its mode: it can be a hard link into a cache.
+fn open_folders(prefix: &Path) -> io::Result<()> {
     let mut next = vec![prefix.to_path_buf()];
     while let Some(dir) = next.pop() {
-        let io_error = |source| PkgError::Io {
-            path: dir.display().to_string(),
-            source,
-        };
-        let mode = fs::symlink_metadata(&dir)
-            .map_err(io_error)?
-            .permissions()
-            .mode();
-        if mode & 0o700 != 0o700 {
-            let mode = fs::Permissions::from_mode(mode & 0o7777 | 0o700);
-            fs::set_permissions(&dir, mode).map_err(io_error)?;
-        }
-        for entry in fs::read_dir(&dir).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
+        open_folder(&dir)?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
             // The type of a link is not the one of its target.
-            if entry.file_type().map_err(io_error)?.is_dir() {
+            if entry.file_type()?.is_dir() {
                 next.push(entry.path());
             }
         }
@@ -299,20 +312,38 @@ fn open_folders(prefix: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Delete the content of a prefix. The folder is a mount point, thus it stays.
+fn remove_content(prefix: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(prefix)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete the content of a prefix. The folder is a mount point, thus it stays. The code of a package
+/// ran there: it can shut each folder, also the prefix, and it can put a link in place of the prefix.
 fn clear(prefix: &Path) -> Result<()> {
-    open_folders(prefix)?;
     let io_error = |source| PkgError::Io {
         path: prefix.display().to_string(),
         source,
     };
-    for entry in fs::read_dir(prefix).map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
-        if entry.file_type().map_err(io_error)?.is_dir() {
-            fs::remove_dir_all(entry.path()).map_err(io_error)?;
-        } else {
-            fs::remove_file(entry.path()).map_err(io_error)?;
-        }
+    if !fs::symlink_metadata(prefix).map_err(io_error)?.is_dir() {
+        return Err(PkgError::Install(format!(
+            "`{}` is not a folder any more, thus the check deletes nothing there",
+            prefix.display()
+        )));
     }
-    Ok(())
+    open_folder(prefix).map_err(io_error)?;
+    match remove_content(prefix) {
+        // Only this case needs the walk: its paths have a limit, and the ones of the removal do not.
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            open_folders(prefix).and_then(|()| remove_content(prefix))
+        }
+        result => result,
+    }
+    .map_err(io_error)
 }
