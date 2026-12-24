@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use super::channels::local_channel;
 use super::{read_json, write_json};
 use crate::error::{PkgError, Result, canonical_dir};
 use crate::output::Report;
@@ -73,7 +74,7 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
         let channel = if channel.contains("://") {
             channel
         } else {
-            format!("file://{}", input.join(channel).display())
+            local_channel(&input.join(channel))?.base_url.to_string()
         };
         command.arg("--channel").arg(channel);
     }
