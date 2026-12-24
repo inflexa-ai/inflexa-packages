@@ -8,7 +8,7 @@ use rattler_digest::Sha256Hash;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::channels::{Installed, is_own};
+use super::channels::{Installed, built_packages, is_own};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Source,
     create_dir, solve_into,
@@ -70,7 +70,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let generation = dir.generation();
     let project = ProjectFile::read(&generation.join(PROJECT_FILE))?;
     let mut installed = Installed::read(dir, &plan)?;
-    installed.select(dir, &plan, Some(&built))?;
+    installed.select(&plan, built_packages(dir, &plan, &built)?);
     let solved = solve_into(
         &generation,
         &request.base_lock,

@@ -8,6 +8,7 @@ mod check;
 pub(crate) mod cli;
 mod lock;
 mod plan;
+mod sources;
 
 use std::fs;
 use std::path::{Path, PathBuf};

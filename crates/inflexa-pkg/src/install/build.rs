@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,6 +22,8 @@ const BUILDER: &str = "rattler-build";
 #[serde(deny_unknown_fields)]
 pub(super) struct BuildInput {
     pub(super) platform: Subdir,
+    /// The names of the recipes. Each one comes after the recipes of the packages that it needs.
+    pub(super) recipes: Vec<String>,
     /// A URL, or the path of a channel in the input folder. The first one has the highest
     /// priority.
     pub(super) channels: Vec<String>,
@@ -53,46 +56,67 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
             archives: Vec::new(),
         });
     }
-    let BuildInput { platform, channels } = read_json(&input.join(BUILD_FILE))?;
+    let BuildInput {
+        platform,
+        recipes,
+        channels,
+    } = read_json(&input.join(BUILD_FILE))?;
     let work = tempfile::tempdir().map_err(|source| PkgError::Io {
         path: std::env::temp_dir().display().to_string(),
         source,
     })?;
-    let mut command = Command::new(BUILDER);
-    command
-        .args(["build", "--no-config", "--recipe-dir"])
-        .arg(input.join(RECIPES_DIR))
-        .args(["--target-platform", platform.as_str()])
-        .args(["--noarch-build-platform", platform.as_str()])
-        .args(["--package-format", "conda"])
-        .args(["--channel-priority", "strict"])
-        .args(["--color", "never", "--log-style", "plain"])
-        .arg("--error-overlapping-files")
-        .arg("--output-dir")
-        .arg(work.path());
+    let mut args: Vec<OsString> = [
+        "build",
+        "--no-config",
+        "--target-platform",
+        platform.as_str(),
+        "--noarch-build-platform",
+        platform.as_str(),
+        "--package-format",
+        "conda",
+        "--channel-priority",
+        "strict",
+        "--color",
+        "never",
+        "--log-style",
+        "plain",
+        "--error-overlapping-files",
+        "--output-dir",
+    ]
+    .map(OsString::from)
+    .into();
+    args.push(work.path().into());
     for channel in channels {
         let channel = if channel.contains("://") {
             channel
         } else {
             local_channel(&input.join(channel))?.base_url.to_string()
         };
-        command.arg("--channel").arg(channel);
+        args.extend(["--channel".into(), channel.into()]);
     }
-    let status = command
-        .stdin(Stdio::null())
-        // `stdout` of this step holds its own result.
-        .stdout(std::io::stderr())
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|source| PkgError::Io {
-            path: BUILDER.to_string(),
-            source,
-        })?;
-    if !status.success() {
-        return Err(PkgError::Install(format!(
-            "`{BUILDER}` failed ({status}): its log is above"
-        )));
+    // One run for each recipe. In one run for all of them, the builder does not see that a recipe
+    // needs another one through a package of a channel. The output folder is the first channel of
+    // each run, thus a build gets the packages before it.
+    for recipe in recipes {
+        let status = Command::new(BUILDER)
+            .args(&args)
+            .arg("--recipe")
+            .arg(input.join(RECIPES_DIR).join(&recipe).join("recipe.yaml"))
+            .stdin(Stdio::null())
+            // `stdout` of this step holds its own result.
+            .stdout(std::io::stderr())
+            .kill_on_drop(true)
+            .status()
+            .await
+            .map_err(|source| PkgError::Io {
+                path: BUILDER.to_string(),
+                source,
+            })?;
+        if !status.success() {
+            return Err(PkgError::Install(format!(
+                "`{BUILDER}` failed for `{recipe}` ({status}): its log is above"
+            )));
+        }
     }
     let mut archives = Vec::new();
     for subdir in [Subdir::NoArch, platform] {

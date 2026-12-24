@@ -13,7 +13,9 @@ for recipe in $recipes; do
   version="$(sed -n 's/^  version: "\(.*\)"$/\1/p' "$file")"
   mkdir -p "$2/$name"
   cp "$file" "$2/$name/"
-  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":\"cran\"}"
+  # At most one requirement, the same one in `host` and `run`.
+  needs="$(sed -n 's/^  host: \[\(..*\)\]$/"\1"/p' "$file")"
+  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":\"cran\",\"requirements\":{\"host\":[$needs],\"run\":[$needs]},\"unmapped\":[]}"
 done
 [ "${GITHUB_TOKEN:-}" = canary ] || { echo "plan has no token" >&2; exit 1; }
 printf '{"schema":1,"packages":[%s],"report":[]}\n' "$packages"

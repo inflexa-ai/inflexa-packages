@@ -5,9 +5,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rattler_conda_types::{Channel, ChannelConfig, RepoDataRecord, Subdir};
+use rattler_conda_types::{Channel, ChannelConfig, PackageName, RepoDataRecord, Subdir, Version};
 use url::Url;
 
+use super::sources::Recipe;
 use super::{CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_LOCK, Plan, generation_name};
 use crate::error::{PkgError, Result};
 use crate::fetch::{link_or_copy, pypi_file_name};
@@ -16,18 +17,26 @@ use crate::materialize::conda::index_custom_conda_archives;
 use crate::repodata::{RepodataRecords, write_repodata};
 use crate::solve::{InstalledEnv, InstalledProject};
 
-/// A package that the project built, with its place in the new generation as its URL.
+/// A package that the project built, with its place in the new generation as its URL. `plan` also
+/// makes one for each package that it will build, whose archive does not exist yet.
+#[derive(Clone)]
 pub(super) struct PrivatePackage {
     pub(super) record: RepoDataRecord,
     pub(super) archive: PathBuf,
 }
 
 /// What the project has from its earlier installs, and the packages that this install built.
+#[derive(Clone)]
 pub(super) struct Installed {
     /// The packages of `default` that the project built, by their file name.
     pub(super) private: BTreeMap<String, PrivatePackage>,
     /// The packages that the active generation has and the base does not have.
     environments: Vec<InstalledEnv>,
+    /// The names in `default` of the active generation, also those that the base gives.
+    names: Option<BTreeSet<String>>,
+    /// The packages of `default` that the project built before and that this install keeps, when the
+    /// solver does not need another version.
+    kept: BTreeMap<PackageName, Version>,
 }
 
 impl Installed {
@@ -35,8 +44,13 @@ impl Installed {
         let custom_pkgs = custom_pkgs_of(dir, plan);
         let mut private = BTreeMap::new();
         let mut environments = Vec::new();
+        let mut names = None;
         if let Some(active) = plan.active(dir) {
             environments = read_environments(&active, plan.platform)?;
+            names = environments
+                .iter()
+                .find(|env| env.environment == "default")
+                .map(|env| env.conda.iter().map(name_of).collect());
             for env in &mut environments {
                 let archives = active.join(CUSTOM_PKGS_DIR).join(&env.environment);
                 let own = place_own_packages(env, plan, &custom_pkgs)?;
@@ -50,48 +64,37 @@ impl Installed {
         Ok(Self {
             private,
             environments,
+            names,
+            kept: BTreeMap::new(),
         })
     }
 
-    /// Give each request of this install its source: remove the packages that the project built
-    /// before and that a request or a build of this install replaces. `built` is the folder with
-    /// the archives of this install, which does not exist in `plan`. Until then an old archive
-    /// stays, because another package of the project can need it.
-    pub(super) fn select(
-        &mut self,
-        dir: &InstallDir,
-        plan: &Plan,
-        built: Option<&Path>,
-    ) -> Result<()> {
+    /// Give each request of this install its source: `new` has the packages that this install
+    /// builds, and each package that the project built before and that a request or a build of this
+    /// install replaces is removed.
+    pub(super) fn select(&mut self, plan: &Plan, new: BTreeMap<String, PrivatePackage>) {
         let is_root = |name: &str| plan.roots.iter().any(|root| root.name == name);
         let build = |name: &str| plan.builds.iter().find(|build| build.name == name);
         self.private.retain(|_, package| {
             let package = &package.record.package_record;
             let name = package.name.as_normalized();
-            match build(name) {
-                None => !is_root(name),
-                // An exact request for the old version of a dependency can need the old archive.
-                Some(build) => {
-                    built.is_none()
-                        || !(is_root(name) || build.version == package.version.to_string())
-                }
-            }
+            // An exact request for the old version of a dependency can need the old archive.
+            !is_root(name)
+                && build(name).is_none_or(|build| build.version != package.version.to_string())
         });
         if let Some(env) = self.default_env() {
             env.conda.retain(|record| {
                 let name = record.package_record.name.as_normalized();
-                match build(name) {
-                    None => !(is_root(name) && is_own(&record.url, plan.generation, "default")),
-                    Some(_) => built.is_none(),
-                }
+                let is_replaced = is_root(name) && is_own(&record.url, plan.generation, "default");
+                build(name).is_none() && !is_replaced
             });
         }
-        let Some(built) = built else {
-            return Ok(());
-        };
-        let mut new = BTreeMap::new();
-        let place = custom_pkgs_of(dir, plan).join("default");
-        add_packages(&mut new, built, &place, |_| true)?;
+        self.kept = self
+            .default_records()
+            .filter(|record| is_own(&record.url, plan.generation, "default"))
+            .map(|record| &record.package_record)
+            .map(|package| (package.name.clone(), package.version.version().clone()))
+            .collect();
         // The solver prefers these records to the ones of the base, also with an equal version.
         let records = new.values().map(|package| package.record.clone());
         if let Some(env) = self.default_env() {
@@ -105,7 +108,6 @@ impl Installed {
             });
         }
         self.private.extend(new);
-        Ok(())
     }
 
     fn default_env(&mut self) -> Option<&mut InstalledEnv> {
@@ -114,16 +116,21 @@ impl Installed {
             .find(|env| env.environment == "default")
     }
 
-    /// Whether `default` of the project has the package, and the base does not give it.
-    pub(super) fn has(&self, name: &str, version: &str) -> bool {
-        let environments = self.environments.iter();
-        environments
+    /// The packages of `default` that the base does not give.
+    pub(super) fn default_records(&self) -> impl Iterator<Item = &RepoDataRecord> {
+        self.environments
+            .iter()
             .filter(|env| env.environment == "default")
             .flat_map(|env| &env.conda)
-            .any(|record| {
-                let package = &record.package_record;
-                package.name.as_normalized() == name && package.version.to_string() == version
-            })
+    }
+
+    /// The R packages that a new package may not move: the ones of the project, and the ones of
+    /// `base` that no earlier install removed.
+    pub(super) fn r_versions(&self, base: &[RepoDataRecord]) -> BTreeMap<String, Version> {
+        let is_there = |name: &String| self.names.as_ref().is_none_or(|names| names.contains(name));
+        versions_of(base.iter().chain(self.default_records()))
+            .filter(|(name, _)| name.starts_with("r-") && is_there(name))
+            .collect()
     }
 
     /// The input of the solver. `index` receives the index of the private channel.
@@ -144,9 +151,61 @@ impl Installed {
         };
         Ok(InstalledProject {
             private_channel,
+            kept: self.kept.clone(),
             environments: self.environments.clone(),
         })
     }
+}
+
+pub(super) fn versions_of<'a>(
+    records: impl IntoIterator<Item = &'a RepoDataRecord>,
+) -> impl Iterator<Item = (String, Version)> {
+    records.into_iter().map(|record| {
+        (
+            name_of(record),
+            record.package_record.version.version().clone(),
+        )
+    })
+}
+
+fn name_of(record: &RepoDataRecord) -> String {
+    record.package_record.name.as_normalized().to_string()
+}
+
+/// The archives of the build in the folder `built`.
+pub(super) fn built_packages(
+    dir: &InstallDir,
+    plan: &Plan,
+    built: &Path,
+) -> Result<BTreeMap<String, PrivatePackage>> {
+    let mut packages = BTreeMap::new();
+    let place = custom_pkgs_of(dir, plan).join("default");
+    add_packages(&mut packages, built, &place, |_| true)?;
+    Ok(packages)
+}
+
+/// The packages that `plan` will build, for the solver only.
+pub(super) fn planned_packages(
+    dir: &InstallDir,
+    plan: &Plan,
+    recipes: &[&Recipe],
+) -> Result<BTreeMap<String, PrivatePackage>> {
+    let place = custom_pkgs_of(dir, plan).join("default");
+    recipes
+        .iter()
+        .map(|recipe| {
+            let (package_record, identifier) = recipe.record(plan.platform)?;
+            let file_name = identifier.to_file_name();
+            let archive = place.join(&file_name);
+            let record = RepoDataRecord {
+                package_record,
+                identifier,
+                url: file_url(&archive)?,
+                channel: None,
+            };
+            Ok((file_name, PrivatePackage { record, archive }))
+        })
+        .collect()
 }
 
 fn custom_pkgs_of(dir: &InstallDir, plan: &Plan) -> PathBuf {
@@ -266,32 +325,33 @@ fn add_packages(
     Ok(())
 }
 
-/// Write the channels of the build below `dir`, with the highest priority first: the packages that
-/// the project built, with their archives, and then the packages of `records`, one channel for each
-/// place that they come from. A package that this install builds again stays in its old version:
-/// another package of these channels can need it, and the builder does not know that it must build
-/// the new one first. The result has the path of each channel in `dir`.
+/// Write the channels of the build below `dir`, with the highest priority first: the packages of
+/// `records` that the project built, with their archives, and then the other ones, one channel for
+/// each place that they come from. The result has the path of each channel in `dir`.
 pub(super) fn write_build_channels(
     dir: &Path,
-    records: &[RepoDataRecord],
+    records: &[&RepoDataRecord],
     installed: &Installed,
     platform: Subdir,
 ) -> Result<Vec<String>> {
-    let private = &installed.private;
-    let mut channels = Vec::new();
-    let own: BTreeSet<&Url> = private
+    let archives: BTreeMap<&Url, &Path> = installed
+        .private
         .values()
-        .map(|package| &package.record.url)
+        .map(|package| (&package.record.url, package.archive.as_path()))
         .collect();
-    if !private.is_empty() {
+    let (own, of_channels): (Vec<&RepoDataRecord>, Vec<&RepoDataRecord>) = records
+        .iter()
+        .copied()
+        .partition(|record| archives.contains_key(&record.url));
+    let mut channels = Vec::new();
+    if !own.is_empty() {
         let mut subdirs = empty_subdirs(platform);
-        for package in private.values() {
-            let subdir = &package.record.package_record.subdir;
-            let folder = dir.join("private").join(subdir);
+        for record in own {
+            let folder = dir.join("private").join(&record.package_record.subdir);
             super::create_dir(&folder)?;
-            let name = package.record.identifier.to_file_name();
-            link_or_copy(&package.archive, &folder.join(name))?;
-            insert(&mut subdirs, &package.record)?;
+            let name = record.identifier.to_file_name();
+            link_or_copy(archives[&record.url], &folder.join(name))?;
+            insert(&mut subdirs, record)?;
         }
         for (subdir, records) in subdirs {
             write_repodata(&dir.join("private"), &subdir, None, records)?;
@@ -300,8 +360,7 @@ pub(super) fn write_build_channels(
     }
 
     let mut sources: BTreeMap<Url, BTreeMap<String, RepodataRecords>> = BTreeMap::new();
-    let of_a_channel = |record: &&RepoDataRecord| !own.contains(&record.url);
-    for record in records.iter().filter(of_a_channel) {
+    for record in of_channels {
         // The URL of an archive is `<channel>/<subdir>/<file>`.
         let channel = record
             .url

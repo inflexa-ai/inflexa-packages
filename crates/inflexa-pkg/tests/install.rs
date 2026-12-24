@@ -260,12 +260,15 @@ cat "$root/report.json"
             r#"printf '%s\n' "$@" > "$root/build.args"
 echo 'a line of the log'
 if [ -e "$root/build.fails" ]; then exit 1; fi
-while [ "$1" != --recipe-dir ]; do shift; done
-recipes=$2
 while [ "$1" != --output-dir ]; do shift; done
-cp -R "$root/built/." "$2/"
-for name in $(cat "$root/recipes"); do
-  [ -d "$recipes/$name" ] || rm -f "$2"/*/"$name"-[0-9]*
+out=$2
+while [ "$1" != --recipe ]; do shift; done
+name=$(basename "$(dirname "$2")")
+echo "$name" >> "$root/build.order"
+cd "$root/built"
+for archive in */"$name"-[0-9]*; do
+  mkdir -p "$out/$(dirname "$archive")"
+  cp "$archive" "$out/$archive"
 done
 "#,
         );
@@ -357,7 +360,12 @@ done
         let packages: Vec<Value> = report
             .iter()
             .map(|(name, version, kind, root)| {
-                json!({ "name": name, "version": version, "kind": kind, "root": root })
+                let archive = archives.iter().find(|archive| archive.name == *name);
+                let depends = archive.map_or(&[][..], |archive| &archive.depends);
+                json!({
+                    "name": name, "version": version, "kind": kind, "root": root,
+                    "requirements": { "host": depends, "run": depends }, "unmapped": []
+                })
             })
             .collect();
         let recipes: Vec<&str> = report
@@ -373,6 +381,21 @@ done
         for archive in archives {
             archive.write(&self.path("built"));
         }
+    }
+
+    /// The lock of the solve that `plan` took.
+    fn planned(&self, id: &str) -> String {
+        format!(".install-{id}/planned/project.lock")
+    }
+
+    /// Change the report of `generate` for one package.
+    fn set_report(&self, name: &str, field: &str, value: Value) {
+        let text = self.text("report.json");
+        let mut report: Value = serde_json::from_str(&text).expect("parse report");
+        let packages = report["packages"].as_array_mut().expect("packages");
+        let package = packages.iter_mut().find(|of| of["name"] == name);
+        package.expect("the package")[field] = value;
+        write_file(&self.path("report.json"), report.to_string());
     }
 
     fn step(&self, step: &str, args: &[OsString]) -> JsonRun {
@@ -610,20 +633,15 @@ fn scenario_the_first_install_makes_the_first_generation() {
     assert_eq!(
         plan.doc["builds"],
         json!([
-            { "name": "r-demo", "version": "0.1", "noarch": true },
             { "name": "r-dep", "version": "0.2", "noarch": false },
-            { "name": "r-unused", "version": "0.3", "noarch": true },
+            { "name": "r-demo", "version": "0.1", "noarch": true },
         ])
     );
     assert!(world.text("generate.args").contains("--github=me/Demo@abc"));
     let build = passed(world.build("one"));
     assert_eq!(
         build.doc["archives"],
-        json!([
-            "r-demo-0.1-0.conda",
-            "r-dep-0.2-0.conda",
-            "r-unused-0.3-0.conda"
-        ])
+        json!(["r-demo-0.1-0.conda", "r-dep-0.2-0.conda"])
     );
     assert!(
         build.stderr.contains("a line of the log"),
@@ -663,7 +681,6 @@ fn scenario_the_first_install_makes_the_first_generation() {
         json!(world.project_file("gen-1")["tools"]["dependencies"]),
         json!({ "seqkit": "*" })
     );
-    // `r-unused` was built, and the solve does not need it.
     assert_eq!(
         names(&world.path("project/gen-1/custom-pkgs/default")),
         [
@@ -920,7 +937,7 @@ fn a_failure_of_a_tool_ends_the_step_with_its_error() {
     write_file(&world.path("build.fails"), "");
     passed(world.plan("two", &["--cran", "demo"]));
     let run = world.build("two");
-    assert!(refused(&run, 1).contains("`rattler-build` failed"));
+    assert!(refused(&run, 1).contains("`rattler-build` failed for `r-demo`"));
     assert!(names(&world.install_dir("two").join("build/out")).is_empty());
 }
 
@@ -949,7 +966,7 @@ fn a_root_that_the_base_has_needs_no_build() {
     let world = World::new(&[pkg("r-dep", "1.0")], &[]);
     world.builds(&[("r-dep", "1.0", "locked", json!("cran"))], &[]);
     world.install("one", &["--cran", "dep"]);
-    assert!(!world.path("build.args").exists());
+    assert!(!world.path("build.order").exists());
     assert_eq!(
         json!(world.project_file("gen-1")["dependencies"]),
         json!({ "r-dep": ">=1.0" })
@@ -1199,11 +1216,12 @@ fn a_fork_in_the_version_of_the_base_replaces_the_package_of_the_base() {
 #[test]
 fn a_request_takes_its_source_also_when_the_project_has_a_higher_version_of_a_fork() {
     for (request, kind) in [
-        (["--cran", "demo"], Some("noarch")),
-        (["--cran", "demo"], Some("locked")),
-        (["--conda", "r-demo"], None),
+        (&["--build", "--cran", "demo"][..], Some("noarch")),
+        (&["--cran", "demo"], Some("noarch channel")),
+        (&["--cran", "demo"], Some("locked")),
+        (&["--conda", "r-demo"], None),
     ] {
-        let world = World::new(&base(), &[pkg("r-demo", "1.0").origin("the channel")]);
+        let world = World::new(&r_base(), &[demo(OUR_R, &[])]);
         world.builds(
             &[("r-demo", "2.0", "noarch", json!("github"))],
             &[pkg("r-demo", "2.0").origin("the fork")],
@@ -1212,14 +1230,20 @@ fn a_request_takes_its_source_also_when_the_project_has_a_higher_version_of_a_fo
         let release = pkg("r-demo", "1.0").origin("the release");
         let is_built = kind == Some("noarch");
         world.builds(
-            &[("r-demo", "1.0", kind.unwrap_or("noarch"), json!("cran"))],
+            &[(
+                "r-demo",
+                "1.0",
+                kind.and_then(|kind| kind.split(' ').next())
+                    .unwrap_or("noarch"),
+                json!("cran"),
+            )],
             if is_built {
                 std::slice::from_ref(&release)
             } else {
                 &[]
             },
         );
-        world.install("two", &request);
+        world.install("two", request);
         let source = if is_built { "built" } else { "forge" };
         assert_eq!(
             archive_digest(&world, "gen-2/custom-pkgs/default/r-demo-1.0-0.conda"),
@@ -1249,7 +1273,7 @@ fn a_dependency_that_this_run_builds_is_the_one_of_the_new_generation() {
         ],
         &[
             pkg("r-demo", "0.2"),
-            pkg("r-more", "1.0").depends(&["r-demo"]),
+            pkg("r-more", "1.0").depends(&["r-demo >=0.2"]),
         ],
     );
     world.install("two", &["--cran", "more"]);
@@ -1329,7 +1353,7 @@ fn a_dependency_without_a_recipe_keeps_its_version_in_the_build() {
             ],
             &[more],
         );
-        passed(world.plan("two", &["--cran", "more"]));
+        passed(world.plan("two", &["--build", "--cran", "more"]));
         // The build takes `r-dep` from the channels of the lock, before each other channel.
         let input = world.install_dir("two").join("build/in");
         let versions: Vec<String> = names(&input)
@@ -1380,7 +1404,7 @@ fn a_dependency_without_a_recipe_moves_when_a_request_needs_another_version() {
     let requests = ["--cran", "more", "--conda", "tool"];
     passed(world.plan("two", &requests));
     // Only the package of the conflict gives way.
-    let planned = world.locked(".install-two/planned/project.lock", "default");
+    let planned = world.locked(&world.planned("two"), "default");
     let has = |package: &str| planned.iter().any(|of| of == package);
     assert!(has("r-other 1.1") && !has("r-dep 1.1"), "{planned:?}");
     world.install("three", &requests);
@@ -1421,35 +1445,727 @@ fn a_conflict_names_only_requests_of_the_user() {
 }
 
 #[test]
-fn the_channels_of_a_build_have_each_dependency_of_their_packages() {
-    let world = World::new(&base(), &[]);
+fn a_build_comes_after_a_build_that_it_needs_through_a_package_of_a_channel() {
+    let through = pkg("r-through", "1.0").depends(&["r-zdep", "r-base >=4.6,<4.7"]);
+    let world = World::new(&r_base(), std::slice::from_ref(&through));
     world.builds(
         &[
-            ("r-dep", "1.0", "noarch", json!(null)),
             ("r-demo", "1.0", "noarch", json!("cran")),
+            ("r-through", "1.0", "noarch", json!(null)),
+            ("r-zdep", "1.0", "noarch", json!("cran")),
         ],
         &[
-            pkg("r-dep", "1.0"),
-            pkg("r-demo", "1.0").depends(&["r-dep"]),
+            pkg("r-demo", "1.0").depends(&["r-through"]),
+            through,
+            pkg("r-zdep", "1.0"),
         ],
     );
-    world.install("one", &["--cran", "demo"]);
-    // `more` needs `r-dep` through `r-demo` only, thus the builder can make it before `r-dep` 1.1.
+    let plan = passed(world.plan("one", &["--cran", "demo", "--cran", "zdep"]));
+    assert_eq!(built(&plan), ["r-zdep", "r-demo"]);
+    let input = world.install_dir("one").join("build/in");
+    let files: Vec<PathBuf> = snapshot(&input).into_keys().collect();
+    assert!(files.iter().any(|file| file.ends_with("repodata.json")));
+    for file in files.iter().filter(|file| file.ends_with("repodata.json")) {
+        let text = fs::read_to_string(file).expect("read index");
+        // The archive of a planned package does not exist.
+        assert!(
+            !text.contains("r-zdep-") && !text.contains("planned"),
+            "{text}"
+        );
+    }
+    passed(world.build("one"));
+    assert_eq!(world.text("build.order"), "r-zdep\nr-demo\n");
+    passed(world.lock("one"));
+}
+
+#[test]
+fn two_packages_that_need_each_other_stop_the_plan() {
+    let world = World::new(
+        &base(),
+        &[pkg("r-old", "1.0").depends(&["r-new"]), pkg("r-new", "1.0")],
+    );
+    world.install("one", &["--conda", "r-old"]);
+    let before = snapshot(&world.path("project"));
+    world.builds(
+        &[("r-new", "2.0", "noarch", json!("cran"))],
+        &[pkg("r-new", "2.0").depends(&["r-old"])],
+    );
+    let run = world.plan("two", &["--cran", "new"]);
+    let message = refused(&run, 1);
+    assert!(
+        message.contains("cannot build `r-new` 2.0: it needs `r-old`, and `r-old` needs `r-new`"),
+        "{message}"
+    );
+    assert_eq!(snapshot(&world.path("project")), before);
+}
+
+#[test]
+fn a_recipe_that_the_install_does_not_use_asks_for_no_build() {
+    let world = World::new(
+        &base(),
+        &[pkg("r-dep", "1.0").depends(&["r-low"]), pkg("r-low", "1.0")],
+    );
+    world.install("one", &["--conda", "r-dep", "--conda", "r-low ==1.0"]);
+    // The project has `r-dep`, thus the requirements of the new version of `r-dep` do not count.
     world.builds(
         &[
-            ("r-dep", "1.1", "noarch", json!(null)),
-            ("r-demo", "1.0", "noarch", json!(null)),
-            ("r-more", "1.0", "noarch", json!("cran")),
+            ("r-demo", "1.0", "noarch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+            ("r-low", "2.0", "noarch", json!(null)),
+            ("r-more", "1.0", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "1.0").depends(&["r-dep"]),
+            pkg("r-dep", "2.0").depends(&["r-low >=2.0", "r-more"]),
+            pkg("r-low", "2.0"),
+            pkg("r-more", "1.0"),
+        ],
+    );
+    let plan = passed(world.plan("two", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+}
+
+/// `LinkingTo` is only in `host`.
+fn linking(host: &[&str]) -> Value {
+    json!({ "host": host, "run": [] })
+}
+
+#[test]
+fn a_package_of_a_channel_asks_for_no_build() {
+    // `r-headers` is `LinkingTo` of `r-demo`, and the channel has `r-dep` in an older version.
+    let world = World::new(&r_base(), &[demo(OUR_R, &["r-dep"]), pkg("r-dep", "1.0")]);
+    world.builds(
+        &[
+            ("r-demo", "1.0", "arch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+            ("r-headers", "1.0", "arch", json!(null)),
         ],
         &[],
     );
-    passed(world.plan("two", &["--cran", "more"]));
-    let index = world
-        .install_dir("two")
-        .join("build/in/private/noarch/repodata.json");
-    let text = fs::read_to_string(&index).expect("read index");
-    assert!(text.contains("r-demo-1.0-0.conda"), "{text}");
-    assert!(text.contains("r-dep-1.0-0.conda"), "{text}");
+    let needs = json!({ "host": ["r-dep", "r-headers"], "run": ["r-dep"] });
+    world.set_report("r-demo", "requirements", needs);
+    world.set_report("r-headers", "unmapped", json!(["rust"]));
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), [] as [&str; 0]);
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    let locked = world.locked(".install-one/gen/project.lock", "default");
+    assert!(locked.iter().any(|of| of == "r-dep 1.0"), "{locked:?}");
+}
+
+/// `r-demo` comes from the channel, and only its `host` names `r-lib` 2.0 and `r-tool`.
+fn a_package_of_a_channel_with_a_host() -> World {
+    let of_channel = |package: Pkg| package.depends(&["r-base >=4.6,<4.7"]);
+    let world = World::new(
+        &r_base(),
+        &[
+            demo(OUR_R, &[]),
+            of_channel(pkg("r-dep", "2.0")),
+            of_channel(pkg("r-lib", "2.0")),
+        ],
+    );
+    world.builds(
+        &[("r-dep", "1.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "1.0")],
+    );
+    world.install("one", &["--github", "me/dep"]);
+    world.builds(
+        &[
+            ("r-demo", "1.0", "arch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+            ("r-lib", "2.0", "arch", json!(null)),
+            ("r-tool", "1.0", "noarch", json!("github")),
+        ],
+        &[pkg("r-tool", "1.0")],
+    );
+    let host = linking(&["r-lib >=2.0", "r-tool"]);
+    world.set_report("r-demo", "requirements", host);
+    let needs = json!({ "host": [], "run": ["r-dep >=2.0"] });
+    world.set_report("r-lib", "requirements", needs);
+    let needs = json!({ "host": ["r-demo", "r-lib"], "run": ["r-demo", "r-lib"] });
+    world.set_report("r-tool", "requirements", needs);
+    world
+}
+
+#[test]
+fn host_of_a_package_of_a_channel_does_not_count() {
+    let world = a_package_of_a_channel_with_a_host();
+    let plan = passed(world.plan("two", &["--cran", "demo", "--github", "me/tool"]));
+    // `r-demo` is not built, thus no build must come before it.
+    assert_eq!(built(&plan), ["r-tool"]);
+    let locked = world.locked(&world.planned("two"), "default");
+    for kept in ["r-dep 1.0", "r-lib 1.0"] {
+        assert!(locked.iter().any(|of| of == kept), "{kept}: {locked:?}");
+    }
+    // The build sees the versions of the new generation.
+    let input = snapshot(&world.install_dir("two").join("build/in"));
+    let index = input.keys().filter(|file| file.ends_with("repodata.json"));
+    let index: String = index
+        .map(|file| fs::read_to_string(file).expect("read index"))
+        .collect();
+    for seen in ["r-dep-1.0", "r-lib-1.0"] {
+        assert!(index.contains(seen), "{seen}: {index}");
+    }
+}
+
+#[test]
+fn a_commit_that_only_host_does_not_permit_stays() {
+    let of_channel = |version| {
+        let package = pkg("r-dep", version).depends(&["r-base >=4.6,<4.7"]);
+        package.origin("the channel")
+    };
+    let world = World::new(&r_base(), &[of_channel("1.0"), of_channel("2.0")]);
+    world.builds(
+        &[("r-dep", "1.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "1.0").origin("the commit")],
+    );
+    world.install("one", &["--github", "me/dep"]);
+    let archive = "custom-pkgs/default/r-dep-1.0-0.conda";
+    let commit = archive_digest(&world, &format!("gen-1/{archive}"));
+    world.builds(
+        &[
+            ("r-demo", "1.0", "arch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+        ],
+        &[pkg("r-demo", "1.0").arch()],
+    );
+    world.set_report("r-demo", "requirements", linking(&["r-dep >=2.0"]));
+    world.install("two", &["--cran", "demo"]);
+    assert_eq!(archive_digest(&world, &format!("gen-2/{archive}")), commit);
+}
+
+#[test]
+fn an_old_build_does_not_hide_the_package_of_a_channel() {
+    let dep = |version| {
+        let package = pkg("r-dep", version).depends(&["r-base >=4.6,<4.7"]);
+        package.origin("the channel")
+    };
+    // A package of conda-forge often has no lower limit of CRAN. Then the solver keeps the old version,
+    // and only a build has the requirement.
+    for (of_channel, builds) in [
+        (None, &["r-demo"][..]),
+        (Some("r-dep >=2.0"), &[]),
+        (Some("r-dep"), &["r-dep", "r-demo"]),
+    ] {
+        let world = World::new(&r_base(), &[]);
+        world.builds(
+            &[("r-dep", "1.0", "noarch", json!("cran"))],
+            &[pkg("r-dep", "1.0")],
+        );
+        world.install("one", &["--cran", "dep"]);
+        world.publish("forge", &dep("2.0"));
+        if let Some(need) = of_channel {
+            world.publish("forge", &demo(OUR_R, &[need]));
+        }
+        world.builds(
+            &[
+                ("r-demo", "1.0", "noarch", json!("cran")),
+                ("r-dep", "2.0", "noarch", json!(null)),
+            ],
+            &[
+                pkg("r-demo", "1.0").depends(&["r-dep >=2.0"]),
+                pkg("r-dep", "2.0"),
+            ],
+        );
+        world.set_report("r-dep", "requirements", linking(&[]));
+        let plan = passed(world.plan("two", &["--cran", "demo"]));
+        assert_eq!(built(&plan), builds);
+        passed(world.build("two"));
+        passed(world.lock("two"));
+        let locked = world.locked(".install-two/gen/project.lock", "default");
+        assert!(locked.iter().any(|of| of == "r-dep 2.0"), "{locked:?}");
+    }
+}
+
+#[test]
+fn a_build_comes_after_a_build_that_only_its_host_needs() {
+    let through = pkg("r-through", "1.0").depends(&["r-zdep", "r-base >=4.6,<4.7"]);
+    let world = World::new(&r_base(), &[through]);
+    world.builds(
+        &[
+            ("r-demo", "1.0", "arch", json!("cran")),
+            ("r-through", "1.0", "noarch", json!(null)),
+            ("r-zdep", "1.0", "noarch", json!("cran")),
+        ],
+        &[pkg("r-demo", "1.0").arch(), pkg("r-zdep", "1.0")],
+    );
+    world.set_report("r-demo", "requirements", linking(&["r-through"]));
+    let needs = json!({ "host": ["r-zdep"], "run": ["r-zdep"] });
+    world.set_report("r-through", "requirements", needs);
+    let plan = passed(world.plan("one", &["--cran", "demo", "--cran", "zdep"]));
+    assert_eq!(built(&plan), ["r-zdep", "r-demo"]);
+}
+
+#[test]
+fn a_version_of_the_base_that_a_host_does_not_permit_hides_no_package_of_a_channel() {
+    let newer = pkg("r-lib", "2.0").depends(&["r-base >=4.6,<4.7"]);
+    let world = World::new(&r_base(), &[newer]);
+    world.builds(
+        &[
+            ("r-demo", "1.0", "arch", json!("cran")),
+            ("r-lib", "2.0", "arch", json!(null)),
+        ],
+        &[pkg("r-demo", "1.0").arch()],
+    );
+    world.set_report("r-demo", "requirements", linking(&["r-lib >=2.0"]));
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+    let locked = world.locked(&world.planned("one"), "default");
+    assert!(locked.iter().any(|of| of == "r-lib 1.0"), "{locked:?}");
+    let input = world.install_dir("one").join("build/in");
+    let index = snapshot(&input).into_keys();
+    for file in index.filter(|file| file.ends_with("repodata.json")) {
+        let text = fs::read_to_string(file).expect("read index");
+        assert!(!text.contains("r-lib-1.0"), "{text}");
+    }
+}
+
+#[test]
+fn a_package_that_leaves_the_project_is_in_the_build_that_needs_it() {
+    let world = World::new(&r_base(), &[]);
+    let report = |version| {
+        [
+            ("r-demo", version, "arch", json!("cran")),
+            ("r-dep", "1.0", "noarch", json!(null)),
+        ]
+    };
+    let demo = |version| pkg("r-demo", version).arch();
+    world.builds(
+        &report("1.0"),
+        &[demo("1.0").depends(&["r-dep"]), pkg("r-dep", "1.0")],
+    );
+    world.install("one", &["--cran", "demo"]);
+    world.builds(&report("2.0"), &[demo("2.0")]);
+    world.set_report("r-demo", "requirements", linking(&["r-dep"]));
+    let plan = passed(world.plan("two", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+    let locked = world.locked(&world.planned("two"), "default");
+    assert!(!locked.iter().any(|of| of == "r-dep 1.0"), "{locked:?}");
+    let archive = ".install-two/build/in/private/noarch/r-dep-1.0-0.conda";
+    assert!(world.path("project").join(archive).exists());
+}
+
+#[test]
+fn a_dependency_in_a_sufficient_version_of_the_base_is_not_built() {
+    let world = World::new(&r_base(), &[pkg("r-mid", "1.0")]);
+    // The new version of `r-mid` needs `r-lib` 2.0, and the install takes the old one from conda.
+    world.builds(
+        &[
+            ("r-demo", "1.0", "noarch", json!("cran")),
+            ("r-mid", "2.0", "noarch", json!(null)),
+            ("r-lib", "2.0", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "1.0").depends(&["r-mid", "r-lib"]),
+            pkg("r-mid", "2.0").depends(&["r-lib >=2.0"]),
+            pkg("r-lib", "2.0"),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--build", "--cran", "demo", "--conda", "r-mid"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+}
+
+#[test]
+fn a_recipe_with_no_requirements_in_the_report_is_refused() {
+    for field in ["requirements", "unmapped"] {
+        let world = World::new(&base(), &[]);
+        world.builds(&[("r-demo", "1.0", "arch", json!("cran"))], &[]);
+        let text = world.text("report.json");
+        let mut report: Value = serde_json::from_str(&text).expect("parse report");
+        let package = report["packages"][0].as_object_mut().expect("a package");
+        package.remove(field);
+        write_file(&world.path("report.json"), report.to_string());
+        let run = world.plan("one", &["--cran", "demo"]);
+        let message = refused(&run, 1);
+        assert!(
+            message.contains("has no requirements of `r-demo`"),
+            "{message}"
+        );
+        assert!(names(&world.path("project")).is_empty());
+    }
+}
+
+#[test]
+fn a_package_of_a_channel_moves_no_package_for_a_recipe_that_the_install_does_not_use() {
+    // `r-dep` 2.0 of CRAN needs a newer `r-lib`. The channel has `r-dep` 1.0 only.
+    let world = World::new(
+        &r_base(),
+        &[
+            demo(OUR_R, &["r-dep", "r-lib >=2.0"]),
+            pkg("r-dep", "1.0"),
+            pkg("r-lib", "2.0"),
+        ],
+    );
+    world.builds(
+        &[
+            ("r-demo", "1.0", "noarch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+            ("r-lib", "2.0", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "1.0").depends(&["r-dep"]),
+            pkg("r-dep", "2.0"),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo", "--conda", "r-dep ==1.0"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+    let locked = world.locked(&world.planned("one"), "default");
+    assert!(locked.iter().any(|of| of == "r-lib 1.0"), "{locked:?}");
+}
+
+#[test]
+fn a_move_of_another_request_starts_no_build() {
+    let other = pkg("other", "1.0").depends(&["r-lib >=2.0"]);
+    for unmapped in [json!([]), json!(["rust"])] {
+        let world = World::new(
+            &r_base(),
+            &[demo(OUR_R, &[]), pkg("r-lib", "2.0"), other.clone()],
+        );
+        world.builds(&[("r-demo", "1.0", "arch", json!("cran"))], &[]);
+        world.set_report("r-demo", "unmapped", unmapped);
+        let plan = passed(world.plan("one", &["--cran", "demo", "--conda", "other"]));
+        assert_eq!(built(&plan), [] as [&str; 0]);
+        let locked = world.locked(&world.planned("one"), "default");
+        assert!(locked.iter().any(|of| of == "r-lib 2.0"), "{locked:?}");
+    }
+}
+
+/// The names of the builds of a plan, in their order.
+fn built(plan: &JsonRun) -> Vec<&str> {
+    let builds = plan.doc["builds"].as_array().expect("builds");
+    builds
+        .iter()
+        .map(|build| build["name"].as_str().expect("name"))
+        .collect()
+}
+
+/// `r-demo` 1.0 of a channel, for the R of `r_base`.
+fn demo(r: &str, depends: &[&str]) -> Pkg {
+    let mut package = pkg("r-demo", "1.0").depends(depends).origin("the channel");
+    package.depends.push(format!("r-base {r}"));
+    package
+}
+
+fn r_base() -> Vec<Pkg> {
+    let mut packages = base();
+    packages.extend([
+        pkg("r-base", "4.6.2"),
+        pkg("libz", "1.0"),
+        pkg("r-lib", "1.0").depends(&["libz ==1.0"]),
+    ]);
+    packages
+}
+
+const OUR_R: &str = ">=4.6,<4.7";
+
+#[test]
+fn a_package_of_cran_comes_from_a_channel_that_has_the_same_one() {
+    let newer = || {
+        let mut package = demo(OUR_R, &[]);
+        package.version = "1.1".to_string();
+        package
+    };
+    let older = || {
+        let mut package = demo(OUR_R, &[]);
+        package.version = "0.9".to_string();
+        package
+    };
+    let other_platform = || {
+        let mut package = demo(OUR_R, &[]);
+        package.subdir = "linux-aarch64";
+        package
+    };
+    let more = |package: Pkg| vec![package, pkg("libz", "2.0"), pkg("r-lib", "2.0")];
+    let cran = ["--cran", "demo"].as_slice();
+    let cases: Vec<(&str, Vec<Pkg>, &[&str], bool)> = vec![
+        ("our R", vec![demo(OUR_R, &[])], cran, false),
+        (
+            "our R and an older one",
+            vec![demo(OUR_R, &[]), demo(">=4.5,<4.6", &[]).build("1")],
+            cran,
+            false,
+        ),
+        (
+            "a newer version for another R",
+            vec![demo(OUR_R, &[]), {
+                let mut package = demo(">=4.7,<4.8", &[]);
+                package.version = "1.1".to_string();
+                package
+            }],
+            cran,
+            false,
+        ),
+        ("an older R", vec![demo(">=4.5,<4.6", &[])], cran, true),
+        ("no R", vec![pkg("r-demo", "1.0")], cran, true),
+        ("no package", vec![], cran, true),
+        ("an older version", vec![older()], cran, true),
+        (
+            "a newer version too",
+            vec![demo(OUR_R, &[]), newer()],
+            cran,
+            true,
+        ),
+        ("another platform", vec![other_platform()], cran, true),
+        (
+            "a move of the base",
+            more(demo(OUR_R, &["r-lib >=2.0"])),
+            cran,
+            true,
+        ),
+        (
+            "a drop of the base",
+            vec![demo(OUR_R, &["libz ==2.0"]), pkg("libz", "2.0")],
+            cran,
+            true,
+        ),
+        ("a conflict", vec![demo(OUR_R, &["absent"])], cran, true),
+        (
+            "--build",
+            vec![demo(OUR_R, &[])],
+            &["--build", "--cran", "demo"],
+            true,
+        ),
+        (
+            "GitHub",
+            vec![demo(OUR_R, &[])],
+            &["--github", "me/demo"],
+            true,
+        ),
+    ];
+    for (case, channel, requests, is_built) in cases {
+        let world = World::new(&r_base(), &[]);
+        world.write_index("forge", "linux-aarch64", serde_json::Map::new());
+        for package in &channel {
+            world.publish("forge", package);
+        }
+        let root = if case == "GitHub" { "github" } else { "cran" };
+        world.builds(
+            &[("r-demo", "1.0", "noarch", json!(root))],
+            &[pkg("r-demo", "1.0").depends(&["r-base ==4.6.2"])],
+        );
+        let plan = passed(world.plan("one", requests));
+        assert_eq!(!built(&plan).is_empty(), is_built, "{case}: {}", plan.doc);
+        let lock = {
+            passed(world.build("one"));
+            passed(world.lock("one"))
+        };
+        assert_eq!(lock.doc["moved"], json!([]), "{case}");
+        assert_eq!(lock.doc["dropped"], json!([]), "{case}");
+        let archive = "gen/custom-pkgs/default/r-demo-1.0-0.conda";
+        let is_of_channel = hex_of_file(&world.install_dir("one").join(archive))
+            == hex_of_file(&demo(OUR_R, &[]).write(&world.path("other")).0);
+        assert_eq!(is_of_channel, !is_built, "{case}");
+    }
+}
+
+#[test]
+fn the_first_channel_with_a_package_hides_the_other_ones() {
+    for (version, r, is_built) in [
+        ("0.9", OUR_R, true),
+        ("1.0", ">=4.5,<4.6", true),
+        ("1.0", OUR_R, false),
+    ] {
+        let world = World::new(&r_base(), &[demo(OUR_R, &[])]);
+        for subdir in ["noarch", PLATFORM] {
+            world.write_index("first", subdir, serde_json::Map::new());
+        }
+        let mut package = demo(r, &[]);
+        package.version = version.to_string();
+        world.publish("first", &package);
+        let config = world.text("channels.toml");
+        let forge = format!("[\"{}\"]", world.url("forge"));
+        let both = format!("[\"{}\", \"{}\"]", world.url("first"), world.url("forge"));
+        write_file(
+            &world.path("channels.toml"),
+            config.replacen(&forge, &both, 1),
+        );
+        world.builds(
+            &[("r-demo", "1.0", "noarch", json!("cran"))],
+            &[pkg("r-demo", "1.0")],
+        );
+        let plan = passed(world.plan("one", &["--cran", "demo"]));
+        assert_eq!(
+            !built(&plan).is_empty(),
+            is_built,
+            "{version} for {r}: {}",
+            plan.doc
+        );
+    }
+}
+
+#[test]
+fn a_package_that_no_request_needs_any_more_starts_no_build() {
+    let old = {
+        let mut package = demo(OUR_R, &["r-gone"]);
+        package.version = "0.9".to_string();
+        package
+    };
+    let world = World::new(&r_base(), &[pkg("r-gone", "1.0"), old]);
+    world.install("one", &["--conda", "r-demo"]);
+    world.publish("forge", &demo(OUR_R, &[]));
+    world.builds(&[("r-demo", "1.0", "noarch", json!("cran"))], &[]);
+    let plan = passed(world.plan("two", &["--cran", "demo"]));
+    assert_eq!(built(&plan), [] as [&str; 0]);
+    let locked = world.locked(&world.planned("two"), "default");
+    assert!(
+        !locked.iter().any(|of| of.starts_with("r-gone")),
+        "{locked:?}"
+    );
+    // It is no move, thus one solve is sufficient.
+    assert!(!world.install_dir("two").join("planned-builds").exists());
+}
+
+#[test]
+fn a_package_that_goes_back_to_the_version_of_the_base_starts_no_build() {
+    let old = pkg("r-old", "1.0").depends(&["r-lib >=2.0"]);
+    let world = World::new(&r_base(), &[pkg("r-lib", "2.0"), old, demo(OUR_R, &[])]);
+    world.install("one", &["--conda", "r-old"]);
+    world.builds(
+        &[
+            ("r-demo", "1.0", "noarch", json!("cran")),
+            ("r-old", "2.0", "noarch", json!("github")),
+        ],
+        &[pkg("r-old", "2.0")],
+    );
+    let plan = passed(world.plan("two", &["--cran", "demo", "--github", "me/old"]));
+    assert_eq!(built(&plan), ["r-old"]);
+    let locked = world.locked(&world.planned("two"), "default");
+    assert!(locked.iter().any(|of| of == "r-lib 1.0"), "{locked:?}");
+    // It is no move, thus one solve is sufficient.
+    assert!(!world.install_dir("two").join("planned-builds").exists());
+}
+
+#[test]
+fn a_conflict_is_not_hidden_by_a_build_that_cannot_work() {
+    let world = World::new(&r_base(), &[demo(OUR_R, &[])]);
+    world.builds(&[("r-demo", "1.0", "arch", json!("cran"))], &[]);
+    let mut report: Value = serde_json::from_str(&world.text("report.json")).expect("report");
+    report["packages"][0]["unmapped"] = json!(["rust"]);
+    write_file(&world.path("report.json"), report.to_string());
+    let run = world.plan("one", &["--cran", "demo", "--conda", "lib ==9.0"]);
+    assert_eq!(run.code, 3, "{}", run.doc);
+    let chain = run.doc["conflict"]["chain"].as_array().expect("chain");
+    assert_eq!(chain[0]["name"], "lib", "{}", run.doc);
+}
+
+#[test]
+fn scenario_a_compiled_package_needs_an_unknown_library() {
+    let requests = ["--cran", "demo"];
+    for (kind, in_channel, code) in [("arch", false, 2), ("arch", true, 0), ("noarch", false, 0)] {
+        let world = World::new(&r_base(), &[]);
+        if in_channel {
+            world.publish("forge", &demo(OUR_R, &[]));
+        }
+        let archive = match kind {
+            "arch" => pkg("r-demo", "1.0").arch(),
+            _ => pkg("r-demo", "1.0"),
+        };
+        let more = if code == 2 { "arch" } else { "noarch" };
+        world.builds(
+            &[
+                ("r-demo", "1.0", kind, json!("cran")),
+                ("r-more", "1.0", more, json!(null)),
+            ],
+            &[archive.depends(&["r-more"]), pkg("r-more", "1.0")],
+        );
+        world.set_report("r-demo", "unmapped", json!(["rust", "java"]));
+        world.set_report("r-more", "unmapped", json!(["perl"]));
+        let mut report: Value = serde_json::from_str(&world.text("report.json")).expect("report");
+        report["report"] = json!(["r-demo: `java` has no known package"]);
+        write_file(&world.path("report.json"), report.to_string());
+
+        let run = world.plan("one", &requests);
+        if code == 0 {
+            let run = passed(run);
+            assert!(
+                run.stderr.contains("`java` has no known package"),
+                "{}",
+                run.stderr
+            );
+            continue;
+        }
+        let message = refused(&run, code);
+        for needs in ["`r-demo` 1.0 needs rust, java", "`r-more` 1.0 needs perl"] {
+            assert!(message.contains(needs), "{message}");
+        }
+        assert!(names(&world.path("project")).is_empty());
+    }
+}
+
+#[test]
+fn a_recipe_that_excludes_a_request_stops_in_the_plan() {
+    // The channel has the package too, thus the last solve and not the first one gives the error.
+    for channel in [vec![], vec![demo(OUR_R, &["r-dep >=1.1", "r-only-there"])]] {
+        let world = World::new(&r_base(), &[pkg("r-dep", "1.0"), pkg("r-dep", "1.1")]);
+        world.publish("forge", &pkg("r-only-there", "1.0"));
+        for package in &channel {
+            world.publish("forge", package);
+        }
+        world.builds(
+            &[("r-demo", "1.0", "noarch", json!("cran"))],
+            &[pkg("r-demo", "1.0").depends(&["r-dep >=1.1"])],
+        );
+        let run = world.plan("one", &["--conda", "r-dep ==1.0", "--cran", "demo"]);
+        assert_eq!(run.code, 3, "{}", run.doc);
+        let chain = run.doc["conflict"]["chain"].as_array().expect("chain");
+        let links: Vec<&str> = chain
+            .iter()
+            .filter(|link| link["source"] == "project")
+            .map(|link| link["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(links, ["r-demo", "r-dep"], "{}", run.doc);
+        assert!(!run.doc.to_string().contains("r-only-there"), "{}", run.doc);
+        assert!(names(&world.path("project")).is_empty());
+    }
+}
+
+#[test]
+fn scenario_only_a_planned_package_permits_a_request() {
+    let world = World::new(&r_base(), &[pkg("tool", "1.0").depends(&["r-new >=2.0"])]);
+    world.builds(
+        &[("r-new", "2.0", "noarch", json!("cran"))],
+        &[pkg("r-new", "2.0")],
+    );
+    world.install("one", &["--cran", "new", "--conda", "tool"]);
+    let locked = world.locked("gen-1/project.lock", "default");
+    for package in ["r-new 2.0", "tool 1.0"] {
+        assert!(locked.iter().any(|of| of == package), "{locked:?}");
+    }
+}
+
+#[test]
+fn a_dependency_is_built_only_when_a_recipe_needs_a_newer_one() {
+    for (requirement, version) in [("r-dep", "1.0"), ("r-dep >=1.1", "1.1")] {
+        let world = World::new(&base(), &[]);
+        world.builds(
+            &[("r-dep", "1.0", "noarch", json!("github"))],
+            &[pkg("r-dep", "1.0")],
+        );
+        world.install("one", &["--github", "me/dep"]);
+        let project = world.path("project/gen-1/project.toml");
+        let text = fs::read_to_string(&project).expect("read project");
+        // The request of the first install permits each version.
+        write_file(&project, text.replace("==1.0", "*"));
+        world.builds(
+            &[
+                ("r-dep", "1.1", "noarch", json!(null)),
+                ("r-demo", "1.0", "noarch", json!("cran")),
+            ],
+            &[
+                pkg("r-dep", "1.1"),
+                pkg("r-demo", "1.0").depends(&[requirement]),
+            ],
+        );
+        world.install("two", &["--cran", "demo"]);
+        let archives = names(&world.path("project/gen-2/custom-pkgs/default"));
+        assert_eq!(
+            archives,
+            [
+                "r-demo-1.0-0.conda".to_string(),
+                format!("r-dep-{version}-0.conda")
+            ]
+        );
+    }
 }
 
 #[test]
@@ -1997,4 +2713,197 @@ fn the_input_folder_of_a_build_can_have_each_character() {
         fs::rename(&input, world.install_dir("one").join("build/in")).expect("move back");
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+fn for_our_r(package: Pkg) -> Pkg {
+    let mut package = package.origin("the channel");
+    package.depends.push(format!("r-base {OUR_R}"));
+    package
+}
+
+/// A project with the commit `r-dep` 1.0 of GitHub, and the digest of its archive.
+fn project_with_a_commit(forge: &[Pkg]) -> (World, String) {
+    let world = World::new(&r_base(), forge);
+    world.builds(
+        &[("r-dep", "1.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "1.0").origin("the commit")],
+    );
+    world.install("one", &["--github", "me/dep"]);
+    let digest = archive_digest(&world, "gen-1/custom-pkgs/default/r-dep-1.0-0.conda");
+    (world, digest)
+}
+
+#[test]
+fn a_commit_stays_when_the_solver_takes_an_older_package_than_the_recipe() {
+    for in_channel in [true, false] {
+        let mut forge = vec![
+            for_our_r(pkg("r-through", "1.0").depends(&["r-dep"])),
+            for_our_r(pkg("r-through", "3.0").depends(&["r-dep >=2.0"])),
+        ];
+        if in_channel {
+            forge.extend(["1.0", "3.0"].map(|version| for_our_r(pkg("r-dep", version))));
+        }
+        let (world, commit) = project_with_a_commit(&forge);
+        world.builds(
+            &[
+                ("r-demo", "1.0", "noarch", json!("cran")),
+                ("r-dep", "3.0", "noarch", json!(null)),
+                ("r-through", "3.0", "noarch", json!(null)),
+            ],
+            &[
+                pkg("r-demo", "1.0").depends(&["r-through"]),
+                pkg("r-dep", "3.0"),
+                pkg("r-through", "3.0").depends(&["r-dep >=2.0"]),
+            ],
+        );
+        world.install("two", &["--cran", "demo"]);
+        let archive = "gen-2/custom-pkgs/default/r-dep-1.0-0.conda";
+        assert_eq!(archive_digest(&world, archive), commit, "{in_channel}");
+    }
+}
+
+#[test]
+fn a_commit_that_only_the_chain_of_a_host_does_not_permit_stays() {
+    let (world, commit) = project_with_a_commit(&[
+        for_our_r(pkg("r-dep", "1.0")),
+        for_our_r(pkg("r-dep", "2.0")),
+        for_our_r(pkg("r-headers", "1.0").depends(&["r-dep >=2.0"])),
+    ]);
+    world.builds(
+        &[
+            ("r-demo", "1.0", "arch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+            ("r-headers", "1.0", "arch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "1.0").arch(),
+            pkg("r-headers", "1.0").depends(&["r-dep >=2.0"]),
+        ],
+    );
+    world.set_report("r-demo", "requirements", linking(&["r-headers"]));
+    world.install("two", &["--cran", "demo"]);
+    let archive = "gen-2/custom-pkgs/default/r-dep-1.0-0.conda";
+    assert_eq!(archive_digest(&world, archive), commit);
+}
+
+#[test]
+fn a_build_comes_after_a_build_that_a_package_that_leaves_needs() {
+    let world = World::new(&r_base(), &[for_our_r(pkg("r-zdep", "1.0"))]);
+    let report = |version| {
+        [
+            ("r-demo", version, "arch", json!("cran")),
+            ("r-dep", "1.0", "noarch", json!(null)),
+            ("r-zdep", version, "noarch", json!("cran")),
+        ]
+    };
+    world.builds(
+        &report("1.0"),
+        &[
+            pkg("r-demo", "1.0").arch().depends(&["r-dep"]),
+            pkg("r-dep", "1.0").depends(&["r-zdep"]),
+            pkg("r-zdep", "1.0"),
+        ],
+    );
+    world.install("one", &["--build", "--cran", "demo", "--cran", "zdep"]);
+    world.builds(
+        &report("2.0"),
+        &[pkg("r-demo", "2.0").arch(), pkg("r-zdep", "2.0")],
+    );
+    world.set_report("r-demo", "requirements", linking(&["r-dep"]));
+    let plan = passed(world.plan("two", &["--cran", "demo", "--cran", "zdep"]));
+    assert_eq!(built(&plan), ["r-zdep", "r-demo"]);
+}
+
+#[test]
+fn a_version_that_the_build_does_not_get_makes_no_cycle() {
+    let mut base = r_base();
+    base.push(pkg("r-zdep", "1.0"));
+    base.push(pkg("r-headers", "1.0").depends(&["r-zdep"]));
+    let world = World::new(&base, &[for_our_r(pkg("r-headers", "2.0"))]);
+    world.builds(
+        &[
+            ("r-headers", "2.0", "arch", json!(null)),
+            ("r-zdep", "2.0", "arch", json!("cran")),
+        ],
+        &[pkg("r-zdep", "2.0").arch()],
+    );
+    world.set_report("r-zdep", "requirements", linking(&["r-headers >=2.0"]));
+    let plan = passed(world.plan("one", &["--cran", "zdep"]));
+    assert_eq!(built(&plan), ["r-zdep"]);
+}
+
+#[test]
+fn a_package_of_a_channel_with_a_looser_requirement_than_cran_gets_no_old_dependency() {
+    // conda normalizes `1.02` to `1.2`.
+    for version in ["1.0", "1.02"] {
+        let mut loose = demo(OUR_R, &["r-lib"]);
+        loose.version = version.to_string();
+        let world = World::new(&r_base(), &[loose, for_our_r(pkg("r-lib", "2.0"))]);
+        world.builds(
+            &[
+                ("r-demo", version, "noarch", json!("cran")),
+                ("r-lib", "2.0", "noarch", json!(null)),
+            ],
+            &[
+                pkg("r-demo", version).depends(&["r-lib >=2.0"]),
+                pkg("r-lib", "2.0"),
+            ],
+        );
+        world.set_report("r-lib", "requirements", linking(&[]));
+        passed(world.plan("one", &["--cran", "demo"]));
+        let locked = world.locked(&world.planned("one"), "default");
+        assert!(locked.iter().any(|of| of == "r-lib 2.0"), "{locked:?}");
+    }
+}
+
+#[test]
+fn a_locked_version_with_a_leading_zero_is_the_one_of_the_base() {
+    let mut base = r_base();
+    base.push(pkg("r-dated", "2026.03.11"));
+    let world = World::new(&base, &[]);
+    world.builds(
+        &[
+            ("r-dated", "2026.03.11", "locked", json!(null)),
+            ("r-demo", "1.0", "noarch", json!("cran")),
+        ],
+        &[pkg("r-demo", "1.0").depends(&["r-dated"])],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+}
+
+#[test]
+fn a_commit_that_a_request_does_not_permit_is_not_replaced_by_the_same_version_of_a_channel() {
+    let world = World::new(
+        &r_base(),
+        &[for_our_r(pkg("r-dep", "1.0")), pkg("r-lib", "2.0")],
+    );
+    world.builds(
+        &[("r-dep", "1.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "1.0")
+            .depends(&["r-lib <2.0"])
+            .origin("the commit")],
+    );
+    world.install("one", &["--github", "me/dep"]);
+    let run = world.plan("two", &["--conda", "r-lib >=2.0"]);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    assert_eq!(run.doc["outcome"], "conflict");
+}
+
+#[test]
+fn another_build_of_a_package_of_a_channel_can_replace_the_one_of_the_project() {
+    let of_lib = |build, need: &str| pkg("app-tool", "1.0").depends(&[need]).build(build);
+    let world = World::new(
+        &r_base(),
+        &[
+            of_lib("old_0", "r-lib <2.0"),
+            of_lib("new_0", "r-lib >=2.0"),
+            pkg("r-lib", "2.0"),
+        ],
+    );
+    world.install("one", &["--conda", "app-tool", "--conda", "r-lib <2.0"]);
+    assert!(world.text("project/gen-1/project.lock").contains("old_0"));
+    passed(world.plan("two", &["--conda", "r-lib >=2.0"]));
+    let lock = world.text(&format!("project/{}", world.planned("two")));
+    assert!(lock.contains("app-tool-1.0-new_0"), "{lock}");
 }

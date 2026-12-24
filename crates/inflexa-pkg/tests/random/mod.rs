@@ -28,11 +28,56 @@ const CASES: std::ops::Range<u64> = 0..40;
 /// From this seed on, a case is made so that a dependency with no recipe must often give way to a
 /// request. The other cases almost never do it.
 const GIVES_WAY: u64 = 1 << 32;
-/// Cases that failed on earlier versions of `install`: a dependency that took the place of a request
-/// for conda (318, 608, 313), a refusal of the correct package (484), a build without the old version
-/// of a package (803, 1809), a dependency that lost its version before the build (48, 240), and one
-/// that did not give way to a request (388781). 5711 is at a limit.
-const FOUND: [u64; 10] = [318, 608, 313, 484, 803, 1809, 48, 240, 388_781, 5711];
+/// From this seed on, a project starts with a commit of GitHub, and a later install can go to a
+/// package that does not permit it. The other cases almost never do it.
+const KEEPS_COMMIT: u64 = 1 << 33;
+/// Cases that failed on earlier versions of `install`, or that were at a limit of it: a dependency
+/// that took the place of a request for conda (318, 608, 313), a refusal of the correct package
+/// (484), a build without the old version of a package (803, 1809), a dependency that lost its
+/// version before the build (48, 240, 329), one that did not give way to a request, and a build for a
+/// recipe that the install does not use (4294968019, 4294968153). In 101911, a system requirement
+/// hid a conflict, in 104917 a package went back to the version of the base, and in 4295000055 the
+/// base had a dependency that was built. They run in the shapes that found them.
+const FOUND: [u64; 23] = [
+    318,
+    608,
+    313,
+    484,
+    803,
+    1809,
+    48,
+    240,
+    329,
+    347_786,
+    388_781,
+    568_983,
+    1_011_075,
+    1_322_225,
+    1_615_704,
+    5711,
+    20_425,
+    4_294_974_242,
+    4_294_968_019,
+    4_294_968_153,
+    101_911,
+    104_917,
+    4_295_000_055,
+];
+/// Cases of `Shape::Linking` with a package that only `host` needs: it left the project (118), a
+/// request kept it in an older version (1131, 4295000016), it replaced the package of an earlier
+/// request (4295000019), no channel gives it (100819, 101104), or it took the place of a commit
+/// (4294968201).
+const FOUND_LINKING: [u64; 7] = [
+    118,
+    1131,
+    100_819,
+    101_104,
+    4_295_000_016,
+    4_295_000_019,
+    4_294_968_201,
+];
+/// The version of `r-base` in the base.
+const R_BASE: &str = "4.6.2";
 const NAMES: [&str; 6] = ["r-a", "r-b", "r-c", "r-d", "r-e", "r-f"];
 /// Conda packages of Python. `py-a` gives the package `p-a` of PyPI.
 const PYTHON_NAMES: [&str; 2] = ["py-a", "py-b"];
@@ -40,6 +85,8 @@ const WHEELS: [&str; 3] = ["p-a", "p-b", "p-c"];
 const VERSIONS: [&str; 4] = ["1.0", "1.1", "2.0", "3.0"];
 /// The packages that a solve of the builder starts with.
 const RECIPES: &str = "recipes.d";
+/// The packages that each recipe names, as its build saw them.
+const HOSTS: &str = "hosts.d";
 
 /// SplitMix64: a case is the same on each computer and with each version of a library.
 struct Random(u64);
@@ -71,16 +118,57 @@ impl Random {
     }
 }
 
+/// What a case has. Each shape keeps the decisions of the one before it, thus a seed gives the same
+/// packages and requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Shape {
+    /// Each package is built.
+    Builds,
+    /// The channel can give a package.
+    Channels,
+    /// A compiled package can need another one in `host` only, as `LinkingTo` does.
+    Linking,
+    /// The package of the channel can have looser requirements than its release on CRAN.
+    Commit,
+}
+
+/// The shape of a new seed.
+fn shape_of(seed: u64) -> Shape {
+    if seed >= KEEPS_COMMIT {
+        Shape::Commit
+    } else {
+        Shape::Linking
+    }
+}
+
 /// An R package upstream. A release has the same dependencies on CRAN, on GitHub, and in the
 /// channel.
 struct Upstream {
     is_arch: bool,
+    /// It has a system requirement with no known package.
+    is_unmapped: bool,
+    /// What the channel has for each version.
+    releases: Vec<Release>,
     /// For each version, its requirements.
     depends: Vec<Vec<String>>,
+    /// For each version, the names that only the build needs.
+    linking: Vec<BTreeSet<String>>,
     /// The version on CRAN now, as an index of `VERSIONS`.
     cran: usize,
     /// The version of each commit on GitHub.
     commits: [usize; 2],
+}
+
+/// How the package of the channel differs from the one that we build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Same,
+    /// It is for an R that the base does not have.
+    OtherR,
+    /// It needs a newer version of its first dependency.
+    Strict,
+    /// It has no version in its requirements.
+    Loose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,10 +205,23 @@ struct GivesWay {
     root: &'static str,
 }
 
+/// The first install gives the project a commit of `dep`. The second one gets `root`, which needs
+/// `through` at run time or for its build. The version of `through` on CRAN does not permit the
+/// commit, and an older one does.
+#[derive(Clone, Copy)]
+struct KeepsCommit {
+    dep: &'static str,
+    through: &'static str,
+    root: &'static str,
+}
+
 struct Case {
-    seed: u64,
     gives_way: Option<GivesWay>,
+    keeps_commit: Option<KeepsCommit>,
     random: Random,
+    /// The decisions about the packages of the channel. `None` builds each package, as the cases of
+    /// `FOUND` did. A stream of its own keeps the other decisions of a seed.
+    channels: Option<Random>,
     upstream: BTreeMap<&'static str, Upstream>,
     base: BTreeMap<&'static str, usize>,
     channel: BTreeMap<&'static str, BTreeSet<usize>>,
@@ -132,15 +233,57 @@ struct Case {
 
 #[derive(Default)]
 struct Count {
-    installed: u64,
-    conflict: u64,
-    impossible: u64,
-    /// A recipe excludes the version that a conda request took (I13).
-    old_request: Vec<u64>,
-    /// A dependency is built in a newer version than necessary, and conflicts with a request (I48).
-    new_dependency: Vec<u64>,
-    /// An install that passed after a dependency with no recipe gave way to a request (I48).
-    moved: u64,
+    installed: usize,
+    conflict: usize,
+    /// `plan` stopped for a system requirement.
+    refused: usize,
+    /// An install that took a package of CRAN from the channel.
+    from_channel: usize,
+    /// An install that built a package although the channel has it.
+    fallback: usize,
+    /// An install that kept another version of a dependency than the one of CRAN.
+    kept: usize,
+    /// An install that moved a dependency of the project because of a request.
+    moved: usize,
+    /// An install that took a package of the channel, and another request moved the base.
+    moved_by_request: usize,
+    /// A build stopped, because its `host` has no set of packages.
+    no_host: usize,
+    /// A conflict that no install has when a dependency is not built.
+    built_dependency: usize,
+}
+
+impl Count {
+    fn paths(&self) -> [(&'static str, usize); 10] {
+        [
+            ("installs", self.installed),
+            ("conflicts in `plan`", self.conflict),
+            ("stops for a system requirement", self.refused),
+            ("installs with a package of the channel", self.from_channel),
+            ("builds of a package that the channel has", self.fallback),
+            ("dependencies in another version than CRAN", self.kept),
+            ("dependencies that gave way", self.moved),
+            (
+                "packages of a channel beside a move of a request",
+                self.moved_by_request,
+            ),
+            ("builds with no solution for `host`", self.no_host),
+            ("conflicts of a built dependency", self.built_dependency),
+        ]
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.installed += other.installed;
+        self.conflict += other.conflict;
+        self.refused += other.refused;
+        self.from_channel += other.from_channel;
+        self.fallback += other.fallback;
+        self.kept += other.kept;
+        self.moved += other.moved;
+        self.moved_by_request += other.moved_by_request;
+        self.no_host += other.no_host;
+        self.built_dependency += other.built_dependency;
+    }
 }
 
 fn origin(source: Source, commit: &str) -> String {
@@ -162,8 +305,10 @@ fn sha256(record: &PackageRecord) -> String {
 }
 
 impl Case {
-    fn new(seed: u64, address: &str, routes: &Routes) -> Self {
+    fn new(seed: u64, shape: Shape, address: &str, routes: &Routes) -> Self {
         let mut random = Random(seed);
+        let mut channels = (shape >= Shape::Channels).then_some(Random(!seed));
+        let mut linking = (shape >= Shape::Linking).then_some(Random(seed.rotate_left(32)));
         // A package needs only packages before it in this order, which is not the one of the names.
         let mut order = NAMES;
         for index in (1..order.len()).rev() {
@@ -186,16 +331,27 @@ impl Case {
                         .collect()
                 })
                 .collect();
+            let mut release = || match channels.as_mut().map(|random| random.below(8)) {
+                Some(0) => Release::OtherR,
+                Some(1) => Release::Strict,
+                Some(2) if shape >= Shape::Commit => Release::Loose,
+                _ => Release::Same,
+            };
+            let releases = VERSIONS.iter().map(|_| release()).collect();
+            let is_unmapped = channels.as_mut().is_some_and(|random| random.percent(10));
             let package = Upstream {
                 is_arch: random.percent(30),
+                is_unmapped,
+                releases,
                 depends,
+                linking: vec![BTreeSet::new(); VERSIONS.len()],
                 cran: 1 + random.below(3),
                 commits: [random.below(VERSIONS.len()), random.below(VERSIONS.len())],
             };
             upstream.insert(*name, package);
         }
 
-        let gives_way = (seed >= GIVES_WAY).then(|| GivesWay {
+        let gives_way = (GIVES_WAY..KEEPS_COMMIT).contains(&seed).then(|| GivesWay {
             lib: order[0],
             dep: order[1 + random.below(3)],
             root: order[4 + random.below(2)],
@@ -226,6 +382,48 @@ impl Case {
             }
         }
 
+        let keeps_commit = (seed >= KEEPS_COMMIT).then(|| KeepsCommit {
+            dep: order[0],
+            through: order[1 + random.below(2)],
+            root: order[3 + random.below(3)],
+        });
+        if let Some(KeepsCommit { dep, through, root }) = keeps_commit {
+            let newest = 1 + random.below(3);
+            let of_dep = upstream.get_mut(dep).expect("dep");
+            of_dep.commits = [random.below(2); 2];
+            of_dep.cran = 2 + random.below(2);
+            let of_through = upstream.get_mut(through).expect("through");
+            of_through.cran = newest;
+            for (version, depends) in of_through.depends.iter_mut().enumerate() {
+                depends.retain(|need| requirement_name(need) != dep);
+                depends.push(if version < newest {
+                    dep.to_string()
+                } else {
+                    format!("{dep} >=2.0")
+                });
+            }
+            let of_root = upstream.get_mut(root).expect("root");
+            for depends in &mut of_root.depends {
+                depends.retain(|need| ![dep, through].contains(&requirement_name(need)));
+                depends.push(through.to_string());
+            }
+            if random.percent(40) {
+                of_root.is_arch = true;
+                for linking in &mut of_root.linking {
+                    linking.insert(through.to_string());
+                }
+            }
+        }
+
+        if let Some(linking) = &mut linking {
+            for package in upstream.values_mut().filter(|package| package.is_arch) {
+                for (depends, linking_of) in package.depends.iter().zip(&mut package.linking) {
+                    let names = depends.iter().map(|of| requirement_name(of).to_string());
+                    linking_of.extend(names.filter(|_| linking.percent(30)));
+                }
+            }
+        }
+
         let mut base: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut channel = BTreeMap::new();
         for name in order {
@@ -241,16 +439,32 @@ impl Case {
             let of_case = gives_way.filter(|of| name == of.lib || name == of.dep);
             if of_case.is_some() {
                 versions.extend([0, upstream[name].cran]);
+                let releases = &mut upstream.get_mut(name).expect("package").releases;
+                releases.fill(Release::Same);
+            }
+            let of_commit = keeps_commit.filter(|of| name == of.dep || name == of.through);
+            if let Some(of) = of_commit {
+                let old = if name == of.dep {
+                    upstream[name].commits[0]
+                } else {
+                    0
+                };
+                versions.extend([old, upstream[name].cran]);
+                let releases = &mut upstream.get_mut(name).expect("package").releases;
+                for version in [old, releases.len() - 1] {
+                    releases[version] = Release::Same;
+                }
             }
             // The build makes a package that the base does not have, or that is too old in it.
             let is_newest = of_case.is_some() && version == upstream[name].cran;
-            if is_complete && !is_newest && random.percent(50) {
+            if is_complete && !is_newest && of_commit.is_none() && random.percent(50) {
                 base.insert(name, version);
                 versions.insert(version);
+                upstream.get_mut(name).expect("package").releases[version] = Release::Same;
             }
             channel.insert(name, versions);
         }
-        let mut base_packages = vec![python()];
+        let mut base_packages = vec![python(), pkg("r-base", R_BASE)];
         for (name, version) in &base {
             base_packages.push(release(name, &upstream[name], *version));
         }
@@ -305,29 +519,24 @@ impl Case {
             let (_, record) = world.publish("forge", package);
             records.push(serde_json::from_value(record).expect("record"));
         }
-        let executable = std::env::current_exe().expect("test executable");
-        world.script(
-            "rattler-build",
-            &format!(
-                "printf '%s\\n' \"$@\" > \"$root/build.args\"\nexport BUILD_ARGS=\"$root/build.args\"\nexec '{}' --exact random::the_builder --ignored --nocapture\n",
-                executable.display()
-            ),
-        );
-        world.script(
-            "inflexa-r-recipes",
-            "while [ \"$1\" != --out ]; do shift; done\nmkdir -p \"$2\"\ncp -R \"$root/recipes.d/.\" \"$2/\"\ncat \"$root/report.json\"\n",
-        );
+        write_scripts(&world);
         for name in order {
             let package = &upstream[name];
             let versions: Vec<&str> = channel[name].iter().map(|v| VERSIONS[*v]).collect();
             let of_version = VERSIONS.iter().zip(&package.depends);
             let depends: Vec<String> = of_version
-                .map(|(version, depends)| format!("{version}:{depends:?}"))
+                .zip(&package.linking)
+                .map(|((version, depends), linking)| {
+                    format!("{version}:{depends:?} (host only: {linking:?})")
+                })
                 .collect();
             writeln!(
                 log,
-                "{name}: base {:?}, channel {versions:?}, cran {}, commits {:?}, needs {}",
+                "{name}: arch {}, unmapped {}, base {:?}, channel {versions:?} of {:?}, cran {}, commits {:?}, needs {}",
+                package.is_arch,
+                package.is_unmapped,
                 base.get(name).map(|version| VERSIONS[*version]),
+                package.releases,
                 VERSIONS[package.cran],
                 package.commits.map(|version| VERSIONS[version]),
                 depends.join(" ")
@@ -335,9 +544,10 @@ impl Case {
             .expect("write log");
         }
         Self {
-            seed,
             gives_way,
+            keeps_commit,
             random,
+            channels,
             upstream,
             base,
             channel,
@@ -353,12 +563,14 @@ impl Case {
             source,
             argument: argument.to_string(),
         };
-        let mut requests = match (self.gives_way, install) {
-            (Some(of), 0) => vec![request(of.dep, Source::Conda, "*")],
-            (Some(of), 1) => vec![
+        let mut requests = match (self.gives_way, self.keeps_commit, install) {
+            (Some(of), _, 0) => vec![request(of.dep, Source::Conda, "*")],
+            (Some(of), _, 1) => vec![
                 request(of.root, Source::Cran, ""),
                 request(of.lib, Source::Conda, "==1.0"),
             ],
+            (_, Some(of), 0) => vec![request(of.dep, Source::Github, "c0")],
+            (_, Some(of), 1) => vec![request(of.root, Source::Cran, "")],
             _ => Vec::new(),
         };
         let more = if requests.is_empty() {
@@ -489,6 +701,11 @@ impl Case {
                     (false, false) => "noarch",
                 },
                 "root": generated.root.map(|root| format!("{root:?}").to_lowercase()),
+                "requirements": {
+                    "host": host_needs(upstream, generated.version),
+                    "run": run_needs(upstream, generated.version),
+                },
+                "unmapped": if upstream.is_unmapped { json!(["rust"]) } else { json!([]) },
             }));
             if !generated.is_locked {
                 let recipe = json!({
@@ -496,7 +713,8 @@ impl Case {
                     "version": VERSIONS[generated.version],
                     "arch": upstream.is_arch,
                     "origin": generated.origin,
-                    "depends": upstream.depends[generated.version],
+                    "host": host_needs(upstream, generated.version),
+                    "run": run_needs(upstream, generated.version),
                 });
                 write_file(
                     &folder.join(generated.name).join("recipe.yaml"),
@@ -512,12 +730,15 @@ impl Case {
         // Each request that the project has now, and the install that made it.
         let mut asked: BTreeMap<&'static str, (usize, Request)> = BTreeMap::new();
         let mut asked_named: BTreeMap<&'static str, Request> = BTreeMap::new();
-        let mut before: BTreeMap<String, PackageRecord> = BTreeMap::new();
-        // Each version that a request of the project asked for.
-        let mut specifiers: BTreeSet<(String, String)> = BTreeSet::new();
-        let installs = match self.gives_way {
-            Some(_) => 2 + self.random.below(2),
-            None => *self.random.pick(&[1, 2, 3, 3]),
+        let mut before: Option<BTreeMap<String, PackageRecord>> = None;
+        // The version that the last request of each package asked for.
+        let mut specifiers: BTreeMap<String, String> = BTreeMap::new();
+        let mut specifiers_named: BTreeMap<String, String> = BTreeMap::new();
+        let has_start = self.gives_way.is_some() || self.keeps_commit.is_some();
+        let installs = if has_start {
+            2 + self.random.below(2)
+        } else {
+            *self.random.pick(&[1, 2, 3, 3])
         };
         for install in 0..installs {
             for package in self.upstream.values_mut() {
@@ -536,7 +757,7 @@ impl Case {
                     writeln!(self.log, "the channel gets {name} {version}").expect("write log");
                 }
             }
-            let is_named = self.random.percent(10) && !(self.gives_way.is_some() && install < 2);
+            let is_named = self.random.percent(10) && !(has_start && install < 2);
             let requests = self.requests(install, is_named);
             let Some(closure) = self.generate(&requests).filter(|_| !requests.is_empty()) else {
                 continue;
@@ -546,6 +767,13 @@ impl Case {
             let mut arguments: Vec<String> = requests.iter().flat_map(Request::arguments).collect();
             if is_named {
                 arguments.extend(["--env".to_string(), "legacy".to_string()]);
+            }
+            let builds_each = match &mut self.channels {
+                Some(random) => random.percent(20),
+                None => true,
+            };
+            if builds_each {
+                arguments.push("--build".to_string());
             }
             let cran: Vec<String> = self
                 .upstream
@@ -561,15 +789,112 @@ impl Case {
             let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
 
             let mut specifiers_now = specifiers.clone();
-            specifiers_now.extend(requests.iter().map(|request| request.specifier(&closure)));
+            let mut named_now = specifiers_named.clone();
+            let new = requests.iter().map(|request| request.specifier(&closure));
+            if is_named {
+                named_now.extend(new);
+            } else {
+                specifiers_now.extend(new);
+            }
+
+            let empty = BTreeMap::new();
+            let project = before.as_ref().unwrap_or(&empty);
+            let of_conda = requests
+                .iter()
+                .filter(|of| !is_named && of.source == Source::Conda);
+            let of_conda: BTreeSet<&str> = of_conda.map(|request| request.name).collect();
+            let recipes: Vec<&Generated> = closure.iter().filter(|of| !of.is_locked).collect();
+            let given_version = |name: &str| match &before {
+                Some(project) => project.get(name).map(|record| record.version.to_string()),
+                None => self.base.get(name).map(|of| VERSIONS[*of].to_string()),
+            };
+            let in_channel = recipes.iter().copied().filter(|generated| {
+                !builds_each
+                    && generated.root != Some(Source::Github)
+                    && self.is_in_channel(generated)
+            });
+            let in_channel: BTreeSet<&str> = in_channel.map(|of| of.name).collect();
+            let (all, _) = self.sources(&recipes, &BTreeSet::new(), &of_conda, &given_version);
+            let (least, from_channel) =
+                self.sources(&recipes, &in_channel, &of_conda, &given_version);
+            let is_needed = |name: &str| all.iter().any(|of| of.name == name);
+            let given = recipes
+                .iter()
+                .filter(|of| !is_needed(of.name) && project.contains_key(of.name));
+            let given: Vec<&Generated> = given.copied().collect();
+            let is_free = |name: &str| {
+                let mut sources = least.iter().chain(&from_channel);
+                of_conda.contains(name) || sources.any(|of| of.name == name)
+            };
+            let r_versions = self.r_versions(before.as_ref(), is_free);
+            let set = Set {
+                specifiers: &specifiers_now,
+                roots: requests
+                    .iter()
+                    .filter(|_| !is_named)
+                    .map(|of| of.name)
+                    .collect(),
+                before: project,
+            };
+            // Whether the packages of the channel are sufficient.
+            // The solver does not know that a loose package needs a newer dependency.
+            let is_loose = from_channel
+                .iter()
+                .any(|of| self.upstream[of.name].releases[of.version] == Release::Loose);
+            let takes_channel = !from_channel.is_empty()
+                && !is_loose
+                && self.is_possible(&set, &least, &from_channel, &r_versions, true);
 
             let plan = self.world.plan(&id, &arguments);
+            if plan.code == 2 {
+                let message = plan.doc["error"]["message"].as_str().expect("message");
+                let builds = if takes_channel { &least } else { &all };
+                let refused: Vec<&str> = builds
+                    .iter()
+                    .filter(|of| self.is_refused(of.name))
+                    .map(|of| of.name)
+                    .collect();
+                let names_each = refused
+                    .iter()
+                    .all(|name| message.contains(&format!("`{name}`")) || !takes_channel);
+                if refused.is_empty() || !names_each || !message.contains("needs rust") {
+                    return Err(format!(
+                        "`plan` stops, and {refused:?} are refused: {message}"
+                    ));
+                }
+                count.refused += 1;
+                continue;
+            }
             if plan.code == 3 {
-                let chain = plan.doc["conflict"]["chain"].as_array().expect("chain");
+                let conflict = &plan.doc["conflict"];
+                let chain = conflict["chain"].as_array().expect("chain");
+                let mut names = Vec::new();
                 for link in chain.iter().filter(|link| link["source"] == "project") {
                     let text = |field: &str| link[field].as_str().expect("text").to_string();
-                    if !specifiers_now.contains(&(text("name"), text("specifier"))) {
+                    let name = text("name");
+                    let of = [&specifiers_now, &named_now];
+                    if !of
+                        .iter()
+                        .any(|of| of.get(&name) == Some(&text("specifier")))
+                    {
                         return Err(format!("`plan` names {link}, which is no request"));
+                    }
+                    names.push(name);
+                }
+                // The oracle knows the conda packages of `default`.
+                let is_known = !is_named && names.iter().all(|name| name.starts_with("r-"));
+                if is_known {
+                    // The packages of the channel, when a build cannot work.
+                    let (builds, of_channel) = if all.iter().any(|of| self.is_refused(of.name)) {
+                        (&least, from_channel.as_slice())
+                    } else {
+                        (&all, [].as_slice())
+                    };
+                    if self.is_possible(&set, builds, of_channel, &empty_pins(), true) {
+                        return Err(format!("`plan` refuses a possible request: {conflict}"));
+                    }
+                    if self.is_possible(&set, &all, &[], &empty_pins(), false) {
+                        count.built_dependency += 1;
                     }
                 }
                 count.conflict += 1;
@@ -577,6 +902,24 @@ impl Case {
             }
             self.expect("plan", &plan)?;
             writeln!(self.log, "  builds {}", plan.doc["builds"]).expect("write log");
+            let builds = plan.doc["builds"].as_array().expect("builds");
+            let builds: BTreeSet<&str> = builds
+                .iter()
+                .map(|build| build["name"].as_str().expect("name"))
+                .collect();
+            let names_of = |of: &[&Generated]| of.iter().map(|of| of.name).collect::<BTreeSet<_>>();
+            let is_least = builds == names_of(&least);
+            if !is_least && (builds != names_of(&all) || takes_channel) {
+                return Err(format!(
+                    "the plan builds {builds:?}, and not {:?} (the channel is sufficient: {takes_channel}) or {:?}",
+                    names_of(&least),
+                    names_of(&all)
+                ));
+            }
+            if let Some(name) = builds.iter().find(|name| self.is_refused(name)) {
+                return Err(format!("the plan builds `{name}`, which needs rust"));
+            }
+
             let mut wanted = asked.clone();
             let mut wanted_named = asked_named.clone();
             for request in &requests {
@@ -586,85 +929,23 @@ impl Case {
                     wanted.insert(request.name, (install, request.clone()));
                 }
             }
-
-            let builds = plan.doc["builds"].as_array().expect("builds");
-            let first = self.world.install_dir(&id).join("planned/project.lock");
-            let first = locked(&first, "default");
-            let of_builds: Vec<&Generated> = closure
-                .iter()
-                .filter(|generated| builds.iter().any(|build| build["name"] == generated.name))
-                .collect();
-            let of_first = |name: &str| first.get(name).map(|record| record.version.to_string());
-            let without_recipe = closure.iter().filter(|generated| {
-                let name = generated.name;
-                let is_request = requests
-                    .iter()
-                    .any(|request| request.source == Source::Conda && request.name == name);
-                // The private channel has each package that the project built.
-                let is_own = before
-                    .get(name)
-                    .is_some_and(|old| self.records.iter().all(|of| of.sha256 != old.sha256));
-                let is_built = of_builds.iter().any(|build| build.name == name);
-                !(generated.is_locked || is_built || is_request || is_own)
-            });
-            let (kept, moved): (Vec<&Generated>, Vec<&Generated>) = without_recipe
-                .partition(|of| of_first(of.name).as_deref() == Some(VERSIONS[of.version]));
-            let gave_way = !moved.is_empty();
-            for generated in moved {
-                let mut pins: BTreeMap<&str, usize> =
-                    kept.iter().map(|of| (of.name, of.version)).collect();
-                pins.insert(generated.name, generated.version);
-                if self.is_possible(&wanted, install, &of_builds, &before, false, &pins) {
-                    return Err(format!(
-                        "no recipe of `{}` {}, and the first solve has {:?}",
-                        generated.name,
-                        VERSIONS[generated.version],
-                        of_first(generated.name)
-                    ));
-                }
-            }
-
-            let build = self.world.build(&id);
-            let (step, lock) = if build.code == 0 {
-                ("lock", self.world.lock(&id))
+            let first = locked(
+                &self.world.path("project").join(self.world.planned(&id)),
+                "default",
+            );
+            let sources: Vec<&Generated> = if is_least {
+                least.iter().chain(&from_channel).copied().collect()
             } else {
-                ("build", build)
+                all.clone()
             };
-            if lock.code != 0 {
-                let expected = if step == "build" { 1 } else { 3 };
-                if lock.code != expected {
-                    return Err(format!("`{step}` exits {}: {}", lock.code, lock.doc));
-                }
-                let is_possible = |uses_each_build: bool| {
-                    let pins = BTreeMap::new();
-                    self.is_possible(
-                        &wanted,
-                        install,
-                        &of_builds,
-                        &before,
-                        uses_each_build,
-                        &pins,
-                    )
-                };
-                let of_conda = requests.iter().filter(|of| of.source == Source::Conda);
-                let of_conda: BTreeSet<&str> = of_conda.map(|request| request.name).collect();
-                let of_project: BTreeSet<&str> = wanted.keys().copied().collect();
-                if !is_possible(false) {
-                    count.impossible += 1;
-                } else if step == "build"
-                    && self.names_excluded(&of_conda, &of_builds, &first, &lock)
-                {
-                    count.old_request.push(self.seed);
-                } else if !is_possible(true)
-                    && (step == "lock"
-                        || self.names_excluded(&of_project, &of_builds, &first, &lock))
-                {
-                    count.new_dependency.push(self.seed);
-                } else {
-                    return Err(format!("`{step}` refused: {}\n{}", lock.doc, lock.stderr));
-                }
+            let build = self.world.build(&id);
+            if build.code != 0 && self.has_no_host(&builds, &sources, &first, project) {
+                count.no_host += 1;
                 continue;
             }
+            self.expect("build", &build)?;
+            let lock = self.world.lock(&id);
+            self.expect("lock", &lock)?;
             let built = self.world.install_dir(&id).join("build/out");
             let built: BTreeSet<String> = super::names(&built)
                 .iter()
@@ -673,12 +954,93 @@ impl Case {
             self.expect("check", &self.world.check(&id))?;
             let activate = self.world.activate(&id);
             self.expect("activate", &activate)?;
-            count.installed += 1;
-            count.moved += u64::from(gave_way);
 
             let generation = activate.doc["generation"].as_u64().expect("generation");
             let path = format!("project/gen-{generation}/project.lock");
             let now = locked(&self.world.path(&path), "default");
+            if versions(&first) != versions(&now) {
+                return Err(format!(
+                    "`plan` solved {:?}, and `lock` solved {:?}",
+                    versions(&first),
+                    versions(&now)
+                ));
+            }
+            self.check_hosts(&builds, &sources, &now)?;
+            for of in from_channel.iter().filter(|_| is_least) {
+                let is_it =
+                    |record: &&PackageRecord| record.version.to_string() == VERSIONS[of.version];
+                let needs = run_needs(&self.upstream[of.name], of.version);
+                let mut needs = needs
+                    .iter()
+                    .filter(|_| now.get(of.name).filter(is_it).is_some());
+                if let Some(need) = needs.find(|need| {
+                    !now.get(requirement_name(need))
+                        .is_some_and(|of| matches(need, of))
+                }) {
+                    return Err(format!(
+                        "`{}` of the channel does not have `{need}`",
+                        of.name
+                    ));
+                }
+            }
+            // Nothing is built that the new generation has from another place.
+            for name in &builds {
+                let locked = now.get(*name).filter(|of| !built.contains(&sha256(of)));
+                if let Some(locked) =
+                    locked.filter(|_| !self.is_apart(name, &builds, &sources, &now))
+                {
+                    return Err(format!(
+                        "the plan builds `{name}`, and the lock has {} of another place",
+                        locked.version
+                    ));
+                }
+            }
+            let of_base = |name: &str| self.base.get(name).map(|version| VERSIONS[*version]);
+            let mut moved: BTreeSet<&str> = BTreeSet::new();
+            for (name, old) in &r_versions {
+                let new = now.get(name).map(|record| record.version.to_string());
+                // Without its last request, a package of the project leaves, or it has the version
+                // of the base.
+                if new.as_ref() != Some(old) && new.as_deref() != of_base(name) {
+                    moved.insert(name);
+                }
+            }
+            let without = |names: &BTreeSet<&str>| {
+                let mut pins = r_versions.clone();
+                pins.retain(|name, _| !names.contains(name.as_str()));
+                pins
+            };
+            if is_least && !from_channel.is_empty() {
+                for name in &moved {
+                    let mut others = moved.clone();
+                    others.remove(name);
+                    if self.is_possible(&set, &all, &[], &without(&others), true) {
+                        return Err(format!("a package of the channel moved `{name}`"));
+                    }
+                }
+                count.moved_by_request += usize::from(!moved.is_empty());
+            }
+            if !is_least
+                && !is_loose
+                && self.is_possible(&set, &least, &from_channel, &without(&moved), true)
+            {
+                return Err(format!(
+                    "the plan builds {builds:?}, and the channel moves only {moved:?} too"
+                ));
+            }
+            count.installed += 1;
+            count.from_channel += usize::from(is_least && !from_channel.is_empty());
+            count.fallback += usize::from(!is_least);
+            let version_of = |of: &BTreeMap<String, PackageRecord>, name: &str| {
+                of.get(name).map(|record| record.version.to_string())
+            };
+            let of_project = given.iter().filter(|of| !of_conda.contains(of.name));
+            for generated in of_project {
+                let old = version_of(project, generated.name);
+                count.kept += usize::from(old.as_deref() != Some(VERSIONS[generated.version]));
+                count.moved += usize::from(old != version_of(&now, generated.name));
+            }
+
             let wheels = locked_wheels(&self.world.path(&path), "default", &now);
             for (name, (made_by, request)) in &wanted {
                 if request.source == Source::Pypi {
@@ -693,41 +1055,42 @@ impl Case {
                     .ok_or_else(|| format!("the lock has no `{name}`"))?;
                 let is_of_channel = self.records.iter().any(|of| of.sha256 == record.sha256);
                 let is_new = built.contains(&sha256(record));
-                let is_satisfied = self.is_version_of(request, record);
+                let is_satisfied = matches(&format!("{name} {}", specifiers_now[*name]), record);
                 let has_source = if *made_by == install {
-                    let is_locked = closure
-                        .iter()
-                        .any(|generated| generated.name == *name && generated.is_locked);
+                    let generated = closure.iter().find(|generated| generated.name == *name);
                     match request.source {
                         Source::Conda => is_of_channel,
-                        Source::Cran if is_locked => is_of_channel,
+                        Source::Cran if generated.is_some_and(|of| of.is_locked) => is_of_channel,
+                        Source::Cran if !builds.contains(name) => {
+                            is_of_channel
+                                && generated.is_some_and(|of| {
+                                    record.version.to_string() == VERSIONS[of.version]
+                                })
+                        }
                         Source::Cran | Source::Github | Source::Pypi => is_new,
                     }
                 } else {
+                    let old = project.get(*name);
+                    let was_own = old
+                        .is_some_and(|old| self.records.iter().all(|of| of.sha256 != old.sha256));
                     match request.source {
                         // A build of a newer version can take the place of a dependency.
                         Source::Conda => {
-                            let is_kept = before.get(*name).is_some_and(|old| {
-                                old.version == record.version
-                                    && self.records.iter().any(|of| of.sha256 == old.sha256)
-                            });
-                            is_of_channel || !is_kept
+                            let is_kept = old.is_some_and(|old| old.version == record.version);
+                            is_of_channel || was_own || !is_kept
                         }
                         Source::Pypi => true,
+                        // The channel gives it only in another version.
                         Source::Cran => {
-                            let was_own = before.get(*name).is_some_and(|old| {
-                                self.records.iter().all(|of| of.sha256 != old.sha256)
-                            });
-                            !(was_own && is_of_channel)
+                            let is_kept = old.is_some_and(|old| old.version == record.version);
+                            !(was_own && is_of_channel && is_kept)
                         }
-                        Source::Github => before
-                            .get(*name)
-                            .is_some_and(|old| old.sha256 == record.sha256),
+                        Source::Github => old.is_some_and(|old| old.sha256 == record.sha256),
                     }
                 };
                 let moved = lock.doc["moved"].as_array().expect("moved");
                 let is_moved = *made_by != install && moved.iter().any(|of| of["name"] == **name);
-                if !(is_satisfied && has_source || is_moved) {
+                if !(is_satisfied && (has_source || is_moved)) {
                     return Err(format!(
                         "`{name}` {} is not the package of {request:?} of install {made_by}: satisfied {is_satisfied}, of the channel {is_of_channel}, built now {is_new}",
                         record.version
@@ -737,8 +1100,196 @@ impl Case {
             self.check_named(generation, &wanted_named)?;
             asked = wanted;
             asked_named = wanted_named;
-            before = now;
+            before = Some(now);
             specifiers = specifiers_now;
+            specifiers_named = named_now;
+        }
+        Ok(())
+    }
+
+    /// The smallest set of builds that has each request that `in_channel` does not have, and each
+    /// recipe that one of the set needs and that nothing gives in a permitted version. Then the
+    /// packages that the channel gives: the ones of `in_channel`, and what they need.
+    fn sources<'a>(
+        &self,
+        recipes: &[&'a Generated],
+        in_channel: &BTreeSet<&str>,
+        of_conda: &BTreeSet<&str>,
+        given_version: &impl Fn(&str) -> Option<String>,
+    ) -> (Vec<&'a Generated>, Vec<&'a Generated>) {
+        let mut builds: Vec<&'a Generated> = Vec::new();
+        let mut of_channel: Vec<&'a Generated> = Vec::new();
+        for generated in recipes.iter().copied().filter(|of| of.root.is_some()) {
+            if in_channel.contains(generated.name) {
+                of_channel.push(generated);
+            } else {
+                builds.push(generated);
+            }
+        }
+        loop {
+            let has = |of: &[&Generated], name: &str| of.iter().any(|of| of.name == name);
+            let is_missing = |of: &Generated, needs: &[String]| {
+                !of_conda.contains(of.name)
+                    && needs.iter().any(|need| {
+                        requirement_name(need) == of.name
+                            && given_version(of.name)
+                                .is_none_or(|version| version.as_str() < least_version(need))
+                    })
+            };
+            let new = |of: &&&Generated| !has(&builds, of.name) && !has(&of_channel, of.name);
+            let for_build = recipes.iter().filter(new).find(|of| {
+                builds
+                    .iter()
+                    .any(|by| is_missing(of, &host_needs(&self.upstream[by.name], by.version)))
+            });
+            if let Some(found) = for_build {
+                if in_channel.contains(found.name) {
+                    of_channel.push(found);
+                } else {
+                    builds.push(found);
+                }
+                continue;
+            }
+            let for_channel = recipes.iter().filter(new).find(|of| {
+                of_channel
+                    .iter()
+                    .any(|by| is_missing(of, &run_needs(&self.upstream[by.name], by.version)))
+            });
+            match for_channel {
+                Some(found) => of_channel.push(found),
+                None => return (builds, of_channel),
+            }
+        }
+    }
+
+    fn is_refused(&self, name: &str) -> bool {
+        let upstream = &self.upstream[name];
+        upstream.is_unmapped && upstream.is_arch
+    }
+
+    /// Whether the newest package of the channel for our R is the one of the recipe.
+    fn is_in_channel(&self, generated: &Generated) -> bool {
+        let upstream = &self.upstream[generated.name];
+        let newest = self.channel[generated.name]
+            .iter()
+            .filter(|version| upstream.releases[**version] != Release::OtherR)
+            .max();
+        newest == Some(&generated.version)
+    }
+
+    /// The R packages that a package of the channel may not move.
+    fn r_versions(
+        &self,
+        before: Option<&BTreeMap<String, PackageRecord>>,
+        is_free: impl Fn(&str) -> bool,
+    ) -> BTreeMap<String, String> {
+        let base = self
+            .base
+            .iter()
+            .map(|(name, version)| (name.to_string(), VERSIONS[*version].to_string()));
+        let mut r_versions: BTreeMap<String, String> = base.collect();
+        if let Some(before) = before {
+            r_versions.retain(|name, _| before.contains_key(name));
+            r_versions.extend(versions(before));
+        }
+        r_versions.retain(|name, _| name.starts_with("r-") && !is_free(name));
+        r_versions
+    }
+
+    /// The limit of a requirement that only `host` has: `plan` does not solve it. Whether a build has
+    /// no set of packages for its `host`, although each `run` requirement has one.
+    fn has_no_host(
+        &self,
+        builds: &BTreeSet<&str>,
+        sources: &[&Generated],
+        planned: &BTreeMap<String, PackageRecord>,
+        project: &BTreeMap<String, PackageRecord>,
+    ) -> bool {
+        let is_built = |name: &str| builds.contains(name);
+        let is_of_forge =
+            |record: &PackageRecord| self.records.iter().any(|of| of.sha256 == record.sha256);
+        let own = project.iter().filter(|(name, record)| {
+            !planned.contains_key(*name) && !is_of_forge(record) && name.starts_with("r-")
+        });
+        let mut candidates: Vec<PackageRecord> = planned
+            .iter()
+            .filter(|(name, _)| is_built(name) || !self.is_apart(name, builds, sources, planned))
+            .chain(own)
+            .map(|(_, record)| record.clone())
+            .collect();
+        let recipes = sources.iter().filter(|of| is_built(of.name));
+        for generated in recipes.clone() {
+            if !planned.contains_key(generated.name) {
+                candidates.push(self.planned_record(generated));
+            }
+        }
+        let names: BTreeSet<String> = candidates
+            .iter()
+            .map(|record| record.name.as_normalized().to_string())
+            .collect();
+        let of_forge = self.records.iter();
+        let more = of_forge.filter(|record| !names.contains(record.name.as_normalized()));
+        candidates.extend(more.cloned());
+        let in_plan: Vec<PackageRecord> = planned.values().chain(&candidates).cloned().collect();
+        recipes.clone().any(|generated| {
+            let upstream = &self.upstream[generated.name];
+            let is_possible =
+                |of: &[PackageRecord], needs| is_solvable(of, needs, &mut BTreeMap::new());
+            !is_possible(&candidates, host_needs(upstream, generated.version))
+                && is_possible(&in_plan, run_needs(upstream, generated.version))
+        })
+    }
+
+    /// The package that the build of a recipe makes.
+    fn planned_record(&self, generated: &Generated) -> PackageRecord {
+        let upstream = &self.upstream[generated.name];
+        let mut package = package(generated.name, upstream, generated.version, "");
+        package.depends = run_needs(upstream, generated.version);
+        let folder = tempfile::TempDir::new().expect("tempdir");
+        let (_, record) = package.write(folder.path());
+        serde_json::from_value(record).expect("record")
+    }
+
+    /// Whether a recipe of `sources` does not permit the version of the new generation. `host` counts
+    /// only for a package that is built.
+    fn is_apart(
+        &self,
+        name: &str,
+        builds: &BTreeSet<&str>,
+        sources: &[&Generated],
+        now: &BTreeMap<String, PackageRecord>,
+    ) -> bool {
+        let of_all = sources.iter().flat_map(|of| {
+            let upstream = &self.upstream[of.name];
+            if builds.contains(of.name) {
+                host_needs(upstream, of.version)
+            } else {
+                run_needs(upstream, of.version)
+            }
+        });
+        let mut of_name = of_all.filter(|need| requirement_name(need) == name);
+        of_name.any(|need| !now.get(name).is_some_and(|of| matches(&need, of)))
+    }
+
+    /// Each build saw the version of the new generation for each package that it had, except where a
+    /// recipe of `sources` does not permit this version. Only `host` can need such a package.
+    fn check_hosts(
+        &self,
+        builds: &BTreeSet<&str>,
+        sources: &[&Generated],
+        now: &BTreeMap<String, PackageRecord>,
+    ) -> Result<(), String> {
+        for name in builds {
+            let path = self.world.path(&format!("{HOSTS}/{name}"));
+            let host = fs::read_to_string(path).expect("the host of a build");
+            for line in host.lines() {
+                let (need, version) = line.split_once(' ').expect("a package");
+                let of = now.get(need).map(|record| record.version.to_string());
+                if of.is_some_and(|of| of != version) && !self.is_apart(need, builds, sources, now)
+                {
+                    return Err(format!("the build of `{name}` saw `{need}` {version}"));
+                }
+            }
         }
         Ok(())
     }
@@ -796,123 +1347,118 @@ impl Case {
         }
     }
 
-    /// Whether a build stopped because the first solve gave one of the requested packages in a
-    /// version that a recipe excludes. The message names the requirement, and `--conda` with that
-    /// requirement is the way out.
-    fn names_excluded(
-        &self,
-        requested: &BTreeSet<&str>,
-        builds: &[&Generated],
-        first: &BTreeMap<String, PackageRecord>,
-        build: &JsonRun,
-    ) -> bool {
-        let of_builds = builds
-            .iter()
-            .flat_map(|generated| &self.upstream[generated.name].depends[generated.version]);
-        let mut excluded = of_builds.filter(|requirement| {
-            let name = requirement_name(requirement);
-            requested.contains(name)
-                // The builder takes the package that it built, and not the one of the first solve.
-                && builds.iter().all(|generated| generated.name != name)
-                && first
-                    .get(name)
-                    .is_some_and(|record| !matches(requirement, record))
-        });
-        excluded.any(|requirement| build.stderr.contains(requirement.as_str()))
-    }
-
-    /// Whether some set of packages has each request from its source, each package of the build, and
-    /// each dependency. A package that the project built keeps its source, unless this install gives
-    /// it another one.
-    ///
-    /// With `uses_each_build`, the set has each package that the plan builds, also when an older
-    /// version is sufficient. `pins` are the versions that a set must have.
+    /// Whether some set of packages has each request, when the install makes `builds`. A package that
+    /// the project built hides the one of the channel with its version, and a new one hides each one
+    /// of the channel and the old one of a request. `pins` are the versions that the set can have beside the ones of the base, and it must
+    /// have the packages of the base. Without `hides`, a
+    /// dependency can also come from the channel or from the project.
     fn is_possible(
         &self,
-        wanted: &BTreeMap<&'static str, (usize, Request)>,
-        install: usize,
+        set: &Set<'_>,
         builds: &[&Generated],
-        before: &BTreeMap<String, PackageRecord>,
-        uses_each_build: bool,
-        pins: &BTreeMap<&str, usize>,
+        of_channel: &[&Generated],
+        pins: &BTreeMap<String, String>,
+        hides: bool,
     ) -> bool {
-        let of_channel = self
-            .records
-            .iter()
-            .map(|record| (Source::Conda, record.clone()));
-        let of_project = before
-            .values()
-            .filter(|record| self.records.iter().all(|of| of.sha256 != record.sha256));
-        let of_project = of_project.map(|record| (Source::Github, record.clone()));
-        let mut candidates: Vec<(Source, PackageRecord)> = of_channel.chain(of_project).collect();
-        let mut new = BTreeSet::new();
-        for generated in builds {
-            let package = package(
-                generated.name,
-                &self.upstream[generated.name],
-                generated.version,
-                &generated.origin,
-            );
-            let folder = tempfile::TempDir::new().expect("tempdir");
-            let (_, record) = package.write(folder.path());
-            let record: PackageRecord = serde_json::from_value(record).expect("record");
-            new.insert(sha256(&record));
-            candidates.push((Source::Cran, record));
-        }
-        let own: BTreeSet<String> = candidates
-            .iter()
-            .filter(|(source, _)| *source != Source::Conda)
-            .map(|(_, record)| record.name.as_normalized().to_string())
-            .collect();
-        let is_built = |name: &str| builds.iter().any(|generated| generated.name == name);
-        candidates.retain(|(source, record)| {
+        let is_of_forge =
+            |record: &PackageRecord| self.records.iter().any(|of| of.sha256 == record.sha256);
+        let mut own: Vec<PackageRecord> = Vec::new();
+        for record in set.before.values().filter(|record| !is_of_forge(record)) {
             let name = record.name.as_normalized();
-            let is_own = *source != Source::Conda;
-            let is_new = new.contains(&sha256(record));
-            let pin = pins.get(name).map(|version| VERSIONS[*version]);
-            if pin.is_some_and(|version| record.version.to_string() != version) {
-                return false;
+            let is_root = set.roots.contains(name);
+            let build = builds.iter().find(|generated| generated.name == name);
+            let is_same =
+                build.is_some_and(|of| VERSIONS[of.version] == record.version.to_string());
+            if !(is_root || is_same) {
+                own.push(record.clone());
             }
-            let Some((made_by, request)) = wanted.get(name) else {
-                return is_own || !own.contains(name);
-            };
-            let has_source = match request.source {
-                // A newer build can take the place of a dependency of an earlier install.
-                Source::Conda if *made_by != install => is_own || !own.contains(name),
-                Source::Conda => !is_own,
-                Source::Cran if *made_by == install && !is_built(name) => !is_own,
-                _ if *made_by == install => is_new,
-                Source::Cran | Source::Github | Source::Pypi => is_own || !own.contains(name),
-            };
-            has_source && self.is_version_of(request, record)
-        });
-        if uses_each_build {
-            let is_new = |record: &PackageRecord| new.contains(&sha256(record));
-            let made: BTreeSet<String> = candidates
-                .iter()
-                .filter(|(_, record)| is_new(record))
-                .map(|(_, record)| record.name.as_normalized().to_string())
-                .collect();
-            // A request of the project can exclude the version of a build.
-            if made.len() < builds.len() {
-                return false;
-            }
-            candidates.retain(|(_, record)| {
-                is_new(record) || !made.contains(record.name.as_normalized())
-            });
         }
+        for generated in builds {
+            own.push(self.planned_record(generated));
+        }
+        let is_visible = |record: &&PackageRecord| {
+            let name = record.name.as_normalized();
+            let is_build = builds.iter().any(|of| of.name == name);
+            let mut own = own.iter().filter(|of| of.name.as_normalized() == name);
+            !(is_build && (hides || set.roots.contains(name)))
+                && !own.any(|own| own.version == record.version)
+        };
+        let of_forge = self.records.iter().filter(is_visible).map(|record| {
+            let mut record = record.clone();
+            // The set must also have what the release on CRAN needs.
+            let is_it = |of: &&&Generated| {
+                of.name == record.name.as_normalized()
+                    && record.version.to_string() == VERSIONS[of.version]
+            };
+            if let Some(of) = of_channel.iter().find(is_it) {
+                record
+                    .depends
+                    .extend(run_needs(&self.upstream[of.name], of.version));
+            }
+            record
+        });
+        let mut candidates: Vec<PackageRecord> = of_forge.collect();
+        candidates.extend(own.iter().cloned());
+        candidates.retain(|record| {
+            let name = record.name.as_normalized();
+            let specifier = set.specifiers.get(name);
+            let pin = pins.get(name);
+            specifier.is_none_or(|of| matches(&format!("{name} {of}"), record))
+                && pin.is_none_or(|of| {
+                    let version = record.version.to_string();
+                    let of_base = self.base.get(name).map(|version| VERSIONS[*version]);
+                    *of == version || of_base == Some(version.as_str())
+                })
+        });
         // The wheels do not depend on what the build gives.
-        let conda = wanted
-            .values()
-            .filter(|(_, request)| request.source != Source::Pypi);
-        let next = builds
-            .iter()
-            .map(|generated| generated.name)
-            .chain(conda.map(|(_, request)| request.name))
-            .map(ToString::to_string)
+        let next = set
+            .specifiers
+            .keys()
+            .filter(|name| !name.starts_with("p-"))
+            .chain(
+                pins.keys()
+                    .filter(|name| self.base.contains_key(name.as_str())),
+            )
+            .cloned()
             .collect();
         is_solvable(&candidates, next, &mut BTreeMap::new())
     }
+}
+
+/// The programs that `install` starts: `generate` gives the folder `RECIPES`, and `the_builder` is
+/// the builder.
+fn write_scripts(world: &World) {
+    let executable = std::env::current_exe().expect("test executable");
+    world.script(
+        "rattler-build",
+        &format!(
+            "printf '%s\\n' \"$@\" > \"$root/build.args\"\nexport BUILD_ARGS=\"$root/build.args\"\nexport HOSTS=\"$root/hosts.d\"\nmkdir -p \"$HOSTS\"\nexec '{}' --exact random::the_builder --ignored --nocapture\n",
+            executable.display()
+        ),
+    );
+    world.script(
+        "inflexa-r-recipes",
+        "while [ \"$1\" != --out ]; do shift; done\nmkdir -p \"$2\"\ncp -R \"$root/recipes.d/.\" \"$2/\"\ncat \"$root/report.json\"\n",
+    );
+}
+
+/// What one install asks the solver for.
+struct Set<'a> {
+    specifiers: &'a BTreeMap<String, String>,
+    /// The requests of this install.
+    roots: BTreeSet<&'a str>,
+    before: &'a BTreeMap<String, PackageRecord>,
+}
+
+fn empty_pins() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
+fn versions(records: &BTreeMap<String, PackageRecord>) -> BTreeMap<String, String> {
+    records
+        .iter()
+        .map(|(name, record)| (name.clone(), record.version.to_string()))
+        .collect()
 }
 
 /// The conda packages of an environment in a lockfile.
@@ -956,7 +1502,7 @@ fn locked_wheels(
 }
 
 fn is_solvable<'a>(
-    candidates: &'a [(Source, PackageRecord)],
+    candidates: &'a [PackageRecord],
     mut next: Vec<String>,
     chosen: &mut BTreeMap<String, &'a PackageRecord>,
 ) -> bool {
@@ -967,7 +1513,7 @@ fn is_solvable<'a>(
     if let Some(record) = chosen.get(name) {
         return matches(&requirement, record) && is_solvable(candidates, next, chosen);
     }
-    for (_, record) in candidates {
+    for record in candidates {
         if record.name.as_normalized() == name && matches(&requirement, record) {
             chosen.insert(name.to_string(), record);
             let mut all = next.clone();
@@ -990,14 +1536,49 @@ fn least_version(requirement: &str) -> &'static str {
         .unwrap_or(VERSIONS[0])
 }
 
+/// The `host` requirements of the recipe of a version.
+fn host_needs(upstream: &Upstream, version: usize) -> Vec<String> {
+    let mut needs = upstream.depends[version].clone();
+    needs.push(format!("r-base =={R_BASE}"));
+    needs
+}
+
+/// The `run` requirements of the recipe of a version.
+fn run_needs(upstream: &Upstream, version: usize) -> Vec<String> {
+    let mut needs = host_needs(upstream, version);
+    needs.retain(|need| !upstream.linking[version].contains(requirement_name(need)));
+    needs
+}
+
+/// The package of the channel.
 fn release(name: &str, upstream: &Upstream, version: usize) -> Pkg {
-    package(name, upstream, version, &origin(Source::Conda, ""))
+    let mut package = package(name, upstream, version, &origin(Source::Conda, ""));
+    let series = match upstream.releases[version] {
+        Release::Same => ">=4.6,<4.7",
+        Release::OtherR => ">=4.5,<4.6",
+        Release::Strict => {
+            if let Some(first) = package.depends.first_mut() {
+                *first = format!("{} >=2.0", requirement_name(first));
+            }
+            ">=4.6,<4.7"
+        }
+        Release::Loose => {
+            for need in &mut package.depends {
+                *need = requirement_name(need).to_string();
+            }
+            ">=4.6,<4.7"
+        }
+    };
+    package.depends.push(format!("r-base {series}"));
+    package
 }
 
 fn package(name: &str, upstream: &Upstream, version: usize, origin: &str) -> Pkg {
+    let linking = &upstream.linking[version];
     let depends: Vec<&str> = upstream.depends[version]
         .iter()
         .map(String::as_str)
+        .filter(|need| !linking.contains(requirement_name(need)))
         .collect();
     let package = pkg(name, VERSIONS[version])
         .depends(&depends)
@@ -1048,16 +1629,20 @@ impl Request {
 
 #[test]
 fn random_installs_give_the_packages_of_their_requests() {
-    let cases: Vec<u64> = std::env::var("INSTALL_CASES").map_or_else(
+    let cases: Vec<(u64, Shape)> = std::env::var("INSTALL_CASES").map_or_else(
         |_| {
-            CASES
-                .chain(FOUND)
-                .chain(GIVES_WAY..GIVES_WAY + 10)
+            let new = CASES.chain(FOUND_LINKING).chain(GIVES_WAY..GIVES_WAY + 10);
+            let new = new.chain(KEEPS_COMMIT..KEEPS_COMMIT + 20);
+            let new = new.map(|seed| (seed, shape_of(seed)));
+            let found = |shape| FOUND.map(move |seed| (seed, shape));
+            new.chain(found(Shape::Builds))
+                .chain(found(Shape::Channels))
                 .collect()
         },
         |range| {
             let (first, last) = range.split_once("..").expect("<first>..<last>");
-            (first.parse().expect("first case")..last.parse().expect("last case")).collect()
+            let range = first.parse().expect("first case")..last.parse().expect("last case");
+            range.map(|seed| (seed, shape_of(seed))).collect()
         },
     );
     let next = AtomicUsize::new(0);
@@ -1070,39 +1655,26 @@ fn random_installs_give_the_packages_of_their_requests() {
                 let routes = Routes::default();
                 let address = serve(&routes);
                 loop {
-                    let Some(seed) = cases.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    let case = cases.get(next.fetch_add(1, Ordering::Relaxed));
+                    let Some((seed, shape)) = case.copied() else {
                         return;
                     };
                     let mut count = Count::default();
-                    let mut case = Case::new(*seed, &address, &routes);
+                    let mut case = Case::new(seed, shape, &address, &routes);
                     if let Err(failure) = case.run(&mut count) {
-                        let text = format!("case {seed}\n{}{failure}", case.log);
+                        let text = format!("case {seed} ({shape:?})\n{}{failure}", case.log);
                         failures.lock().expect("failures").push(text);
                     }
-                    let mut total = total.lock().expect("count");
-                    total.installed += count.installed;
-                    total.conflict += count.conflict;
-                    total.impossible += count.impossible;
-                    total.old_request.extend(count.old_request);
-                    total.new_dependency.extend(count.new_dependency);
-                    total.moved += count.moved;
+                    total.lock().expect("count").add(&count);
                 }
             });
         }
     });
-    let mut total = total.into_inner().expect("count");
-    total.old_request.sort_unstable();
-    total.new_dependency.sort_unstable();
-    println!(
-        "{} cases: {} installs, {} conflicts in `plan`, {} requests that no set of packages satisfies",
-        cases.len(),
-        total.installed,
-        total.conflict,
-        total.impossible,
-    );
-    println!("limit of I13: cases {:?}", total.old_request);
-    println!("limit of I48: cases {:?}", total.new_dependency);
-    println!("a dependency gave way: {} installs", total.moved);
+    let total = total.into_inner().expect("count");
+    println!("{} cases", cases.len());
+    for (path, count) in total.paths() {
+        println!("{count} {path}");
+    }
     let mut failures = failures.into_inner().expect("failures");
     failures.sort_by_key(String::len);
     assert!(
@@ -1112,16 +1684,49 @@ fn random_installs_give_the_packages_of_their_requests() {
         failures.join("\n\n")
     );
     if std::env::var_os("INSTALL_CASES").is_none() {
-        // A new case at a limit can be a fault. Find its cause before you add it here.
-        assert_eq!(total.old_request, [21]);
-        assert_eq!(total.new_dependency, [5711]);
-        assert!(total.moved > 1);
-        // Without this, a fault of the test that stops each install looks like a success.
-        assert!(total.installed > 4 * (total.conflict + total.impossible));
+        // A path that no case takes looks like a success.
+        for (path, count) in total.paths() {
+            assert!(count > 0, "no case has {path}");
+        }
+        assert!(total.installed > 4 * (total.conflict + total.refused));
     }
 }
 
-/// `rattler-build build`: the script of `Case::new` runs this test as a program.
+#[test]
+fn scenario_no_channel_has_the_version_that_host_needs() {
+    let world = World::new(&super::r_base(), &[pkg("r-headers", "1.0")]);
+    write_scripts(&world);
+    world.install("one", &["--conda", "r-headers"]);
+    let before = super::snapshot(&world.path("project/gen-1"));
+    let host = ["r-base", "r-headers >=2.0"];
+    let mut packages = Vec::new();
+    for (name, version, root) in [
+        ("r-demo", "1.0", json!("cran")),
+        ("r-headers", "2.0", json!(null)),
+    ] {
+        let host: &[&str] = if name == "r-demo" { &host } else { &["r-base"] };
+        let recipe = json!({
+            "name": name, "version": version, "arch": true, "origin": "", "host": host, "run": ["r-base"],
+        });
+        let file = world.path(RECIPES).join(name).join("recipe.yaml");
+        write_file(&file, recipe.to_string());
+        packages.push(json!({
+            "name": name, "version": version, "kind": "arch", "root": root, "unmapped": [],
+            "requirements": { "host": host, "run": ["r-base"] },
+        }));
+    }
+    let report = json!({ "schema": 1, "packages": packages, "report": [] });
+    write_file(&world.path("report.json"), report.to_string());
+    let plan = world.plan("two", &["--cran", "demo", "--conda", "r-headers"]);
+    assert_eq!(plan.code, 0, "{}", plan.doc);
+    let build = world.build("two");
+    assert_eq!(build.code, 1, "{}", build.doc);
+    assert!(build.stderr.contains("r-headers >=2.0"), "{}", build.stderr);
+    assert_eq!(super::snapshot(&world.path("project/gen-1")), before);
+    assert!(!world.path("project/gen-2").exists());
+}
+
+/// `rattler-build build`: the script of `write_scripts` runs this test as a program.
 #[test]
 #[ignore = "the program that `install build` starts"]
 fn the_builder() {
@@ -1133,42 +1738,42 @@ fn the_builder() {
         pairs.map(|pair| pair[1]).collect()
     };
     let output = Path::new(values("--output-dir")[0]);
-    let mut waiting: BTreeMap<String, Value> = BTreeMap::new();
-    for entry in fs::read_dir(values("--recipe-dir")[0]).expect("read recipes") {
-        let path = entry.expect("entry").path().join("recipe.yaml");
-        let recipe: Value =
-            serde_json::from_slice(&fs::read(path).expect("read recipe")).expect("parse recipe");
-        waiting.insert(recipe["name"].as_str().expect("name").to_string(), recipe);
-    }
-    let mut built: Vec<RepoDataRecord> = Vec::new();
+    let recipe = fs::read(values("--recipe")[0]).expect("read recipe");
+    let recipe: Value = serde_json::from_slice(&recipe).expect("parse recipe");
+    let name = recipe["name"].as_str().expect("name");
+    // The index of the output folder: a line has the path and the record of an archive.
+    let index = output.join("index");
+    let built = fs::read_to_string(&index).unwrap_or_default();
+    let mut lines: Vec<String> = built.lines().map(ToString::to_string).collect();
+    let built: Vec<RepoDataRecord> = lines
+        .iter()
+        .map(|line| {
+            let (path, record) = line.split_once(' ').expect("a path and a record");
+            let record = serde_json::from_str(record).expect("parse record");
+            repodata_record("output", path, record)
+        })
+        .collect();
     let channels: Vec<Vec<RepoDataRecord>> =
         values("--channel").into_iter().map(read_channel).collect();
-    while !waiting.is_empty() {
-        // The order knows the requirements of a recipe, and not the ones of a package of a channel.
-        let is_ready = |recipe: &Value| {
-            let mut depends = texts(&recipe["depends"]).into_iter();
-            depends.all(|requirement| !waiting.contains_key(requirement_name(&requirement)))
-        };
-        let next = waiting.iter().find(|(_, recipe)| is_ready(recipe));
-        let name = next.map(|(name, _)| name.clone()).expect("no cycle");
-        let recipe = waiting.remove(&name).expect("recipe");
-        let depends = texts(&recipe["depends"]);
-        solve(&built, &channels, &depends)
-            .unwrap_or_else(|err| panic!("cannot build `{name}`: {err}"));
-        let mut package = pkg(&name, recipe["version"].as_str().expect("version"))
-            .origin(recipe["origin"].as_str().expect("origin"));
-        package.depends = depends;
-        if recipe["arch"] == true {
-            package = package.arch();
-        }
-        let (archive, record) = package.write(output);
-        set_mode(&archive, 0o644);
-        built.push(repodata_record(
-            "output",
-            &archive.display().to_string(),
-            record,
-        ));
+    let host = solve(&built, &channels, &texts(&recipe["host"]))
+        .unwrap_or_else(|err| panic!("cannot build `{name}`: {err}"));
+    let host: Vec<String> = host
+        .iter()
+        .map(|record| &record.package_record)
+        .map(|package| format!("{} {}\n", package.name.as_normalized(), package.version))
+        .collect();
+    let hosts = std::env::var("HOSTS").expect("HOSTS");
+    write_file(&Path::new(&hosts).join(name), host.concat());
+    let mut package = pkg(name, recipe["version"].as_str().expect("version"))
+        .origin(recipe["origin"].as_str().expect("origin"));
+    package.depends = texts(&recipe["run"]);
+    if recipe["arch"] == true {
+        package = package.arch();
     }
+    let (archive, record) = package.write(output);
+    set_mode(&archive, 0o644);
+    lines.push(format!("{} {record}", archive.display()));
+    write_file(&index, lines.join("\n"));
 }
 
 fn texts(list: &Value) -> Vec<String> {
@@ -1192,8 +1797,13 @@ fn read_channel(url: &str) -> Vec<RepoDataRecord> {
         let index = Path::new(folder).join(subdir).join("repodata.json");
         let index: Value =
             serde_json::from_slice(&fs::read(index).expect("read index")).expect("parse index");
+        let place = index["info"]["base_url"].as_str().map_or_else(
+            || format!("{folder}/{subdir}/"),
+            |url| url.trim_start_matches("file://").to_string(),
+        );
         for (file, record) in index["packages.conda"].as_object().expect("records") {
-            let path = format!("{folder}/{subdir}/{file}");
+            let path = format!("{place}{file}");
+            assert!(Path::new(&path).exists(), "no archive `{path}`");
             records.push(repodata_record(url, &path, record.clone()));
         }
     }
@@ -1205,7 +1815,7 @@ fn solve(
     built: &[RepoDataRecord],
     channels: &[Vec<RepoDataRecord>],
     depends: &[String],
-) -> Result<(), rattler_solve::SolveError> {
+) -> Result<Vec<RepoDataRecord>, rattler_solve::SolveError> {
     let specs = depends
         .iter()
         .map(|depend| MatchSpec::from_str(depend, ParseStrictness::Lenient).expect("requirement"))
@@ -1227,5 +1837,6 @@ fn solve(
         excluded_candidates: Default::default(),
         cancellation_token: None,
     };
-    rattler_solve::resolvo::Solver.solve(task).map(|_| ())
+    let solved = rattler_solve::resolvo::Solver.solve(task)?;
+    Ok(solved.records)
 }
