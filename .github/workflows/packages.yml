@@ -414,7 +414,8 @@ jobs:
 
           has_work="$(jq -r '.has_work' "${RUNNER_TEMP}/plan/plan.json")"
           arm64_waits="$(jq -r '.counts.noarch != 0' "${RUNNER_TEMP}/plan/plan.json")"
-          planned_locked="$(jq -r '.planned_locked_archives | length' "${RUNNER_TEMP}/plan/plan.json")"
+          planned_locked="$(jq -r '.planned_locked_archives
+            | if type == "array" then length else error("plan.json has no planned_locked_archives") end' "${RUNNER_TEMP}/plan/plan.json")"
           {
             echo "channel_url=${channel_url}"
             echo "has_work=${has_work}"
@@ -709,7 +710,7 @@ jobs:
     concurrency:
       group: inflexa-builder-arm64
       cancel-in-progress: false
-    outputs:
+    outputs: &build_arm64_outputs
       linux_aarch64_manifest_sha256: ${{ steps.build.outputs.linux_aarch64_manifest_sha256 }}
       reconciled_manifest_sha256: ${{ steps.build.outputs.reconciled_manifest_sha256 }}
     env:
@@ -886,9 +887,7 @@ jobs:
     concurrency:
       group: inflexa-builder-arm64
       cancel-in-progress: false
-    outputs:
-      linux_aarch64_manifest_sha256: ${{ steps.build.outputs.linux_aarch64_manifest_sha256 }}
-      reconciled_manifest_sha256: ${{ steps.build.outputs.reconciled_manifest_sha256 }}
+    outputs: *build_arm64_outputs
     env:
       # Empty: this job does not wait for build-amd64, thus the artifacts of build-amd64 do not exist yet.
       HAS_NOARCH: ""
@@ -931,15 +930,13 @@ jobs:
             exit 0
           fi
 
-          for digest in ${LINUX_64_BINARIES} ${LINUX_AARCH64_BINARIES}; do
-            [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::not a digest: ${digest}"; exit 1; }
-          done
-          [[ "$(wc -w <<<"${LINUX_64_BINARIES} ${LINUX_AARCH64_BINARIES}")" -eq 4 ]] \
-            || { echo "::error::the digest of a binary is absent"; exit 1; }
+          digests="${LINUX_64_BINARIES} ${LINUX_AARCH64_BINARIES}"
+          [[ "${digests}" =~ ^[0-9a-f]{64}( [0-9a-f]{64}){3}$ ]] \
+            || { echo "::error::not the digests of the four binaries: ${digests}"; exit 1; }
 
           # Each file is an input, thus a new file needs no change here. The exceptions are the lists of the R
-          # packages, the documents, and `crates/`: the digests of the two binaries stand for the code.
-          inputs=(. ':(exclude)r-sources.toml' ':(exclude)r-lock.json' ':(exclude)crates' ':(exclude)openspec' ':(exclude)*.md')
+          # packages and the documents. The digests of the binaries stand for the Rust compiler.
+          inputs=(. ':(exclude)r-sources.toml' ':(exclude)r-lock.json' ':(exclude)openspec' ':(exclude)*.md')
 
           # find_run <record>: print the URL of a run that wrote the record. Each workflow run can upload an
           # artifact with this name. Thus the run must be a dispatch of this workflow, at a commit of the

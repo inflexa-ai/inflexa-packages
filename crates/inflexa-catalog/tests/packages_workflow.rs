@@ -106,7 +106,6 @@ impl Sandbox {
             .env("INFLEXA_BUILDER_CACHE", self.temp("cache"))
             .env("INFLEXA_PKG_SHA256", "digest")
             .env("INFLEXA_CATALOG_SHA256", "digest")
-            .env("NOARCH_MANIFEST_SHA256", "digest")
             .env("CHANNEL_URL", "https://packages.inflexa.dev")
             .envs(env.iter().copied())
             .output()
@@ -147,7 +146,11 @@ fn a_failed_package_gate_keeps_the_packages_of_a_dry_run_and_stops_a_run_that_pu
             sandbox.script("scripts/dag-ci/build.sh", BUILD_STUB);
             let gate = format!("#!/bin/sh\nexit {gate_code}\n");
             sandbox.script("scripts/dag-ci/gate.sh", &gate);
-            let env = [("PUBLISH_MODE", mode), ("HAS_NOARCH", has_noarch)];
+            let env = [
+                ("PUBLISH_MODE", mode),
+                ("HAS_NOARCH", has_noarch),
+                ("NOARCH_MANIFEST_SHA256", "digest"),
+            ];
             let run = sandbox.run(job, build_step, &env);
             assert_eq!(run.code, Some(step_code), "{case}: {}", run.text);
             let args = fs::read_to_string(sandbox.temp("build-args")).expect("build arguments");
@@ -455,9 +458,7 @@ impl Dispatch<'_> {
         let succeeded = ancestors(workflow, name)
             .iter()
             .all(|job| results[job] == "success");
-        let holds = Expression::eval(condition, &|token| {
-            self.lookup(workflow, token, &needs, results)
-        });
+        let holds = Expression::eval(condition, &|token| self.lookup(token, &needs, results));
         if !holds.holds() || (implicit_success && !succeeded) {
             return "skipped".to_string();
         }
@@ -465,13 +466,7 @@ impl Dispatch<'_> {
         fixed.map_or("success", |(_, result)| *result).to_string()
     }
 
-    fn lookup(
-        &self,
-        workflow: &Value,
-        token: &str,
-        needs: &[String],
-        results: &BTreeMap<String, String>,
-    ) -> Term {
+    fn lookup(&self, token: &str, needs: &[String], results: &BTreeMap<String, String>) -> Term {
         let text = match token {
             "cancelled()" => return Term::Bool(false),
             "github.event_name" => self.event,
@@ -484,10 +479,6 @@ impl Dispatch<'_> {
                 };
                 let job = *job;
                 assert!(needs.iter().any(|need| need == job), "no `needs`: {token}");
-                if let ["outputs", output] = field {
-                    let outputs = &workflow["jobs"][job]["outputs"];
-                    assert!(outputs[*output].is_string(), "no output: {token}");
-                }
                 let complete = results[job] == "success" || self.outputs_set.contains(&job);
                 match (job, field) {
                     (_, ["result"]) => results[job].as_str(),
@@ -743,14 +734,14 @@ fn only_the_arm64_build_that_waits_reads_the_artifacts_of_build_amd64() {
     ] {
         let case = format!("{job}, noarch {has_noarch:?}");
         let sandbox = Sandbox::new();
-        let env = &sandbox.workflow["jobs"][job]["env"];
+        let env_of_job = &sandbox.workflow["jobs"][job]["env"];
         let waits = job == "build-arm64";
         let expected = if waits {
             "${{ needs.build-amd64.outputs.has_noarch }}"
         } else {
             ""
         };
-        assert_eq!(env["HAS_NOARCH"].as_str(), Some(expected), "{case}");
+        assert_eq!(env_of_job["HAS_NOARCH"].as_str(), Some(expected), "{case}");
 
         let lookup = |token: &str| {
             assert_eq!(token, "env.HAS_NOARCH", "{case}");
@@ -774,7 +765,11 @@ fn only_the_arm64_build_that_waits_reads_the_artifacts_of_build_amd64() {
 
         sandbox.script("scripts/dag-ci/build.sh", BUILD_STUB);
         sandbox.script("scripts/dag-ci/gate.sh", "#!/bin/sh\nexit 0\n");
-        let env = [("PUBLISH_MODE", "production"), ("HAS_NOARCH", has_noarch)];
+        let mut env = vec![("PUBLISH_MODE", "production"), ("HAS_NOARCH", has_noarch)];
+        assert_eq!(!env_of_job["NOARCH_MANIFEST_SHA256"].is_null(), waits);
+        if waits {
+            env.push(("NOARCH_MANIFEST_SHA256", "digest"));
+        }
         let run = sandbox.run(job, build_step, &env);
         assert_eq!(run.code, Some(0), "{case}: {}", run.text);
         let args = fs::read_to_string(sandbox.temp("build-args")).expect("build arguments");
@@ -808,6 +803,10 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
                 continue;
             }
             let key = step["with"]["shared-key"].as_str().expect("shared-key");
+            let name = name.as_str().expect("name of a job");
+            let in_pull_request = ["test", "project-install"].contains(&name);
+            let save_if = in_pull_request.then_some("${{ github.event_name != 'pull_request' }}");
+            assert_eq!(step["with"]["save-if"].as_str(), save_if, "{name}");
             let build = steps
                 .iter()
                 .filter_map(|step| step["run"].as_str())
@@ -824,11 +823,16 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
                 build.retain(|arg| !["inflexa-pkg", "inflexa-catalog"].contains(arg));
             }
             builds.entry(key).or_default().insert(build);
-            jobs.push((name.as_str().expect("name of a job"), key));
+            jobs.push((name, key));
         }
     }
     for (key, builds) in builds {
         assert_eq!(builds.len(), 1, "{key}: {builds:?}");
+    }
+    let paths: Vec<String> =
+        yaml_serde::from_value(sandbox.workflow["on"]["push"]["paths"].clone()).expect("paths");
+    for file in ["Cargo.toml", "Cargo.lock"] {
+        assert!(paths.iter().any(|path| path == file), "{file}");
     }
     let expected = [
         ("test", "static-binaries"),
@@ -838,6 +842,23 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
         ("plan", "recipe-tools"),
     ];
     assert_eq!(jobs, expected);
+}
+
+/// Run the step that plans, with a `dag-plan` that writes the fields `plan` into `plan.json`.
+fn run_plan(sandbox: &Sandbox, plan: &str) -> StepRun {
+    sandbox.script("path/cargo", "#!/bin/sh\nexit 0\n");
+    let log = "#!/bin/sh\necho \"$*\" >> \"${RUNNER_TEMP}/commands\"\n";
+    sandbox.script("target/release/inflexa-r-recipes", log);
+    let catalog = format!(
+        r#"{log}[ "$1" = "dag-plan" ] || exit 0
+mkdir -p "${{RUNNER_TEMP}}/plan"
+echo '{{"has_work": true, {plan}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
+"#
+    );
+    sandbox.script("target/release/inflexa-catalog", &catalog);
+    let env = [("PUBLISH_MODE", "dry-run"), ("TEST_PREFIX", "")];
+    let step = "Validate dispatch parameters and plan absent DAG";
+    sandbox.run("plan", step, &env)
 }
 
 #[test]
@@ -861,19 +882,7 @@ fn the_plan_tells_if_arm64_waits_and_counts_the_packages_of_the_lock() {
         ),
     ] {
         let sandbox = Sandbox::new();
-        sandbox.script("path/cargo", "#!/bin/sh\nexit 0\n");
-        sandbox.script("target/release/inflexa-r-recipes", "#!/bin/sh\nexit 0\n");
-        let catalog = format!(
-            r#"#!/bin/sh
-[ "$1" = "dag-plan" ] || exit 0
-mkdir -p "${{RUNNER_TEMP}}/plan"
-echo '{{"has_work": true, {plan}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
-"#
-        );
-        sandbox.script("target/release/inflexa-catalog", &catalog);
-        let env = [("PUBLISH_MODE", "dry-run"), ("TEST_PREFIX", "")];
-        let step = "Validate dispatch parameters and plan absent DAG";
-        let run = sandbox.run("plan", step, &env);
+        let run = run_plan(&sandbox, plan);
         assert_eq!(run.code, Some(0), "{plan}: {}", run.text);
         for (name, value) in [
             ("arm64_waits", arm64_waits),
@@ -885,6 +894,22 @@ echo '{{"has_work": true, {plan}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
             let expected = format!("${{{{ steps.plan.outputs.{name} }}}}");
             assert_eq!(output, Some(expected.as_str()));
         }
+    }
+}
+
+#[test]
+fn a_plan_without_the_list_of_the_locked_packages_stops_the_run() {
+    for list in ["", r#", "planned_locked_archives": null"#] {
+        let plan = format!(r#""counts": {{"noarch": 0}}{list}"#);
+        let run = run_plan(&Sandbox::new(), &plan);
+        assert_eq!(run.code, Some(5), "{plan}: {}", run.text);
+        assert!(
+            run.text
+                .contains("plan.json has no planned_locked_archives"),
+            "{plan}: {}",
+            run.text
+        );
+        assert_eq!(run.outputs, "", "{plan}");
     }
 }
 
@@ -1036,7 +1061,6 @@ fn a_changed_input_of_the_catalog_gate_changes_its_key() {
     for file in [
         "r-sources.toml",
         "r-lock.json",
-        "crates/inflexa-pkg/src/main.rs",
         "openspec/specs/a/spec.md",
         "README.md",
     ] {
@@ -1053,6 +1077,7 @@ fn a_changed_input_of_the_catalog_gate_changes_its_key() {
         "scripts/dag-ci/common.sh",
         "images/Dockerfile",
         ".github/workflows/packages.yml",
+        "crates/inflexa-pkg/src/main.rs",
         "a/new/file",
     ] {
         records.write(file, "second");
@@ -1166,7 +1191,11 @@ fn a_run_with_other_input_files_does_not_count_as_a_pass() {
     let record =
         r#"{"artifacts": [{"name": "@NAME@", "expired": false, "workflow_run": {"id": 7}}]}"#;
     records.api("artifacts", record);
-    for file in [WORKFLOW, "scripts/dag-ci/gate.sh"] {
+    for file in [
+        WORKFLOW,
+        "scripts/dag-ci/gate.sh",
+        "crates/inflexa-pkg/src/main.rs",
+    ] {
         records.write(file, "forged");
         let forged = records.commit();
         records.write(file, "first");
@@ -1179,7 +1208,7 @@ fn a_run_with_other_input_files_does_not_count_as_a_pass() {
 }
 
 #[test]
-fn a_failed_search_leaves_no_output() {
+fn a_key_that_fails_leaves_no_output() {
     let mut records = Records::new();
     let one_digest = &ARM64_BINARIES[..64];
     for binaries in ["", " ", "a b", one_digest] {
@@ -1214,6 +1243,9 @@ fn passed_gates_connects_each_platform_to_its_own_values() {
         .find(|step| step["name"].as_str() == Some(FIND_RECORDS))
         .expect("the step of the search");
     assert_eq!(step["id"].as_str(), Some("records"));
+    // Without the history, no earlier commit is an ancestor, and each gate runs in full.
+    let checkout = &sandbox.steps("passed-gates")[0];
+    assert_eq!(checkout["with"]["fetch-depth"].as_u64(), Some(0));
     let env: BTreeMap<String, String> = yaml_serde::from_value(step["env"].clone()).expect("env");
     let binaries = |job: &str| {
         format!(
@@ -1269,6 +1301,30 @@ fn each_value_of_a_needed_job_exists() {
         }
     }
     assert!(found > 0);
+}
+
+#[test]
+fn the_build_step_writes_each_output_of_its_job() {
+    let sandbox = Sandbox::new();
+    let jobs = &sandbox.workflow["jobs"];
+    assert_eq!(
+        jobs["build-arm64"]["outputs"],
+        jobs["build-arm64-now"]["outputs"]
+    );
+    for job in ["build-amd64", "build-arm64"] {
+        let step = sandbox
+            .steps(job)
+            .iter()
+            .find(|step| step["id"].as_str() == Some("build"))
+            .expect("the build step");
+        let script = step["run"].as_str().expect("run");
+        for (name, value) in jobs[job]["outputs"].as_mapping().expect("outputs") {
+            let name = name.as_str().expect("name of an output");
+            let expected = format!("${{{{ steps.build.outputs.{name} }}}}");
+            assert_eq!(value.as_str(), Some(expected.as_str()), "{job}");
+            assert!(script.contains(&format!("\"{name}=")), "{job}: {name}");
+        }
+    }
 }
 
 #[test]
@@ -1349,6 +1405,12 @@ fn a_catalog_gate_omits_its_checks_only_for_a_run_that_passed() {
                     assert_eq!(ran, [NAME_RUN], "{case}");
                 }
             }
+        }
+        // GitHub sees a failed step with `continue-on-error` as a success, and then the record follows.
+        assert!(sandbox.workflow["jobs"][job]["continue-on-error"].is_null());
+        for step in sandbox.steps(job) {
+            let continues = !step["continue-on-error"].is_null();
+            assert_eq!(continues, step["name"].as_str() == Some(RECORD), "{job}");
         }
         let last = sandbox.steps(job).last().expect("last step");
         assert_eq!(last["name"].as_str(), Some(RECORD), "{job}");
