@@ -744,6 +744,53 @@ fn only_the_arm64_build_that_waits_reads_the_artifacts_of_build_amd64() {
 }
 
 #[test]
+fn the_jobs_of_one_rust_cache_build_the_same_packages() {
+    let sandbox = Sandbox::new();
+    let mut builds: BTreeMap<&str, BTreeSet<Vec<&str>>> = BTreeMap::new();
+    let mut jobs = Vec::new();
+    for (name, job) in sandbox.workflow["jobs"].as_mapping().expect("jobs") {
+        let Some(steps) = job["steps"].as_sequence() else {
+            continue;
+        };
+        for step in steps {
+            let uses = step["uses"].as_str().unwrap_or_default();
+            if !uses.starts_with("Swatinem/rust-cache@") {
+                continue;
+            }
+            let key = step["with"]["shared-key"].as_str().expect("shared-key");
+            let build = steps
+                .iter()
+                .filter_map(|step| step["run"].as_str())
+                .flat_map(str::lines)
+                .find(|line| line.trim().starts_with("cargo build"))
+                .expect("cargo build");
+            // The architecture is a part of the key.
+            let build = build
+                .split_whitespace()
+                .take_while(|arg| *arg != "--target");
+            let mut build: Vec<&str> = build.filter(|arg| *arg != "-p").collect();
+            // `inflexa-r-recipes` depends on the two other packages, thus the cache is the same with them.
+            if build.contains(&"inflexa-r-recipes") {
+                build.retain(|arg| !["inflexa-pkg", "inflexa-catalog"].contains(arg));
+            }
+            builds.entry(key).or_default().insert(build);
+            jobs.push((name.as_str().expect("name of a job"), key));
+        }
+    }
+    for (key, builds) in builds {
+        assert_eq!(builds.len(), 1, "{key}: {builds:?}");
+    }
+    let expected = [
+        ("test", "static-binaries"),
+        ("project-install", "recipe-tools"),
+        ("build-inflexa-pkg-amd64", "static-binaries"),
+        ("build-inflexa-pkg-arm64", "static-binaries"),
+        ("plan", "recipe-tools"),
+    ];
+    assert_eq!(jobs, expected);
+}
+
+#[test]
 fn the_plan_tells_if_arm64_waits() {
     // The last `plan.json` does not have the number.
     for (counts, arm64_waits) in [

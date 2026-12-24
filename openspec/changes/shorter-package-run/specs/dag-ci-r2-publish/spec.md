@@ -43,11 +43,11 @@ The hosted `passed-gates` job SHALL make one key for each platform from the plat
 - **THEN** `gate.sh packages` fails
 
 ### Requirement: The jobs that build the same binaries share one Rust cache
-The `test`, `build-inflexa-pkg-amd64`, and `build-inflexa-pkg-arm64` jobs SHALL build the same cargo packages and use the same `shared-key` of `rust-cache`, so that a dispatch of a new branch restores the cache that `main` has from its last push.
+The `test`, `build-inflexa-pkg-amd64`, and `build-inflexa-pkg-arm64` jobs SHALL build the same cargo packages and use the same `shared-key` of `rust-cache`, so that a dispatch of a new branch restores the cache that `main` has from its last push. A pull request SHALL NOT save these caches, because the caches of the pull requests fill the limit of the repository and evict the cache of `main`. `plan` and `project-install` SHALL use one more `shared-key`, because their builds have the same dependencies.
 
 #### Scenario: A new branch
 - **WHEN** a dispatch runs on a branch without a cache, and `main` has the cache of the same compiler and `Cargo.lock`
-- **THEN** the two jobs of the static binaries restore the cache of `main`
+- **THEN** `plan` and the two jobs of the static binaries restore the caches of `main`
 
 ## MODIFIED Requirements
 
