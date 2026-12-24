@@ -8,11 +8,10 @@ mod json;
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::write_file;
+use common::{write_executable, write_file};
 use elf_fixture::x86_64_elf;
 use goblin::elf::header;
 use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE, PkgError};
@@ -55,15 +54,10 @@ fn conda_record(prefix: &Path, name: &str, channel: &str, files: &[&str]) {
 }
 
 fn write_zone(prefix: &Path, first_line: &str) {
-    executable(
+    write_executable(
         &prefix.join("bin/zone"),
         &format!("#!/bin/sh\necho '{first_line}' >&2\necho '  what(): no zone' >&2\nkill -6 $$\n"),
     );
-}
-
-fn executable(path: &Path, text: &str) {
-    write_file(path, text);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
 }
 
 // A prefix with one failure of each kind: a conda library, a library of a wheel, a program, and a
@@ -85,7 +79,7 @@ fn env() -> Env {
     );
     write_zone(&prefix, "start");
     conda_record(&prefix, "orc", CONDA_FORGE, &["bin/zone"]);
-    executable(
+    write_executable(
         &prefix.join("bin/python"),
         &format!(
             "#!/bin/sh\ncase \"$4\" in docs.conf) cat >&2 <<'E'\n{TRACEBACK}\nE\nexit 1;; esac\n"
@@ -284,12 +278,12 @@ fn scenario_a_row_does_not_cover_the_same_output_with_another_library() {
             found.retain(|(found, _)| found.starts_with(target));
             found
         };
-        executable(path, &output("liba.so.1"));
+        write_executable(path, &output("liba.so.1"));
         let found = failure_of(&[]);
         assert_eq!(found.len(), 1, "{name}: {found:?}");
         let rows = [edited(row, "failure", &found[0].1)];
         assert_eq!(failure_of(&rows), [], "{name}: a copy of the detail");
-        executable(path, &output("libssl.so.3"));
+        write_executable(path, &output("libssl.so.3"));
         assert_eq!(failure_of(&rows).len(), 2, "{name}: another library");
     }
 }
@@ -303,14 +297,14 @@ async fn scenario_a_loader_error_before_the_time_limit_is_a_changed_failure() {
         &env.rows,
         toml::to_string(&json!({ "exception": rows })).expect("rows as TOML"),
     );
-    executable(&env.prefix.join("bin/python"), "#!/bin/sh\nexit 0\n");
+    write_executable(&env.prefix.join("bin/python"), "#!/bin/sh\nexit 0\n");
     let loader_error = "error while loading shared libraries: libssl.so.3: cannot open";
     for (line, stream, passes) in [
         ("cmd?", 1, true),
         (loader_error, 1, false),
         (loader_error, 2, false),
     ] {
-        executable(
+        write_executable(
             &env.prefix.join("bin/zone"),
             &format!("#!/bin/sh\necho '{line}' >&{stream}\nexec sleep 60\n"),
         );
@@ -319,7 +313,11 @@ async fn scenario_a_loader_error_before_the_time_limit_is_a_changed_failure() {
         request.cli_timeout = Duration::from_secs(2);
         request.exceptions = read_exceptions(&env.rows).expect("the row is valid");
         let result = run_load_check(request).await;
-        assert_eq!(result.is_ok(), passes, "stream {stream}: {line}");
+        assert_eq!(
+            result.is_ok(),
+            passes,
+            "stream {stream}: {line}: {result:?}"
+        );
         if let Err(err) = result {
             let text = err.to_string();
             assert!(text.contains(&format!("{failure}: {line}")), "{text}");
@@ -330,7 +328,7 @@ async fn scenario_a_loader_error_before_the_time_limit_is_a_changed_failure() {
 #[tokio::test]
 async fn scenario_a_row_for_the_time_limit_does_not_need_its_failure() {
     let env = env();
-    executable(&env.prefix.join("bin/python"), "#!/bin/sh\nexit 0\n");
+    write_executable(&env.prefix.join("bin/python"), "#!/bin/sh\nexit 0\n");
     let limit = "process timed out after 2s";
     let module_limit = "process timed out after 3s";
     let crash = "terminated by signal 6";
@@ -350,7 +348,7 @@ async fn scenario_a_row_for_the_time_limit_does_not_need_its_failure() {
         (module(limit), "exit 0", Some("has no failure `process")),
         (None, "exec sleep 60", Some(limit)),
     ] {
-        executable(
+        write_executable(
             &env.prefix.join("bin/zone"),
             &format!("#!/bin/sh\n{program}\n"),
         );

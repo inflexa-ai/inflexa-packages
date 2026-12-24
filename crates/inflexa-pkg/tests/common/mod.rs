@@ -10,6 +10,28 @@ pub fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::write(path, bytes).expect("write fixture file");
 }
 
+/// Linux does not start a file that a process has open for writing (`Text file busy`). A child
+/// that another test thread forks holds each open file of this process until it starts its program.
+/// Thus `sh` writes the file, and this process never has it open.
+#[cfg(unix)]
+#[allow(dead_code, reason = "some test files start no program")]
+pub fn write_executable(path: &Path, text: &str) {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    fs::create_dir_all(path.parent().expect("parent dir")).expect("create parent dirs");
+    let mut sh = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("run sh");
+    let mut stdin = sh.stdin.take().expect("stdin of sh");
+    stdin.write_all(text.as_bytes()).expect("write to sh");
+    drop(stdin);
+    assert!(sh.wait().expect("wait for sh").success());
+}
+
 #[cfg(unix)]
 pub fn running_as_root() -> bool {
     let euid = std::process::Command::new("id")
