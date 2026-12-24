@@ -34,11 +34,11 @@ plan ────────────────┤            │         
 
 ### Rules
 
-The tests of W1 to W9 go into `crates/inflexa-catalog/tests/packages_workflow.rs`. They evaluate the real `if` and `needs` of `packages.yml` with a small evaluator, also the implicit `success()` of GitHub.
+The tests of all rules but W11 are in `crates/inflexa-catalog/tests/packages_workflow.rs`. They evaluate the real `if` and `needs` of `packages.yml` with a small evaluator, also the implicit `success()` of GitHub.
 
 | Rule | Enforced by | Test | Findings |
 | --- | --- | --- | --- |
-| W1. `linux-aarch64` waits for `build-amd64` when the plan has one or more new `noarch` packages. | `build-arm64.if`, `build-arm64-now.if`, `plan.outputs.arm64_waits` | Plan with 1 and 379: only `build-arm64` runs, and `build-amd64` is an ancestor. | K1 |
+| W1. `linux-aarch64` waits for `build-amd64` when the plan has one or more new `noarch` packages. | `build-arm64.if`, `build-arm64-now.if`, `plan.outputs.arm64_waits` | Plan with 1: only `build-arm64` runs, and `build-amd64` is an ancestor. | K1 |
 | W2. `linux-aarch64` does not wait when the plan has no new `noarch` package. | the same lines | Plan with 0: only `build-arm64-now` runs, and `build-amd64` is not an ancestor. |  |
 | W3. Never do two arm64 jobs run. An absent answer of the plan selects the job that waits. | the same lines | `false`, `true`, and an absent output, with the null rule of GitHub. `plan.json` with 0, 1, and no number. | K1 |
 | W4. No builder starts before the pre-check passes, also for `build-arm64-now`. | `build-amd64.needs`, `build-arm64-now.needs` | Pre-check failed, cancelled, skipped: no build job runs. |  |
@@ -67,7 +67,7 @@ The gate JOB always runs. Only its steps are omitted, and its summary gives the 
 
 | Copy | Key | Writer | Invalid when | Maximum age |
 | --- | --- | --- | --- | --- |
-| Record of a passed gate (artifact, no content that a run uses) | platform + digest of the commit files (below) + SHA-256 of `inflexa-pkg` and `inflexa-catalog` | the catalog gate, after a full pass | one byte of an input changes | 30 days (`retention-days`), see question 2 |
+| Record of a passed gate (artifact, no content that a run uses) | platform + digest of the commit files (below) + SHA-256 of `inflexa-pkg` and `inflexa-catalog` | the catalog gate, after a full pass | one byte of an input changes | 30 days (`retention-days`), the decision of the user below |
 | Rust cache | command, OS, arch, `rustc`, `Cargo.lock` | a push to `main` or a dispatch, without an exact hit | GitHub evicts it, or a new Rust release | a miss costs time only |
 
 **The files in the key:** each file of the commit, but not `r-sources.toml`, `r-lock.json`, `crates/`, `openspec/`, and `*.md`. A new file is thus an input without a change of the workflow. The two digests cover `crates/`: the binaries are reproducible (runs 51334121262 and 51364746454 differ only in test files, and their two binaries have equal digests). So the gate runs again after a change of `pixi.lock`, `gate.sh`, `common.sh` (the digest of the `runtime` image is there), `images/`, `check-exceptions.toml`, `packages.yml`, the Rust compiler, or the code of the two programs.
@@ -87,7 +87,8 @@ The gate JOB always runs. Only its steps are omitted, and its summary gives the 
 | --- | --- | --- |
 | `passed-gates` (hosted) | read the artifact list, `actions: read` | yes |
 | The builders | that permission | no |
-| A person with write access | a record that does not come from a full gate: a tag, a branch, or a reverted commit | no (W10) |
+| A person with write access | a record that does not come from a full gate: a tag, a branch, or a reverted commit that changed an input file | no (W10) |
+| A person with write access and a commit in `main` | the same, with a reverted commit that changed only `crates/` | yes, a known gap of W10 (R1). `git diff` in `find_run` does not look at `crates/`. This gate does not examine the published packages. PR 2 closes the gap. |
 | A pull request or a fork | write a record that `main` accepts | no (W10) |
 
 ### The catalog gate: the decision

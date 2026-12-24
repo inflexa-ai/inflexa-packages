@@ -6,7 +6,7 @@
 ## 2. Two platforms at the same time
 
 - [x] 2.1 Test-first: evaluate the `if` and `needs` of the real workflow, and show that the implicit `success()` skips `publish` after a skipped job.
-- [x] 2.2 Add `noarch` to the outputs of `plan`, and add `build-arm64-now` with the steps of `build-arm64`.
+- [x] 2.2 Add `arm64_waits` to the outputs of `plan`, and add `build-arm64-now` with the steps of `build-arm64`.
 - [x] 2.3 Name each needed result in `publish` and `smoke-live`.
 - [x] 2.4 Tests W1 to W6 and W13.
 
