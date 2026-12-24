@@ -1,0 +1,7 @@
+Package: widgets
+Version: 1.0
+Title: Fixture
+Description: Fixture of the check for build paths.
+Author: Inflexa
+Maintainer: Inflexa <none@example.org>
+License: Apache License 2.0

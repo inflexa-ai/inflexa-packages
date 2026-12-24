@@ -8,11 +8,13 @@ repository.workspace = true
 description = "CI and repository tools for catalog validation, DAG planning, archive pre-caching, and manifest verification"
 
 [dependencies]
+bzip2.workspace = true
 clap.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 inflexa-pkg = { path = "../inflexa-pkg" }
+lzma-rust2.workspace = true
 rattler_conda_types.workspace = true
 rattler_digest.workspace = true
 rattler_lock.workspace = true

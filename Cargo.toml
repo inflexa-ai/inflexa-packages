@@ -16,6 +16,7 @@ repository = "https://github.com/inflexa-ai/inflexa-packages"
 [workspace.dependencies]
 astral-ini = "=0.0.1"
 async-trait = "0.1"
+bzip2 = "0.6"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 cyclonedx-bom = "0.9"
 deb822-fast = "0.2"
@@ -26,6 +27,7 @@ fs-err = "3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "fuel", "serde"] }
 jsonschema = { version = "=0.63.2", default-features = false }
 pep440_rs = "0.7"

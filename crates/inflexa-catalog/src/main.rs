@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use inflexa_catalog::build_channels::BuildChannels;
+use inflexa_catalog::build_paths::check_build_paths;
 use inflexa_catalog::cache_prep::{
     check_build_complete, check_built_environments, check_gate_json, check_local_lock,
     check_smoke_lock, collect_wave, fetch_locked_archives, find_built_conda,
@@ -458,6 +459,14 @@ struct CheckGateJsonArgs {
     path: PathBuf,
     #[arg(long)]
     enforce_share: bool,
+}
+
+#[derive(Parser)]
+struct CheckBuildPathsArgs {
+    #[arg(long)]
+    pkg_cache: PathBuf,
+    #[arg(long)]
+    specs: PathBuf,
 }
 
 #[derive(Parser)]
@@ -1001,6 +1010,13 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             };
             check_gate_json(&a.kind, &a.path, a.enforce_share)
         }
+        "check-build-paths" => {
+            let Some(a) = parse_sub_args::<CheckBuildPathsArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            println!("{}", check_build_paths(&a.pkg_cache, &a.specs)?);
+            Ok(())
+        }
         "write-s3-auth" => {
             let Some(a) = parse_sub_args::<WriteS3AuthArgs>(&cmd, args.collect())? else {
                 return Ok(());
@@ -1074,6 +1090,7 @@ Usage:
   inflexa-catalog select-smoke-target --platform <plat> --expected-out <path> --target-out <path> [--manifest <path>...] [--expect-archive <sd/fn>...]
   inflexa-catalog check-repodata (--subdir <sd> --path <path> [--label <l>] | --dir <dir> --expected <path>)
   inflexa-catalog check-gate-json --kind <extract|materialize|elf-audit|load-check> --path <path> [--enforce-share]
+  inflexa-catalog check-build-paths --pkg-cache <dir> --specs <path>
   inflexa-catalog write-s3-auth --out <path>"
         .to_string()
 }

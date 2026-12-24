@@ -1336,6 +1336,24 @@ async fn a_git_source_takes_the_patch_at_the_commit_of_the_catalog_only() {
     assert_eq!(source["patches"], serde_json::json!([AT_FIRST_USE]));
     assert_eq!(world.files("r-azimuth"), [AT_FIRST_USE, "recipe.yaml"]);
 
+    const URL: &str = "https://git.bioconductor.org/packages/azimuth";
+    let mut other = catalog(&[], &[]);
+    let files: &[(&str, &[u8])] = &[("DESCRIPTION", description.as_bytes())];
+    let commit = other.fake.add_git_repo(URL, files);
+    other.sources = format!(
+        "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[git]]\nname = \"Azimuth\"\nurl = \"{URL}\"\ncommit = \"{commit}\"\n"
+    );
+    other.packages = vec![serde_json::json!({
+        "name": "Azimuth",
+        "version": "0.5.1",
+        "source": { "git": { "name": "Azimuth", "url": URL, "commit": commit } },
+    })];
+    other.run().await.expect("generates");
+    let source = other.recipe("r-azimuth")["source"][0].clone();
+    assert_eq!(source["git"], URL);
+    assert_eq!(source["patches"], serde_json::json!([AT_FIRST_USE]));
+    assert_eq!(other.files("r-azimuth"), [AT_FIRST_USE, "recipe.yaml"]);
+
     let root = format!("me/azimuth@{COMMIT}");
     let report = world.ad_hoc_with_github(&[], &[&root]).await;
     let report = report.expect("generates").to_string();

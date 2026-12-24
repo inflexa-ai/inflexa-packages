@@ -1018,7 +1018,7 @@ if bash "${SCRIPT_DIR}/gate.sh" packages \
   exit 1
 fi
 grep -q "absent-rows.toml.*No such file" "${tmp_root}/absent-rows.log"
-grep -qF "gate.sh packages: these checks have no result: check-links elf-audit load-check" "${tmp_root}/absent-rows.log"
+grep -qF "gate.sh packages: these checks have no result: check-links build-paths elf-audit load-check" "${tmp_root}/absent-rows.log"
 
 # CF44 / C301 Point 2 proof: local built `.conda` archives MUST stage only in ephemeral
 # run-archives, NEVER inside persistent `${pixi_cache}/conda/`.
@@ -1191,11 +1191,11 @@ fi
 grep -q "symlink-escape" "${tmp_root}/kf33.err"
 
 # Negative checks: `bin/bad-soname` needs the absent `libabsent_gate.so.9`, and `bin/badload` prints an error of
-# the loader. One run must show the failures of the two checks, and must not accept a row for a package
-# that we build.
+# the loader. The R object `folder` of `r-fixture` holds the folder of its build. One run must show the
+# failures of the three checks, and must not accept a row for a package that we build.
 bad_checks_recipes="${tmp_root}/bad-checks-recipes"
 bad_checks_out="${tmp_root}/bad-checks-out"
-mkdir -p "${bad_checks_recipes}/dag-bad-soname" "${bad_checks_recipes}/dag-bad-load"
+mkdir -p "${bad_checks_recipes}/dag-bad-soname" "${bad_checks_recipes}/dag-bad-load" "${bad_checks_recipes}/r-fixture"
 cat > "${bad_checks_recipes}/dag-bad-soname/recipe.yaml" <<'YAML'
 package:
   name: dag-bad-soname
@@ -1243,6 +1243,38 @@ about:
   license: Apache-2.0
   summary: Fixture broken load-check package
 YAML
+cat > "${bad_checks_recipes}/r-fixture/recipe.yaml" <<'YAML'
+package:
+  name: r-fixture
+  version: "1.0.0"
+
+build:
+  number: 0
+  noarch: generic
+  script:
+  - |
+    mkdir -p fixture/R
+    cat > fixture/DESCRIPTION <<'EOF'
+    Package: fixture
+    Version: 1.0.0
+    Title: Fixture
+    Description: Fixture.
+    License: Apache-2.0
+    EOF
+    echo 'export(folder)' > fixture/NAMESPACE
+    echo 'folder <- R.home()' > fixture/R/folder.R
+    R CMD INSTALL --library="$PREFIX/lib/R/library" fixture
+
+requirements:
+  host:
+  - r-base
+  run:
+  - r-base
+
+about:
+  license: Apache-2.0
+  summary: Fixture R package with a path of its build
+YAML
 
 kg_build "$(stage_recipes "${bad_checks_recipes}")" "${bad_checks_out}" "${tmp_root}/bad-checks-build.log" \
   --noarch-build-platform "${native_platform}" || { cat "${tmp_root}/bad-checks-build.log" >&2; exit 1; }
@@ -1285,15 +1317,16 @@ if PATH="${docker_log_dir}:${PATH}" bash "${SCRIPT_DIR}/gate.sh" packages \
   --runtime-image "${runtime_image}" \
   --rattler-index "${rattler_index_bin}" \
   ${gate_bin_args[@]+"${gate_bin_args[@]}"} >"${tmp_root}/bad-checks.log" 2>&1; then
-  echo "error: two broken packages unexpectedly passed gate.sh packages" >&2
+  echo "error: three broken packages unexpectedly passed gate.sh packages" >&2
   exit 1
 fi
 for text in \
   "libabsent_gate.so.9" \
   "libbroken_load.so.1" \
+  "lib/R/library/fixture/R/fixture.rdb: the object \`folder\` holds /out/bld/rattler-build_r-fixture_" \
   "the exception for \`dag-bad-soname\` is refused: we build the package of this file" \
   "the exception for \`dag-bad-load\` is refused: we build the package of this file" \
-  "gate.sh packages: FAILED (${native_platform}, branch=local): elf-audit load-check"; do
+  "gate.sh packages: FAILED (${native_platform}, branch=local): build-paths elf-audit load-check"; do
   grep -qF -- "${text}" "${tmp_root}/bad-checks.log" || {
     cat "${tmp_root}/bad-checks.log" >&2
     echo "error: the gate did not print: ${text}" >&2
@@ -1944,7 +1977,7 @@ if bash "${SCRIPT_DIR}/gate.sh" packages \
   exit 1
 fi
 grep -qF "gate.sh packages: FAILED (${native_platform}, branch=local): check-links" "${tmp_root}/bad-link-packages.log" \
-  && grep -qF "gate.sh packages: these checks have no result: elf-audit load-check" "${tmp_root}/bad-link-packages.log" \
+  && grep -qF "gate.sh packages: these checks have no result: build-paths elf-audit load-check" "${tmp_root}/bad-link-packages.log" \
   || { cat "${tmp_root}/bad-link-packages.log" >&2; exit 1; }
 
 kill "${pypi_srv_pid}" 2>/dev/null || true
