@@ -1,0 +1,18 @@
+--- a/R/tbb-autodetected.R.in
++++ b/R/tbb-autodetected.R.in
+@@ -1,7 +1,13 @@
+ 
+ TBB_ENABLED <- @TBB_ENABLED@
+-TBB_LIB  <- "@TBB_LIB@"
+-TBB_INC  <- "@TBB_INC@"
++delayedAssign("TBB_LIB", local({
++   lib <- dirname(R.home())
++   if (file.exists(file.path(lib, "libtbb.so"))) lib else ""
++}))
++delayedAssign("TBB_INC", local({
++   include <- file.path(dirname(dirname(R.home())), "include")
++   if (dir.exists(file.path(include, "tbb"))) include else ""
++}))
+ TBB_CXXFLAGS <- "@TBB_CXXFLAGS@"
+ 
+ TBB_NAME <- "@TBB_NAME@"

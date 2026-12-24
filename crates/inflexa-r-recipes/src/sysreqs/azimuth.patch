@@ -1,0 +1,20 @@
+--- a/R/ui.R
++++ b/R/ui.R
+@@ -15,7 +15,7 @@
+ #'
+ NULL
+ 
+-AzimuthUI <- tagList(
++delayedAssign("AzimuthUI", tagList(
+   useShinyjs(),
+   includeCSS(path = GetCSS()),
+   dashboardPage(
+@@ -584,7 +584,7 @@
+       )
+     )
+   )
+-)
++))
+ 
+ 
+ #' 

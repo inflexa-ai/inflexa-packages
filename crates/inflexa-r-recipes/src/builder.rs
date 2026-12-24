@@ -51,6 +51,8 @@ pub struct PackageFacts<'a> {
     /// published recipe.
     pub mapped: &'a Mapped,
     pub published: Option<&'a Taken>,
+    /// The patches of the package source, in the order to apply.
+    pub patches: Vec<String>,
     pub license: &'a str,
     pub title: &'a str,
     pub description: &'a str,
@@ -88,7 +90,7 @@ pub(crate) fn parse_archive_name(file: &str) -> Option<(&str, r_description::Ver
 
 fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
     let package = facts.package;
-    let patches = copied(facts).map_or_else(Vec::new, |copied| copied.patches.clone());
+    let patches = &facts.patches;
     let mut sources = Vec::new();
     match &package.origin {
         Origin::Cran => {
@@ -141,6 +143,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                 GitSource {
                     git: format!("https://github.com/{repo}"),
                     rev: commit.clone(),
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -150,6 +153,7 @@ fn sources(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Vec<Source> {
                 GitSource {
                     git: url.clone(),
                     rev: commit.clone(),
+                    patches: patches.clone(),
                 }
                 .into(),
             );
@@ -549,6 +553,7 @@ mod tests {
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
             published: None,
+            patches: Vec::new(),
             license: "MIT + file LICENSE",
             title: "Implementation of a gluing operator",
             description: "An implementation of glue.\n",
@@ -604,6 +609,7 @@ mod tests {
                 needs_compilation: Some(false),
                 mapped: &Mapped::default(),
                 published: None,
+                patches: Vec::new(),
                 license: "MIT + file LICENSE",
                 title: "T",
                 description: "D.",
@@ -629,6 +635,7 @@ mod tests {
             needs_compilation: Some(true),
             mapped: &map_system_requirements("GNU make, C++17"),
             published: None,
+            patches: Vec::new(),
             license: "LGPL (>= 3)",
             title: "Differential gene expression analysis",
             description: "Estimate variance-mean dependence.",
@@ -697,6 +704,7 @@ mod tests {
             needs_compilation: Some(true),
             mapped: &Mapped::default(),
             published: None,
+            patches: Vec::new(),
             license: "GPL (>= 2)",
             title: "t",
             description: "d",
@@ -719,6 +727,7 @@ mod tests {
                 "cmake (>= 3.2.0) which is used only on Linux, nlopt (>= 2.7.0), pandoc",
             ),
             published: None,
+            patches: Vec::new(),
             license: "LGPL-3",
             title: "t",
             description: "d",
@@ -766,6 +775,7 @@ mod tests {
             needs_compilation: None,
             mapped: &Mapped::default(),
             published: None,
+            patches: Vec::new(),
             license: "GPL-2 | GPL-3",
             title: "t",
             description: "d",
@@ -777,6 +787,7 @@ mod tests {
             [Source::Git(GitSource {
                 git: "https://github.com/Danko-Lab/BayesPrism".to_string(),
                 rev: "19052052a6f30833b27e2148294459b0ba2f923e".to_string(),
+                patches: Vec::new(),
             })]
         );
         assert_eq!(
@@ -791,6 +802,7 @@ mod tests {
                 needs_compilation: Some(true),
                 mapped: &Mapped::default(),
                 published: None,
+                patches: Vec::new(),
                 license: "MIT",
                 title: "t",
                 description: "d",
@@ -828,6 +840,7 @@ mod tests {
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
             published: None,
+            patches: Vec::new(),
             license: "GPL (>= 3)",
             title: "t",
             description: "d",
@@ -856,6 +869,7 @@ mod tests {
             needs_compilation: Some(true),
             mapped: &map_system_requirements("libv8-dev (Debian) or v8-devel (Fedora)"),
             published: None,
+            patches: Vec::new(),
             license: "MIT",
             title: "t",
             description: "d",
@@ -885,6 +899,7 @@ mod tests {
             needs_compilation: Some(false),
             mapped: &Mapped::default(),
             published: None,
+            patches: Vec::new(),
             license: "MIT",
             title: "t",
             description: "d",
