@@ -782,7 +782,7 @@ fn keep_maximal_unused(
     Ok(())
 }
 
-fn map_gateway_error(err: GatewayError, target: &str) -> PkgError {
+pub(crate) fn map_gateway_error(err: GatewayError, target: &str) -> PkgError {
     PkgError::Network {
         target: target.to_string(),
         detail: format_error_chain(&err),

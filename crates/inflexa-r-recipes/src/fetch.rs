@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use flate2::read::{GzDecoder, MultiGzDecoder};
+use inflexa_catalog::r_lock::{PUBLISHED_SUBDIRS, published_channel_url};
 use inflexa_pkg::bounded::{Bounded, Budget, PastLimit, TarRefusal, refuse_records};
-use rattler_conda_types::Version;
+use inflexa_pkg::repodata::records_of;
+use rattler_conda_types::{Channel, RepoDataRecord, Subdir, Version};
 use rattler_digest::{Md5, Sha256};
 use reqwest::StatusCode;
 use tar::Archive;
@@ -148,6 +150,14 @@ pub trait Fetch: Send + Sync {
     /// Whether a GitHub or git source at its pinned commit has a `src`
     /// entry, of any type, in its package directory.
     async fn has_src(&self, origin: &Origin) -> FetchResult<bool>;
+
+    /// The records of the packages `names` of a published channel, in each of
+    /// `PUBLISHED_SUBDIRS`.
+    async fn published_records(
+        &self,
+        channel: &str,
+        names: &BTreeSet<String>,
+    ) -> FetchResult<Vec<RepoDataRecord>>;
 }
 
 pub fn map_fetch_error(target: &str, err: FetchError) -> RecipeError {
@@ -351,6 +361,25 @@ impl Fetch for HttpFetch {
                 Err(not_a_source(origin))
             }
         }
+    }
+
+    async fn published_records(
+        &self,
+        channel: &str,
+        names: &BTreeSet<String>,
+    ) -> FetchResult<Vec<RepoDataRecord>> {
+        let api = |detail: String| FetchError::Api(detail);
+        let cache = tempfile::tempdir().map_err(from_io)?;
+        let channel = Channel::from_url(url(published_channel_url(channel)));
+        let subdirs = PUBLISHED_SUBDIRS
+            .iter()
+            .map(|subdir| subdir.parse::<Subdir>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| api(err.to_string()))?;
+        let found = records_of(&[channel], &subdirs, names, cache.path())
+            .await
+            .map_err(|err| api(err.to_string()))?;
+        Ok(found.into_iter().flatten().collect())
     }
 }
 

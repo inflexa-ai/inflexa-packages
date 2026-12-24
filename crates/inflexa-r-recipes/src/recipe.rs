@@ -140,6 +140,36 @@ pub struct About {
     pub description: String,
 }
 
+impl Requirements {
+    /// The requirements that a solver can read before the build. The version
+    /// of a `pin_compatible` is the one of the host environment, thus only its
+    /// name stays.
+    pub fn for_solver(&self) -> SolverRequirements {
+        let plain = |requirements: &[String]| {
+            requirements
+                .iter()
+                .filter_map(|requirement| match requirement.strip_prefix("${{ ") {
+                    None => Some(requirement.clone()),
+                    Some(call) => call
+                        .strip_prefix("pin_compatible('")
+                        .and_then(|call| call.split_once('\''))
+                        .map(|(name, _)| name.to_string()),
+                })
+                .collect()
+        };
+        SolverRequirements {
+            host: plain(&self.host),
+            run: plain(&self.run),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SolverRequirements {
+    pub host: Vec<String>,
+    pub run: Vec<String>,
+}
+
 impl fmt::Display for Recipe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let yaml = serde_saphyr::to_string(self).map_err(|_| fmt::Error)?;

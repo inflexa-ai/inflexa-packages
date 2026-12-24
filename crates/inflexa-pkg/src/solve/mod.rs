@@ -24,7 +24,8 @@ pub(crate) use crate::lockfile::strip_url_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
-use crate::solve::conda::{CondaSolveInput, build_gateway, conda_root, solve_conda};
+use crate::solve::conda::{CondaSolveInput, conda_root, solve_conda};
+pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
 pub(crate) use crate::solve::pypi::pypi_names;
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
 pub use crate::solve::result::{

@@ -166,6 +166,20 @@ impl World {
         generate(&validate_request(&request)?, &self.fake).await
     }
 
+    /// An ad hoc run for CRAN roots, without a lock.
+    async fn ad_hoc(&self, roots: &[&str]) -> Result<GenerateReport, RecipeError> {
+        let request = GenerateRequest {
+            sources_path: None,
+            lock_path: None,
+            cran_roots: roots.iter().map(|root| root.to_string()).collect(),
+            bioc_roots: Vec::new(),
+            github_roots: Vec::new(),
+            channel: None,
+            out_dir: self.out(),
+        };
+        generate(&validate_request(&request)?, &self.fake).await
+    }
+
     async fn lock(&self) -> Result<LockReport, RecipeError> {
         std::fs::write(self.sources_path(), &self.sources).expect("r-sources.toml");
         let request = LockRequest {
@@ -1309,7 +1323,7 @@ async fn a_published_recipe_over_the_limit_is_refused() {
 }
 
 /// The `repodata.json.zst` of one subdir with the given records.
-fn index(records: &[(&str, &str, u64, u64, &str)]) -> Vec<u8> {
+fn index(subdir: &str, records: &[(&str, &str, u64, u64, &str)]) -> Vec<u8> {
     let packages: serde_json::Map<String, serde_json::Value> = records
         .iter()
         .map(|(name, version, build_number, timestamp, sha256)| {
@@ -1318,14 +1332,17 @@ fn index(records: &[(&str, &str, u64, u64, &str)]) -> Vec<u8> {
                 serde_json::json!({
                     "name": name, "version": version, "build": format!("r46_{build_number}"),
                     "build_number": build_number, "timestamp": timestamp, "sha256": sha256,
-                    "depends": [], "subdir": "linux-64"
+                    "depends": [], "subdir": subdir
                 }),
             )
         })
         .collect();
     let json = serde_json::json!({
-        "info": { "subdir": "linux-64" },
-        "packages": { "r-new-9.0-r46_0.tar.bz2": { "name": "r-new", "version": "9.0" } },
+        "info": { "subdir": subdir },
+        "packages": { "r-new-9.0-r46_0.tar.bz2": {
+            "name": "r-new", "version": "9.0", "build": "r46_0", "build_number": 0,
+            "sha256": "0".repeat(64), "depends": [], "subdir": subdir
+        } },
         "packages.conda": packages,
         "repodata_version": 1
     });
@@ -1353,7 +1370,7 @@ fn catalog(sources: &[Source<'_>], archives: &[Published<'_>]) -> World {
                 .collect();
             world.fake.documents.insert(
                 format!("https://conda.anaconda.org/{channel}/{subdir}/repodata.json.zst"),
-                index(&records),
+                index(subdir, &records),
             );
         }
     }
@@ -1496,4 +1513,146 @@ async fn a_new_row_pins_the_newest_published_recipe() {
     world.generate().await.expect("the lock is a valid input");
     let host = &world.recipe("r-bare")["requirements"]["host"];
     assert_eq!(*host, serde_json::json!(["r-base ==4.6.2", "zlib"]));
+}
+
+/// Spec: "An ad hoc package takes the published recipe", "The published recipe
+/// of an ad hoc package does not render", "A text that no rule matches", and
+/// "The requirements of a recipe".
+#[tokio::test]
+async fn an_ad_hoc_package_takes_the_newest_published_recipe() {
+    let with_text = |name, fields| Source {
+        fields,
+        ..compiled(name, "1.0")
+    };
+    let url =
+        |name: &str| format!("{{{{ cran_mirror }}}}/src/contrib/{name}_{{{{ version }}}}.tar.gz");
+    let (sodium_url, patched_url) = (url("sodium"), url("patched"));
+    let sodium = Template {
+        requirements: "  host:\n    - r-base\n    - libsodium\n    - imagemagick\n  run:\n    - r-base\n    - {{ pin_compatible('imagemagick', exact=True) }}\n",
+        ..cran_template(&sodium_url, "1.0")
+    };
+    let refused = Template {
+        requirements: "  host:\n    - {{ unknown('x') }}\n",
+        ..cran_template(ANY_URL, "1.0")
+    };
+    let patched = Template {
+        source: "  patches:\n    - old.patch\n",
+        ..cran_template(&patched_url, "1.0")
+    };
+    let archive = |name: &str, template: &Template<'_>| {
+        named_archive(
+            name,
+            "1.0",
+            &template.text(),
+            &[SCRIPT, LICENSE, ("old.patch", OLD)],
+        )
+    };
+    let published = |name, template| {
+        (
+            "conda-forge",
+            "linux-64",
+            name,
+            "1.0",
+            0,
+            archive(name, template),
+        )
+    };
+    let world = catalog(
+        &[
+            with_text(
+                "sodium",
+                "SystemRequirements: libsodium (>= 1.0.3)\nImports: dep (>= 1.0)\nLinkingTo: headers\n",
+            ),
+            with_text("refused", "SystemRequirements: Cargo, rustc, libxml2\n"),
+            with_text("patched", ""),
+            with_text("text", "SystemRequirements: CmdStan\n"),
+            Source {
+                files: &[],
+                ..compiled("dep", "1.1")
+            },
+            Source {
+                files: &[],
+                ..compiled("headers", "1.0")
+            },
+        ],
+        &[
+            published("r-sodium", &sodium),
+            published("r-refused", &refused),
+            published("r-patched", &patched),
+        ],
+    );
+    let report = world
+        .ad_hoc(&["sodium", "refused", "patched", "text"])
+        .await
+        .expect("generates");
+
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    let facts = |name: &str| {
+        let packages = json["packages"].as_array().expect("the packages");
+        let package = packages.iter().find(|package| package["name"] == name);
+        let package = package.expect("the package");
+        serde_json::json!([
+            package["requirements"]["host"],
+            package["requirements"]["run"],
+            package["unmapped"]
+        ])
+    };
+    assert_eq!(
+        facts("r-sodium"),
+        serde_json::json!([
+            [
+                "r-base ==4.6.2",
+                "r-dep >=1.0",
+                "r-headers",
+                "libsodium",
+                "imagemagick"
+            ],
+            ["r-base ==4.6.2", "r-dep >=1.0", "imagemagick"],
+            []
+        ])
+    );
+    assert_eq!(
+        facts("r-refused"),
+        serde_json::json!([
+            ["r-base ==4.6.2", "libxml2-devel", "zlib"],
+            ["r-base ==4.6.2"],
+            ["rust"]
+        ])
+    );
+    let text = report.to_string();
+    for needle in [
+        "note refused: no published recipe is pinned: r-refused: ",
+        "note patched: no published recipe is pinned: r-patched: the patch old.patch",
+        "note text: no rule knows its SystemRequirements: CmdStan",
+    ] {
+        assert!(text.contains(needle), "{needle:?} in: {text}");
+    }
+}
+
+/// Spec: "The published archive of an ad hoc package is another one".
+#[tokio::test]
+async fn an_ad_hoc_package_refuses_another_archive_than_its_pin() {
+    let url = "https://conda.anaconda.org/conda-forge/linux-64/r-demo-1.0-r46_0.conda";
+    let world = |archive: Vec<u8>| {
+        catalog(
+            &[compiled("demo", "1.0")],
+            &[("conda-forge", "linux-64", "r-demo", "1.0", 0, archive)],
+        )
+    };
+    let mut changed = world(usable("r-demo", "1.0"));
+    changed
+        .fake
+        .documents
+        .insert(url.to_string(), usable("r-demo", "1.1"));
+    for (world, needle) in [
+        (changed, "and its pin says"),
+        (
+            world(usable("r-other", "1.0")),
+            "the archive holds the package r-other",
+        ),
+    ] {
+        let err = world.ad_hoc(&["demo"]).await.expect_err("another archive");
+        assert!(matches!(err, RecipeError::Source(_)), "{err:?}");
+        assert!(err.to_string().contains(needle), "{needle:?} in: {err}");
+    }
 }
