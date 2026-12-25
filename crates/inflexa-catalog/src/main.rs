@@ -20,6 +20,7 @@ use inflexa_catalog::dag_common::{
 use inflexa_catalog::dag_plan::{
     check_plan_dir, compute_plan, read_build_order, write_plan_outputs,
 };
+use inflexa_catalog::image_sources::fetch_recipe_sources;
 use inflexa_catalog::lock::{verify_lock_file, write_lock_channel};
 use inflexa_catalog::manifest::{
     format_specs_for_platform, select_smoke_target, verify_manifests, write_manifest,
@@ -339,6 +340,19 @@ struct FetchSourcesArgs {
     out_dir: PathBuf,
     #[arg(long)]
     manifest_out: PathBuf,
+}
+
+#[derive(Parser)]
+struct FetchRecipeSourcesArgs {
+    /// A directory with the recipe folder of each package
+    #[arg(long = "recipes-dir", required = true)]
+    recipes_dirs: Vec<PathBuf>,
+    /// The lines `<sha256>  <url>  <source names>` of the archives that no recipe names
+    #[arg(long)]
+    pins: PathBuf,
+    /// A new directory
+    #[arg(long)]
+    out_dir: PathBuf,
 }
 
 #[derive(Parser)]
@@ -805,6 +819,14 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             println!("fetch-sources: {count} source archive(s)");
             Ok(())
         }
+        "fetch-recipe-sources" => {
+            let Some(a) = parse_sub_args::<FetchRecipeSourcesArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let count = run_async(fetch_recipe_sources(&a.recipes_dirs, &a.pins, &a.out_dir))?;
+            println!("fetch-recipe-sources: {count} source archive(s)");
+            Ok(())
+        }
         "verify-manifest" => {
             let Some(a) = parse_sub_args::<VerifyManifestArgs>(&cmd, args.collect())? else {
                 return Ok(());
@@ -1082,6 +1104,7 @@ Usage:
   inflexa-catalog check-build-complete --plan <path> --results-dir <dir> [--reconciled-manifest-out <path>] [--upstream-failures <path>] [--failures-out <path>]
   inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-paths <path>] [--write-specs <path> --platform <plat>] [--sources-dir <dir> --sources-manifest <sha256:path> --write-sources <path>]
   inflexa-catalog fetch-sources --recipes-dir <dir>... --out-dir <new-dir> --manifest-out <path>
+  inflexa-catalog fetch-recipe-sources --recipes-dir <dir>... --pins <path> --out-dir <new-dir>
   inflexa-catalog write-manifest --packages-dir <dir> --out <path> --subdir <sd>...
   inflexa-catalog fetch-cache --lock <path> --cache-dir <dir> --run-archives-dir <dir> --platform <plat> --env <name>... [--local-channel-map <c=h>...] [--built-packages-dir <dir>... --built-channel <url>...] [--sdist-plan-out <path>] [--sdist-rows-out <path>] [--conda-lock-dir <dir>]
   inflexa-catalog verify-built-wheel --out-dir <dir> --name <n> --version <v> --platform <plat> [--python-version <maj.min>] [--glibc <maj.min>]

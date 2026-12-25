@@ -1,0 +1,6 @@
+ac28211a7cfb609bae2e2c8d6058d66c8fe96434f740cf6fe2e47b000d1c20cb  https://gcc.gnu.org/pub/gcc/infrastructure/gmp-6.3.0.tar.bz2  gcc-16.2.0.tar.gz
+9ad62c7dc910303cd384ff8f1f4767a655124980bb6d8650fe62c815a231bb7b  https://gcc.gnu.org/pub/gcc/infrastructure/mpfr-4.2.2.tar.bz2  gcc-16.2.0.tar.gz
+ab642492f5cf882b74aa0cb730cd410a81edcdbec895183ce930e706c1c759b8  https://gcc.gnu.org/pub/gcc/infrastructure/mpc-1.3.1.tar.gz  gcc-16.2.0.tar.gz
+fcf78dd9656c10eb8cf9fbd5f59a0b6b01386205fe1934b3b287a0a1898145c0  https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.24.tar.bz2  gcc-16.2.0.tar.gz
+471828a3273bc3ea60ce2d3a67a9bb2ef0921ca9152df3cc15c046dde5bb3263  https://vault.almalinux.org/8.9/BaseOS/Source/Packages/glibc-2.28-236.el8_9.13.src.rpm  glibc-2.28-236.el8_9.13 glibc-all-langpacks-2.28-236.el8_9.13 glibc-common-2.28-236.el8_9.13 glibc-devel-2.28-236.el8_9.13 glibc-gconv-extra-2.28-236.el8_9.13 glibc-headers-2.28-236.el8_9.13 glibc-static-2.28-236.el8_9.13
+4d0d08fc5ff422ac1b959a9d35414c95db9931c58a86776d167ae95dc626169f  https://vault.almalinux.org/8.9/BaseOS/Source/Packages/kernel-4.18.0-513.24.1.el8_9.src.rpm  kernel-headers-4.18.0-513.24.1.el8_9
