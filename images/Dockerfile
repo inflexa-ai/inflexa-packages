@@ -68,6 +68,11 @@ COPY pixi.toml pixi.lock /src/
 RUN set -eux; \
     PIXI_CACHE_DIR=/tmp/pixi-cache pixi install --manifest-path /src/pixi.toml --frozen --environment build; \
     inflexa-pkg materialize --lock /src/pixi.lock --env build --prefix /opt/build --pkg-cache /tmp/pixi-cache/pkgs
+# Some packages call `ar` and `ranlib` without the triplet. The package `binutils` would also bring
+# `ld`, `nm`, `strip`, and other names that a configure script of the catalog can find.
+RUN set -eux; \
+    cd /opt/build/bin; \
+    for tool in ar ranlib; do ln -s "$(ls -- *-conda-linux-gnu-"${tool}")" "${tool}"; done
 COPY images/conda-info.sh images/isl-LICENSE /src/
 RUN /src/conda-info.sh /opt/build /tmp/pixi-cache/pkgs /opt/conda-info
 
