@@ -4001,14 +4001,7 @@ const SCANPY_NUMPY_FIXTURE: &str = concat!(
     "/tests/fixtures/pypi-scanpy-numpy"
 );
 
-const SCANPY_PLAN: &str = r#"
-[pypi-dependencies]
-anndata = "==0.13.2"
-contourpy = "*"
-h5py = "*"
-matplotlib = "*"
-scanpy = "*"
-"#;
+const SCANPY_PLAN: &str = include_str!("fixtures/pypi-scanpy-numpy/project.toml");
 
 const SCANPY_BASE: &[(&str, &str)] = &[
     ("numpy", "2.5.5"),

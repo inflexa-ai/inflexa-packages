@@ -5,6 +5,8 @@ This tree is an offline snapshot of the PyPI Simple API (PEP 691 JSON) and of th
 - the `scanpy`, `anndata`, and `numpy` conflict (#36)
 - the `inflexa-mdvtools` and `anndata` conflict (#42)
 
+`project.toml` is the request of #36. The acceptance suite solves the same file on the live channels (`scripts/project-install/test.sh`, case `scanpy`).
+
 A server of this tree must obey these route rules:
 
 - Serve `simple/<name>/index.json` at `/simple/<name>/` with the media type `application/vnd.pypi.simple.v1+json`.

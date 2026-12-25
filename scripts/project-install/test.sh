@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # `scripts/project-install.sh` with real packages in the two images. Needs docker, jq, and the
 # network. The images are the pinned ones with the binaries and the files of this commit.
-#   scripts/project-install/test.sh --inflexa-pkg-bin <path> --inflexa-r-recipes-bin <path> \
-#     [--base-lock <pixi.lock>] [case]...
-# The case `seedmatchr` runs only by name. It needs a base with the Bioconductor packages of the
-# catalog, thus give a lock whose channel has them.
+#   scripts/project-install/test.sh --inflexa-pkg-bin <path> --inflexa-r-recipes-bin <path> [case]...
+# With `--base`, `project-install.sh` takes its default images, and the base is a given
+# directory with the layout of the base image. `scripts/acceptance/run.sh` runs these cases:
+#   scripts/project-install/test.sh --base <dir> --channel <url> --times <file> <case>...
 set -euo pipefail
 export LC_ALL=C
 
@@ -14,10 +14,10 @@ root="$(cd "${here}/../.." && pwd)"
 readonly root
 # shellcheck source=scripts/dag-ci/common.sh
 source "${root}/scripts/dag-ci/common.sh"
+# shellcheck source=scripts/project-install/images.sh
+source "${here}/images.sh"
 
-readonly provisioner="inflexa-project-install:provisioner"
 readonly hostile="inflexa-project-install:hostile"
-readonly runtime="inflexa-project-install:runtime"
 readonly seedmatchr="tacazares/SeedMatchR@2fc0c4fba31e7306377488ac8b4c81d6445df5e2"
 # It has no vendored crates and no `Cargo.lock`, thus Cargo downloads the crates.
 readonly hellorust="r-rust/hellorust@3cca22810a58c6bc92179085e98210fb147cf9e5"
@@ -25,22 +25,34 @@ readonly praise="rladies/praise@094469afaf033af00aeb46527970f1db22f4d49d"
 
 pkg_bin=""
 recipes_bin=""
-base_lock="${here}/base/pixi.lock"
+given_base=""
+channel=""
+times=""
 cases=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --inflexa-pkg-bin) pkg_bin="$2"; shift 2 ;;
     --inflexa-r-recipes-bin) recipes_bin="$2"; shift 2 ;;
-    --base-lock) base_lock="$2"; shift 2 ;;
+    --base) given_base="$2"; shift 2 ;;
+    --channel) channel="$2"; shift 2 ;;
+    --times) times="$2"; shift 2 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
     *) cases+=("$1"); shift ;;
   esac
 done
-[[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
+if [[ -n "${given_base}" ]]; then
+  [[ -n "${channel}" && ${#cases[@]} -gt 0 ]] || { echo "pass the channel and the cases" >&2; exit 2; }
+  readonly provisioner="${PROJECT_PROVISIONER_IMAGE}" runtime="${PROJECT_RUNTIME_IMAGE}"
+else
+  [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
+  readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
+fi
 [[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust geospatial strangers rebuild channel)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
+base="${tmp}/base"
+times="${times:-${tmp}/times.tsv}"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -115,58 +127,64 @@ EOF
 
 # The layout of the base image: `base.lock` and `pkg-cache/`.
 build_base() {
-  mkdir "${tmp}/base" "${tmp}/cache"
-  cp -- "${base_lock}" "${tmp}/base/base.lock"
-  docker run --rm --user "$(caller_uid_gid)" -e HOME=/tmp -v "${tmp}/base:/base" "${runtime}" bash -euo pipefail -c '
-    # No environment has a package, thus `fetch` takes each archive of the lock.
-    printf "version: 7\nplatforms:\n- name: %s\nenvironments:\n  default:\n    channels: []\n    packages: {}\npackages: []\n" "$1" > /tmp/empty.lock
-    mkdir -p /tmp/archives/conda
-    for env in default tools; do
-      inflexa-pkg fetch --lock /base/base.lock --base-lock /tmp/empty.lock --env "${env}" --platform "$1" --out "/tmp/${env}"
-      # `extract` finds an archive by its digest.
-      for archive in "/tmp/${env}"/*; do
-        format=conda
-        [[ "${archive}" != *.tar.bz2 ]] || format=tar.bz2
-        mv -- "${archive}" "/tmp/archives/conda/$(sha256sum "${archive}" | cut -d " " -f 1).${format}"
-      done
-    done
-    inflexa-pkg extract --lock /base/base.lock --platform "$1" --env default --env tools --archives-dir /tmp/archives --out /base/pkg-cache
-  ' bash "${platform}"
+  mkdir "${base}"
+  cp -- "${here}/base/pixi.lock" "${base}/base.lock"
+  "${here}/unpack-base.sh" "${runtime}" "${platform}" "${base}"
+}
+
+# record <name> <start> <exit code>
+record() {
+  printf '%s\t%s\t%s\n' "$1" "$((SECONDS - $2))" "$3" | tee -a "${times}" >&2
 }
 
 # install <name> <project> <request>...: `result.json` has the result, and `times.tsv` the seconds.
 install() {
-  local name="$1" project="$2" start rc=0
+  local name="$1" project="$2" start rc=0 images=()
   shift 2
+  [[ -n "${given_base}" ]] || images=(--provisioner-image "${image:-${provisioner}}" --runtime-image "${runtime}")
   start="${SECONDS}"
   mkdir -p "${tmp}/${project}"
-  "${root}/scripts/project-install.sh" --json --project "${tmp}/${project}" --base "${tmp}/base" \
-    --cache "${tmp}/cache" --provisioner-image "${image:-${provisioner}}" --runtime-image "${runtime}" \
-    "$@" >"${tmp}/result.json" || rc=$?
-  printf '%s\t%s\t%s\n' "${name}" "$((SECONDS - start))" "${rc}" | tee -a "${tmp}/times.tsv" >&2
+  "${root}/scripts/project-install.sh" --json --project "${tmp}/${project}" --base "${base}" \
+    --cache "${tmp}/cache" ${images[@]+"${images[@]}"} \
+    ${channel_config[@]+"${channel_config[@]}"} "$@" >"${tmp}/result.json" || rc=$?
+  record "${name}" "${start}" "${rc}"
   return "${rc}"
+}
+
+# solve_catalog <name> <project.toml>: solve a project on `pixi.lock`, which has the PyPI packages
+# that a base from the channel does not have.
+solve_catalog() {
+  local rc=0 start="${SECONDS}"
+  docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp -e HOME=/tmp -v "${tmp}/cache:/cache" \
+    -v "${root}/pixi.lock:/base.lock:ro" -v "$2:/project.toml:ro" "${provisioner}" \
+    inflexa-pkg solve --json --base-lock /base.lock --project /project.toml --platform "${platform}" \
+    --cache-dir /cache --output /tmp/project.lock >"${tmp}/result.json" || rc=$?
+  record "$1" "${start}" "${rc}"
+  [[ "${rc}" -eq 0 ]] || fail "$1 exits ${rc}: $(cat "${tmp}/result.json")"
 }
 
 # use <generation> <env> <command>...: run a command in the environment of a generation, as a
 # sandbox does, with no network.
 use() {
-  local generation="$1" env="$2" prefix=/opt/env lock=project.lock
+  local generation="$1" env="$2" prefix=/opt/env lock=project.lock rc=0
   shift 2
   case "${env}" in
     default) ;;
     tools) prefix=/opt/tools ;;
     *) lock="envs/${env}.lock" ;;
   esac
-  rm -rf -- "${tmp}/prefix"
   mkdir "${tmp}/prefix"
   docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges \
     --network none --read-only --tmpfs /tmp -e HOME=/tmp \
-    -v "${tmp}/base:/base:ro" -v "${tmp}/${generation}:/gen:ro" -v "${tmp}/prefix:${prefix}" "${runtime}" \
+    -v "${base}:/base:ro" -v "${tmp}/${generation}:/gen:ro" -v "${tmp}/prefix:${prefix}" "${runtime}" \
     bash -euo pipefail -c '
       inflexa-pkg materialize --lock "/gen/$1" --env "$2" --prefix "$3" \
         --pkg-cache /base/pkg-cache --custom-pkgs "/gen/custom-pkgs/$2" >&2
       exec "${@:4}"
-    ' bash "${lock}" "${env}" "${prefix}" "$@"
+    ' bash "${lock}" "${env}" "${prefix}" "$@" || rc=$?
+  rm -rf -- "${tmp}/prefix"
+  return "${rc}"
 }
 
 fingerprint() {
@@ -187,13 +205,13 @@ case_arguments() {
     message="$("${script}" --json "$@" --conda numpy 2>&1)" || rc=$?
     [[ "${rc}" -eq 2 && "${message}" == *"${text}"* ]] || fail "exit ${rc}, not 2 with '${text}': ${message}"
   }
-  refused "is not a folder" --project "${dir}/absent" --base "${tmp}/base"
+  refused "is not a folder" --project "${dir}/absent" --base "${base}"
   refused "has no \`base.lock\`" --project "${dir}" --base "${dir}"
-  refused "is not a file" --project "${dir}" --base "${tmp}/base" --config "${dir}/absent.toml"
+  refused "is not a file" --project "${dir}" --base "${base}" --config "${dir}/absent.toml"
   local flags
   for flags in --build "--env legacy"; do
     # shellcheck disable=SC2086 # A flag and its value.
-    message="$("${script}" --project "${dir}" --base "${tmp}/base" ${flags} 2>&1)" &&
+    message="$("${script}" --project "${dir}" --base "${base}" ${flags} 2>&1)" &&
       fail "an install with no request succeeds: ${flags}"
     [[ "${message}" == usage:* ]] || fail "'${flags}' alone starts a container: ${message}"
   done
@@ -218,10 +236,11 @@ assert polars.Series([1, 2, 3]).to_numpy().sum() == 6'
 
   mkdir "${tmp}/other"
   cp -R "${tmp}/project/gen-1" "${tmp}/other/"
-  local first other base
+  local first other base_files
   first="$(fingerprint project/gen-1)"
   other="$(fingerprint other)"
-  base="$(fingerprint base)"
+  # The full catalog is too large for this, and each step has it read-only.
+  [[ -n "${given_base}" ]] || base_files="$(fingerprint base)"
   # conda-forge has it, but not always in the version of CRAN of today. Thus no check of its source.
   install second project --cran jsonvalidate
   use project/gen-2 default Rscript --vanilla -e '
@@ -248,7 +267,7 @@ assert pandas.__version__ == "1.5.3" and pandas.DataFrame({"a": [1, 2]}).a.sum()
     fail "the impossible request changed the project"
   [[ "$(fingerprint project/gen-1)" == "${first}" ]] || fail "a later install changed gen-1"
   [[ "$(fingerprint other)" == "${other}" ]] || fail "an install changed another project"
-  [[ "$(fingerprint base)" == "${base}" ]] || fail "an install changed the base"
+  [[ -n "${given_base}" || "$(fingerprint base)" == "${base_files}" ]] || fail "an install changed the base"
 }
 
 # `clarabel` has its crates in `vendor.tar.xz`, and Cargo links it with BLAS and LAPACK of `host`.
@@ -274,8 +293,9 @@ case_geospatial() {
       identical(units::deparse_unit(distance), "m"), abs(as.numeric(distance) - 111195) < 1)'
 }
 
+# The base needs the Bioconductor packages of the catalog, thus this case runs only with `--base`.
 case_seedmatchr() {
-  install seedmatchr seed --github "${seedmatchr}"
+  install seedmatchr seed --build --github "${seedmatchr}"
   # `gt` reaches `V8` through `juicyjuice`.
   use seed/gen-1 default Rscript --vanilla -e '
     suppressPackageStartupMessages(library(SeedMatchR))
@@ -287,6 +307,50 @@ case_seedmatchr() {
   install seedmatchr-second seed --cran jsonvalidate
   use seed/gen-2 default Rscript --vanilla -e '
     stopifnot(jsonvalidate::json_validator("{\"type\":\"object\"}", engine = "ajv")("{}"), requireNamespace("SeedMatchR"))'
+}
+
+# The compiled packages of the base must work with the other version.
+case_numpy() {
+  local version
+  version="$(jq -r 'select(.name == "numpy").version' "${base}"/base-env/conda-meta/numpy-*.json)"
+  [[ -n "${version}" ]] || fail "the base has no numpy"
+  install numpy numpy --pypi polars --conda "numpy !=${version}"
+  use numpy/gen-1 default python -c '
+import sys, numpy, pandas, polars, scipy.linalg, statsmodels.api as sm
+assert numpy.__version__ != sys.argv[1], numpy.__version__
+x = polars.DataFrame({"a": [1.0, 2.0, 3.0, 5.0]})["a"].to_numpy()
+assert pandas.Series(x).rolling(2).sum().iloc[-1] == 8
+assert numpy.allclose(scipy.linalg.solve([[2.0, 0.0], [0.0, 4.0]], [2.0, 4.0]), 1)
+assert numpy.allclose(sm.OLS(2 * x + 1, sm.add_constant(x)).fit().params, [1, 2])' "${version}"
+}
+
+# The request of the offline solver test, thus the two tests cannot differ.
+case_scanpy() {
+  local requests=() name specifier
+  while IFS='=' read -r name specifier; do
+    specifier="$(tr -d ' "*' <<<"${specifier}")"
+    requests+=(--pypi "${name% }${specifier}")
+  done < <(grep ' = ' "${root}/crates/inflexa-pkg/tests/fixtures/pypi-scanpy-numpy/project.toml")
+  [[ ${#requests[@]} -gt 0 ]] || fail "the fixture has no request"
+  install scanpy scanpy "${requests[@]}"
+  use scanpy/gen-1 default python -c '
+import anndata, numpy, pandas, scanpy
+assert anndata.__version__ == "0.13.2", anndata.__version__
+counts = numpy.random.default_rng(0).poisson(5, (60, 40)).astype("float32")
+data = anndata.AnnData(counts, obs=pandas.DataFrame(index=[f"cell{i}" for i in range(60)]))
+scanpy.pp.normalize_total(data)
+scanpy.pp.log1p(data)
+scanpy.pp.pca(data, n_comps=5)
+assert data.obsm["X_pca"].shape == (60, 5) and numpy.isfinite(data.obsm["X_pca"]).all()'
+}
+
+# No version of `pydantic-settings` works with `pydantic` 1.
+case_drop() {
+  printf '[pypi-dependencies]\npydantic = "<2"\n' >"${tmp}/drop.toml"
+  solve_catalog drop "${tmp}/drop.toml"
+  jq -e '.dropped[] | select(.name == "pydantic-settings")
+    | (.reason | contains("pydantic<2")) and .needed_by == [{name: "pydantic", specifier: "<2", source: "project"}]' \
+    "${tmp}/result.json" >/dev/null || fail "$(jq -c .dropped "${tmp}/result.json")"
 }
 
 case_strangers() {
@@ -340,12 +404,20 @@ esac
 sha256=(sha256sum)
 command -v sha256sum >/dev/null || sha256=(shasum -a 256)
 
-build_images
-build_base
-printf 'base\t%s\t0\n' "${SECONDS}" | tee -a "${tmp}/times.tsv" >&2
+mkdir "${tmp}/cache"
+channel_config=()
+if [[ -n "${given_base}" ]]; then
+  base="$(real_dir "${given_base}")"
+  printf '[default]\nr2_channel = "%s"\n' "${channel}" >"${tmp}/channel.toml"
+  channel_config=(--config "${tmp}/channel.toml")
+else
+  build_images
+  build_base
+  record base 0 0
+fi
 for name in "${cases[@]}"; do
   "case_${name}"
   echo "ok: ${name}"
 done
 echo "project-install: each case passed"
-column -t "${tmp}/times.tsv"
+column -t "${times}"
