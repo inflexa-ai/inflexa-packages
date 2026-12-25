@@ -13,7 +13,7 @@ The free text of `whisker` stops more packages than Rust: its title has `{{musta
 - The rule `rust` also gives `xz`. Most Rust packages have their crates in `vendor.tar.xz`, but few of them name `xz`.
 - A package that needs Rust takes no published recipe, because some of these recipes are older than the Rust code.
 - A noarch package gets no build tool, and the report names the requirement.
-- The script of such a recipe unsets `CARGO_BUILD_TARGET`. The Rust compiler package of `conda-forge` sets it, and Cargo then writes to `target/<triple>/release`, where the `Makevars` of the packages do not look.
+- The script of such a recipe unsets `CARGO_BUILD_TARGET`. The Rust compiler package of `conda-forge` sets it, and Cargo then writes to `target/<triple>/release`, where the `Makevars` of the packages do not look. The script then sets `LIBRARY_PATH` to `$PREFIX/lib`, because Cargo does not read `LDFLAGS` and `clarabel` links BLAS and LAPACK of `host`.
 - The container test of the project install gets a case with a Rust package.
 
 `odbc` is in this change because `ggsql`, a CRAN package that downloads its crates, needs `odbc` too.
