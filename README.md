@@ -250,6 +250,28 @@ images/check-provisioner.sh inflexa-provisioner:dev inflexa-runtime:dev
 
 `.github/workflows/images.yml` builds and checks both images on `linux/amd64` and `linux/arm64` for each pull request. A push to `main` publishes the checked images with a CycloneDX SBOM and a provenance attestation. Pin the digest of the manifest list `:<commit sha>` that the job summary gives. The tag `:latest` is for persons only.
 
+### Source code of an image
+
+Each published digest has a source bundle in the same registry package. Replace `@sha256:<hex>` with `:sha256-<hex>-source`:
+
+```bash
+docker create --name sources ghcr.io/inflexa-ai/provisioner:sha256-<hex>-source none
+docker cp sources:/sources .
+docker rm sources
+```
+
+- `sources/debian/` has the source of each Debian package.
+- `sources/conda/<arch>/<package>/` has the recipe of each conda package of `/opt/build`, and `sources/archives/` has the archives that the recipes name and the ones of `images/source-pins.txt`. The file name starts with the sha256.
+
+`images/source-bundle.sh` makes the bundle, and `images/publish.sh` pushes it before the image. When the packages do not change, a run uses the stored bundle `sources-<key>` again.
+
+`images/source-pins.txt` pins each source that no recipe names, with the names of the recipe sources that it belongs to:
+
+- The static libraries of GCC. When a new version of GCC stops the job, get the versions and the sha512 from `contrib/download_prerequisites` and `contrib/prerequisites.sha512` of its archive.
+- The source RPMs of `sysroot` and of the kernel headers. When a new version of these packages stops the job, add the source RPM of the binary RPMs in the recipe.
+
+CAUTION: Do not delete a version with a tag `sources-<key>` or `sha256-<hex>-source` in the registry. GHCR deletes the version with all its tags, and then each image of these tags has no source. If this occurs, restore the version in 30 days. After 30 days, make the bundle again with `images/source-bundle.sh` at the commit of the image. Then give it the tag of each digest with `docker buildx imagetools create --prefer-index=false`.
+
 ## Build the SquashFS base catalog image
 
 `scripts/base-catalog/build.sh` packs `pixi.lock` into one deterministic read-only SquashFS image, `base-catalog-<version>-<arch>.sqfs`, with the layout of `ARCHITECTURE.md`. The same lockfile gives the same SHA-256 on each builder. The build runs in the `base-catalog` stage of `images/Dockerfile`:

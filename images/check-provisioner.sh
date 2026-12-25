@@ -121,10 +121,10 @@ check_licenses() {
     texts=/usr/local/share/licenses/conda
     diff <(cd /opt/build/conda-meta && ls -- *.json | sed "s/\.json$//") <(ls "$texts")
     for package in "$texts"/*; do
-      [ -n "$(find -L "$package" -type f -size +0 -print -quit)" ] || echo "no text in $package"
+      [ -n "$(find -L "$package" -type f -size +200c -print -quit)" ] || echo "no text in $package"
       find -L "$package" -type l
     done
-    for text in gcc_impl_*/GPL-3 gcc_impl_*/copyright sysroot_*/LGPL-2.1 sysroot_*/GPL-2; do
+    for text in gcc_impl_*/{GPL-3,LGPL-3,copyright,isl-LICENSE} sysroot_*/{LGPL-2.1,GPL-2} git-*/LGPL-2.1 pcre2-*/copyright; do
       [ -s "$texts"/$text ] || echo "no $text"
     done
   ' 2>&1)"
@@ -132,6 +132,22 @@ check_licenses() {
     pass "${name}"
   else
     fail "${name}" "label '${label}', packages: $(tr '\n' ' ' <<<"${wrong}")"
+  fi
+}
+
+# No recipe names the static libraries of GCC, thus source-pins.txt does.
+check_compiler_sources() {
+  local name="provisioner has a pinned source for each static library of its compiler" out libraries library missing=""
+  out="$(docker run --rm --network none "${image}" \
+    bash -c '"$(/opt/build/bin/gcc -print-prog-name=cc1)" -version </dev/null' 2>&1)" || true
+  libraries="$(sed -nE 's/.*GMP version ([0-9.]+), MPFR version ([0-9.]+).*, MPC version ([0-9.]+), isl version isl-([0-9.]+).*/gmp-\1 mpfr-\2 mpc-\3 isl-\4/p' <<<"${out}")"
+  for library in ${libraries}; do
+    grep -qF -- "/${library}.tar." "${here}/source-pins.txt" || missing+=" ${library}"
+  done
+  if [[ -n "${libraries}" && -z "${missing}" ]]; then
+    pass "${name}: ${libraries}"
+  else
+    fail "${name}" "no pin for:${missing}, cc1 says: ${out}"
   fi
 }
 
@@ -239,6 +255,7 @@ check_environment
 check_pinned
 check_r_lock
 check_licenses
+check_compiler_sources
 check_toolchain
 check_proxy
 
