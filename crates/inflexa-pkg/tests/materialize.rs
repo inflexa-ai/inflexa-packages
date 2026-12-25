@@ -6262,13 +6262,14 @@ fn run_check(command: &str, prefix: &Path, pkg_cache: Option<&Path>) -> std::pro
     cmd.output().expect("run inflexa-pkg check")
 }
 
-// The copy rule of #33 in symlink mode: an ELF file that can be `/proc/self/exe` (`PT_INTERP` or
-// `ET_EXEC`) and a script with `#!` and an execute bit are copies. Each other file is a symlink,
-// also a shared library with an execute bit. `mixwheel` keeps its write bits, thus `uv` installs
+// The copy rule of symlink mode: an ELF file that can be `/proc/self/exe` (`PT_INTERP` or
+// `ET_EXEC`), a script with `#!` and an execute bit, and a script of `ld` are copies. Each other file
+// is a symlink, also a shared library with an execute bit. `mixwheel` keeps its write bits, thus `uv` installs
 // it with `LinkMode::Symlink`. `rowheel` has a read-only `RECORD`, thus the staged-metadata path
 // installs it.
 #[test]
-fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_file() {
+fn scenario_symlink_mode_copies_each_file_that_depends_on_its_real_path_and_links_each_other_file()
+{
     const INTERP: Option<&str> = Some("/lib64/ld-linux-x86-64.so.2");
     let elf = |e_type, interp| x86_64_elf_with_interp(e_type, &["libc.so.6"], &[], interp);
     let subdir = host_subdir();
@@ -6303,6 +6304,14 @@ fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_fil
                 fixture_file("lib/bad-phdr", &header_only_program, true),
                 fixture_file("share/notes.sh", b"#!/bin/sh\n", false),
                 fixture_file("share/data.txt", b"data\n", true),
+                fixture_file(
+                    "lib/libscript.so",
+                    b"/* GNU ld script */\nGROUP ( /lib64/libc.so.6 )\n",
+                    false,
+                ),
+                fixture_file("lib/libscript.a", b"INPUT ( -lother )\n", false),
+                fixture_file("lib/libarchive.a", b"!<arch>\n", false),
+                fixture_file("lib/libempty.so", b"", false),
             ],
             Vec::new(),
         ),
@@ -6400,7 +6409,13 @@ fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_fil
 
     let mixpkg_copies = in_dir(
         &mixpkg_dir,
-        &["bin/exec-no-interp", "bin/pie", "bin/script"],
+        &[
+            "bin/exec-no-interp",
+            "bin/pie",
+            "bin/script",
+            "lib/libscript.so",
+            "lib/libscript.a",
+        ],
     );
     let mixpkg_links = in_dir(
         &mixpkg_dir,
@@ -6412,6 +6427,8 @@ fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_fil
             "lib/bad-phdr",
             "share/notes.sh",
             "share/data.txt",
+            "lib/libarchive.a",
+            "lib/libempty.so",
         ],
     );
     let mut copies = mixpkg_copies.clone();
@@ -6460,7 +6477,10 @@ fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_fil
     for (rel, cache_file) in &copies {
         let meta = fs::symlink_metadata(prefix.join(rel)).expect("lstat copy");
         let cache_meta = fs::metadata(cache_file).expect("stat cache file");
-        assert!(meta.file_type().is_file(), "`{rel}` executes: a copy");
+        assert!(
+            meta.file_type().is_file(),
+            "`{rel}` depends on its real path: a copy"
+        );
         assert_eq!(meta.nlink(), 1, "`{rel}` is not a hardlink");
         assert_ne!(
             (meta.dev(), meta.ino()),
@@ -6482,7 +6502,7 @@ fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_fil
         assert_eq!(
             fs::read_link(prefix.join(rel)).ok().as_ref(),
             Some(cache_file),
-            "`{rel}` does not execute: a symlink to its cache file"
+            "`{rel}` does not depend on its real path: a symlink to its cache file"
         );
     }
 
@@ -6552,6 +6572,84 @@ fn scenario_symlink_mode_copies_each_file_that_executes_and_links_each_other_fil
         copied * 10 < payload,
         "the prefix copies {copied} of {payload} payload bytes"
     );
+}
+
+// `libc.so` of a sysroot is a text file with absolute paths. `ld` puts the sysroot in front of them
+// only when the real path of the file is in the sysroot. macOS has no such linker.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_the_linker_finds_the_libraries_of_a_sysroot_in_symlink_mode() {
+    let ld = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new("ld").args(args).output().expect("run ld");
+        assert!(out.status.success(), "ld {args:?}: {}", stderr_of(&out));
+    };
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let source_cache = work.path().join("source-cache");
+    let prefix = work.path().join("prefix");
+    let lock_path = work.path().join("project.lock");
+
+    let data = work.path().join("data");
+    let library = work.path().join("libdemo.so.6");
+    fs::write(&data, b"demo").expect("write data");
+    ld(&[
+        "-shared".as_ref(),
+        "-soname".as_ref(),
+        "libdemo.so.6".as_ref(),
+        "-o".as_ref(),
+        library.as_os_str(),
+        "-b".as_ref(),
+        "binary".as_ref(),
+        data.as_os_str(),
+    ]);
+    let sysroot = cached_conda_package(
+        &archives_dir,
+        &source_cache,
+        &conda_spec(
+            "sysroot_demo",
+            "2.28",
+            "0",
+            subdir.as_str(),
+            NoArchType::none(),
+            vec![
+                regular_file(
+                    "demo/sysroot/usr/lib64/libdemo.so",
+                    b"/* GNU ld script */\nGROUP ( /lib64/libdemo.so.6 )\n",
+                ),
+                regular_file(
+                    "demo/sysroot/lib64/libdemo.so.6",
+                    &fs::read(&library).expect("read library"),
+                ),
+            ],
+            Vec::new(),
+        ),
+    );
+    lock_with(&lock_path, subdir, vec![sysroot], Vec::new());
+
+    let xfs_cache = CrossFsReadOnlyCache::from_populated_dir(&source_cache, work.path());
+    let out = run_materialize(&lock_path, xfs_cache.path(), None, &prefix, work.path());
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr: {}",
+        stderr_of(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("mode: symlink"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let mut sysroot_flag = std::ffi::OsString::from("--sysroot=");
+    sysroot_flag.push(prefix.join("demo/sysroot"));
+    ld(&[
+        sysroot_flag.as_ref(),
+        "-shared".as_ref(),
+        "-o".as_ref(),
+        work.path().join("libuser.so").as_os_str(),
+        "-L=/usr/lib64".as_ref(),
+        "-ldemo".as_ref(),
+    ]);
 }
 
 // Each symlink of the prefix whose canonical target is outside the prefix and outside the cache.
