@@ -22,7 +22,7 @@ ADD --checksum=sha256:65cd4fd19239ca084d44cf00fbc2c9e49e84ef17dacd2276340bac2207
 
 FROM fetch-${TARGETARCH} AS fetch
 
-FROM base AS runtime-common
+FROM base AS runtime
 # Plain http: the base image has no CA bundle yet, and apt checks the signature
 # of each Release file with the keyring of the base image.
 ARG APT_SNAPSHOT=20261123T000000Z
@@ -54,16 +54,10 @@ COPY --chmod=0644 check-exceptions.toml images/SOURCES.txt /usr/local/share/infl
 ENV PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin \
     R_LIBS_SITE=/opt/env/lib/R/library \
     HOME=/home/sandbox \
-    RGL_USE_NULL=TRUE
+    RGL_USE_NULL=TRUE \
+    NUMBA_CPU_NAME=generic
 WORKDIR /home/sandbox
 USER 1000:1000
-
-FROM runtime-common AS runtime-amd64
-
-FROM runtime-common AS runtime-arm64
-ENV NUMBA_CPU_NAME=generic
-
-FROM runtime-${TARGETARCH} AS runtime
 LABEL org.opencontainers.image.source=https://github.com/inflexa-ai/inflexa-packages \
       org.opencontainers.image.description="Barebone Inflexa runtime: /opt/env contract and inflexa-pkg, no compilers"
 

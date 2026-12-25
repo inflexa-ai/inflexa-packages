@@ -174,9 +174,7 @@ check_environment() {
       echo "R_LIBS_SITE=/opt/env/lib/R/library"
       echo "HOME=/home/sandbox"
       echo "RGL_USE_NULL=TRUE"
-      if [[ "${arch}" == "arm64" ]]; then
-        echo "NUMBA_CPU_NAME=generic"
-      fi
+      echo "NUMBA_CPU_NAME=generic"
     } | sort
   )"
   if [[ "${actual}" == "${expected}" ]]; then
