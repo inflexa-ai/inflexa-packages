@@ -3,8 +3,9 @@ name: Images
 # Builds and checks ghcr.io/inflexa-ai/runtime and ghcr.io/inflexa-ai/provisioner
 # natively on linux/amd64 and linux/arm64. PUBLISH is the one condition of a
 # publication: a push to main or a dispatch from main. Only the jobs after
-# `build` hold write permissions, and they run only through `push`, which
-# pushes the images that `build` checked, from its artifact.
+# `build` hold write permissions, and they run only on a publication. `push`
+# pushes the images that `build` checked, from its artifact, and `bundle` the
+# source bundle that `sources` made. No image becomes public before its bundle.
 on:
   pull_request:
     branches: [main]
@@ -45,6 +46,9 @@ jobs:
       - name: Tests of the check tools
         run: images/test-check-tools.sh
 
+      - name: Tests of the publication
+        run: images/test-publish.sh
+
       - name: Pins of the Dockerfile
         run: images/check-pins.sh images/Dockerfile
 
@@ -73,6 +77,19 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: images/check-provisioner.sh "inflexa-provisioner:ci-${ARCH}" "inflexa-runtime:ci-${ARCH}"
 
+      - name: List the packages of the image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: images/source-bundle.sh inputs "inflexa-provisioner:ci-${ARCH}" "${RUNNER_TEMP}/inputs"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-inputs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/inputs/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
       - name: Save the checked images
         env:
           ARCH: ${{ matrix.arch }}
@@ -99,10 +116,94 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+  # Read-only, because it gets files from many hosts.
+  sources:
+    name: Make the source bundle
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      exists: ${{ steps.key.outputs.exists }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: source-inputs-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/inputs
+
+      - name: Look for a bundle of the same packages
+        id: key
+        run: |
+          set -euo pipefail
+          key="$(images/source-bundle.sh key "${RUNNER_TEMP}/inputs")"
+          exists="$(images/source-bundle.sh exists ghcr.io/inflexa-ai "${key}")"
+          echo "sources-${key}: exists=${exists}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          {
+            echo "key=${key}"
+            echo "exists=${exists}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        if: steps.key.outputs.exists == 'false'
+        with:
+          toolchain: stable
+
+      - name: Get each source
+        if: steps.key.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          cargo build --locked -p inflexa-catalog
+          images/source-bundle.sh make "${RUNNER_TEMP}/inputs" target/debug/inflexa-catalog "${RUNNER_TEMP}/bundle"
+          du -h "${RUNNER_TEMP}"/bundle/*.tar | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.key.outputs.exists == 'false' && needs.build.outputs.publish == 'true'
+        with:
+          name: source-bundle
+          path: ${{ runner.temp }}/bundle/*.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  bundle:
+    name: Push the source bundle
+    needs: [build, sources]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.sources.outputs.exists == 'false'
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.sources.outputs.exists == 'false'
+        with:
+          name: source-bundle
+          path: ${{ runner.temp }}/bundle
+
+      - name: Push the bundle under its key
+        if: needs.sources.outputs.exists == 'false'
+        env:
+          TOKEN: ${{ github.token }}
+          KEY: ${{ needs.sources.outputs.key }}
+        run: |
+          set -euo pipefail
+          echo "${TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          images/source-bundle.sh push "${RUNNER_TEMP}/bundle" ghcr.io/inflexa-ai "${KEY}"
+
   push:
     name: Push the checked platform images
-    needs: build
-    if: needs.build.outputs.publish == 'true'
+    needs: [sources, bundle]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -111,6 +212,10 @@ jobs:
     outputs:
       digests: ${{ steps.push.outputs.digests }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: images-*
@@ -122,10 +227,15 @@ jobs:
           TOKEN: ${{ github.token }}
         run: echo "${TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
 
-      - name: Push, then check the size and the layers of each platform image
+      # The registry on localhost gives each image its digest. An image that
+      # fails a check here, or that has no source bundle, never becomes public.
+      - name: Check the size and the layers of each platform image, then push it after its source bundle
         id: push
+        env:
+          KEY: ${{ needs.sources.outputs.key }}
         run: |
           set -euo pipefail
+          images/local-registry.sh staging 5000
           digests='{}'
           {
             echo "| Image | Architecture | Compressed bytes |"
@@ -134,7 +244,7 @@ jobs:
           for arch in amd64 arm64; do
             zstd -d -q -c "${RUNNER_TEMP}/images/images-${arch}.tar.zst" | docker load
             for image in runtime provisioner; do
-              ref="ghcr.io/inflexa-ai/${image}:${GITHUB_SHA}-${arch}"
+              ref="localhost:5000/${image}:${arch}"
               checked="$(cat "${RUNNER_TEMP}/images/${image}-${arch}.id")"
               loaded="$(docker image inspect --format '{{.Id}}' "inflexa-${image}:ci-${arch}")"
               if [[ "${loaded}" != "${checked}" ]]; then
@@ -144,7 +254,7 @@ jobs:
               docker tag "inflexa-${image}:ci-${arch}" "${ref}"
               docker push --quiet "${ref}"
               digest="$(docker buildx imagetools inspect "${ref}" --format '{{json .Manifest}}' | jq -r .digest)"
-              docker buildx imagetools inspect --raw "ghcr.io/inflexa-ai/${image}@${digest}" > "${RUNNER_TEMP}/${image}-${arch}.json"
+              docker buildx imagetools inspect --raw "localhost:5000/${image}@${digest}" > "${RUNNER_TEMP}/${image}-${arch}.json"
               digests="$(jq -c --arg k "${image}_${arch}" --arg v "${digest}" '. + {($k): $v}' <<<"${digests}")"
             done
 
@@ -164,6 +274,14 @@ jobs:
               "${RUNNER_TEMP}/runtime-${arch}.json")"
             echo "pushed runtime ${arch}: ${size} bytes compressed"
             echo "| runtime (pushed) | ${arch} | ${size} |" >> "${GITHUB_STEP_SUMMARY}"
+            docker image rm {inflexa-runtime:ci-,inflexa-provisioner:ci-,localhost:5000/runtime:,localhost:5000/provisioner:}"${arch}" >/dev/null
+            df -h "${RUNNER_TEMP}"
+          done
+          for arch in amd64 arm64; do
+            for image in runtime provisioner; do
+              images/publish.sh "ghcr.io/inflexa-ai/${image}" "${KEY}" "${GITHUB_SHA}-${arch}" \
+                "localhost:5000/${image}@$(jq -r --arg k "${image}_${arch}" '.[$k]' <<<"${digests}")"
+            done
           done
           echo "digests=${digests}" >> "${GITHUB_OUTPUT}"
 
@@ -253,7 +371,7 @@ jobs:
 
   manifest:
     name: Publish the ${{ matrix.image }} manifest list
-    needs: [push, attest]
+    needs: [sources, push, attest]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -266,31 +384,40 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Log in to GHCR
         env:
           TOKEN: ${{ github.token }}
         run: echo "${TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
 
-      - name: Make the manifest list
+      - name: Make the manifest list after its source bundle
         id: list
         env:
           IMAGE: ${{ matrix.image }}
           DIGESTS: ${{ needs.push.outputs.digests }}
+          KEY: ${{ needs.sources.outputs.key }}
         run: |
           set -euo pipefail
           repo="ghcr.io/inflexa-ai/${IMAGE}"
-          tags=(--tag "${repo}:${GITHUB_SHA}")
+          tags="${GITHUB_SHA}"
           head="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)"
           if [[ "${head}" == "${GITHUB_SHA}" ]]; then
-            tags+=(--tag "${repo}:latest")
+            tags+=",latest"
             echo ":latest moves to ${GITHUB_SHA}, the head of main"
           else
             echo ":latest stays: the head of main is ${head}, not ${GITHUB_SHA}"
           fi
-          docker buildx imagetools create "${tags[@]}" \
+          # The registry on localhost gives the list its digest before the list is public.
+          images/local-registry.sh staging 5000
+          list="localhost:5000/${IMAGE}"
+          docker buildx imagetools create --tag "${list}:list" \
             "${repo}@$(jq -r --arg k "${IMAGE}_amd64" '.[$k]' <<<"${DIGESTS}")" \
             "${repo}@$(jq -r --arg k "${IMAGE}_arm64" '.[$k]' <<<"${DIGESTS}")"
-          digest="$(docker buildx imagetools inspect "${repo}:${GITHUB_SHA}" --format '{{json .Manifest}}' | jq -r .digest)"
+          digest="$(docker buildx imagetools inspect "${list}:list" --format '{{json .Manifest}}' | jq -r .digest)"
+          images/publish.sh "${repo}" "${KEY}" "${tags}" "${list}@${digest}"
           docker buildx imagetools inspect "${repo}@${digest}"
           echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
           {
@@ -303,7 +430,7 @@ jobs:
               echo "| \`:${GITHUB_SHA}-${arch}\` | \`$(jq -r --arg k "${IMAGE}_${arch}" '.[$k]' <<<"${DIGESTS}")\` |"
             done
             echo
-            echo "Pin \`${repo}@${digest}\`."
+            echo "Pin \`${repo}@${digest}\`. Its source is \`${repo}:sha256-${digest#sha256:}-source\`."
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
