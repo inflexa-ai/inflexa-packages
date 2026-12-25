@@ -28,7 +28,7 @@ use crate::recipe::{Recipe, SolverRequirements};
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
-use crate::sysreqs::{Mapped, PATCH_FILE};
+use crate::sysreqs::{Mapped, PATCH_FILE, map_system_requirements};
 use inflexa_catalog::r_sources::is_valid_r_name;
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
@@ -855,7 +855,15 @@ async fn generate_package(
         archive,
     } = package_facts(run, known, &package).await?;
     let override_ = crate::sysreqs::override_for(&package.name);
-    let takes_published = is_compiled(&package, description.needs_compilation, has_src)
+    let compiled = is_compiled(&package, description.needs_compilation, has_src);
+    let requirements = description.system_requirements.as_deref();
+    let mapped = requirements.map_or_else(Mapped::default, |text| {
+        map_system_requirements(text, compiled)
+    });
+    // A published recipe can be older than the Rust code of the package (`eulerr`), or its script
+    // can depend on a patch that does not apply to our version (`b64`).
+    let takes_published = compiled
+        && !mapped.needs_rust()
         && !override_
             .as_ref()
             .is_some_and(|override_| override_.replaces_published);
@@ -895,10 +903,9 @@ async fn generate_package(
         None => None,
     };
     drop(archive);
-    let rules = match (&taken, description.system_requirements.as_deref()) {
+    let rules = match (&taken, requirements) {
         (Some(_), _) | (None, None) => Mapped::default(),
         (None, Some(text)) => {
-            let mapped = crate::sysreqs::map_system_requirements(text);
             if mapped == Mapped::default() {
                 notes.push(format!("no rule knows its SystemRequirements: {text}"));
             }

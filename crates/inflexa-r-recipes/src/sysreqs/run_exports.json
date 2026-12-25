@@ -62,7 +62,7 @@
     },
     "hdf5": {
       "version": "2.3.0",
-      "builds": 3,
+      "builds": 6,
       "without_run_exports": []
     },
     "icu": {
@@ -71,13 +71,13 @@
       "without_run_exports": []
     },
     "libarchive": {
-      "version": "3.8.11",
-      "builds": 6,
+      "version": "3.8.12",
+      "builds": 2,
       "without_run_exports": []
     },
     "libboost-devel": {
       "version": "1.93.0",
-      "builds": 1,
+      "builds": 2,
       "without_run_exports": []
     },
     "libcurl": {
@@ -87,7 +87,7 @@
     },
     "libgdal-core": {
       "version": "3.13.4",
-      "builds": 1,
+      "builds": 2,
       "without_run_exports": []
     },
     "libgit2": {
@@ -97,7 +97,7 @@
     },
     "libgl-devel": {
       "version": "1.7.1",
-      "builds": 1,
+      "builds": 2,
       "without_run_exports": []
     },
     "libjpeg-turbo": {
@@ -116,7 +116,7 @@
       "without_run_exports": []
     },
     "libprotobuf": {
-      "version": "7.37.0",
+      "version": "7.37.1",
       "builds": 1,
       "without_run_exports": []
     },
@@ -158,6 +158,11 @@
     "sqlite": {
       "version": "3.55.0",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "unixodbc": {
+      "version": "2.3.14",
+      "builds": 1,
       "without_run_exports": []
     },
     "xorg-libx11": {
@@ -244,7 +249,7 @@
     },
     "hdf5": {
       "version": "2.3.0",
-      "builds": 3,
+      "builds": 6,
       "without_run_exports": []
     },
     "icu": {
@@ -253,13 +258,13 @@
       "without_run_exports": []
     },
     "libarchive": {
-      "version": "3.8.11",
-      "builds": 6,
+      "version": "3.8.12",
+      "builds": 2,
       "without_run_exports": []
     },
     "libboost-devel": {
       "version": "1.93.0",
-      "builds": 1,
+      "builds": 2,
       "without_run_exports": []
     },
     "libcurl": {
@@ -269,7 +274,7 @@
     },
     "libgdal-core": {
       "version": "3.13.4",
-      "builds": 1,
+      "builds": 2,
       "without_run_exports": []
     },
     "libgit2": {
@@ -279,7 +284,7 @@
     },
     "libgl-devel": {
       "version": "1.7.1",
-      "builds": 1,
+      "builds": 2,
       "without_run_exports": []
     },
     "libjpeg-turbo": {
@@ -298,7 +303,7 @@
       "without_run_exports": []
     },
     "libprotobuf": {
-      "version": "7.37.0",
+      "version": "7.37.1",
       "builds": 1,
       "without_run_exports": []
     },
@@ -340,6 +345,11 @@
     "sqlite": {
       "version": "3.55.0",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "unixodbc": {
+      "version": "2.3.14",
+      "builds": 1,
       "without_run_exports": []
     },
     "xorg-libx11": {
