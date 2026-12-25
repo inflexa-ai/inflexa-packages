@@ -231,8 +231,46 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
     // Spec scenario: Committed `pixi.lock` satisfies the `tools` R-package ban.
     verify_lock_file(&root.join("pixi.lock")).expect("committed pixi.lock must pass check-lock");
 
-    // Spec scenario: Each committed exception is for an upstream package of the lock.
     let lock = LockFile::from_path(&root.join("pixi.lock")).expect("read pixi.lock");
+
+    // Spec scenario: The committed lock has no GPU package.
+    let mut found = Vec::new();
+    for (env_name, env) in lock.environments() {
+        for (platform, packages) in env.packages_by_platform() {
+            for package in packages {
+                let (name, platform) = (package.name(), platform.name());
+                assert!(
+                    name == "nvidia-ml-py"
+                        || !["cuda", "nvidia", "triton"]
+                            .iter()
+                            .any(|gpu| name.starts_with(gpu)),
+                    "{name} ({platform})"
+                );
+                if ["torch", "torchaudio", "torchvision"].contains(&name) {
+                    let wheel = package.as_pypi().and_then(|pypi| pypi.as_wheel());
+                    let version = wheel.expect("a wheel").version.to_string();
+                    assert!(version.ends_with("+cpu"), "{name} {version} ({platform})");
+                    found.push(format!("{env_name} {name} {platform}"));
+                }
+                if name == "libopenblas" {
+                    let url = package.location().to_string();
+                    assert!(url.contains("-pthreads_"), "{url}");
+                    found.push(format!("{env_name} {name} {platform}"));
+                }
+            }
+        }
+    }
+    found.retain(|package| package.starts_with("default "));
+    found.sort();
+    assert_eq!(
+        found,
+        ["libopenblas", "torch", "torchaudio", "torchvision"]
+            .iter()
+            .flat_map(|name| ["linux-64", "linux-aarch64"].map(|at| format!("default {name} {at}")))
+            .collect::<Vec<_>>()
+    );
+
+    // Spec scenario: Each committed exception is for an upstream package of the lock.
     let rows = read_exceptions(&root.join("check-exceptions.toml")).expect("read the exceptions");
     assert!(!rows.is_empty());
     let problems: Vec<String> = rows
@@ -1027,6 +1065,86 @@ fn scenario_lock_accepts_r2_channel_in_default_only_and_rejects_invalid_r2_urls(
         err_pypi.to_string().contains("has disallowed PyPI URL"),
         "got: {err_pypi}"
     );
+}
+
+#[test]
+fn scenario_lock_accepts_only_the_cpu_wheels_of_torch_from_the_index_of_pytorch() {
+    const NUMPY: &str = "https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl";
+    const CPU: &str = "https://download-r2.pytorch.org/whl/cpu";
+    const INDEX: &str = "https://download.pytorch.org/whl/cpu";
+    let lock = |name: &str, url: &str, index: Option<&str>| {
+        let index = index.map_or_else(String::new, |index| format!("    index: {index}\n"));
+        minimal_valid_lock().replace(NUMPY, url).replacen(
+            &format!("  - pypi: {url}\n    name: numpy\n"),
+            &format!("  - pypi: {url}\n    name: {name}\n{index}"),
+            1,
+        )
+    };
+    let problem = |lock: String| verify_lock_str(&lock).expect_err(&lock).to_string();
+
+    let file = "torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl";
+    let torch = format!("{CPU}/{file}");
+    for (name, url) in [
+        ("torch", torch.clone()),
+        (
+            "torchvision",
+            format!("{CPU}/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_x86_64.whl"),
+        ),
+        (
+            "torchaudio",
+            format!("{CPU}/torchaudio-2.11.1%2Bcpu-py3-none-manylinux_2_28_x86_64.whl"),
+        ),
+    ] {
+        verify_lock_str(&lock(name, &url, Some(INDEX))).expect(name);
+    }
+
+    for bad in [
+        format!("http://download-r2.pytorch.org/whl/cpu/{file}"),
+        format!("https://download-r2.pytorch.org:443/whl/cpu/{file}"),
+        format!("https://user@download-r2.pytorch.org/whl/cpu/{file}"),
+        format!("https://download-r2.pytorch.org/whl/cu130/{file}"),
+        format!("{CPU}/../cu130/{file}"),
+        format!("{CPU}/torch-1/{file}"),
+        format!("{CPU}/{file}?x=1"),
+        format!("{CPU}/torch-2.15.0%2Bcpu-x%2F-py3-none-any.whl"),
+        format!("{CPU}/torch-2.15.0%2Bcpu-py3.tar.gz"),
+        format!("{CPU}/torch-2.15.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        format!("{CPU}/torch-2.15.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        format!("{CPU}/torchtext-0.18.0%2Bcpu-cp312-cp312-linux_x86_64.whl"),
+        format!("https://files.pythonhosted.org/packages/{file}"),
+    ] {
+        let err = problem(lock("torch", &bad, Some(INDEX)));
+        assert!(err.contains("has disallowed PyPI URL"), "{bad}: {err}");
+    }
+
+    for (name, url, index) in [
+        ("torch", torch.as_str(), None),
+        ("torch", &torch, Some("http://download.pytorch.org/whl/cpu")),
+        (
+            "torch",
+            &torch,
+            Some("https://download.pytorch.org/whl/cu130"),
+        ),
+        ("numpy", NUMPY, Some("https://evil.invalid/simple")),
+        ("numpy", NUMPY, Some(INDEX)),
+    ] {
+        let err = problem(lock(name, url, index));
+        assert!(
+            err.contains(&format!("takes `{name}` from the disallowed index")),
+            "{index:?}: {err}"
+        );
+    }
+    // With a second index in the environment, `solve` takes `torch` from the index of the user.
+    for indexes in [
+        "      - https://evil.invalid/simple\n".to_string(),
+        format!("      - https://pypi.org/simple\n      - {INDEX}\n"),
+    ] {
+        let err = problem(
+            lock("torch", &torch, Some(INDEX))
+                .replace("      - https://pypi.org/simple\n", &indexes),
+        );
+        assert!(err.contains("must have the one PyPI index"), "{err}");
+    }
 }
 
 #[test]

@@ -9,7 +9,10 @@ use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPa
 use tokio::sync::Semaphore;
 use url::Url;
 use uv_cache::Cache;
-use uv_client::{AuthIntegration, BaseClientBuilder, RegistryClientBuilder};
+use uv_client::{
+    AuthIntegration, BaseClientBuilder, MetadataFormat, OwnedArchive, RegistryClient,
+    RegistryClientBuilder,
+};
 use uv_configuration::{
     BuildKind, BuildOptions, BuildOutput, Constraints, DependencyModifiers, NoBinary, NoBuild,
     NoSources,
@@ -20,8 +23,8 @@ use uv_distribution_types::{
     BuildableSource, BuiltDist, CachedDist, ConfigSettings, DependencyMetadata, Dist,
     ExtraBuildRequires, ExtraBuildVariables, File, Index, IndexCapabilities, IndexLocations,
     IndexMetadata, IndexUrl, InstalledDist, InstalledDistKind, InstalledRegistryDist, Name,
-    PackageConfigSettings, RemoteSource, Requirement, RequiresPython, ResolvedDist, SourceDist,
-    StaticMetadata, VerbatimFile,
+    PackageConfigSettings, RemoteSource, Requirement, RequirementSource, RequiresPython,
+    ResolvedDist, SourceDist, StaticMetadata, VerbatimFile,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
@@ -50,6 +53,7 @@ use uv_workspace::WorkspaceCache;
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::lockfile::{
     DEFAULT_GLIBC_VERSION, DEFAULT_OSX_VERSION, build_uv_platform_tags, parse_major_minor_version,
+    strip_url_credentials,
 };
 use crate::solve::explain::{
     MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain, explain_conflict, settle,
@@ -67,6 +71,9 @@ pub struct PypiSolveInput<'a> {
     pub python_version: &'a str,
     pub virtual_packages: &'a [GenericVirtualPackage],
     pub indexes: &'a [Url],
+    /// The indexes of the base environment. A base package of another index comes only from that
+    /// index.
+    pub base_indexes: &'a [Url],
     pub conda_records: &'a [RepoDataRecord],
     pub base_packages: &'a [PypiPackageData],
     /// The version of each one is preferred to the version of the base.
@@ -140,7 +147,11 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         })?;
 
     let conda_installed = CondaInstalledPackages::from_conda_records(input.conda_records);
-    let conda_constraints = conda_installed.as_constraints();
+    let constraints = Constraints::from_requirements(
+        conda_installed
+            .requirements()
+            .chain(own_index_requirements(input)?),
+    );
     let (preferences, dependency_metadata, locked_sdists, base_versions) = extract_base_state(
         input.base_packages,
         input.previous_packages,
@@ -148,6 +159,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         &conda_installed,
         &env,
     )?;
+    require_package_lists(input, &client).await?;
     let requested_names: BTreeSet<&PackageName> =
         requested_uv.iter().map(|req| &req.name).collect();
     let base_sorted: Vec<PackageName> = base_versions.keys().cloned().collect();
@@ -188,7 +200,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         tags: &tags,
         preferences: &preferences,
         conda_installed,
-        conda_constraints,
+        constraints,
         no_build_options: BuildOptions::new(NoBinary::None, NoBuild::All),
         allow_sdist_options: BuildOptions::new(NoBinary::None, NoBuild::None),
         locked_sdist_names: Arc::new(locked_sdist_names),
@@ -604,8 +616,8 @@ impl CondaInstalledPackages {
             .collect()
     }
 
-    fn as_constraints(&self) -> Constraints {
-        let reqs = self.by_name.values().filter_map(|dist| {
+    fn requirements(&self) -> impl Iterator<Item = Requirement> {
+        self.by_name.values().filter_map(|dist| {
             let spec =
                 VersionSpecifier::from_version(Operator::Equal, dist.version().clone()).ok()?;
             let pep_req = uv_pep508::Requirement::<VerbatimParsedUrl> {
@@ -618,8 +630,7 @@ impl CondaInstalledPackages {
                 origin: None,
             };
             Some(Requirement::from(pep_req))
-        });
-        Constraints::from_requirements(reqs)
+        })
     }
 }
 
@@ -643,7 +654,7 @@ struct PypiSolveRunner<'a> {
     tags: &'a Tags,
     preferences: &'a Preferences,
     conda_installed: CondaInstalledPackages,
-    conda_constraints: Constraints,
+    constraints: Constraints,
     no_build_options: BuildOptions,
     allow_sdist_options: BuildOptions,
     locked_sdist_names: Arc<HashSet<PackageName>>,
@@ -661,7 +672,7 @@ impl PypiSolveRunner<'_> {
     ) -> std::result::Result<ResolverOutput, ResolveError> {
         let manifest = Manifest::new(
             requirements.to_vec(),
-            self.conda_constraints.clone(),
+            self.constraints.clone(),
             DependencyModifiers::default(),
             self.preferences.clone(),
             None,
@@ -743,15 +754,12 @@ impl ResolverProvider for NoBuildResolverProvider<'_> {
         package_name: &'io PackageName,
         index: Option<&'io IndexMetadata>,
     ) -> PackageVersionsResult {
-        if self.locked_sdist_names.contains(package_name) {
-            self.inner_allow_sdist
-                .get_package_versions(package_name, index)
-                .await
+        let provider = if self.locked_sdist_names.contains(package_name) {
+            &self.inner_allow_sdist
         } else {
-            self.inner_no_build
-                .get_package_versions(package_name, index)
-                .await
-        }
+            &self.inner_no_build
+        };
+        provider.get_package_versions(package_name, index).await
     }
 
     async fn get_or_build_wheel_metadata<'io>(&'io self, dist: &'io Dist) -> WheelMetadataResult {
@@ -942,9 +950,7 @@ fn extract_virtual_version(
 fn build_index_locations(indexes: &[Url]) -> Result<IndexLocations> {
     let mut uv_indexes = Vec::with_capacity(indexes.len());
     for (idx, url) in indexes.iter().enumerate() {
-        let verbatim = VerbatimUrl::parse_url(url.as_str())
-            .map_err(|err| PkgError::Config(format!("invalid PyPI index URL {url:?}: {err}")))?;
-        let index_url = IndexUrl::from(verbatim);
+        let index_url = index_url(url)?;
         // `IndexLocations::indexes()` queries extra indexes before the default index, so mark
         // only the last entry as default to preserve declared priority order (`indexes[0..n]`).
         if idx + 1 == indexes.len() {
@@ -955,6 +961,95 @@ fn build_index_locations(indexes: &[Url]) -> Result<IndexLocations> {
     }
     IndexLocations::new(uv_indexes, Vec::new(), Vec::new(), false)
         .map_err(|err| PkgError::Config(format!("invalid PyPI index configuration: {err}")))
+}
+
+fn index_url(url: &Url) -> Result<IndexUrl> {
+    VerbatimUrl::parse_url(url.as_str())
+        .map(IndexUrl::from)
+        .map_err(|err| PkgError::Config(format!("invalid PyPI index URL {url:?}: {err}")))
+}
+
+/// The index of a base package, when it is not an index of the base environment.
+fn own_index<'a>(input: &PypiSolveInput<'_>, pkg: &'a PypiPackageData) -> Option<&'a Url> {
+    let index = pkg.as_wheel()?.index_url.as_ref()?;
+    (!input.base_indexes.contains(index)).then_some(index)
+}
+
+/// Ask each index of the base packages for one of them.
+///
+/// uv takes a refusal, and also a login page with HTTP 200, for an index that does not have the
+/// package. Tier 2 then drops each base package of that index, with exit code 0.
+async fn require_package_lists(input: &PypiSolveInput<'_>, client: &RegistryClient) -> Result<()> {
+    let mut asked = BTreeSet::new();
+    for pkg in input.base_packages {
+        let own = own_index(input, pkg);
+        if !asked.insert(own) {
+            continue;
+        }
+        let (name, version) = locked_name_and_version(pkg)?;
+        let index = own.map(index_url).transpose()?.map(IndexMetadata::from);
+        let answer = client
+            .simple_detail(
+                &name,
+                index.as_ref().map(Into::into),
+                &IndexCapabilities::default(),
+                &Semaphore::new(1),
+            )
+            .await;
+        let cause = match answer {
+            Ok(found) => {
+                let listed = found.iter().any(|(_, metadata)| match metadata {
+                    MetadataFormat::Simple(list) => OwnedArchive::deserialize(list)
+                        .iter()
+                        .any(|entry| entry.version == version),
+                    MetadataFormat::Flat(_) => false,
+                });
+                if listed {
+                    continue;
+                }
+                String::new()
+            }
+            Err(err) => format!(": {}", format_error_chain(&err)),
+        };
+        let urls: Vec<String> = own
+            .map_or(input.indexes, std::slice::from_ref)
+            .iter()
+            .map(|url| strip_url_credentials(url).to_string())
+            .collect();
+        return Err(PkgError::Network {
+            target: "pypi".to_string(),
+            detail: format!(
+                "{} does not list `{name}` {version} of the base. Probably the network or a proxy \
+                 did not give the package list of this index{cause}",
+                urls.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A requirement with an index for each base package whose index is not an index of the base
+/// environment. As constraints, uv obeys them also for a package that only a dependency names.
+fn own_index_requirements(input: &PypiSolveInput<'_>) -> Result<Vec<Requirement>> {
+    // uv ignores a constraint with no specifier, and its index with it.
+    let any_version = VersionSpecifiers::from(VersionSpecifier::greater_than_equal_version(
+        Version::new([0]),
+    ));
+    let mut requirements = Vec::new();
+    for pkg in input.base_packages {
+        let Some(index) = own_index(input, pkg) else {
+            continue;
+        };
+        let (name, _) = locked_name_and_version(pkg)?;
+        let mut requirement = base_requirement(&name, None);
+        requirement.source = RequirementSource::Registry {
+            specifier: any_version.clone(),
+            index: Some(IndexMetadata::from(index_url(index)?)),
+            conflict: None,
+        };
+        requirements.push(requirement);
+    }
+    Ok(requirements)
 }
 
 type BasePypiState = (

@@ -28,7 +28,8 @@ from urllib.parse import urlsplit
 import yaml
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
-NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._+-]*$")
+# `%2B` is the `+` of a local version, for example `2.15.0+cpu`. `inflexa-pkg` takes the directory with it.
+NAME = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9._+-]|%2B)*$")
 ARCHIVE_SUFFIX = re.compile(r"\.(conda|tar\.bz2)$")
 
 

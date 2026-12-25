@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 
-use inflexa_pkg::config::parse_supported_platform;
+use inflexa_pkg::config::{DEFAULT_PYPI_INDEX, parse_supported_platform};
 use inflexa_pkg::lockfile::{read_lockfile, require_env_records};
 use inflexa_pkg::repodata::write_repodata;
 use pep508_rs::ExtraName;
@@ -22,7 +22,10 @@ const CONDA_HOST: &str = "conda.anaconda.org";
 const CONDA_FORGE_PREFIX: &str = "/conda-forge/";
 const BIOCONDA_PREFIX: &str = "/bioconda/";
 const R2_HOST: &str = "packages.inflexa.dev";
-const PYPI_HOST: &str = "files.pythonhosted.org";
+const PYPI_PREFIX: &str = "https://files.pythonhosted.org/";
+const TORCH_CPU_PREFIX: &str = "https://download-r2.pytorch.org/whl/cpu/";
+const TORCH_CPU_INDEX: &str = "https://download.pytorch.org/whl/cpu";
+const TORCH_CPU_WHEELS: [&str; 3] = ["torch-", "torchaudio-", "torchvision-"];
 
 /// The environment of `pixi.lock` that the runtime image installs at `/opt/env`.
 pub const RUNTIME_ENV: &str = "default";
@@ -81,7 +84,7 @@ pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
                     ));
                 }
                 if let Some(raw_pypi) = &entry.pypi
-                    && !is_allowed_raw_pypi_url(raw_pypi)
+                    && !is_allowed_pypi_url(raw_pypi)
                 {
                     errors.insert(format!(
                         "environment `{env_name}` ({platform}) has disallowed PyPI URL {raw_pypi:?}"
@@ -100,7 +103,7 @@ pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
             ));
         }
         if let Some(raw_pypi) = &entry.pypi
-            && !is_allowed_raw_pypi_url(raw_pypi)
+            && !is_allowed_pypi_url(raw_pypi)
         {
             errors.insert(format!(
                 "packages section has disallowed PyPI URL {raw_pypi:?}"
@@ -132,14 +135,39 @@ pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
             }
         }
 
+        if let Some(found) = env.pypi_indexes()
+            && !matches!(found.indexes.as_slice(), [only] if only.as_str() == DEFAULT_PYPI_INDEX)
+        {
+            // `solve` takes a package of an index in this list from the index of the user.
+            errors.insert(format!(
+                "environment `{env_name}` must have the one PyPI index {DEFAULT_PYPI_INDEX}"
+            ));
+        }
+
         for (platform, packages) in env.pypi_packages_by_platform() {
             for pypi in packages {
                 let location = pypi.location().inner();
-                if !is_allowed_pypi_location(location) {
+                if !is_allowed_pypi_url(location.as_str()) {
                     errors.insert(format!(
                         "environment `{env_name}` ({}) has disallowed PyPI URL {:?}",
                         platform.name(),
                         location.as_str()
+                    ));
+                }
+                // `inflexa-pkg solve` gets the package of each user from the index of its record.
+                let expected = if location.as_str().starts_with(TORCH_CPU_PREFIX) {
+                    TORCH_CPU_INDEX
+                } else {
+                    DEFAULT_PYPI_INDEX
+                };
+                if let Some(index) = pypi.as_wheel().and_then(|wheel| wheel.index_url.as_ref())
+                    && index.as_str() != expected
+                {
+                    errors.insert(format!(
+                        "environment `{env_name}` ({}) takes `{}` from the disallowed index {:?}",
+                        platform.name(),
+                        pypi.name(),
+                        index.as_str()
                     ));
                 }
             }
@@ -268,7 +296,13 @@ pub fn gate_requirements(lock_path: &Path, platform: &str, local_channel: &Path)
             let version = wheel.version().ok_or_else(|| {
                 CatalogError::Lock(format!("the wheel of {name} has no version in the lock"))
             })?;
-            pypi_dependencies.insert(format!("\"{name}\" = \"=={version}\"\n"));
+            let index = wheel.as_wheel().and_then(|wheel| wheel.index_url.as_ref());
+            pypi_dependencies.insert(match index {
+                Some(index) if index.as_str() != DEFAULT_PYPI_INDEX => {
+                    format!("\"{name}\" = {{ version = \"=={version}\", index = \"{index}\" }}\n")
+                }
+                _ => format!("\"{name}\" = \"=={version}\"\n"),
+            });
             pending.extend(
                 wheel
                     .requires_dist()
@@ -394,11 +428,18 @@ fn is_allowed_raw_conda_url(raw: &str, allow_bioconda: bool, allow_r2: bool) -> 
     false
 }
 
-fn is_allowed_raw_pypi_url(raw: &str) -> bool {
-    let Some(rest) = raw.strip_prefix("https://files.pythonhosted.org/") else {
-        return false;
-    };
-    !has_raw_path_smuggling(rest)
+fn is_allowed_pypi_url(raw: &str) -> bool {
+    if let Some(file) = raw.strip_prefix(TORCH_CPU_PREFIX) {
+        // The URL writes the `+` of the local version `+cpu` as `%2B`.
+        let file = file.replacen("%2B", "+", 1);
+        return TORCH_CPU_WHEELS.iter().any(|name| file.starts_with(name))
+            && file.contains("+cpu-")
+            && file.ends_with(".whl")
+            && !file.contains('/')
+            && !has_raw_path_smuggling(&file);
+    }
+    raw.strip_prefix(PYPI_PREFIX)
+        .is_some_and(|rest| !has_raw_path_smuggling(rest))
 }
 
 fn is_forbidden_tools_r_package(name: &str) -> bool {
@@ -428,16 +469,4 @@ fn is_allowed_conda_location(location: &UrlOrPath, allow_bioconda: bool, allow_r
         return is_allowed_raw_conda_url(url.as_str(), false, true);
     }
     false
-}
-
-fn is_allowed_pypi_location(location: &UrlOrPath) -> bool {
-    let UrlOrPath::Url(url) = location else {
-        return false;
-    };
-    url.scheme() == "https"
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str() == Some(PYPI_HOST)
-        && url.path().starts_with('/')
 }

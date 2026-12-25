@@ -778,6 +778,263 @@ async fn regression_pypi_base_pin_refuses_a_local_variant_of_the_base_version() 
     assert_eq!(downloads.load(Ordering::SeqCst), 0);
 }
 
+/// `torch 2.5.1+cpu` of the base has the index `cpu`. The index of the project also has `torch`, with
+/// the same version and with newer versions. It is a mirror, which the base does not name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_pypi_base_package_of_its_own_index_comes_only_from_that_index() {
+    let wheel = |name: &str, version: &str, requires_dist: &[&str]| PypiWheelEntry {
+        filename: format!("{}-{version}-py3-none-any.whl", name.replace('-', "_")),
+        metadata: wheel_metadata(name, version, requires_dist),
+        is_wheel: true,
+    };
+    let (mirror_addr, _, mirror) = start_mock_http_server(build_pep503_routes(BTreeMap::from([
+        (
+            "torch",
+            ["2.5.1", "2.6.0", "2.7.0"]
+                .map(|version| wheel("torch", version, &["cuda"]))
+                .into(),
+        ),
+        ("cuda", vec![wheel("cuda", "13.0", &[])]),
+        ("plain", vec![wheel("plain", "1.0", &[])]),
+        ("tabulate", vec![wheel("tabulate", "0.9.0", &[])]),
+        (
+            "old-torch",
+            vec![wheel("old-torch", "1.0", &["torch>=2.5"])],
+        ),
+        (
+            "new-torch",
+            vec![wheel("new-torch", "1.0", &["torch>=2.6"])],
+        ),
+        (
+            "next-torch",
+            vec![wheel("next-torch", "1.0", &["torch>=2.7"])],
+        ),
+    ])))
+    .await;
+    let (cpu_addr, _, cpu) = start_mock_http_server(build_pep503_routes(BTreeMap::from([(
+        "torch",
+        ["2.5.1+cpu", "2.6.0+cpu"]
+            .map(|version| wheel("torch", version, &[]))
+            .into(),
+    )])))
+    .await;
+    let cpu_index = format!("http://{cpu_addr}/simple");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+    let cf = cf_url.trim_end_matches('/');
+    let plain = "https://files.pypi.invalid/plain-1.0-py3-none-any.whl";
+    let torch = format!("http://{cpu_addr}/files/torch-2.5.1+cpu-py3-none-any.whl");
+    let sha256 = fake_sha256("wheel of the base");
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        format!(
+            r#"version: 7
+platforms:
+  - name: linux-64
+    virtual-packages:
+      - __unix=0
+      - __linux=4.18
+      - __glibc=2.28
+      - __archspec=0=x86_64
+environments:
+  default:
+    channels:
+      - url: {cf}/
+    indexes:
+      - https://pypi.invalid/simple
+    packages:
+      linux-64:
+        - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+        - pypi: {plain}
+        - pypi: {torch}
+packages:
+  - conda: {cf}/linux-64/python-3.12.16-h0_0.conda
+    subdir: linux-64
+    sha256: "{SHA256_A}"
+    md5: "{MD5_A}"
+    depends: []
+  - pypi: {plain}
+    name: plain
+    version: "1.0"
+    sha256: "{sha256}"
+  - pypi: {torch}
+    name: torch
+    version: 2.5.1+cpu
+    sha256: "{sha256}"
+    index: {cpu_index}
+"#
+        ),
+    )
+    .expect("write base lock");
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"http://{mirror_addr}/simple\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write channels.toml");
+    fs::write(
+        tmp.path().join("tabulate.toml"),
+        "[pypi-dependencies]\ntabulate = \"*\"\n",
+    )
+    .expect("write project");
+    let solve = |requested: &str| {
+        let project = tmp.path().join("project.toml");
+        fs::write(&project, format!("[pypi-dependencies]\n{requested}\n")).expect("write project");
+        let output = tmp.path().join("project.lock");
+        let run = solve_json(
+            &base_lock,
+            &project,
+            &config,
+            &output,
+            &tmp.path().join("cache"),
+        );
+        (run, output)
+    };
+
+    for (requested, version) in [
+        ("tabulate = \"*\"", "2.5.1+cpu"),
+        ("old-torch = \"*\"", "2.5.1+cpu"),
+        ("torch = \">=2\"", "2.5.1+cpu"),
+        ("new-torch = \"*\"", "2.6.0+cpu"),
+        ("torch = \"==2.6.0\"", "2.6.0+cpu"),
+    ] {
+        let (run, output) = solve(requested);
+        assert_eq!(run.code, i32::from(EXIT_OK), "{requested}: {}", run.stderr);
+        let records = pypi_records_in_lock(&output);
+        let torch = records["torch"].as_wheel().expect("a wheel");
+        assert_eq!(torch.version.to_string(), version, "{requested}");
+        assert_eq!(
+            torch.index_url.as_ref().map(Url::as_str),
+            Some(cpu_index.as_str()),
+            "{requested}"
+        );
+        assert!(!records.contains_key("cuda"), "{requested}");
+        assert!(records.contains_key("plain"), "{requested}");
+        let is_moved = version != "2.5.1+cpu";
+        assert_eq!(moves(&run.doc).len(), usize::from(is_moved), "{requested}");
+        assert_eq!(run.doc["dropped"], json!([]), "{requested}");
+    }
+
+    fs::remove_file(tmp.path().join("project.lock")).expect("remove the last lock");
+    for (requested, name) in [
+        ("next-torch = \"*\"", "next-torch"),
+        ("torch = \"==2.7.0\"", "torch"),
+    ] {
+        let (run, output) = solve(requested);
+        assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{requested}");
+        assert_eq!(run.doc["conflict"]["chain"][0]["name"], name, "{}", run.doc);
+        assert!(!output.exists(), "{requested}");
+    }
+
+    // An index that gives no package list is an error. It drops nothing from the base.
+    let no_lists = [
+        (403, "text/plain", ""),
+        (404, "text/plain", ""),
+        (
+            200,
+            "text/html",
+            "<!DOCTYPE html><html><body>Sign in</body></html>",
+        ),
+        (
+            200,
+            "text/html",
+            "<!DOCTYPE html><html><body>\
+             <a href=\"torch-9.0-py3-none-any.whl\">torch-9.0-py3-none-any.whl</a>\
+             <a href=\"plain-9.0-py3-none-any.whl\">plain-9.0-py3-none-any.whl</a>\
+             </body></html>",
+        ),
+    ];
+    let refused = tmp.path().join("refused.lock");
+    let expect_no_list = |run: &json::JsonRun, index: &str, name: &str, case: &str| {
+        assert_eq!(run.code, i32::from(EXIT_NETWORK), "{case}: {}", run.doc);
+        for part in [index, name, "the network or a proxy"] {
+            assert!(run.stderr.contains(part), "{case}: {}", run.stderr);
+        }
+        assert!(!refused.exists(), "{case}");
+    };
+    for (status, content_type, body) in no_lists {
+        let page = (status, content_type.to_string(), body.as_bytes().to_vec());
+        let routes = BTreeMap::from([("/simple/torch/".to_string(), page)]);
+        let (addr, _, server) = start_mock_http_server(routes).await;
+        let index = format!("http://{addr}/simple");
+        let lock = tmp.path().join("other-index.lock");
+        let text = fs::read_to_string(&base_lock).expect("read base lock");
+        fs::write(&lock, text.replace(&cpu_index, &index)).expect("write base lock");
+        let run = solve_json(
+            &lock,
+            &tmp.path().join("tabulate.toml"),
+            &config,
+            &refused,
+            &tmp.path().join("cache"),
+        );
+        server.abort();
+        expect_no_list(&run, &index, "`torch`", &format!("own index, {status}"));
+    }
+
+    // A conda package that gives `torch` replaces the wheel of the base.
+    let conda = tmp.path().join("conda-torch");
+    write_conda_channel(
+        &conda,
+        &[
+            (
+                "linux-64",
+                vec![CondaPkgSpec {
+                    name: "torch",
+                    version: "2.9.0",
+                    build: "h0_0",
+                    subdir: "linux-64",
+                    depends: vec!["python"],
+                }],
+            ),
+            ("noarch", vec![]),
+        ],
+    );
+    let channels = fs::read_to_string(&config).expect("read channels.toml");
+    let conda_url = file_channel_url(&conda);
+    fs::write(
+        &config,
+        channels.replacen(
+            &format!("[\"{cf_url}\"]"),
+            &format!("[\"{cf_url}\", \"{conda_url}\"]"),
+            1,
+        ),
+    )
+    .expect("write channels.toml");
+    let (run, output) = solve("next-torch = \"*\"\n\n[dependencies]\ntorch = \"*\"");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert!(!pypi_records_in_lock(&output).contains_key("torch"));
+    assert_eq!(conda_versions_in_lock(&output, "default")["torch"], "2.9.0");
+
+    // The same for the configured index, also when no request is for a PyPI package.
+    let conda_only = tmp.path().join("conda-only.toml");
+    fs::write(&conda_only, "[dependencies]\ntorch = \"*\"\n").expect("write project");
+    let channels = fs::read_to_string(&config).expect("read channels.toml");
+    for (status, content_type, body) in no_lists {
+        let page = (status, content_type.to_string(), body.as_bytes().to_vec());
+        let routes = BTreeMap::from([("/simple/plain/".to_string(), page)]);
+        let (addr, _, server) = start_mock_http_server(routes).await;
+        let index = format!("http://{addr}/simple");
+        let other = tmp.path().join("other-channels.toml");
+        let mirror_index = format!("http://{mirror_addr}/simple");
+        fs::write(&other, channels.replace(&mirror_index, &index)).expect("write channels.toml");
+        let run = solve_json(
+            &base_lock,
+            &conda_only,
+            &other,
+            &refused,
+            &tmp.path().join("cache"),
+        );
+        server.abort();
+        expect_no_list(&run, &index, "`plain`", &format!("PyPI, {status}"));
+    }
+    mirror.abort();
+    cpu.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_tier2_pypi_polars_newer_numpy_and_conda_overlapping_conflicts() {
     let tmp = TempDir::new().expect("tempdir");
