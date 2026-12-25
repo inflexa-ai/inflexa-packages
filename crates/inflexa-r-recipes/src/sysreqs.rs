@@ -87,6 +87,10 @@ const fn host_and_run(names: &'static [&'static str]) -> Counterpart {
     }
 }
 
+/// Its activation makes the C compiler of the recipe the linker of Cargo. The
+/// package `rust` has no activation, and Cargo then calls the `cc` of `PATH`.
+const RUST_COMPILER: &str = "${{ compiler('rust') }}";
+
 static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("zlib", lib(&["zlib"])),
     ("libxml2", lib(&["libxml2-devel"])),
@@ -136,6 +140,10 @@ static COUNTERPARTS: &[(&str, Counterpart)] = &[
     ("gnumake", tool(&["make"])),
     ("cmake", tool(&["cmake"])),
     ("pkg-config", tool(&["pkg-config"])),
+    // The packages have their crates in `vendor.tar.xz`, and few of them name `xz`.
+    ("rust", tool(&[RUST_COMPILER, "xz"])),
+    ("xz", tool(&["xz"])),
+    ("odbc", lib(&["unixodbc"])),
 ];
 
 fn rules() -> &'static [Rule] {
@@ -172,7 +180,15 @@ pub struct Mapped {
     pub unmapped: Vec<String>,
 }
 
-pub fn map_system_requirements(text: &str) -> Mapped {
+impl Mapped {
+    pub fn needs_rust(&self) -> bool {
+        self.build.iter().any(|package| package == RUST_COMPILER)
+    }
+}
+
+/// A noarch package has no build tools: a rule that only gives them is
+/// unmapped, because the package can call the tool at run time (`rextendr`).
+pub fn map_system_requirements(text: &str, compiled: bool) -> Mapped {
     let mut mapped = Mapped::default();
     for rule in rules() {
         if !rule.patterns.iter().any(|pattern| pattern.is_match(text)) {
@@ -182,7 +198,9 @@ pub fn map_system_requirements(text: &str) -> Mapped {
             .iter()
             .find(|(name, _)| *name == rule.name.as_str())
         {
-            Some((_, counterpart)) => {
+            Some((_, counterpart))
+                if compiled || !counterpart.host.is_empty() || !counterpart.run.is_empty() =>
+            {
                 mapped
                     .host
                     .extend(counterpart.host.iter().map(|s| s.to_string()));
@@ -193,7 +211,7 @@ pub fn map_system_requirements(text: &str) -> Mapped {
                     .build
                     .extend(counterpart.build.iter().map(|s| s.to_string()));
             }
-            None => mapped.unmapped.push(rule.name.clone()),
+            _ => mapped.unmapped.push(rule.name.clone()),
         }
     }
     mapped
@@ -465,7 +483,8 @@ mod tests {
 
     #[test]
     fn patterns_match_without_regard_to_case() {
-        let mapped = map_system_requirements("JAGS (>= 5.0.0), CMake (>= 3.5), OpenSSL >= 1.0.2");
+        let mapped =
+            map_system_requirements("JAGS (>= 5.0.0), CMake (>= 3.5), OpenSSL >= 1.0.2", true);
         assert_eq!(mapped.host, ["jags", "openssl"]);
         assert_eq!(mapped.run, ["jags"]);
         assert_eq!(mapped.build, ["cmake"]);
@@ -476,7 +495,7 @@ mod tests {
     /// and `libxml-2.0.pc` in the output `libxml2-devel`.
     #[test]
     fn the_libxml2_rule_maps_to_its_development_files() {
-        let mapped = map_system_requirements("libxml2 (>= 2.6.3)");
+        let mapped = map_system_requirements("libxml2 (>= 2.6.3)", true);
         assert_eq!(mapped.host, ["libxml2-devel"]);
         assert!(
             mapped.run.is_empty() && mapped.build.is_empty(),
@@ -494,7 +513,7 @@ mod tests {
             ("GLU", "libglu"),
             ("udunits-2", "udunits2"),
         ] {
-            let mapped = map_system_requirements(text);
+            let mapped = map_system_requirements(text, true);
             assert_eq!(mapped.host, [package], "{text}");
             assert_eq!(mapped.run, [package], "{text}");
         }
@@ -502,7 +521,7 @@ mod tests {
 
     #[test]
     fn a_rule_without_a_counterpart_is_reported() {
-        let mapped = map_system_requirements("perl, GNU make, pandoc (>= 2.8), Quarto");
+        let mapped = map_system_requirements("perl, GNU make, pandoc (>= 2.8), Quarto", true);
         assert_eq!(mapped.build, ["make"]);
         assert_eq!(
             mapped.run,
@@ -513,9 +532,31 @@ mod tests {
     }
 
     #[test]
+    fn xz_is_a_build_tool_and_odbc_is_a_library() {
+        let mapped = map_system_requirements("xz, ODBC driver manager (unixODBC on Linux)", true);
+        assert_eq!(mapped.build, ["xz"]);
+        assert_eq!(mapped.host, ["unixodbc"]);
+        assert!(
+            mapped.run.is_empty() && mapped.unmapped.is_empty(),
+            "{mapped:?}"
+        );
+    }
+
+    #[test]
+    fn a_noarch_package_gets_no_build_tool() {
+        let mapped = map_system_requirements("Cargo, rustc, CMake, pandoc", false);
+        assert!(
+            mapped.build.is_empty() && mapped.host.is_empty(),
+            "{mapped:?}"
+        );
+        assert_eq!(mapped.run, ["pandoc"]);
+        assert_eq!(mapped.unmapped, ["cmake", "rust"]);
+    }
+
+    #[test]
     fn prose_without_a_rule_maps_to_nothing() {
         let mapped =
-            map_system_requirements("C++17, USE_C17, 'libnng' >= 1.12 (optional, bundled)");
+            map_system_requirements("C++17, USE_C17, 'libnng' >= 1.12 (optional, bundled)", true);
         assert_eq!(mapped, Mapped::default());
     }
 

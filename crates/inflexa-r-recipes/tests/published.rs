@@ -543,6 +543,45 @@ async fn a_bioconda_recipe_gives_its_libraries_and_gets_the_mit_text() {
     );
 }
 
+/// Spec: "A package with Rust code takes no published recipe". The recipe of
+/// `eulerr` is older than its Rust code, the one of `gifski` does not name
+/// `xz`, and the script of `b64` needs a patch that does not apply.
+#[tokio::test]
+async fn a_package_with_rust_code_takes_no_published_recipe() {
+    for declared in ["make", "rust", "{{ compiler('rust') }}"] {
+        let mut world = World::new(&[Source {
+            fields: "SystemRequirements: Cargo (Rust's package manager), rustc\n",
+            ..compiled("any", "1.0")
+        }]);
+        let requirements = format!(
+            "  build:\n    - {{{{ compiler('c') }}}}\n    - {declared}\n  host:\n    - r-base\n  run:\n    - r-base\n"
+        );
+        let template = Template {
+            requirements: &requirements,
+            ..cran_template(ANY_URL, "0.4")
+        };
+        world.pin(
+            "r-any",
+            "conda-forge/linux-64/r-any-0.4-r46_0.conda",
+            archive("0.4", &template.text(), &[SCRIPT, LICENSE]),
+        );
+        let report = world.run().await.expect("generates");
+        let recipe = world.recipe("r-any");
+        let build = recipe["requirements"]["build"].as_array().expect("build");
+        assert_eq!(build[6..], ["${{ compiler('rust') }}", "xz"], "{declared}");
+        assert_eq!(
+            recipe["build"]["script"],
+            serde_json::json!([
+                "unset CARGO_BUILD_TARGET",
+                "export LIBRARY_PATH=\"$PREFIX/lib\"",
+                "R CMD INSTALL --build ."
+            ])
+        );
+        assert_eq!(world.files("r-any"), ["recipe.yaml"]);
+        assert!(!report.to_string().contains("note any"), "{report}");
+    }
+}
+
 /// Spec: "Each archive is removed when its package is done": the source and
 /// the published archive of the 4 packages in flight.
 #[tokio::test]
@@ -1796,7 +1835,7 @@ async fn an_ad_hoc_package_takes_the_newest_published_recipe() {
                 "sodium",
                 "SystemRequirements: libsodium (>= 1.0.3)\nImports: dep (>= 1.0)\nLinkingTo: headers\n",
             ),
-            with_text("refused", "SystemRequirements: Cargo, rustc, libxml2\n"),
+            with_text("refused", "SystemRequirements: perl, libxml2\n"),
             with_text("patched", ""),
             with_text("text", "SystemRequirements: CmdStan\n"),
             Source {
@@ -1849,7 +1888,7 @@ async fn an_ad_hoc_package_takes_the_newest_published_recipe() {
         serde_json::json!([
             ["r-base ==4.6.2", "libxml2-devel", "zlib"],
             ["r-base ==4.6.2"],
-            ["rust"]
+            ["perl"]
         ])
     );
     let text = report.to_string();

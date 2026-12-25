@@ -19,6 +19,8 @@ readonly provisioner="inflexa-project-install:provisioner"
 readonly hostile="inflexa-project-install:hostile"
 readonly runtime="inflexa-project-install:runtime"
 readonly seedmatchr="tacazares/SeedMatchR@2fc0c4fba31e7306377488ac8b4c81d6445df5e2"
+# It has no vendored crates and no `Cargo.lock`, thus Cargo downloads the crates.
+readonly hellorust="r-rust/hellorust@3cca22810a58c6bc92179085e98210fb147cf9e5"
 readonly praise="rladies/praise@094469afaf033af00aeb46527970f1db22f4d49d"
 
 pkg_bin=""
@@ -35,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages strangers rebuild channel)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust strangers rebuild channel)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -247,6 +249,18 @@ assert pandas.__version__ == "1.5.3" and pandas.DataFrame({"a": [1, 2]}).a.sum()
   [[ "$(fingerprint project/gen-1)" == "${first}" ]] || fail "a later install changed gen-1"
   [[ "$(fingerprint other)" == "${other}" ]] || fail "an install changed another project"
   [[ "$(fingerprint base)" == "${base}" ]] || fail "an install changed the base"
+}
+
+# `clarabel` has its crates in `vendor.tar.xz`, and Cargo links it with BLAS and LAPACK of `host`.
+# The problem is the smallest x for which [x 1; 1 x] is positive semidefinite. It calls LAPACK.
+case_rust() {
+  install rust rust --build --cran clarabel --github "${hellorust}"
+  use rust/gen-1 default Rscript --vanilla -e '
+    solved <- clarabel::clarabel(A = matrix(c(-1, 0, -1)), b = c(0, sqrt(2), 0), q = 1, cones = list(s = 2L))
+    stopifnot(abs(solved$x - 1) < 1e-6, is.character(hellorust::hello()))'
+  if grep -E '/(rust|rust-std|rust_linux)-[^/]*[.]conda' "${tmp}/rust/gen-1/project.lock"; then
+    fail "the project has the Rust compiler"
+  fi
 }
 
 case_seedmatchr() {

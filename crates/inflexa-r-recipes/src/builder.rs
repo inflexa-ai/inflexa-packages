@@ -203,14 +203,23 @@ fn subdir_of(origin: &Origin) -> Option<&str> {
     }
 }
 
-/// The commands of the build: the environment of the override first, then the
-/// install of the package directory. Each value is quoted: a space in a value
-/// ends an `export` assignment.
-fn build_script(origin: &Origin, env: &[(&str, &str)]) -> Vec<String> {
-    let mut script: Vec<String> = env
-        .iter()
-        .map(|(name, value)| format!("export {name}=\"{value}\""))
-        .collect();
+/// The commands of the build: the environment first, then the install of the
+/// package directory. Each value is quoted: a space in a value ends an
+/// `export` assignment.
+fn build_script(origin: &Origin, env: &[(&str, &str)], rust: bool) -> Vec<String> {
+    let mut script = Vec::new();
+    if rust {
+        // The compiler package sets it, and Cargo then writes to `target/<triple>/release`. The
+        // packages link from `target/release`. An empty value is an error for Cargo.
+        script.push("unset CARGO_BUILD_TARGET".to_string());
+        // Cargo does not read `LDFLAGS`, which has the path of the libraries of `host`. The C
+        // compiler that links for Cargo reads this variable.
+        script.push("export LIBRARY_PATH=\"$PREFIX/lib\"".to_string());
+    }
+    script.extend(
+        env.iter()
+            .map(|(name, value)| format!("export {name}=\"{value}\"")),
+    );
     script.push(match subdir_of(origin) {
         Some(subdir) => format!("cd {subdir} && {BUILD_SCRIPT}"),
         None => BUILD_SCRIPT.to_string(),
@@ -486,7 +495,7 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
                         .map(|(name, value)| (name.to_string(), value.to_string()))
                         .collect(),
                 },
-                None => Script::Commands(build_script(&package.origin, &env)),
+                None => Script::Commands(build_script(&package.origin, &env, mapped.needs_rust())),
             },
             dynamic_linking,
             files: copied(facts).and_then(package_files),
@@ -633,7 +642,7 @@ mod tests {
             sha256: Some("sha"),
             has_src: true,
             needs_compilation: Some(true),
-            mapped: &map_system_requirements("GNU make, C++17"),
+            mapped: &map_system_requirements("GNU make, C++17", true),
             published: None,
             patches: Vec::new(),
             license: "LGPL (>= 3)",
@@ -725,6 +734,7 @@ mod tests {
             needs_compilation: Some(true),
             mapped: &map_system_requirements(
                 "cmake (>= 3.2.0) which is used only on Linux, nlopt (>= 2.7.0), pandoc",
+                true,
             ),
             published: None,
             patches: Vec::new(),
@@ -755,6 +765,50 @@ mod tests {
             recipe.requirements.run,
             ["r-base ==4.6.2", "nlopt", "pandoc"]
         );
+    }
+
+    #[test]
+    fn a_package_with_rust_gets_the_compiler_and_xz_and_builds_for_no_target() {
+        let origin = Origin::GitHub {
+            repo: "example/rusty".to_string(),
+            subdir: Some("r".to_string()),
+            commit: "19052052a6f30833b27e2148294459b0ba2f923e".to_string(),
+        };
+        let package = package("rusty", "1.0", origin);
+        for text in [
+            "Cargo (Rust's package manager), rustc",
+            "Cargo (Rust's package manager), rustc >= 1.70, xz",
+        ] {
+            let facts = PackageFacts {
+                package: &package,
+                sha256: None,
+                has_src: true,
+                needs_compilation: Some(true),
+                mapped: &map_system_requirements(text, true),
+                published: None,
+                patches: Vec::new(),
+                license: "MIT",
+                title: "t",
+                description: "d",
+                url: None,
+            };
+            let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+            assert_eq!(
+                recipe.requirements.build[COMPILED_BUILD.len()..],
+                ["${{ compiler('rust') }}", "xz"],
+                "{text}"
+            );
+            assert_eq!(recipe.requirements.host, ["r-base ==4.6.2", "zlib"]);
+            assert_eq!(recipe.requirements.run, ["r-base ==4.6.2"]);
+            assert_eq!(
+                recipe.build.script,
+                Script::Commands(vec![
+                    "unset CARGO_BUILD_TARGET".to_string(),
+                    "export LIBRARY_PATH=\"$PREFIX/lib\"".to_string(),
+                    "cd r && R CMD INSTALL --build .".to_string(),
+                ])
+            );
+        }
     }
 
     #[test]
@@ -867,7 +921,7 @@ mod tests {
             sha256: None,
             has_src: true,
             needs_compilation: Some(true),
-            mapped: &map_system_requirements("libv8-dev (Debian) or v8-devel (Fedora)"),
+            mapped: &map_system_requirements("libv8-dev (Debian) or v8-devel (Fedora)", true),
             published: None,
             patches: Vec::new(),
             license: "MIT",
