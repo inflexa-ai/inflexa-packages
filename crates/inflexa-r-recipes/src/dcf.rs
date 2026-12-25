@@ -201,11 +201,31 @@ fn parse_remotes(raw: &str) -> Vec<Remote> {
 
 const JINJA_DELIMITERS: [&str; 3] = ["{{", "{%", "{#"];
 
+/// The fields that a person reads, and that no program reads.
+const FREE_TEXT: [&str; 2] = ["Title", "Description"];
+
+/// The text with a space inside each Jinja delimiter, thus no `{` is before
+/// one of the characters that make it a delimiter. `whisker` has
+/// `{{mustache}}` in its Title.
+fn plain_text(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '{' | '%' | '#') && plain.ends_with('{') {
+            plain.push(' ');
+        }
+        plain.push(c);
+    }
+    plain
+}
+
 /// `rattler-build` renders each string of the recipe as a Jinja template on
-/// the build host. The free text of a `DESCRIPTION` reaches `about`, so a
-/// field that holds a Jinja delimiter is refused where the text enters.
+/// the build host. A field that holds a Jinja delimiter is refused where the
+/// text enters. `plain_text` changes the two fields of `FREE_TEXT` instead.
 fn refuse_template(paragraph: &Paragraph, file: &str, package: &str) -> Result<()> {
     for (field, value) in paragraph.iter() {
+        if FREE_TEXT.contains(&field) {
+            continue;
+        }
         if let Some(delimiter) = JINJA_DELIMITERS.into_iter().find(|d| value.contains(d)) {
             return Err(parse_error(
                 file,
@@ -263,8 +283,8 @@ impl Description {
                 .get("SystemRequirements")
                 .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|value| !value.is_empty()),
-            title: required_field(paragraph, "Title", file, &name)?,
-            description: required_field(paragraph, "Description", file, &name)?,
+            title: plain_text(&required_field(paragraph, "Title", file, &name)?),
+            description: plain_text(&required_field(paragraph, "Description", file, &name)?),
             license: required_field(paragraph, "License", file, &name)?,
             name,
         })
@@ -454,16 +474,59 @@ NeedsCompilation: no
 
     #[test]
     fn a_field_that_holds_a_jinja_delimiter_is_refused() {
-        for text in [
-            "Package: pkg\nTitle: {{ x }}\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
-            "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: {% raw %}x{% endraw %}.\nLicense: MIT\n",
-            "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: {# a comment\nLicense: MIT\n",
+        for field in [
+            "License: {{ x }}",
+            "License: MIT\nURL: https://x.org/{% raw %}",
+            "License: MIT\nSystemRequirements: {# a comment",
         ] {
-            let err = Description::parse(text, "pkg/DESCRIPTION").expect_err("a Jinja delimiter");
+            let text = format!("Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\n{field}\n");
+            let err = Description::parse(&text, "pkg/DESCRIPTION").expect_err("a Jinja delimiter");
             assert!(
                 err.to_string().contains("holds the Jinja delimiter"),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn a_jinja_delimiter_in_the_free_text_becomes_plain_text() {
+        for (text, plain) in [
+            ("{{mustache}} for R", "{ {mustache}} for R"),
+            ("${{ env.get('X') }}", "${ { env.get('X') }}"),
+            ("{{{x}}} {{{{y", "{ { {x}}} { { { {y"),
+            ("{% raw %} {# a #}", "{ % raw %} { # a #}"),
+            ("{{% {{# {%{%", "{ { % { { # { %{ %"),
+            ("{\n {x}} {{\n y}}", "{\n{x}} { {\ny}}"),
+            ("f <- function(x) { x } {}", "f <- function(x) { x } {}"),
+        ] {
+            let description = Description::parse(
+                &format!(
+                    "Package: pkg\nTitle: {text}\nVersion: 1.0\nDescription: {text}\nLicense: MIT\n"
+                ),
+                "pkg/DESCRIPTION",
+            )
+            .expect("the free text is no reason to stop");
+            assert_eq!(description.title, plain);
+            assert_eq!(description.description, plain);
+        }
+    }
+
+    /// Each text of up to five characters that can form a delimiter.
+    #[test]
+    fn no_jinja_delimiter_stays_in_a_plain_text() {
+        let mut texts = vec![String::new()];
+        for _ in 0..5 {
+            texts = texts
+                .iter()
+                .flat_map(|text| ["", "{", "%", "#", "\n", "$", "}"].map(|c| format!("{text}{c}")))
+                .collect();
+            for text in &texts {
+                let plain = plain_text(text);
+                assert!(
+                    !JINJA_DELIMITERS.iter().any(|d| plain.contains(d)),
+                    "{text:?} gives {plain:?}"
+                );
+            }
         }
     }
 
