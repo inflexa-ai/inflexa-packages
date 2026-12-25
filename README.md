@@ -43,7 +43,7 @@ Each request can repeat. A successful install makes the directory `gen-<N>` in t
 
 If `conda-forge` has the version of CRAN or Bioconductor for the R of the base, the script takes that package. Else it builds the package from source. The same rule applies to each package that a build needs. If a package comes from `conda-forge`, the packages that it needs come from there too. A package of `--github` is always built. With `--build`, the script builds each new R package.
 
-The script asks no question. With `--json`, stdout holds the JSON result of the last step. Set `GITHUB_TOKEN` to prevent the rate limit of the GitHub API. Only the step that writes the recipes gets the token. A build script has the network and the proxy variables, thus a proxy address must not hold a password. The last check loads the new packages with no network. It finds a broken package, but it does not show that a package is safe.
+The script asks no question. With `--json`, stdout holds the JSON result of the last step. Set `GITHUB_TOKEN` to prevent the rate limit of the GitHub API. Only the step that writes the recipes gets the token. A build script has the network and the proxy variables, thus a proxy address must not hold a password. The last check loads the new packages with no network. It finds a broken package, but it does not show that a package is safe. When a requested package, a package that the install built, a package of the Inflexa channel, or a package of the base does not load, the install stops and the project does not change. This is also true when such a package shares the module or the program with a dependency. When only a dependency does not load, the install continues and prints a warning of one line with the package and the cause.
 
 A `hint:` of a conflict names a section of `project.toml`. The requests of the script go into these sections:
 
@@ -162,7 +162,7 @@ Each `inflexa-pkg` subcommand accepts `--json`. With `--json`, stdout holds one 
 
 - `solve` gives `conflict` with exit code `3`. The `conflict` object names the requirements of the conflict (`chain`), the derivation of the solver (`reason`), and a `suggestion`.
 - `load-check` and `elf-audit` give `failed` with exit code `1` and a list of `failures`.
-- Each step of `install` (`plan`, `build`, `lock`, `check`, `activate`) gives its own result. `plan` and `lock` give `conflict` as `solve`, and `check` gives `failed` as `load-check`.
+- Each step of `install` (`plan`, `build`, `lock`, `check`, `activate`) gives its own result. `plan` and `lock` give `conflict` as `solve`, and `check` gives `failed` as `load-check`. `check` and `activate` give `warnings`, the dependencies that did not load and did not stop the install.
 - Each prefix of a `load-check` or `elf-audit` result has `accepted`, the failures that a row of `--exceptions` accepts.
 - Each other failure gives `error` with a `class` (`usage`, `io`, or `network`), the `message` of stderr, and an optional `target`.
 

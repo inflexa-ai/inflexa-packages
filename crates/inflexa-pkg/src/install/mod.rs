@@ -9,6 +9,7 @@ pub(crate) mod cli;
 mod lock;
 mod plan;
 mod sources;
+mod table;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 pub use activate::{ActivateSummary, activate};
 pub use build::{BuildSummary, build};
-pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, check};
+pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
 pub use lock::{LockRequest, LockSummary, lock};
 pub use plan::{PlanRequest, PlanSummary, Requests, plan};
 
@@ -85,6 +86,8 @@ pub(crate) struct Plan {
     /// The number of the generation that this install makes.
     pub(crate) generation: u64,
     pub(crate) platform: Subdir,
+    /// The URL of the Inflexa channel, without a credential.
+    pub(crate) r2_channel: Option<String>,
     pub(crate) builds: Vec<PlannedBuild>,
     /// The packages that a build gets in another version than the lock of the plan has, by the name of
     /// the recipe: no solution of its `host` has the version of the lock.

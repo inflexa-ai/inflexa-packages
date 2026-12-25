@@ -116,9 +116,11 @@ pub async fn plan(request: PlanRequest) -> Result<PlanSummary> {
 async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     let dir = &request.dir;
     let active = active_generation(&dir.project)?;
+    let r2_channel = request.config.default.r2_channel.as_ref();
     let mut plan = Plan {
         generation: active + 1,
         platform: request.platform,
+        r2_channel: r2_channel.map(|of| strip_url_credentials(of.base_url.url()).to_string()),
         builds: Vec::new(),
         moved: BTreeMap::new(),
         roots: Vec::new(),

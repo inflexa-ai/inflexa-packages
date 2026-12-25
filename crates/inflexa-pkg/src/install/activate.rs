@@ -6,7 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    InstallDir, Plan, active_generation, content_of, digest_of, generation_name, read_json,
+    InstallDir, LoadWarning, Plan, active_generation, content_of, digest_of, generation_name,
+    read_json,
 };
 use crate::error::{PkgError, Result};
 use crate::output::{Report, serialize_path};
@@ -17,6 +18,8 @@ pub struct ActivateSummary {
     #[serde(serialize_with = "serialize_path")]
     #[schemars(with = "String")]
     pub path: PathBuf,
+    /// The ones of the result of `check`.
+    pub warnings: Vec<LoadWarning>,
 }
 
 impl Report for ActivateSummary {
@@ -34,6 +37,8 @@ impl Report for ActivateSummary {
 struct CheckResult {
     outcome: String,
     content: Option<String>,
+    #[serde(default)]
+    warnings: Vec<LoadWarning>,
 }
 
 /// Make the new generation active with one rename. The rename also refuses a second install from
@@ -72,6 +77,7 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
     Ok(ActivateSummary {
         generation: plan.generation,
         path,
+        warnings: result.warnings,
     })
 }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -7,22 +7,26 @@ use std::path::{Path, PathBuf};
 use rattler_conda_types::{MatchSpec, ParseStrictness};
 use rattler_digest::Sha256Hash;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::channels::read_environments;
-use super::{CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_LOCK, Plan, content_digest};
+use super::channels::{is_own, read_environments};
+use super::table::{Packages, Table};
+use super::{
+    CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, content_digest,
+};
 use crate::error::{PkgError, Result, sanitize_single_line};
-use crate::exceptions::{Check, read_exceptions};
+use crate::exceptions::{Check, Exception, read_exceptions};
 use crate::load_check::{
-    DEFAULT_R_BATCH_SIZE, LoadCheckFailure, LoadCheckRequest, PrefixLoadReport, row_target,
-    run_load_check,
+    CheckFailure, DEFAULT_R_BATCH_SIZE, LoadCheckFailure, LoadCheckRequest, PrefixLoadReport,
+    RBatches, one_line_cause, program_of_target, row_target, run_load_check,
 };
 use crate::lockfile::{extract_env_records, pypi_sha256, read_lockfile};
 use crate::materialize::{
     DEFAULT_ENV_PREFIX, MaterializeRequest, TOOLS_ENV_PREFIX, materialize_prefix,
     refuse_existing_prefix,
 };
-use crate::output::Report;
+use crate::output::{Report, serialize_redacted};
+use crate::project::ProjectManifest;
 use crate::solve::{InstalledEnv, pypi_names};
 
 #[derive(Debug, Clone)]
@@ -42,6 +46,34 @@ pub struct CheckSummary {
     /// The sha256 of the content of the new generation, which `activate` compares.
     pub content: String,
     pub environments: Vec<EnvironmentCheck>,
+    /// The dependencies that do not load. They do not stop the install.
+    pub warnings: Vec<LoadWarning>,
+}
+
+/// A dependency that does not load, and that no request names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoadWarning {
+    pub environment: String,
+    /// The packages that have the target.
+    pub packages: Vec<String>,
+    #[serde(serialize_with = "serialize_redacted")]
+    pub target: String,
+    /// One line, without a traceback.
+    #[serde(serialize_with = "serialize_redacted")]
+    pub cause: String,
+}
+
+impl std::fmt::Display for LoadWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "in `{}`, a dependency that no request names does not load: `{}`: {}: {}",
+            self.environment,
+            self.packages.join("`, `"),
+            self.target,
+            self.cause
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -67,8 +99,8 @@ impl Report for CheckSummary {
 }
 
 /// Load what is new in each environment, and each package that directly requires a package that
-/// moved. The code of these packages can forge the result: it finds a broken package, and it is no
-/// security gate.
+/// moved. A dependency that does not load gives a warning. The code of these packages can forge the
+/// result: it finds a broken package, and it is no security gate.
 pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
     for prefix in [&request.env_prefix, &request.tools_prefix] {
         refuse_existing_prefix(prefix)?;
@@ -78,11 +110,19 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
     let content = content_digest(&dir.generation())?;
 
     let mut environments = Vec::new();
+    let mut warnings = Vec::new();
     let mut failed = LoadCheckFailure {
         prefixes: Vec::new(),
         failures: Vec::new(),
     };
-    let result = check_environments(&request, &plan, &mut environments, &mut failed).await;
+    let result = check_environments(
+        &request,
+        &plan,
+        &mut environments,
+        &mut warnings,
+        &mut failed,
+    )
+    .await;
     if !failed.failures.is_empty() {
         // The code of a broken package can also cause an error of the check after it.
         if let Err(err) = result {
@@ -94,6 +134,7 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
     Ok(CheckSummary {
         content,
         environments,
+        warnings,
     })
 }
 
@@ -101,14 +142,23 @@ async fn check_environments(
     request: &CheckRequest,
     plan: &Plan,
     environments: &mut Vec<EnvironmentCheck>,
+    warnings: &mut Vec<LoadWarning>,
     failed: &mut LoadCheckFailure,
 ) -> Result<()> {
     let dir = &request.dir;
     let generation = dir.generation();
     let base = read_lockfile(&request.base_lock)?;
     let exceptions = read_exceptions(&request.exceptions)?;
+    let project = ProjectManifest::from_file(&generation.join(PROJECT_FILE))?;
     let active = match plan.active(dir) {
-        Some(active) => read_environments(&active, plan.platform)?,
+        Some(active) => {
+            let project = ProjectManifest::from_file(&active.join(PROJECT_FILE))?;
+            let environments = read_environments(&active, plan.platform)?;
+            environments
+                .into_iter()
+                .map(|environment| (requests_of(&project, &environment.environment), environment))
+                .collect()
+        }
         None => Vec::new(),
     };
     for environment in read_environments(&generation, plan.platform)? {
@@ -128,10 +178,14 @@ async fn check_environments(
             pypi,
         };
         let packages = packages_to_check(&environment, &base);
-        // The active generation passed its check with these packages.
-        let is_active = active
-            .iter()
-            .any(|active| active.environment == name && has_same_archives(active, &environment));
+        let requests = requests_of(&project, &name);
+        // The active generation passed its check with these packages. A new request can name one
+        // that gave only a warning.
+        let is_active = active.iter().any(|(active_requests, active)| {
+            active.environment == name
+                && *active_requests == requests
+                && has_same_archives(active, &environment)
+        });
         if packages.is_empty() || is_active {
             continue;
         }
@@ -140,71 +194,233 @@ async fn check_environments(
         } else {
             (&request.env_prefix, DEFAULT_ENV_PREFIX)
         };
-        materialize_prefix(MaterializeRequest {
-            lock_path: generation.join(&lock),
-            pkg_cache_dir: request.pkg_cache.clone(),
-            custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(&name)),
-            environment: name.clone(),
-            prefix: Some(prefix.clone()),
-            platform: Some(plan.platform),
-        })
-        .await?;
-        let mut load = LoadCheckRequest::new(
-            vec![prefix.clone()],
-            Some(request.pkg_cache.clone()),
-            DEFAULT_R_BATCH_SIZE,
-            None,
-        )?;
-        load.packages = packages.clone();
-        let (mut prefixes, failures) = match run_load_check(load).await {
-            Ok(summary) => (summary.prefixes, Vec::new()),
-            Err(PkgError::LoadCheck(failure)) => (failure.prefixes, failure.failures),
-            Err(err) => return Err(err),
-        };
-        // The rows are for the versions of the catalog, and a user cannot change them. Thus only
-        // the package and the target count, and a row without a failure is no error.
         let rows: Vec<_> = exceptions
             .iter()
             .filter(|row| {
                 row.check == Check::LoadCheck
                     && row.platform == plan.platform
                     && row.prefix == Path::new(use_prefix)
-                    && packages.contains(&row.package)
             })
-            .map(row_target)
             .collect();
-        let (accepted, failures): (Vec<_>, Vec<_>) = failures
-            .into_iter()
-            .partition(|failure| rows.contains(&(failure.category, failure.target.clone())));
-        for failure in &accepted {
-            eprintln!(
-                "warning: `{name}` has a known failure of the catalog: {}: {}",
-                sanitize_single_line(&failure.target),
-                sanitize_single_line(&failure.detail)
-            );
+        let materialize = MaterializeRequest {
+            lock_path: generation.join(&lock),
+            pkg_cache_dir: request.pkg_cache.clone(),
+            custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(&name)),
+            environment: name.clone(),
+            prefix: Some(prefix.clone()),
+            platform: Some(plan.platform),
+        };
+        let must_load = |table: &Table| {
+            packages_that_must_load(&environment, &base, &requests, &packages, plan, table)
+        };
+        let loaded = load(materialize, prefix, &packages, must_load, &rows).await;
+        // This run made the content of the prefix, and the next environment can need the place.
+        let cleared = clear(prefix);
+        if let (Err(_), Err(err)) = (&loaded, &cleared) {
+            eprintln!("warning: {err}");
         }
-        if let Some(report) = prefixes.first_mut() {
-            report.accepted = accepted;
-        }
-        if failures.is_empty() {
-            environments.extend(prefixes.into_iter().map(|report| EnvironmentCheck {
+        let loaded = loaded?;
+        if loaded.failures.is_empty() {
+            for warning in &loaded.warnings {
+                eprintln!("warning: {warning}");
+            }
+            warnings.extend(loaded.warnings);
+            environments.extend(loaded.report.map(|report| EnvironmentCheck {
                 environment: name.clone(),
                 packages: packages.iter().cloned().collect(),
                 report,
             }));
         } else {
-            failed.prefixes.extend(prefixes);
-            failed
-                .failures
-                .extend(failures.into_iter().map(|mut failure| {
-                    failure.detail = format!("in the environment `{name}`: {}", failure.detail);
-                    failure
-                }));
+            failed.prefixes.extend(loaded.report);
+            let failures = loaded.failures.into_iter().map(|mut failure| {
+                failure.detail = format!("in the environment `{name}`: {}", failure.detail);
+                failure
+            });
+            failed.failures.extend(failures);
         }
-        // This run made the content of the prefix, and the next environment can need the place.
-        clear(prefix)?;
+        cleared?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Loaded {
+    report: Option<PrefixLoadReport>,
+    failures: Vec<CheckFailure>,
+    warnings: Vec<LoadWarning>,
+}
+
+/// Load the targets of `packages`: first the ones that must load, then the ones of the dependencies.
+/// A crash of a dependency ends the R process of its batch, and its code can change the prefix.
+async fn load(
+    materialize: MaterializeRequest,
+    prefix: &Path,
+    packages: &Packages,
+    must_load: impl FnOnce(&Table) -> Packages,
+    rows: &[&Exception],
+) -> Result<Loaded> {
+    let environment = materialize.environment.clone();
+    let pkg_cache = materialize.pkg_cache_dir.clone();
+    materialize_prefix(materialize).await?;
+    let mut table = Table::read(prefix, &pkg_cache)?;
+    let absent: Vec<_> = packages.difference(&table.packages).cloned().collect();
+    if !absent.is_empty() {
+        return Err(PkgError::Install(format!(
+            "the check does not find the package `{}` in the environment `{environment}`",
+            absent.join("`, `")
+        )));
+    }
+    let must_load = must_load(&table);
+    let mut loaded = Loaded::default();
+    let mut found = std::mem::take(&mut table.unread);
+    for is_required in [true, false] {
+        // `clear` gives the error for a prefix that is not a folder any more.
+        if !loaded.failures.is_empty() || !is_folder(prefix) {
+            break;
+        }
+        let mut load = LoadCheckRequest::new(
+            vec![prefix.to_path_buf()],
+            Some(pkg_cache.clone()),
+            DEFAULT_R_BATCH_SIZE,
+            None,
+        )?;
+        load.targets = Some(table.targets_of(packages, &must_load, is_required));
+        let reports = match run_load_check(load).await {
+            Ok(summary) => summary.prefixes,
+            Err(PkgError::LoadCheck(failure)) => {
+                found.extend(failure.failures);
+                failure.prefixes
+            }
+            Err(err) => return Err(err),
+        };
+        let mut batches = RBatches::new();
+        for report in &reports {
+            batches.extend(report.r_batches.clone());
+        }
+        let mut accepted = Vec::new();
+        for failure in found.drain(..) {
+            let owners = table.owners_of(&failure, &batches);
+            // The rows are for the versions of the catalog, and a user cannot change them. Thus only
+            // the package and the target count, and a row without a failure is no error.
+            let has_row = rows.iter().any(|row| {
+                let (category, target) = row_target(row);
+                category == failure.category
+                    && program_of_target(&target) == program_of_target(&failure.target)
+                    && owners.contains(&row.package)
+            });
+            if failure.is_of_check {
+                loaded.failures.push(failure);
+            } else if has_row {
+                eprintln!(
+                    "warning: `{environment}` has a known failure of the catalog: {}: {}",
+                    sanitize_single_line(&failure.target),
+                    sanitize_single_line(&failure.detail)
+                );
+                accepted.push(failure);
+            } else if owners.is_empty() || !owners.is_disjoint(&must_load) {
+                loaded.failures.push(failure);
+            } else {
+                loaded.warnings.push(LoadWarning {
+                    environment: environment.clone(),
+                    packages: owners.into_iter().collect(),
+                    target: sanitize_single_line(&failure.target),
+                    cause: one_line_cause(&failure.detail),
+                });
+            }
+        }
+        loaded.report = merge(loaded.report.into_iter().chain(reports));
+        if let Some(report) = &mut loaded.report {
+            report.accepted.extend(accepted);
+        }
+    }
+    Ok(loaded)
+}
+
+/// One report of the runs in one prefix.
+fn merge(reports: impl Iterator<Item = PrefixLoadReport>) -> Option<PrefixLoadReport> {
+    reports.reduce(|mut all, report| {
+        all.python_modules_checked += report.python_modules_checked;
+        all.r_namespaces_checked += report.r_namespaces_checked;
+        all.r_batches_run += report.r_batches_run;
+        all.cli_binaries_checked += report.cli_binaries_checked;
+        all.accepted.extend(report.accepted);
+        all
+    })
+}
+
+/// The names of the requests for one environment, also of the earlier installs.
+fn requests_of(project: &ProjectManifest, environment: &str) -> BTreeSet<String> {
+    let (conda, pypi) = match environment {
+        "default" => (&project.default_conda[..], &project.default_pypi[..]),
+        "tools" => (&project.tools_conda[..], &[][..]),
+        name => project
+            .envs
+            .get(name)
+            .map_or((&[][..], &[][..]), |of| (&of.conda[..], &of.pypi[..])),
+    };
+    let conda = conda.iter().filter_map(|spec| spec.name.as_exact());
+    let conda = conda.map(|name| name.as_normalized().to_string());
+    let pypi = pypi.iter().map(|requirement| requirement.name.to_string());
+    conda.chain(pypi).collect()
+}
+
+/// The packages whose failure stops the install: a request with its content, a package that we built,
+/// and a package of the base, because that one worked before the install.
+fn packages_that_must_load(
+    environment: &InstalledEnv,
+    base: &InstalledEnv,
+    requests: &BTreeSet<String>,
+    packages: &Packages,
+    plan: &Plan,
+    table: &Table,
+) -> Packages {
+    let is_of_channel = |url: &str| {
+        plan.r2_channel
+            .as_ref()
+            .is_some_and(|of| url.starts_with(of))
+    };
+    let built = environment.conda.iter().filter(|record| {
+        is_own(&record.url, plan.generation, &environment.environment)
+            || is_of_channel(record.url.as_str())
+    });
+    let built = built.map(|record| record.package_record.name.as_normalized().to_string());
+    let base = packages_of(base);
+    let known: HashSet<&String> = base
+        .iter()
+        .flat_map(|package| &package.names)
+        .chain(requests)
+        .collect();
+    let all = packages_of(environment);
+    let is_known = |package: &&Package| package.names.iter().any(|name| known.contains(name));
+    let named = all.iter().filter(is_known).map(|of| of.name.clone());
+    let mut must_load: Packages = built.chain(named).collect();
+
+    let mut by_name: HashMap<&String, &Package> = HashMap::new();
+    for package in &all {
+        by_name.extend(package.names.iter().map(|name| (name, package)));
+    }
+    for request in requests {
+        let content = table.with_name(request);
+        // `jupyter_core` of the base has the name of the request `jupyter`, and is not its content.
+        let is_content = !content.is_disjoint(packages);
+        must_load.extend(content);
+        if is_content {
+            continue;
+        }
+        // `tensorflow-gpu` requires `tensorflow`, which requires `tensorflow-base` with the module.
+        let mut seen = Packages::new();
+        let mut next = vec![request];
+        while let Some(name) = next.pop() {
+            let Some(package) = by_name.get(name) else {
+                continue;
+            };
+            if seen.insert(package.name.clone()) && !table.is_loadable(&package.name) {
+                next.extend(&package.requires);
+            }
+        }
+        must_load.extend(seen);
+    }
+    must_load
 }
 
 /// The URL of a package that the project built names its generation, thus only the bytes count.
@@ -322,6 +538,11 @@ fn remove_content(prefix: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The code of a package can put a link in place of the prefix.
+fn is_folder(prefix: &Path) -> bool {
+    fs::symlink_metadata(prefix).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Delete the content of a prefix. The folder is a mount point, thus it stays. The code of a package
