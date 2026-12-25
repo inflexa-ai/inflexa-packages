@@ -7,17 +7,19 @@ export LC_ALL=C
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly here
-readonly staging_port=5971 public_port=5972
+readonly staging_port=5971 public_port=5972 stall_port=5973
 readonly staging="test-staging-$$" public="test-public-$$"
 readonly from="localhost:${staging_port}" to="localhost:${public_port}"
 readonly key="0123abcd"
 work="$(mktemp -d)"
 cleanup() {
-  docker rm --force "${staging}" "${public}" "test-sources-$$" >/dev/null 2>&1 || true
-  docker image rm --force "${from}"/runtime:{amd64,arm64} "${to}"/{runtime,provisioner}:"sources-${key}" \
+  [[ -z "${proxy}" ]] || kill "${proxy}" 2>/dev/null || true
+  docker rm --force --volumes "${staging}" "${public}" "test-sources-$$" >/dev/null 2>&1 || true
+  docker image rm --force "${from}"/runtime:{amd64,arm64,new} "${from}"/{runtime,provisioner}:sources-{"${key}",new} \
     ${list:+"$(bundle_of "${list}")"} >/dev/null 2>&1 || true
   rm -rf "${work}"
 }
+proxy=""
 trap cleanup EXIT
 failures=0
 list=""
@@ -113,7 +115,7 @@ echo source > "${work}/bundle/sources/debian/a_1.dsc"
 for part in debian conda; do
   tar -C "${work}/bundle" -cf "${work}/bundle/${part}.tar" sources
 done
-"${here}/source-bundle.sh" push "${work}/bundle" "${to}" "${key}" >/dev/null
+"${here}/source-bundle.sh" push "${work}/bundle" "${from}" "${to}" "${key}" >/dev/null
 check "bundle: it exists after the push" equal true "$("${here}/source-bundle.sh" exists "${to}" "${key}")"
 
 for arch in amd64 arm64; do
@@ -148,6 +150,89 @@ check "publish: this copy is not public" \
   fails_with "runtime:other: not found" docker buildx imagetools inspect "${to}/runtime:other"
 check "publish: a source without a digest is an error" \
   fails_with "usage:" "${publish[@]}" other "${from}/runtime:amd64"
+
+# The faults of an upload. The limit and the pause are short here, and another
+# limit or another pause in upload.sh is an error.
+real_docker="$(command -v docker)"
+mkdir "${work}/fast"
+cat > "${work}/fast/timeout" <<EOF
+#!/usr/bin/env bash
+[[ "\$1 \$2 \$3" == "-k 10 300" ]] || { echo "another limit: \$*" >&2; exit 99; }
+shift 3
+exec "$(command -v timeout)" -k 1 "\${LIMIT:-10}" "\$@"
+EOF
+cat > "${work}/fast/sleep" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" == 10 ]] || { echo "another pause: \$*" >&2; exit 99; }
+echo >> "${work}/pauses"
+EOF
+chmod +x "${work}/fast"/*
+fast=(env "PATH=${work}/fast:${PATH}")
+unsteady=(env "PATH=${work}/bin:${work}/fast:${PATH}")
+bundle_push=("${here}/source-bundle.sh" push "${work}/bundle" "${from}")
+logs() { [[ "$(grep -cE -- "$1" "${work}/out")" -eq "$2" ]]; }
+exits_with() { local want="$1" rc=0; shift; "$@" >"${work}/out" 2>&1 || rc=$?; [[ "${rc}" -eq "${want}" ]]; }
+
+# A docker whose first copy to each reference fails.
+cat > "${work}/bin/docker" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" imagetools create "* && " \$* " != *" --dry-run "* ]]; then
+  attempted="${work}/attempted-\$(tr -c 'a-zA-Z0-9\n' - <<<"\$*")"
+  if [[ ! -e "\${attempted}" ]]; then touch "\${attempted}"; echo "no answer" >&2; exit 1; fi
+fi
+exec "${real_docker}" "\$@"
+EOF
+check "bundle: a second attempt after each failed upload" quiet "${unsteady[@]}" "${bundle_push[@]}" "${to}" "${key}"
+check "bundle: the log has the cause of each failed attempt" logs "^no answer" 2
+check "bundle: the log has the result of each failed attempt" logs "attempt 1 of 3 failed with 1: " 2
+check "publish: a second attempt after each failed upload" \
+  quiet "${unsteady[@]}" "${publish[@]}" again "${from}/runtime@${amd64}"
+check "publish: the log has the result of each failed attempt" logs "attempt 1 of 3 failed with 1: " 2
+check "publish: the image is public after the second attempt" equal "${amd64}" "$(digest_of "${to}/runtime:again")"
+
+# A docker whose copies never succeed.
+upload=("${here}/upload.sh" "${from}/runtime@${amd64}" "${to}/runtime:never")
+printf '#!/usr/bin/env bash\nexit 7\n' > "${work}/bin/docker"
+: > "${work}/pauses"
+check "upload: the exit code is the one of the last attempt" exits_with 7 "${unsteady[@]}" "${upload[@]}"
+check "upload: there are three attempts" logs "attempt [1-3] of 3 failed with 7: " 3
+check "upload: there is a pause between two attempts" equal 2 "$(wc -l < "${work}/pauses" | tr -d ' ')"
+printf '#!/usr/bin/env bash\ntrap "" TERM\nexec "%s" 20\n' "$(command -v sleep)" > "${work}/bin/docker"
+check "upload: a command that ignores the limit is killed" exits_with 137 "${unsteady[@]}" LIMIT=1 "${upload[@]}"
+check "upload: the log names the limit for a killed command" logs "attempt [1-3] of 3 stopped at the limit of 300 s: " 3
+check "upload: a source without a reference is an error" fails_with "usage:" "${here}/upload.sh" "${from}/runtime@${amd64}"
+
+# A registry whose first upload of a layer stalls. The layers must be new,
+# because buildx does not upload a layer that the registry has.
+stall() {
+  rm -f "${work}/stalled"
+  python3 "${here}/stall-proxy.py" "${stall_port}" "${public_port}" "${work}/stalled" &
+  proxy=$!
+  curl --silent --fail --retry 20 --retry-delay 1 --retry-all-errors --output /dev/null "http://localhost:${stall_port}/v2/"
+}
+unstall() { kill "${proxy}"; wait "${proxy}" 2>/dev/null || true; proxy=""; }
+echo new > "${work}/bundle/sources/debian/b_1.dsc"
+for part in debian conda; do
+  tar -C "${work}/bundle" -cf "${work}/bundle/${part}.tar" sources
+done
+stall
+check "bundle: the push recovers from an upload that stalls" \
+  quiet "${fast[@]}" "${bundle_push[@]}" "localhost:${stall_port}" new
+check "bundle: the upload stalled" test -e "${work}/stalled"
+check "bundle: the log names the limit" logs "attempt 1 of 3 stopped at the limit of 300 s: " 1
+check "bundle: it is public after the stall" equal true "$("${here}/source-bundle.sh" exists "${to}" new)"
+unstall
+echo new > "${work}/amd64/file"
+docker build --quiet --provenance=false --platform linux/amd64 --tag "${from}/runtime:new" "${work}/amd64" >/dev/null
+docker push --quiet "${from}/runtime:new" >/dev/null
+new="$(digest_of "${from}/runtime:new")"
+stall
+check "publish: an image recovers from an upload that stalls" \
+  quiet "${fast[@]}" "${here}/publish.sh" "localhost:${stall_port}/runtime" new new "${from}/runtime@${new}"
+check "publish: the upload of the image stalled" test -e "${work}/stalled"
+check "publish: the log names the limit" logs "attempt 1 of 3 stopped at the limit of 300 s: ${from}/runtime@${new} " 1
+check "publish: the image is public after the stall" equal "${new}" "$(digest_of "${to}/runtime:new")"
+unstall
 
 # The commands of images/SOURCES.txt.
 docker create --quiet --pull always --name "test-sources-$$" "$(bundle_of "${list}")" none >/dev/null

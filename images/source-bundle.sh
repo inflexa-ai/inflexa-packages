@@ -8,7 +8,7 @@
 #       print true or false. A registry that gives no answer is an error
 #   images/source-bundle.sh make <inputs> <inflexa-catalog> <new directory>
 #       get each source, and write debian.tar and conda.tar
-#   images/source-bundle.sh push <directory of make> <registry> <key>
+#   images/source-bundle.sh push <directory of make> <registry on localhost> <registry> <key>
 set -euo pipefail
 export LC_ALL=C
 
@@ -116,13 +116,14 @@ push() {
   local image
   for image in runtime provisioner; do
     docker build --quiet --provenance=false --file "${root}/images/sources.Dockerfile" --target "${image}" \
-      --tag "$2/${image}:sources-$3" "$1" >/dev/null
-    docker push --quiet "$2/${image}:sources-$3"
+      --tag "$2/${image}:sources-$4" "$1" >/dev/null
+    docker push --quiet "$2/${image}:sources-$4" >/dev/null
+    "${root}/images/upload.sh" "$2/${image}:sources-$4" "$3/${image}:sources-$4"
   done
 }
 
 case "${1:-} $#" in
-  "inputs 3" | "key 2" | "exists 3" | "make 4" | "push 4") "$@" ;;
+  "inputs 3" | "key 2" | "exists 3" | "make 4" | "push 5") "$@" ;;
   *)
     sed -n '2,/^set/p' "${BASH_SOURCE[0]}" >&2
     exit 2

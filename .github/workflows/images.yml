@@ -175,7 +175,8 @@ jobs:
     needs: [build, sources]
     if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Two uploads. The three attempts of one take at most 16 minutes.
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -199,13 +200,15 @@ jobs:
         run: |
           set -euo pipefail
           echo "${TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
-          images/source-bundle.sh push "${RUNNER_TEMP}/bundle" ghcr.io/inflexa-ai "${KEY}"
+          images/local-registry.sh staging 5000
+          images/source-bundle.sh push "${RUNNER_TEMP}/bundle" localhost:5000 ghcr.io/inflexa-ai "${KEY}"
 
   push:
     name: Push the checked platform images
     needs: [sources, bundle]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Eight uploads. The three attempts of one take at most 16 minutes.
+    timeout-minutes: 140
     permissions:
       contents: read
       packages: write
@@ -373,7 +376,8 @@ jobs:
     name: Publish the ${{ matrix.image }} manifest list
     needs: [sources, push, attest]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Two uploads. The three attempts of one take at most 16 minutes.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
