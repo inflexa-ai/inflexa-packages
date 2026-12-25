@@ -29,9 +29,9 @@ use crate::r_sources::{is_commit_sha, is_valid_sha256};
 use crate::{CatalogError, Result, read_file_bounded};
 
 pub const SOURCE_SUFFIX: &str = ".source.tar.gz";
-const SOURCE_WORKERS: usize = 8;
+pub(crate) const SOURCE_WORKERS: usize = 8;
 /// The largest archive has 731 MB, and the timeout covers the complete download.
-const DOWNLOAD_TIMEOUT_SECS: u64 = 900;
+pub(crate) const DOWNLOAD_TIMEOUT_SECS: u64 = 900;
 /// The size of the field in the header of a tar entry.
 const MAX_LINK_TARGET_BYTES: u64 = 100;
 /// One record of `git ls-tree`. Linux has a limit of 4096 bytes for a path.
@@ -75,7 +75,7 @@ struct RecipeSource {
     _target_directory: Option<IgnoredAny>,
 }
 
-fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> CatalogError {
+pub(crate) fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> CatalogError {
     let path = path.display().to_string();
     move |source| CatalogError::Io { path, source }
 }

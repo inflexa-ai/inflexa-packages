@@ -3,6 +3,7 @@ pub mod build_paths;
 pub mod cache_prep;
 pub mod dag_common;
 pub mod dag_plan;
+pub mod image_sources;
 pub mod lock;
 pub mod manifest;
 pub mod output_key;
