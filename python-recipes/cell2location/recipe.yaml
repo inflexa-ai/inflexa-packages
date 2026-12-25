@@ -19,6 +19,8 @@ requirements:
     - python 3.12.*
     - setuptools
   run:
+    # The wheel of opencv-python links libGL.so.1, and a wheel cannot name a conda package.
+    - libgl
     - numpy
     - pandas
     - python 3.12.*
