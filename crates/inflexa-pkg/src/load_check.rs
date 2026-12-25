@@ -29,7 +29,9 @@ use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted, var
 
 pub const DEFAULT_R_BATCH_SIZE: usize = 48;
 const MAX_JOBS: usize = 1024;
-const DEFAULT_MODULE_TIMEOUT: Duration = Duration::from_secs(60);
+// An import starts with an empty Numba cache, and Numba compiles `umap` and `pynndescent` again:
+// `cell2location` needed 38 s alone and more than 60 s beside other checks, on 4 CPUs of linux-64.
+const DEFAULT_MODULE_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_R_BATCH_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 
