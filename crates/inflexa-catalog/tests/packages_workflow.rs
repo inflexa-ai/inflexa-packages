@@ -226,8 +226,21 @@ fn each_catalog_gate_reads_the_builds_of_its_platform_only() {
         .map(|(name, value)| (name.to_string(), value));
         let mut expected = BTreeMap::from(expected);
         for (name, field) in [("PASSED_RECORD", "record"), ("PASSED_RUN", "run")] {
-            let field = format!("{}_{field}", platform.replace('-', "_"));
-            expected.insert(name.to_string(), output("passed-gates", &field));
+            let field = format!(
+                "needs.passed-gates.outputs.{}_{field}",
+                platform.replace('-', "_")
+            );
+            let value = format!("needs.passed-gates.result == 'success' && {field} || ''");
+            expected.insert(name.to_string(), format!("${{{{ {value} }}}}"));
+            // A failure of the job after its last command leaves the outputs.
+            for (result, given) in [("success", "x"), ("failure", ""), ("cancelled", "")] {
+                let lookup = |token: &str| {
+                    let found = if token == field { "x" } else { result };
+                    Term::Text(found.to_string())
+                };
+                let value = Expression::eval(&value, &lookup);
+                assert_eq!(value, Term::Text(given.to_string()), "{name} {result}");
+            }
         }
         assert_eq!(env, expected, "{arch}");
         let mut expected: Vec<&str> = vec!["plan"];
@@ -804,7 +817,7 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
     assert_eq!(jobs, expected);
 }
 
-/// Run the step that plans, with a `dag-plan` that writes the fields `plan` into `plan.json`.
+/// Run the step that plans, with a `dag-plan` that writes `plan` into `plan.json`.
 fn run_plan(sandbox: &Sandbox, plan: &str, mode: &str, prefix: &str) -> StepRun {
     sandbox.script("path/cargo", "#!/bin/sh\nexit 0\n");
     let log = "#!/bin/sh\necho \"$*\" >> \"${RUNNER_TEMP}/commands\"\n";
@@ -812,7 +825,7 @@ fn run_plan(sandbox: &Sandbox, plan: &str, mode: &str, prefix: &str) -> StepRun 
     let catalog = format!(
         r#"{log}[ "$1" = "dag-plan" ] || exit 0
 mkdir -p "${{RUNNER_TEMP}}/plan"
-echo '{{"has_work": true, {plan}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
+printf '%s' '{plan}' > "${{RUNNER_TEMP}}/plan/plan.json"
 "#
     );
     sandbox.script("target/release/inflexa-catalog", &catalog);
@@ -825,18 +838,18 @@ echo '{{"has_work": true, {plan}}}' > "${{RUNNER_TEMP}}/plan/plan.json"
 fn the_plan_tells_if_arm64_waits_and_counts_the_packages_of_the_lock() {
     for (plan, arm64_waits, planned_locked) in [
         (
-            r#""counts": {"noarch": 0}, "planned_locked_archives": []"#,
+            r#"{"counts": {"noarch": 0}, "planned_locked_archives": []}"#,
             "false",
             "0",
         ),
         (
-            r#""counts": {"noarch": 1}, "planned_locked_archives": [{}, {}]"#,
+            r#"{"counts": {"noarch": 1}, "planned_locked_archives": [{}, {}]}"#,
             "true",
             "2",
         ),
         // A `plan.json` without the number.
         (
-            r#""counts": {}, "planned_locked_archives": []"#,
+            r#"{"counts": {}, "planned_locked_archives": []}"#,
             "true",
             "0",
         ),
@@ -866,7 +879,7 @@ fn the_plan_step_gives_one_channel_and_one_lock_to_the_two_commands() {
         ("production", "", "https://packages.inflexa.dev"),
     ] {
         let sandbox = Sandbox::new();
-        let plan = r#""counts": {"noarch": 0}, "planned_locked_archives": []"#;
+        let plan = r#"{"counts": {"noarch": 0}, "planned_locked_archives": []}"#;
         let run = run_plan(&sandbox, plan, mode, prefix);
         assert_eq!(run.code, Some(0), "{mode} {prefix}: {}", run.text);
         let commands = fs::read_to_string(sandbox.temp("commands")).expect("commands");
@@ -886,16 +899,15 @@ fn the_plan_step_gives_one_channel_and_one_lock_to_the_two_commands() {
 
 #[test]
 fn a_plan_without_the_list_of_the_locked_packages_stops_the_run() {
-    for list in ["", r#", "planned_locked_archives": null"#] {
-        let plan = format!(r#""counts": {{"noarch": 0}}{list}"#);
-        let run = run_plan(&Sandbox::new(), &plan, "dry-run", "");
-        assert_eq!(run.code, Some(5), "{plan}: {}", run.text);
-        assert!(
-            run.text
-                .contains("plan.json has no planned_locked_archives"),
-            "{plan}: {}",
-            run.text
-        );
+    let message = "plan.json has no planned_locked_archives";
+    for (plan, code, text) in [
+        (r#"{"counts": {"noarch": 0}}"#, 5, message),
+        (r#"{"planned_locked_archives": null}"#, 5, message),
+        ("", 4, ""),
+    ] {
+        let run = run_plan(&Sandbox::new(), plan, "dry-run", "");
+        assert_eq!(run.code, Some(code), "{plan}: {}", run.text);
+        assert!(run.text.contains(text), "{plan}: {}", run.text);
         assert_eq!(run.outputs, "", "{plan}");
     }
 }

@@ -412,7 +412,7 @@ jobs:
 
           has_work="$(jq -r '.has_work' "${RUNNER_TEMP}/plan/plan.json")"
           arm64_waits="$(jq -r '.counts.noarch != 0' "${RUNNER_TEMP}/plan/plan.json")"
-          planned_locked="$(jq -r '.planned_locked_archives
+          planned_locked="$(jq -er '.planned_locked_archives
             | if type == "array" then length else error("plan.json has no planned_locked_archives") end' "${RUNNER_TEMP}/plan/plan.json")"
           {
             echo "channel_url=${channel_url}"
@@ -948,8 +948,8 @@ jobs:
       INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-amd64.outputs.catalog_sha256 }}
       NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
       ARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.linux_64_manifest_sha256 }}
-      PASSED_RECORD: ${{ needs.passed-gates.outputs.linux_64_record }}
-      PASSED_RUN: ${{ needs.passed-gates.outputs.linux_64_run }}
+      PASSED_RECORD: ${{ needs.passed-gates.result == 'success' && needs.passed-gates.outputs.linux_64_record || '' }}
+      PASSED_RUN: ${{ needs.passed-gates.result == 'success' && needs.passed-gates.outputs.linux_64_run || '' }}
     steps: &catalog_gate_steps
       - name: Name the run that passed with the same inputs
         if: env.PASSED_RUN != ''
@@ -1075,8 +1075,8 @@ jobs:
       INFLEXA_CATALOG_SHA256: ${{ needs.build-inflexa-pkg-arm64.outputs.catalog_sha256 }}
       NOARCH_MANIFEST_SHA256: ${{ needs.build-amd64.outputs.noarch_manifest_sha256 }}
       ARCH_MANIFEST_SHA256: ${{ needs.build-arm64.outputs.linux_aarch64_manifest_sha256 || needs.build-arm64-now.outputs.linux_aarch64_manifest_sha256 }}
-      PASSED_RECORD: ${{ needs.passed-gates.outputs.linux_aarch64_record }}
-      PASSED_RUN: ${{ needs.passed-gates.outputs.linux_aarch64_run }}
+      PASSED_RECORD: ${{ needs.passed-gates.result == 'success' && needs.passed-gates.outputs.linux_aarch64_record || '' }}
+      PASSED_RUN: ${{ needs.passed-gates.result == 'success' && needs.passed-gates.outputs.linux_aarch64_run || '' }}
     steps: *catalog_gate_steps
 
   publish:
