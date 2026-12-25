@@ -104,6 +104,8 @@ python-dateutil = "<3"
 mpmath = "<1.4"
 pillow = ">=13"
 statsmodels = ">=0.14.5"
+# The Linux wheels of `xgboost` on PyPI require `nvidia-nccl-cu13`. The images have no GPU.
+xgboost = { version = "*", build = "cpu_*" }
 
 # Python analysis packages resolved from PyPI (or satisfied by `conda-forge`
 # when pulled transitively by `[dependencies]`) into `/opt/env`.
@@ -141,7 +143,13 @@ formulaic = "*"
 pingouin = "*"
 lifelines = "*"
 scikit-posthocs = "*"
-xgboost = "*"
+# The Linux wheels of `torch` on PyPI require CUDA. The CPU build of conda-forge requires
+# `openblas` with OpenMP, and a BLAS call in R then crashes each fork of `parallel::mclapply`.
+torch = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
+# These two link the libraries of `torch`. Without a row here, a user package that needs one gets
+# its CUDA wheel from PyPI, and the import fails.
+torchvision = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
+torchaudio = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
 shap = "*"
 optuna = "*"
 networkx = "*"

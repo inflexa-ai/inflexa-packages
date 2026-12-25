@@ -345,6 +345,7 @@ mod tests {
             "https://files.pythonhosted.org/packages/ab/cd/PyYAML-6.0.2-cp312-cp312-manylinux_2_17_x86_64.whl",
             "https://files.pythonhosted.org/packages/ab/cd/numpy-2.1.0-1-cp312-cp312-manylinux_2_17_x86_64.whl",
             "https://download.pytorch.org/whl/cu124/torch-2.6.0+cu124-cp312-cp312-linux_x86_64.whl",
+            "https://download-r2.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl",
             "https://packages.inflexa.dev/pypi/simple/my_pkg-1.0.0-py3-none-any.whl",
             "https://example.com/packages/alpha-1.2.3-py3-none-any.whl?token=abc#frag",
             "https://files.pythonhosted.org/packages/ab/cd/delta-3.1.0.tar.gz",

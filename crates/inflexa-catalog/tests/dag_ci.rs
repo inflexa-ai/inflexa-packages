@@ -3380,8 +3380,8 @@ fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
         ("scvi-tools", "1.5.3", "scvi_tools-1.5.3-py3-none-any.whl"),
         (
             "torch",
-            "2.15.0",
-            "torch-2.15.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+            "2.15.0+cpu",
+            "torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl",
         ),
         ("cell2location", "0.1.5", "cell2location-0.1.5.tar.gz"),
         ("airr", "2.0.0", "airr-2.0.0.tar.gz"),
@@ -3406,13 +3406,13 @@ fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
             packages.push_str("  requires_dist:\n  - latex ; extra == 'tex'\n");
         }
         if name == "torch" {
-            packages.push_str("  requires_dist:\n  - scvi-tools\n  - matplotlib[tex]\n");
+            packages.push_str("  index: https://download.pytorch.org/whl/cpu\n  requires_dist:\n  - scvi-tools\n  - matplotlib[tex]\n");
         }
     }
     fs::write(
         &lock,
         format!(
-            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\n    packages:\n      linux-64:\n{env}packages:\n{packages}"
+            "version: 7\nplatforms:\n- name: linux-64\nenvironments:\n  default:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\n    packages:\n      linux-64:\n{env}packages:\n{packages}"
         ),
     )
     .expect("write lock");
@@ -3441,7 +3441,7 @@ fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
     };
     assert_eq!(
         gate("cell2location", &["scvi_tools >=1.3.0", "torch >=1.9.0"]),
-        "\"numpy\" = \"*\"\n\n[pypi-dependencies]\n\"latex\" = \"==1.0.2\"\n\"matplotlib\" = \"==3.11.2\"\n\"scvi-tools\" = \"==1.5.3\"\n\"torch\" = \"==2.15.0\"\n\n[pypi-options]\nno-build = true\n"
+        "\"numpy\" = \"*\"\n\n[pypi-dependencies]\n\"latex\" = \"==1.0.2\"\n\"matplotlib\" = \"==3.11.2\"\n\"scvi-tools\" = \"==1.5.3\"\n\"torch\" = { version = \"==2.15.0+cpu\", index = \"https://download.pytorch.org/whl/cpu\" }\n\n[pypi-options]\nno-build = true\n"
     );
     assert_eq!(gate("r-demo", &["__glibc >=2.17", "numpy >=2"]), "");
 
@@ -3455,6 +3455,52 @@ fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
     };
     assert_eq!(rows_for("sorted_nearest"), rows[1..].join("\n"));
     assert_eq!(rows_for("dag-tool"), rows.join("\n"));
+}
+
+/// Spec: "A wheel with a local version".
+#[tokio::test]
+async fn fetch_cache_takes_a_wheel_with_an_encoded_local_version() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sha = sha256_bytes(b"wheel");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(cache.join("pypi")).expect("mkdir");
+    fs::write(cache.join(format!("pypi/{sha}.whl")), b"wheel").expect("write wheel");
+    let lock = tmp.path().join("pixi.lock");
+    let fetch = async |file: &str| {
+        let url = format!("https://download-r2.pytorch.org/whl/cpu/{file}");
+        fs::write(
+            &lock,
+            format!(
+                "version: 7\nplatforms:\n- name: linux-64\nenvironments:\n  default:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\n    packages:\n      linux-64:\n      - pypi: {url}\npackages:\n- pypi: {url}\n  name: torch\n  version: 2.15.0+cpu\n  sha256: {sha}\n"
+            ),
+        )
+        .expect("write lock");
+        fetch_locked_archives(
+            &lock,
+            &cache,
+            &tmp.path().join("run"),
+            &["default".to_string()],
+            "linux-64",
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .await
+    };
+    let (_, wheels, _) = fetch("torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl")
+        .await
+        .expect("the CPU wheel of torch");
+    assert_eq!(wheels, 1);
+    let err = fetch("torch-2.15.0%2Fcpu-cp312-cp312-manylinux_2_28_x86_64.whl")
+        .await
+        .expect_err("an encoded slash");
+    assert!(
+        err.to_string().contains("invalid archive filename"),
+        "{err}"
+    );
 }
 
 /// Spec: "The recipe of a Python package".

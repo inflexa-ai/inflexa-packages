@@ -67,550 +67,298 @@ reason = "The TBB backend for threads is optional. Without it, `numba` runs a pa
 check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_adv.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_adv.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_cnn.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_cnn.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_engines_runtime_compiled.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_engines_runtime_compiled.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_engines_tensor_ir.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_engines_tensor_ir.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_ext.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_ext.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_graph.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_graph.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_heuristic.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_heuristic.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_ops.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cudnn-cu13"
-file = "lib/python3.12/site-packages/nvidia/cudnn/lib/libcudnn_ops.so.9"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` does not name `/opt/env/lib`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cufile"
-file = "lib/python3.12/site-packages/nvidia/cu13/lib/libcufile_rdma.so.1"
-failure = "unresolved DT_NEEDED `libibverbs.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The plugin of GPUDirect Storage for RDMA network cards. The image does not have their drivers, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cufile"
-file = "lib/python3.12/site-packages/nvidia/cu13/lib/libcufile_rdma.so.1"
-failure = "unresolved DT_NEEDED `libibverbs.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The plugin of GPUDirect Storage for RDMA network cards. The image does not have their drivers, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cufile"
-file = "lib/python3.12/site-packages/nvidia/cu13/lib/libcufile_rdma.so.1"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The plugin of GPUDirect Storage for RDMA network cards. The image does not have their drivers, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cufile"
-file = "lib/python3.12/site-packages/nvidia/cu13/lib/libcufile_rdma.so.1"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The plugin of GPUDirect Storage for RDMA network cards. The image does not have their drivers, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cufile"
-file = "lib/python3.12/site-packages/nvidia/cu13/lib/libcufile_rdma.so.1"
-failure = "unresolved DT_NEEDED `librdmacm.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The plugin of GPUDirect Storage for RDMA network cards. The image does not have their drivers, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cufile"
-file = "lib/python3.12/site-packages/nvidia/cu13/lib/libcufile_rdma.so.1"
-failure = "unresolved DT_NEEDED `librdmacm.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The plugin of GPUDirect Storage for RDMA network cards. The image does not have their drivers, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-cusparselt-cu13"
-file = "lib/python3.12/site-packages/nvidia/cusparselt/lib/libcusparseLt.so.0"
-failure = "unsafe empty token in DT_RUNPATH `$ORIGIN:` (ld.so searches CWD)"
-reason = "NVIDIA built the wheel with this `RUNPATH`, thus the loader also searches the current directory for each needed library that is not loaded. `libtorch_cuda.so` needs the same libraries, thus they are loaded first. A direct load of the file does not have this protection. An import loads this file, thus the row is correct only while `load-check` imports `torch` and passes."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-cusparselt-cu13"
-file = "lib/python3.12/site-packages/nvidia/cusparselt/lib/libcusparseLt.so.0"
-failure = "unsafe empty token in DT_RUNPATH `$ORIGIN:` (ld.so searches CWD)"
-reason = "NVIDIA built the wheel with this `RUNPATH`, thus the loader also searches the current directory for each needed library that is not loaded. `libtorch_cuda.so` needs the same libraries, thus they are loaded first. A direct load of the file does not have this protection. An import loads this file, thus the row is correct only while `load-check` imports `torch` and passes."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_bootstrap_mpi.so.3"
-failure = "unresolved DT_NEEDED `libmpi.so.40` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for MPI, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_bootstrap_mpi.so.3"
-failure = "unresolved DT_NEEDED `libmpi.so.40` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for MPI, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_bootstrap_pmix.so.3"
-failure = "unresolved DT_NEEDED `libpmix.so.2` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for PMIx, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_bootstrap_pmix.so.3"
-failure = "unresolved DT_NEEDED `libpmix.so.2` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for PMIx, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_bootstrap_shmem.so.3"
-failure = "unresolved DT_NEEDED `liboshmem.so.40` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for OpenSHMEM, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_bootstrap_shmem.so.3"
-failure = "unresolved DT_NEEDED `liboshmem.so.40` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for OpenSHMEM, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_gpunetio.so.6"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for InfiniBand network cards, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_gpunetio.so.6"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for InfiniBand network cards, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ibdevx.so.6"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for InfiniBand network cards, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ibdevx.so.6"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for InfiniBand network cards, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ibgda.so.6"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for InfiniBand network cards, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ibgda.so.6"
-failure = "unresolved DT_NEEDED `libmlx5.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for InfiniBand network cards, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_libfabric.so.6"
-failure = "unresolved DT_NEEDED `libfabric.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for libfabric, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_libfabric.so.6"
-failure = "unresolved DT_NEEDED `libfabric.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for libfabric, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ucx.so.6"
-failure = "unresolved DT_NEEDED `libucp.so.0` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for UCX, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ucx.so.6"
-failure = "unresolved DT_NEEDED `libucp.so.0` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for UCX, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ucx.so.6"
-failure = "unresolved DT_NEEDED `libucs.so.0` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for UCX, which the image does not have, and no import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "nvidia-nvshmem-cu13"
-file = "lib/python3.12/site-packages/nvidia/nvshmem/lib/nvshmem_transport_ucx.so.6"
-failure = "unresolved DT_NEEDED `libucs.so.0` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin of NVSHMEM for UCX, which the image does not have, and no import of the catalog loads it."
+package = "torch"
+file = "lib/python3.12/site-packages/torch/bin/test_shim"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "A C++ test of PyTorch, which has no `RUNPATH` to the libraries of the wheel. No import and no program of the catalog starts it."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-aarch64"
 prefix = "/opt/env"
 package = "torch"
-file = "lib/python3.12/site-packages/torch/bin/torch_shm_manager"
-failure = "unsafe DT_RUNPATH entry `/usr/local/lib` resolves outside prefix to `/usr/local/lib`"
-reason = "The directory is in the runtime image, and only root can write there. The program starts."
+file = "lib/python3.12/site-packages/torch/bin/test_shim"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "A C++ test of PyTorch, which has no `RUNPATH` to the libraries of the wheel. No import and no program of the catalog starts it."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
 package = "torch"
-file = "lib/python3.12/site-packages/torch/lib/libcaffe2_nvrtc.so"
-failure = "unresolved DT_NEEDED `libcuda.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The NVIDIA driver of the host gives `libcuda.so.1`, and no package can contain it. No import of the catalog loads it."
+file = "lib/python3.12/site-packages/torch/bin/test_shim"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "A C++ test of PyTorch, which has no `RUNPATH` to the libraries of the wheel. No import and no program of the catalog starts it."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-aarch64"
 prefix = "/opt/env"
 package = "torch"
-file = "lib/python3.12/site-packages/torch/lib/libcaffe2_nvrtc.so"
-failure = "unresolved DT_NEEDED `libcuda.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The NVIDIA driver of the host gives `libcuda.so.1`, and no package can contain it. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so"
-failure = "failed to resolve DT_RUNPATH entry `/root/.triton/llvm/llvm-b010a18d-almalinux-arm64-1/lib`: Permission denied (os error 13)"
-reason = "A path of the build machine below `/root`, which the user of the check (uid 1000) cannot read. An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
+file = "lib/python3.12/site-packages/torch/bin/test_shim"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "A C++ test of PyTorch, which has no `RUNPATH` to the libraries of the wheel. No import and no program of the catalog starts it."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so"
-failure = "failed to resolve DT_RUNPATH entry `/root/.triton/llvm/llvm-b010a18d-almalinux-x64-1/lib`: Permission denied (os error 13)"
-reason = "A path of the build machine below `/root`, which the user of the check (uid 1000) cannot read. An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so"
-failure = "unresolved DT_NEEDED `libtriton.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
+package = "torch"
+file = "lib/python3.12/site-packages/torch/bin/test_shim"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "A C++ test of PyTorch, which has no `RUNPATH` to the libraries of the wheel. No import and no program of the catalog starts it."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-aarch64"
 prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so"
-failure = "unresolved DT_NEEDED `libtriton.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so"
-failure = "unsafe empty token in DT_RUNPATH `$ORIGIN/../lib:/root/.triton/llvm/llvm-b010a18d-almalinux-arm64-1/lib:/project/build/lib.linux-aarch64-cpython-312/triton/_C:` (ld.so searches CWD)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
+package = "torch"
+file = "lib/python3.12/site-packages/torch/bin/test_shim"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "A C++ test of PyTorch, which has no `RUNPATH` to the libraries of the wheel. No import and no program of the catalog starts it."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so"
-failure = "unsafe empty token in DT_RUNPATH `$ORIGIN/../lib:/root/.triton/llvm/llvm-b010a18d-almalinux-x64-1/lib:/project/build/lib.linux-x86_64-cpython-312/triton/_C:` (ld.so searches CWD)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so.24.0git"
-failure = "failed to resolve DT_RUNPATH entry `/root/.triton/llvm/llvm-b010a18d-almalinux-arm64-1/lib`: Permission denied (os error 13)"
-reason = "A path of the build machine below `/root`, which the user of the check (uid 1000) cannot read. An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
+package = "torch"
+file = "lib/python3.12/site-packages/torch/lib/libgfortran.so.5"
+failure = "unresolved DT_NEEDED `libquadmath.so.0` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "No import of the catalog loads this copy of `libgfortran`: the MKL of the wheel is static."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so.24.0git"
-failure = "failed to resolve DT_RUNPATH entry `/root/.triton/llvm/llvm-b010a18d-almalinux-x64-1/lib`: Permission denied (os error 13)"
-reason = "A path of the build machine below `/root`, which the user of the check (uid 1000) cannot read. An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so.24.0git"
-failure = "unresolved DT_NEEDED `libtriton.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
+package = "torch"
+file = "lib/python3.12/site-packages/torch/lib/libgfortran.so.5"
+failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "No import of the catalog loads this copy of `libgfortran`: the MKL of the wheel is static."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-aarch64"
 prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so.24.0git"
-failure = "unresolved DT_NEEDED `libtriton.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so.24.0git"
-failure = "unsafe empty token in DT_RUNPATH `$ORIGIN/../lib:/root/.triton/llvm/llvm-b010a18d-almalinux-arm64-1/lib:/project/build/lib.linux-aarch64-cpython-312/triton/_C:` (ld.so searches CWD)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
+package = "torch"
+file = "lib/python3.12/site-packages/torch/lib/libgfortran.so.5"
+failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `libz.so.1` and no `RUNPATH` to one. An import of `torch` loads the `libz.so.1` of `/opt/env` first. An import loads this file, thus the row is correct only while `load-check` imports `torch` and passes."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libMLIRDialectPlugin.so.24.0git"
-failure = "unsafe empty token in DT_RUNPATH `$ORIGIN/../lib:/root/.triton/llvm/llvm-b010a18d-almalinux-x64-1/lib:/project/build/lib.linux-x86_64-cpython-312/triton/_C:` (ld.so searches CWD)"
-reason = "An example plugin for the tools of MLIR, with the paths of its build machine. No import of the catalog loads it."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libTritonPluginsTestLib.so"
-failure = "unresolved DT_NEEDED `libtriton.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin for the tests of `triton`. No import of the catalog loads it."
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/_torchaudio.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
 
 [[exception]]
 check = "elf-audit"
 platform = "linux-aarch64"
 prefix = "/opt/env"
-package = "triton"
-file = "lib/python3.12/site-packages/triton/plugins/libTritonPluginsTestLib.so"
-failure = "unresolved DT_NEEDED `libtriton.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "A plugin for the tests of `triton`. No import of the catalog loads it."
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/_torchaudio.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/_torchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/_torchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/_torchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/_torchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/libtorchaudio.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/libtorchaudio.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/libtorchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/libtorchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/libtorchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchaudio"
+file = "lib/python3.12/site-packages/torchaudio/lib/libtorchaudio.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchaudio` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchaudio` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/_C_stable.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/_C_stable.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/_C_stable.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/_C_stable.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/_C_stable.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/_C_stable.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/image_stable.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes. `torchvision` hides a failed load of this file, and `decode_png` works."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/image_stable.so"
+failure = "unresolved DT_NEEDED `libc10.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes. `torchvision` hides a failed load of this file, and `decode_png` works."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/image_stable.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes. `torchvision` hides a failed load of this file, and `decode_png` works."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/image_stable.so"
+failure = "unresolved DT_NEEDED `libtorch.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes. `torchvision` hides a failed load of this file, and `decode_png` works."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/image_stable.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes. `torchvision` hides a failed load of this file, and `decode_png` works."
+
+[[exception]]
+check = "elf-audit"
+platform = "linux-aarch64"
+prefix = "/opt/env"
+package = "torchvision"
+file = "lib/python3.12/site-packages/torchvision/image_stable.so"
+failure = "unresolved DT_NEEDED `libtorch_cpu.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
+reason = "The wheel has no `RUNPATH` to the libraries of `torch`. `torchvision` imports `torch` first, and glibc uses a loaded library. An import loads this file, thus the row is correct only while `load-check` imports `torchvision` and passes. `torchvision` hides a failed load of this file, and `decode_png` works."
 
 [[exception]]
 check = "load-check"

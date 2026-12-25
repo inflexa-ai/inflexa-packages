@@ -774,11 +774,12 @@ pub fn url_filename(raw_url: &str) -> Result<String> {
     } else {
         raw_url.to_string()
     };
-    let fname = path.rsplit('/').next().unwrap_or("");
-    if !is_safe_filename(fname) {
+    // An index writes the `+` of a local version, for example `+cpu`, as `%2B`.
+    let fname = path.rsplit('/').next().unwrap_or("").replace("%2B", "+");
+    if !is_safe_filename(&fname) {
         return Err(CatalogError::Dag(format!(
             "invalid archive filename: {fname:?}"
         )));
     }
-    Ok(fname.to_string())
+    Ok(fname)
 }

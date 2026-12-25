@@ -21,7 +21,9 @@ use serde::de::value::{Error as SerdeValueError, StrDeserializer};
 use tempfile::TempDir;
 use url::Url;
 
-use crate::config::{ChannelConfig, is_forbidden_tools_r_package, is_supported_platform};
+use crate::config::{
+    ChannelConfig, DEFAULT_PYPI_INDEX, is_forbidden_tools_r_package, is_supported_platform,
+};
 use crate::error::{PkgError, Result, write_atomic};
 pub(crate) use crate::lockfile::strip_url_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
@@ -251,6 +253,7 @@ impl ProjectSolver<'_> {
         moved: &mut Vec<Moved>,
     ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
         let mut solved = BTreeMap::new();
+        let base_indexes = base_indexes(self.base_lock);
         for target in self.targets {
             let (base_conda, base_pypi) =
                 extract_env_records(self.base_lock, "default", target.data.subdir)?;
@@ -305,6 +308,7 @@ impl ProjectSolver<'_> {
                     python_version: &py_ver,
                     virtual_packages: &target.virtual_packages,
                     indexes: &self.config.default.pypi_indexes,
+                    base_indexes: &base_indexes,
                     conda_records: &conda_out.records,
                     base_packages: &base_pypi,
                     previous_packages: previous_pypi,
@@ -508,6 +512,16 @@ fn parse_virtual_packages(raw: &[String], subdir: Subdir) -> Result<Vec<GenericV
         out.push(vp);
     }
     Ok(out)
+}
+
+fn base_indexes(lock: &LockFile) -> Vec<Url> {
+    lock.environment("default")
+        .and_then(|env| Some(env.pypi_indexes()?.indexes.clone()))
+        .filter(|indexes| !indexes.is_empty())
+        .unwrap_or_else(|| {
+            // `rattler_lock` gives this index to a record when the environment names none.
+            vec![Url::parse(DEFAULT_PYPI_INDEX).expect("the constant is a URL")]
+        })
 }
 
 fn find_python_version(records: &[RepoDataRecord]) -> Option<String> {
