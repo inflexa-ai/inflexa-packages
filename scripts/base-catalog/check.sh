@@ -489,7 +489,8 @@ check_load_check() {
   out="$(docker run --rm --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
     --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
     --mount "type=bind,source=${mountpoint}/base-tools,target=/opt/tools,readonly" \
-    "${runtime}" /usr/local/bin/inflexa-pkg load-check --prefix /opt/env --prefix /opt/tools 2>&1)" || rc=$?
+    "${runtime}" /usr/local/bin/inflexa-pkg load-check --prefix /opt/env --prefix /opt/tools \
+    --exceptions /usr/local/share/inflexa/check-exceptions.toml 2>&1)" || rc=$?
   if [[ "${rc}" -eq 0 ]] && grep -q '^load-check ok: /opt/env' <<<"${out}" && grep -q '^load-check ok: /opt/tools' <<<"${out}"; then
     pass "${name}"
   else
