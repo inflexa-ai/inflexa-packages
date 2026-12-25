@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
-use rattler_conda_types::MatchSpec;
+use rattler_conda_types::{MatchSpec, PackageName};
 
 use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
@@ -87,11 +88,11 @@ impl ProjectSolver<'_> {
                     let trial = match ecosystem {
                         Ecosystem::Conda => {
                             let spec = conda_spec(request)?.clone();
-                            self.env("<name>", &[spec], &[], None).await
+                            self.env("<name>", &[spec], &[], true, None).await
                         }
                         Ecosystem::Pypi => {
                             let req = pypi_req(request)?.clone();
-                            self.env("<name>", &[], &[req], None).await
+                            self.env("<name>", &[], &[req], true, None).await
                         }
                     };
                     if trial.is_ok() {
@@ -126,7 +127,8 @@ impl ProjectSolver<'_> {
         })
     }
 
-    /// The hint for a PyPI request whose package the base has from conda.
+    /// The hint for a PyPI request that conda can satisfy: with the package of the base that gives
+    /// it, else with the conda package of the same name.
     async fn conda_section_hint(
         &self,
         env_name: &str,
@@ -143,8 +145,12 @@ impl ProjectSolver<'_> {
             let (base, _) =
                 extract_env_records(self.base_lock, "default", target.data.subdir).ok()?;
             base.into_iter().find(gives_package)
-        })?;
-        let name = &provider.package_record.name;
+        });
+        let is_in_base = provider.is_some();
+        let name = match provider {
+            Some(record) => record.package_record.name,
+            None => PackageName::from_str(req.name.as_ref()).ok()?,
+        };
         // Conda has no extras.
         if !req.extras.is_empty() {
             return None;
@@ -155,21 +161,31 @@ impl ProjectSolver<'_> {
         };
         let with_spec = with_request(conda, &request)?;
         let without_req: Vec<_> = pypi.iter().filter(|other| *other != req).cloned().collect();
+        // The search for the packages to drop takes minutes, and a request that drops a part of the
+        // catalog is no way out for a package that the base does not have.
         let solved = self
-            .env(env_name, &with_spec, &without_req, None)
+            .env(env_name, &with_spec, &without_req, is_in_base, None)
             .await
             .ok()?;
         let is_given = solved.values().all(|packages| {
             packages
                 .conda
                 .iter()
-                .any(|record| record.package_record.name == *name && gives_package(record))
+                .any(|record| record.package_record.name == name && gives_package(record))
         });
+        // An equal name does not prove an equal project, thus the text does not say that it gives `req`.
+        let gives = if is_in_base {
+            format!(
+                "the conda package `{}` gives `{}`",
+                name.as_source(),
+                req.name
+            )
+        } else {
+            format!("conda has a Python package `{}`", name.as_source())
+        };
         is_given.then(|| {
             format!(
-                "the conda package `{}` gives `{}`: request `{}` in `{}`, not from PyPI",
-                name.as_source(),
-                req.name,
+                "{gives}: request `{}` in `{}`, not from PyPI",
                 request.text(),
                 section(env_name, Ecosystem::Conda)
             )

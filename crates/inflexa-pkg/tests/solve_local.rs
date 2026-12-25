@@ -4861,6 +4861,13 @@ async fn scenario_a_conflict_names_the_way_out() {
                     package("aaa", "1.0.0", vec![]),
                     package("dist", "1.0.0", vec!["python"]),
                     package("dist", "2.0.0", vec!["python"]),
+                    package("no-wheel", "1.0.0", vec!["python"]),
+                    package("no-python", "1.0.0", vec![]),
+                    package("needs-drop", "1.0.0", vec!["python", "shared ==2.0.0"]),
+                    package("base-only", "1.0.0", vec!["shared ==1.0.0"]),
+                    package("conda-lib", "1.0.0", vec!["python"]),
+                    package("conda-lib", "2.0.0", vec!["python"]),
+                    package("lib", "2.0.0", vec!["python"]),
                     package("core", "1.0.0", vec![]),
                     package("core", "2.0.0", vec![]),
                     package("old-only", "1.0.0", vec!["core <2.0.0"]),
@@ -4927,6 +4934,14 @@ async fn scenario_a_conflict_names_the_way_out() {
         vec![wheel("helper", "1.0.0", &[]), wheel("helper", "2.0.0", &[])],
     );
     wheels.insert("oldtool", vec![wheel("oldtool", "1.0.0", &["helper<2"])]);
+    for name in ["no-wheel", "no-python", "needs-drop", "only-source"] {
+        let source = PypiWheelEntry {
+            filename: format!("{name}-1.0.0.tar.gz"),
+            metadata: String::new(),
+            is_wheel: false,
+        };
+        wheels.insert(name, vec![source]);
+    }
     wheels.insert("scanpy", vec![wheel("scanpy", "1.11.4", &["scipy>=1.8"])]);
     let (pypi, _, server) = start_mock_http_server(build_pep503_routes(wheels)).await;
     let config = tmp.path().join("channels.toml");
@@ -4949,10 +4964,28 @@ environments:
     - url: {root}/
     packages:
       linux-64:
+      - conda: {root}/linux-64/conda-lib-1.0.0-h0_0.conda
       - conda: {root}/linux-64/dist-1.0.0-h0_0.conda
       - conda: {root}/linux-64/numpy-2.1.0-h0_0.conda
       - conda: {root}/linux-64/python-3.12.16-h0_0.conda
+      - conda: {root}/linux-64/base-only-1.0.0-h0_0.conda
+      - conda: {root}/linux-64/shared-1.0.0-h0_0.conda
 packages:
+- conda: {root}/linux-64/base-only-1.0.0-h0_0.conda
+  subdir: linux-64
+  sha256: {SHA256_A}
+  depends:
+  - shared ==1.0.0
+- conda: {root}/linux-64/shared-1.0.0-h0_0.conda
+  subdir: linux-64
+  sha256: {SHA256_A}
+- conda: {root}/linux-64/conda-lib-1.0.0-h0_0.conda
+  subdir: linux-64
+  sha256: {SHA256_A}
+  depends:
+  - python
+  purls:
+  - pkg:pypi/lib
 - conda: {root}/linux-64/dist-1.0.0-h0_0.conda
   subdir: linux-64
   sha256: {SHA256_A}
@@ -5079,6 +5112,51 @@ packages:
         case(
             "[pypi-dependencies]\ndist = '>=2'",
             &[("dist", ">=2")],
+            None,
+        ),
+        case(
+            "[pypi-dependencies]\nno-wheel = '*'",
+            &[("no-wheel", "*")],
+            Some((
+                "conda has a Python package `no-wheel`: request `no-wheel` in `[dependencies]`, not from PyPI",
+                "[dependencies]\nno-wheel = '*'",
+            )),
+        ),
+        case(
+            "[pypi-dependencies]\nno-wheel = '>=2'",
+            &[("no-wheel", ">=2")],
+            None,
+        ),
+        // The base has `lib` from `conda-lib`, thus the package `lib` of the channel is not the way out.
+        case(
+            "[pypi-dependencies]\nlib = '>=2'",
+            &[("lib", ">=2")],
+            Some((
+                "the conda package `conda-lib` gives `lib`: request `conda-lib >=2` in `[dependencies]`, not from PyPI",
+                "[dependencies]\nconda-lib = '>=2'",
+            )),
+        ),
+        // `needs-drop` of conda solves only without `base-only` of the base.
+        case(
+            "[pypi-dependencies]\nneeds-drop = '*'",
+            &[("needs-drop", "*")],
+            None,
+        ),
+        // Conda has no extras.
+        case(
+            "[pypi-dependencies]\nno-wheel = {version = '*', extras = ['more']}",
+            &[("no-wheel", "[more]")],
+            None,
+        ),
+        // The conda package has the same name, but it is no Python package.
+        case(
+            "[pypi-dependencies]\nno-python = '*'",
+            &[("no-python", "*")],
+            None,
+        ),
+        case(
+            "[pypi-dependencies]\nonly-source = '*'",
+            &[("only-source", "*")],
             None,
         ),
         // Conda has 2.4.0, but the project also asks conda for another version.
@@ -5532,7 +5610,7 @@ async fn scenario_a_request_that_changes_openblas_to_openmp_stops() {
         assert_eq!(conflict["root"]["environment"], environment, "{manifest}");
         assert_eq!(conflict["reason"], format!("{crash}{reason}"), "{manifest}");
         assert_eq!(conflict["hint"], json!(hint), "{manifest}");
-        // Another version of `pytorch` needs the same build, thus `relax-pin` is false.
+        // The newest version of `pytorch` needs the same build, thus `relax-pin` is false.
         let suggestion = (!chain.is_empty()).then_some("replace-or-remove");
         assert_eq!(conflict["suggestion"], json!(suggestion), "{manifest}");
         assert!(!project.lock().exists(), "{manifest}");

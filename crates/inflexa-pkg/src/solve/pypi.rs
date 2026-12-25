@@ -87,6 +87,9 @@ pub struct PypiSolveInput<'a> {
     /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the packages
     /// and the outcome are the same.
     pub explains: bool,
+    /// Whether the solve can drop a base package. When it cannot, a request that needs a drop is a
+    /// conflict.
+    pub may_drop: bool,
 }
 
 pub struct PypiSolveOutput {
@@ -264,6 +267,10 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         }
         Err(err) => err,
     };
+
+    if !input.may_drop {
+        return Err(unexplained_conflict(pypi_root(input)));
+    }
 
     // Check whether the requested packages alone are satisfiable. If not, report Tier 4 conflict.
     let project = facts.with_project(&[]);
@@ -1728,6 +1735,7 @@ mod tests {
             requested: &["app".parse().expect("request")],
             cache_dir: cache.path(),
             explains,
+            may_drop: true,
         })
         .await;
         server.abort();
