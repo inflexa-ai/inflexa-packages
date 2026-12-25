@@ -29,7 +29,7 @@ The repository SHALL provide `scripts/base-catalog/build.sh`, which builds one r
 - **THEN** `build.sh` exits with a non-zero code, names the record, and does not start `pixi`
 
 #### Scenario: A file name that is not one path component fails the build before pixi
-- **WHEN** the file name of a record of the lockfile is not one path component: it holds a percent escape, or it starts with a dot
+- **WHEN** the file name of a record of the lockfile is not one path component: it holds a percent escape other than `%2B`, or it starts with a dot
 - **THEN** `build.sh` exits with a non-zero code, names the record, and does not start `pixi`
 
 #### Scenario: A conda record that is not an archive fails the build before pixi
@@ -59,6 +59,10 @@ The repository SHALL provide `scripts/base-catalog/build.sh`, which builds one r
 #### Scenario: The build refuses what it cannot build
 - **WHEN** `scripts/base-catalog/build.sh` runs with an unknown architecture, a version with another character than letters, digits, dot, underscore, or hyphen, a builder image that docker does not have or that is for another architecture, a manifest and a lockfile in two directories, or a lockfile that is not fresh for the manifest
 - **THEN** `build.sh` exits with a non-zero code and names the cause before it starts the builder container
+
+#### Scenario: A wheel with a local version keeps the file name of its URL
+- **WHEN** the URL of a pypi record ends with `torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl`
+- **THEN** its directory in `pkg-cache/wheels/` is `torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64`, the name that `inflexa-pkg` gives it
 
 ### Requirement: Layout of the image
 The image SHALL hold `pkg-cache/<name>-<version>-<build>/` for each conda package of the `default` and `tools` environments on the platform, `pkg-cache/wheels/<wheel>/` for each PyPI wheel of these environments, unpacked only after its sha256 matched the `sha256` of the lockfile, and nothing else below `pkg-cache/`: each directory has the name that the lockfile gives, and no file sits beside the directories. The image SHALL hold `base-env/` and `base-tools/` with `default` and `tools` materialized at `/opt/env` and `/opt/tools`, `warm-cache/` with the caches and their record (spec `warm-caches`), `base.lock` byte-equal to the lockfile, `manifest.json`, and `sbom.cdx.json`. Each file that a prefix shares with `pkg-cache/` SHALL be a hardlink in the image. `manifest.json` SHALL be JSON with exactly these keys: the schema number, the version, the architecture, the platform, the image name, the counts of the conda packages and of the wheels of `pkg-cache/`, the directory, the contract path, and the count of the conda packages of each prefix, the directory of the warm caches, the path and the sha256 of their record, and the sha256 of `base.lock` and of `sbom.cdx.json`. `sbom.cdx.json` SHALL be the CycloneDX 1.6 SBOM of the packages of the two environments on the platform, without serial number and without time.
