@@ -37,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust strangers rebuild channel)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust geospatial strangers rebuild channel)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -261,6 +261,17 @@ case_rust() {
   if grep -E '/(rust|rust-std|rust_linux)-[^/]*[.]conda' "${tmp}/rust/gen-1/project.lock"; then
     fail "the project has the Rust compiler"
   fi
+}
+
+# Without the data of PROJ, `sf` loads and gives a distance in degrees with only a warning.
+case_geospatial() {
+  install geospatial geospatial --conda r-sf
+  use geospatial/gen-1 default Rscript --vanilla -e '
+    library(sf)
+    points <- st_sfc(st_point(c(0, 0)), st_point(c(1, 0)), crs = 4326)
+    distance <- st_distance(points)[1, 2]
+    stopifnot(identical(st_crs(points)$input, "EPSG:4326"),
+      identical(units::deparse_unit(distance), "m"), abs(as.numeric(distance) - 111195) < 1)'
 }
 
 case_seedmatchr() {

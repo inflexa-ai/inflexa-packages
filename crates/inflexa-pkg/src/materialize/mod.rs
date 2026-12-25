@@ -18,7 +18,7 @@ use uv_install_wheel::InstallState;
 use walkdir::WalkDir;
 
 use crate::config::{is_forbidden_tools_r_package, is_supported_platform};
-use crate::error::{PkgError, Result, format_error_chain};
+use crate::error::{PkgError, Result, canonical_dir, format_error_chain};
 use crate::lockfile::{normalize_lexical_path, read_lockfile, require_env_records};
 use crate::materialize::conda::{
     CondaIndexExpectation, CondaPackageSource, CustomConda, cache_dir_name, conda_destinations,
@@ -297,6 +297,8 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         }
     }
 
+    link_proj_data_for_r(prefix.path())?;
+
     let prefix_bytes = compute_prefix_bytes(prefix.path())?;
 
     Ok(MaterializeSummary {
@@ -310,6 +312,32 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         copied_executable_bytes,
         prefix_bytes,
     })
+}
+
+// PROJ removes the last two parts of the path of `libproj.so` as text, and looks for `share/proj`
+// there. R loads it as `lib/R/library/<package>/libs/../../../../libproj.so`, thus PROJ looks in
+// `lib/R/share/proj`. Its built-in path does not work: the prefix replacement leaves NUL bytes in it.
+// Without the data, `sf` and `terra` load, and then give a wrong distance with only a warning.
+fn link_proj_data_for_r(prefix: &Path) -> Result<()> {
+    let share = prefix.join("lib/R/share");
+    if !prefix.join("share/proj").is_dir() || !share.is_dir() {
+        return Ok(());
+    }
+    let real = canonical_dir(&share, "lib/R/share")?;
+    if real != canonical_dir(prefix, "--prefix")?.join("lib/R/share") {
+        return Err(PkgError::Materialize(format!(
+            "`lib/R/share` is not a real directory of the prefix, it is `{}`",
+            real.display()
+        )));
+    }
+    let link = share.join("proj");
+    match std::os::unix::fs::symlink("../../../share/proj", &link) {
+        Err(source) if source.kind() != ErrorKind::AlreadyExists => Err(PkgError::Io {
+            path: link.display().to_string(),
+            source,
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn compute_prefix_bytes(prefix: &Path) -> Result<u64> {

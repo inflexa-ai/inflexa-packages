@@ -4450,6 +4450,69 @@ fn scenario_lockfile_multi_platform_same_subdir_resolution() {
 }
 
 #[test]
+fn scenario_r_finds_the_data_of_proj_in_its_own_share_folder() {
+    let subdir = host_subdir();
+    let work = TempDir::new().expect("work tempdir");
+    let archives_dir = work.path().join("archives");
+    let pkg_cache = work.path().join("pkg-cache");
+    let package_of = |name: &str, files: Vec<FixtureFileSpec>| {
+        let none = NoArchType::none();
+        let spec = conda_spec(name, "1.0", "0", subdir.as_str(), none, files, Vec::new());
+        cached_conda_package(&archives_dir, &pkg_cache, &spec)
+    };
+    let package =
+        |name: &str, file: &str| package_of(name, vec![regular_file(file, name.as_bytes())]);
+    let r = package("r-base", "lib/R/share/licenses/GPL-2");
+    let linked_share = vec![
+        regular_file("resources/share/licenses/GPL-2", b"r-linked"),
+        FixtureFileSpec::SoftLink {
+            rel_path: "lib/R/share".to_string(),
+            target: "../../resources/share".to_string(),
+        },
+    ];
+    let r_linked = package_of("r-linked", linked_share);
+    let proj = package("proj", "share/proj/proj.db");
+    let own_data = package("r-own-proj", "lib/R/share/proj/proj.db");
+
+    let materialize = |name: &str, conda: Vec<RepoDataRecord>| {
+        let lock = work.path().join(format!("{name}.lock"));
+        let prefix = work.path().join(name);
+        lock_with(&lock, subdir, conda, Vec::new());
+        let out = run_materialize(&lock, &pkg_cache, None, &prefix, work.path());
+        assert!(out.status.success(), "{name}: {}", stderr_of(&out));
+        prefix
+    };
+    let database = |prefix: &Path| fs::read_to_string(prefix.join("lib/R/share/proj/proj.db")).ok();
+
+    let both = materialize("both", vec![r.clone(), proj.clone()]);
+    assert_eq!(database(&both).as_deref(), Some("proj"));
+    assert_eq!(
+        fs::read_link(both.join("lib/R/share/proj")).expect("a link"),
+        Path::new("../../../share/proj")
+    );
+
+    let only_r = materialize("only-r", vec![r.clone()]);
+    assert!(only_r.join("lib/R/share/proj").symlink_metadata().is_err());
+
+    let only_proj = materialize("only-proj", vec![proj.clone()]);
+    assert!(!only_proj.join("lib").exists());
+
+    let lock = work.path().join("linked.lock");
+    lock_with(&lock, subdir, vec![r_linked, proj.clone()], Vec::new());
+    let prefix = work.path().join("linked");
+    let out = run_materialize(&lock, &pkg_cache, None, &prefix, work.path());
+    assert!(!out.status.success());
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("`lib/R/share` is not a real directory"),
+        "{stderr}"
+    );
+
+    let own = materialize("own", vec![r, proj, own_data]);
+    assert_eq!(database(&own).as_deref(), Some("r-own-proj"));
+}
+
+#[test]
 fn scenario_clobbering_conda_packages_keep_one_file() {
     let subdir = host_subdir();
     let work = TempDir::new().expect("work tempdir");
