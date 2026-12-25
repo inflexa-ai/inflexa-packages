@@ -6,7 +6,7 @@ Defines multi-architecture (`linux-64` and `linux-aarch64`) `pixi.lock` generati
 ## Requirements
 
 ### Requirement: Strict channel isolation between `default` and `tools` environments
-`pixi.toml` MUST configure `[workspace]` with `channels = ["conda-forge"]` (plus `"https://packages.inflexa.dev"` once R packages join `pixi.toml` after cold bootstrap), attach `bioconda` exclusively to `[feature.tools]` (`channels = ["conda-forge", "bioconda"]`), and define `tools` with `no-default-feature = true` for `linux-64` and `linux-aarch64`. `inflexa-catalog check-lock` SHALL read `pixi.lock` with `rattler_lock` and enforce both the `tools` R-package ban (zero `r`, `r-*`, `_r-*`, or `bioconductor-*` conda packages on any platform) and a bounded HTTPS URL host and channel path allowlist on every locked package: `https://conda.anaconda.org/conda-forge/` in `default`, `build`, and `tools`; `https://packages.inflexa.dev/{noarch,linux-64,linux-aarch64}/<file>.conda` in `default` only (no port, userinfo, query, fragment, traversal, or percent-encoding); `https://conda.anaconda.org/bioconda/` in `tools` only; and `https://files.pythonhosted.org/` for PyPI.
+`pixi.toml` MUST configure `[workspace]` with `channels = ["conda-forge"]` (plus `"https://packages.inflexa.dev"` once R packages join `pixi.toml` after cold bootstrap), attach `bioconda` exclusively to `[feature.tools]` (`channels = ["conda-forge", "bioconda"]`), and define `tools` with `no-default-feature = true` for `linux-64` and `linux-aarch64`. `inflexa-catalog check-lock` SHALL read `pixi.lock` with `rattler_lock` and enforce both the `tools` R-package ban (zero `r`, `r-*`, `_r-*`, or `bioconductor-*` conda packages on any platform) and a bounded HTTPS URL host and channel path allowlist on every locked package: `https://conda.anaconda.org/conda-forge/` in `default`, `build`, and `tools`; `https://packages.inflexa.dev/{noarch,linux-64,linux-aarch64}/<file>.conda` in `default` only (no port, userinfo, query, fragment, traversal, or percent-encoding); `https://conda.anaconda.org/bioconda/` in `tools` only; and, for PyPI, `https://files.pythonhosted.org/` and the CPU wheels of `torch`, `torchvision`, and `torchaudio`, `https://download-r2.pytorch.org/whl/cpu/<name>-<version>%2Bcpu-<...>.whl`, whose file name SHALL have no other percent escape. The index of a PyPI record SHALL be `https://download.pytorch.org/whl/cpu` for these wheels and `https://pypi.org/simple` for each other one, because `inflexa-pkg solve` gets the package of each user from the index of its record. Each environment with PyPI indexes SHALL have only `https://pypi.org/simple`: `inflexa-pkg solve` takes a package of an index in that list from the configured index.
 
 #### Scenario: Committed `pixi.lock` satisfies the `tools` R-package ban
 - **WHEN** `inflexa-catalog check-lock --path pixi.lock` runs on the committed lockfile
@@ -27,6 +27,14 @@ Defines multi-architecture (`linux-64` and `linux-aarch64`) `pixi.lock` generati
 #### Scenario: Malformed lockfile is rejected cleanly
 - **WHEN** `check-lock` inspects a file that `rattler_lock` cannot parse
 - **THEN** `check-lock` fails with a non-zero exit code and escapes control characters in the parse error
+
+#### Scenario: Only the CPU wheels of torch, torchvision, and torchaudio come from the index of PyTorch
+- **WHEN** `check-lock` inspects a lockfile with `https://download-r2.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl`, or with the CPU wheel of `torchvision` or `torchaudio`
+- **THEN** it accepts the URL; AND it refuses a file name without `+cpu`, another package, another directory of that host (for example `whl/cu130`), a source archive, a query, a port, userinfo, and another percent escape, and names the URL
+
+#### Scenario: A PyPI record with a different index is rejected
+- **WHEN** a PyPI record names an index that is not the one of its host, or an environment has a different or a second PyPI index beside `https://pypi.org/simple`
+- **THEN** `check-lock` fails with a non-zero exit code and names the environment, and also the platform, the package, and the index when a record is wrong
 
 ### Requirement: Each row of `check-exceptions.toml` is for an upstream package of `pixi.lock`
 The tests of `inflexa-catalog` SHALL read the committed `check-exceptions.toml` with the reader of `inflexa-pkg` and compare each row with the committed `pixi.lock`. A row SHALL be refused when its prefix is not `/opt/env` (the environment `default`) or `/opt/tools` (the environment `tools`), when that environment does not have the package at the platform of the row, when a conda package of that name comes from `https://packages.inflexa.dev` (also when a PyPI package has the same name), or when an `elf-audit` row is for a PyPI package that the lock takes as a source archive. We compile the libraries of such a package, thus they get a fix. A `load-check` row for such a package SHALL be permitted, because its Python files are the ones of its authors.
@@ -49,3 +57,10 @@ GitHub Actions CI SHALL run `inflexa-catalog check-r-sources`, `pixi lock --chec
 #### Scenario: PR with matching `pixi.toml`, `pixi.lock`, and valid `r-sources.toml` passes CI
 - **WHEN** a pull request updates `pixi.toml`, `pixi.lock`, and `r-sources.toml` consistently
 - **THEN** all CI validation, lockfile check, and Rust workspace jobs pass
+
+### Requirement: The base catalog has no GPU package
+`pixi.toml` SHALL take `torch`, `torchvision`, and `torchaudio` from the CPU index of PyTorch (`https://download.pytorch.org/whl/cpu`), and `xgboost` from the CPU builds of `conda-forge`. `pixi.lock` SHALL have no package with the name `cuda-*`, `nvidia-*`, or `triton` on any platform, except `nvidia-ml-py`, a small Python module without a binary of NVIDIA that `scglue` needs. `openblas` SHALL be the `pthreads` build: with the OpenMP build and the OpenMP library of LLVM, a call of BLAS in R makes each forked process of `parallel::mclapply` crash.
+
+#### Scenario: The committed lock has no GPU package
+- **WHEN** the tests of `inflexa-catalog` read the committed `pixi.lock`
+- **THEN** no environment has a GPU package on any platform, `default` has on each platform `torch`, `torchvision`, and `torchaudio` with the local version `cpu` and the CPU index of PyTorch, and `libopenblas` has a `pthreads` build
