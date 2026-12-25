@@ -90,6 +90,8 @@ Each project environment directory holds immutable generations:
 - **Tier 3:** Put active packages that conflict into a named lockfile (`envs/<name>.lock`).
 - **Tier 4:** If a single-process request is impossible, print the PubGrub conflict chain before download or compile.
 
+A Python package comes from conda or from PyPI, and not from the two. The repodata of conda has no PyPI name, thus `solve` reads the names from `crates/inflexa-pkg/src/solve/conda_names/names.txt` when the lock has none. The name of the conda package counts too. The file has a row for each package of `conda-forge` that gives another Python package than its own name (`pytorch` gives `torch`). `cargo run --locked -p inflexa-catalog -- conda-names` writes it from the data of `prefix-dev/parselmouth`. Run it when the test `the_list_has_the_names_of_the_base` fails after an update of `pixi.lock`.
+
 ## Workspace lint policy
 
 Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] workspace = true`. CI runs `cargo clippy --locked --workspace --all-targets -- -D warnings`. Each lint below is explicit instead of a broad lint group:

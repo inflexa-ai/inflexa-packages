@@ -9,6 +9,7 @@ use inflexa_catalog::cache_prep::{
     fetch_locked_archives, find_built_conda, prepare_recipes_with_r_source_cache, skipped_recipes,
     verify_built_conda, verify_built_wheel,
 };
+use inflexa_catalog::conda_names::{CondaNamesSource, write_conda_names};
 use inflexa_catalog::dag_common::{
     build_http_client, is_safe_filename, is_valid_conda_pkg_name, normalize_channel_url,
     parse_conda_archive_filename, parse_conda_version, redact_channel_url, sanitize_branch_slug,
@@ -29,6 +30,7 @@ use inflexa_catalog::repodata::{
     LiveArchiveRecord, LiveChannelIndex, ReconcileOutcome, fetch_channel_index, probe_channel,
     reconcile_archive_against_published, validate_repodata_file,
 };
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -133,7 +135,7 @@ async fn spawn_http_server(
                     _ => "Error",
                 };
                 let hdr = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} {reason}\r\nDate: Fri, 25 Dec 2026 12:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 if sock.write_all(hdr.as_bytes()).await.is_ok() && method != "HEAD" {
@@ -4206,5 +4208,153 @@ async fn the_source_cache_uses_the_archive_of_bioconductor() {
     assert!(
         recipe.contains(&first) && !recipe.contains("/Archive/"),
         "the archive URL would change the key of each kept package: {recipe}"
+    );
+}
+
+/// The rows and the names of the archives are the ones that parselmouth gives for real packages.
+#[tokio::test]
+async fn scenario_conda_names_takes_the_names_of_the_newest_archive() {
+    let map = json!({
+        "cvxpy": ["cvxpy"],
+        "cvxpy-base": ["cvxpy", "unknown"],
+        "fastjsonschema": null,
+        "flit-core": ["flit-core", "tomli"],
+        "gone": ["other"],
+        "jupyter-sphinx": ["fastjsonschema", "jupyter-sphinx"],
+        "new-upload": ["new-name"],
+        "numpy": ["numpy"],
+        "opencv-python-headless": ["opencv-python-headless"],
+        "pooch-extra": ["pooch"],
+        "py-opencv": ["opencv-python", "opencv-python-headless"],
+        "pytorch_scatter": ["torch-scatter"],
+        "tomli": ["tomli"],
+        "too-new": ["other"],
+        "unread": ["other"],
+    });
+    let archive = |name: &str, sha256: &str, timestamp: u64| json!({"name": name, "sha256": sha256, "timestamp": timestamp});
+    let mut noarch = serde_json::Map::new();
+    for (file, record) in [
+        ("cvxpy-1.conda", archive("cvxpy", "cvxpy", 1)),
+        (
+            "cvxpy-base-1.conda",
+            archive("cvxpy-base", "cvxpy-base-old", 1),
+        ),
+        ("flit-core-1.conda", archive("flit-core", "flit-core", 1)),
+        (
+            "jupyter-sphinx-1.conda",
+            archive("jupyter-sphinx", "jupyter-sphinx", 1),
+        ),
+        ("numpy-1.conda", archive("numpy", "never-asked", 1)),
+        (
+            "pooch-extra-1.conda",
+            archive("pooch-extra", "pooch-extra", 1),
+        ),
+        (
+            "pytorch_scatter-1.conda",
+            archive("pytorch_scatter", "scatter", 1),
+        ),
+        ("tomli-1.conda", archive("tomli", "tomli", 1)),
+        ("unread-1.conda", archive("unread", "unread", 1)),
+        (
+            "not-in-the-map-1.conda",
+            archive("not-in-the-map", "never-asked", 1),
+        ),
+    ] {
+        noarch.insert(file.to_string(), record);
+    }
+    // The source knows only the older one of two archives, and only the sixth one of six.
+    noarch.insert(
+        "new-upload-1.conda".to_string(),
+        archive("new-upload", "new-upload-1", 1),
+    );
+    noarch.insert(
+        "new-upload-2.conda".to_string(),
+        archive("new-upload", "absent", 2),
+    );
+    for build in 1..=6 {
+        let sha256 = format!("too-new-{build}");
+        noarch.insert(
+            format!("too-new-{build}.conda"),
+            archive("too-new", &sha256, build),
+        );
+    }
+    let linux = json!({
+        "cvxpy-base-2.conda": archive("cvxpy-base", "cvxpy-base-new", 2),
+        "py-opencv-5.conda": archive("py-opencv", "py-opencv", 1),
+    });
+    let bytes = |value: Value| serde_json::to_vec(&value).expect("json");
+    let mut routes = BTreeMap::from([
+        ("/map".to_string(), (200, bytes(map))),
+        (
+            "/channel/noarch/current_repodata.json".to_string(),
+            (
+                200,
+                bytes(json!({"packages": {}, "packages.conda": noarch})),
+            ),
+        ),
+        (
+            "/channel/linux-64/current_repodata.json".to_string(),
+            (200, bytes(json!({"packages": linux}))),
+        ),
+        (
+            "/channel/linux-aarch64/current_repodata.json".to_string(),
+            (200, bytes(json!({}))),
+        ),
+    ]);
+    for (sha256, names) in [
+        ("cvxpy-base-new", json!(["cvxpy"])),
+        ("cvxpy-base-old", json!(["unknown"])),
+        ("flit-core", json!(["flit-core", "tomli"])),
+        ("jupyter-sphinx", json!(["jupyter-sphinx"])),
+        ("new-upload-1", json!(["new-name"])),
+        ("pooch-extra", Value::Null),
+        (
+            "py-opencv",
+            json!(["opencv-python", "opencv-python-headless"]),
+        ),
+        ("scatter", json!(["torch-scatter"])),
+        ("too-new-1", json!(["other"])),
+    ] {
+        let body = json!({"conda_name": "x", "pypi_normalized_names": names});
+        routes.insert(format!("/names/{sha256}"), (200, bytes(body)));
+    }
+    let tmp = TempDir::new().expect("tempdir");
+    let out = tmp.path().join("names.txt");
+    fs::write(&out, "the old list").expect("old list");
+
+    let write = async |routes| {
+        let (port, server) = spawn_http_server(routes).await;
+        let source = CondaNamesSource {
+            map_url: &format!("http://127.0.0.1:{port}/map"),
+            archives_url: &format!("http://127.0.0.1:{port}/names"),
+            channel_url: &format!("http://127.0.0.1:{port}/channel"),
+        };
+        let written = write_conda_names(&source, &out).await;
+        server.abort();
+        written
+    };
+
+    let mut broken = routes.clone();
+    broken.insert("/names/unread".to_string(), (500, Vec::new()));
+    let err = write(broken).await.expect_err("the source answers 500");
+    assert!(err.to_string().contains("/names/unread: HTTP 500"), "{err}");
+    assert_eq!(fs::read_to_string(&out).expect("list"), "the old list");
+
+    let unknown = write(routes).await.expect("list");
+    assert_eq!(unknown, ["too-new", "unread"]);
+    let text = fs::read_to_string(&out).expect("list");
+    assert!(
+        text.contains("read on Fri, 25 Dec 2026 12:00:00 GMT"),
+        "{text}"
+    );
+    let rows: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+    assert_eq!(
+        rows,
+        [
+            "cvxpy-base cvxpy",
+            "new-upload new-name",
+            "py-opencv opencv-python opencv-python-headless",
+            "pytorch_scatter torch-scatter",
+        ]
     );
 }
