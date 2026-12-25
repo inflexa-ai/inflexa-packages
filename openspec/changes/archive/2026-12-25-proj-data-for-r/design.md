@@ -26,6 +26,6 @@ In `r-base` of conda-forge, `lib/R/share` is a real folder. A prefix with anothe
 | D3 | A prefix without R or without PROJ gets no link and no folder | `link_proj_data_for_r` | the same test: `only-r`, `only-proj` | |
 | D4 | The data of a package stays | `link_proj_data_for_r` | the same test: `own` | K4, 107-C6 |
 | D5 | `sf` measures in metres with `Rscript --vanilla` and no variable | the link | `case_geospatial` of `scripts/project-install/test.sh` | 107-C7 |
-| D6 | A `lib/R/share` that is not a real folder of the prefix stops `materialize` | `link_proj_data_for_r` | the same test: `linked` | 107-C1, 107-T1, 107-T2, K6, K7 |
+| D6 | A `lib/R/share` that a link leads to another folder stops `materialize`. A file or a broken link there counts as a prefix without R, because no real package has it | `link_proj_data_for_r` | the same test: `linked` | 107-C1, 107-T1, 107-T2, 107-C9, K6, K7, K10 |
 
 There is no copy of state and no concurrency: `materialize` writes a new prefix, and it is the only writer.
