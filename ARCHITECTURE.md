@@ -46,6 +46,7 @@ Keep these contracts identical across repositories.
 - `HOME=/home/sandbox` (mode `1777`, uid `1000`)
 - `RGL_USE_NULL=TRUE`
 - `NUMBA_CPU_NAME=generic`: Numba keys each cache entry on the CPU, thus the caches of the catalog load on each machine only with one value.
+- The image runs no activation script of conda. Thus a package that a user adds, for example `openjdk`, does not get the variables that its script sets. `inflexa-pkg materialize` links the data of PROJ into `lib/R/share/proj`, because `sf` and `terra` depend on such a script.
 - Omit `PYTHONPATH`. `/opt/env/bin/python` is the conda Python interpreter, thus `/opt/env/lib/python3.12/site-packages` is its native `site-packages` and `.pth` files execute automatically.
 
 ### Environment variables in `provisioner`
