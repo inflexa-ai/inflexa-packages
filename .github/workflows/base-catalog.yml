@@ -161,19 +161,28 @@ jobs:
             echo "| --- | --- | --- | --- |"
           } >> "${GITHUB_STEP_SUMMARY}"
           name="base-catalog-${VERSION}-${{ matrix.arch }}.sqfs"
+          # Numba writes memory addresses into its cache entries, thus the second
+          # build takes the warm caches of the first image.
+          warm_from=()
           for run in first second; do
             mkdir -p "out/${run}"
             scripts/base-catalog/build.sh \
               --builder inflexa-base-catalog:base-catalog \
               --manifest pixi.toml --lock pixi.lock --arch "${{ matrix.arch }}" \
-              --version "${VERSION}" --out "out/${run}" >"${RUNNER_TEMP}/build-${run}.log" 2>&1 ||
+              --version "${VERSION}" --out "out/${run}" "${warm_from[@]}" >"${RUNNER_TEMP}/build-${run}.log" 2>&1 ||
               { cat "${RUNNER_TEMP}/build-${run}.log"; exit 1; }
             tail -n 3 "${RUNNER_TEMP}/build-${run}.log"
             # The row goes to the summary before the comparison: a run whose
             # builds differ must report what it built.
             sha="$(cut -d ' ' -f 1 "out/${run}/${name}.sha256")"
             echo "| ${{ matrix.arch }} | ${run} | $(wc -c <"out/${run}/${name}") | \`${sha}\` |" >> "${GITHUB_STEP_SUMMARY}"
+            warm_from=(--warm-cache-from "out/first/${name}")
           done
+          {
+            echo '```'
+            grep '^warm-cache: ' "${RUNNER_TEMP}/build-first.log"
+            echo '```'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
 
       - name: The two builds give the same bytes
         run: |

@@ -14,7 +14,8 @@
 # programs. Thus `check.sh` stops at its start when one of its tools resolves
 # inside /opt/env on the host, and each container of the check has the PATH of
 # the stage. `load-check` runs in the `runtime` image on purpose: that image is
-# the trust root.
+# the trust root. The replay of the warm caches is the one exception: only the
+# Python of the prefix can load an entry, and it prints the result.
 #
 # The host touches no path of the image: no read, no write, no bind mount of
 # a path of the image without the lstat of its source before it, no blocking
@@ -24,7 +25,7 @@
 # bind source that comes from the image is a directory and not a link (lstat
 # on the host) before the first container. The special files come first and
 # stop the check: no check opens a file of the image before the image holds
-# no device, FIFO, or socket.
+# no device, FIFO, or socket, and no link below warm-cache/.
 set -euo pipefail
 export LC_ALL=C
 
@@ -135,7 +136,8 @@ check_layout() {
     for entry in base.lock manifest.json sbom.cdx.json; do
       [[ -f "/base/${entry}" ]] || missing="${missing} ${entry}"
     done
-    [[ -z "$(ls -A /base/warm-cache)" ]] || missing="${missing} warm-cache (not empty)"
+    [[ "$(LC_ALL=C ls -A /base/warm-cache)" == $'"'"'matplotlib_config\nnumba-cache\nrecord.json'"'"' ]] ||
+      missing="${missing} warm-cache (does not hold the two caches and their record only)"
     # A file with a prefix placeholder names the prefix that `materialize` got.
     # Only a regular file is read: `grep` on a device or a FIFO does not end.
     config=/opt/env/bin/python3-config
@@ -242,7 +244,7 @@ shape = {
         "default": {"directory": None, "prefix": None, "conda_packages": None},
         "tools": {"directory": None, "prefix": None, "conda_packages": None},
     },
-    "warm_cache": {"directory": None, "note": None},
+    "warm_cache": {"directory": None, "record": None, "sha256": None},
     "base_lock": {"file": None, "sha256": None},
     "sbom": {"file": None, "sha256": None},
 }
@@ -265,7 +267,7 @@ compare_shape("", manifest, shape)
 
 expected = {"schema": 1, "version": version, "arch": arch, "platform": platform, "image": name,
             "pkg_cache.directory": "pkg-cache", "warm_cache.directory": "warm-cache",
-            "warm_cache.note": "empty until inflexa-packages#8 adds the warm caches",
+            "warm_cache.record": "warm-cache/record.json",
             "base_lock.file": "base.lock", "sbom.file": "sbom.cdx.json"}
 def get(path):
     value = manifest
@@ -287,6 +289,9 @@ if get("base_lock.sha256") != lock_sha256:
     problems.append("manifest.json base_lock.sha256 is not the sha256 of the lockfile")
 if get("sbom.sha256") != digest(base / "sbom.cdx.json"):
     problems.append("manifest.json sbom.sha256 is not the sha256 of sbom.cdx.json")
+
+if get("warm_cache.sha256") != digest(base / "warm-cache/record.json"):
+    problems.append("manifest.json warm_cache.sha256 is not the sha256 of warm-cache/record.json")
 
 prefixes = (("default", "base-env"), ("tools", "base-tools"))
 packages = {}
@@ -458,6 +463,7 @@ check_modes() {
     --mount "type=bind,source=${mountpoint},target=/base,readonly" "${runtime}" bash -ec '
     find /base \( -type f -o -type d \) -perm /6000 -print -quit | sed "s|^|setuid or setgid: |"
     find /base \( -type b -o -type c -o -type p -o -type s \) -print -quit | sed "s|^|device, FIFO, or socket: |"
+    find /base/warm-cache -type l -print -quit | sed "s|^|link in the warm caches: |"
   ' 2>&1)" || rc=$?
   if [[ "${rc}" -ne 0 ]]; then
     fail "${name}" "the container exited ${rc}: $(tr '\n' ' ' <<<"${out}")"
@@ -499,6 +505,24 @@ check_load_check() {
   fi
 }
 
+# The workloads of `warm/` beside the lockfile run on the caches of the image,
+# with the Python of the prefix: this is the code that a sandbox runs.
+check_warm_cache() {
+  local name="each entry of the warm caches loads in runtime offline" out rc=0
+  out="$(docker run --rm --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
+    --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
+    --mount "type=bind,source=${mountpoint}/warm-cache,target=/warm-cache,readonly" \
+    --mount "type=bind,source=${lock_dir},target=/lock,readonly" \
+    --mount "type=bind,source=${here},target=/catalog,readonly" \
+    "${runtime}" /opt/env/bin/python3 -I /catalog/warm-cache.py replay --scripts /lock/warm --cache /warm-cache 2>&1)" || rc=$?
+  echo "${out}" | tail -n 40
+  if [[ "${rc}" -eq 0 ]] && grep -qx 'warm-cache: replay ok' <<<"${out}"; then
+    pass "${name}"
+  else
+    fail "${name}" "the replay exited ${rc}"
+  fi
+}
+
 check_checksum
 [[ "${#failures[@]}" -eq 0 ]] || stop
 
@@ -510,7 +534,7 @@ fi
 # The daemon of docker resolves a bind source on the host: a link of the image
 # there would give a container a directory of the host. `[[ -L ]]` is lstat.
 sources_name="the bind sources of the check are directories of the image and not links"
-for source in "${mountpoint}" "${mountpoint}/base-env" "${mountpoint}/base-tools" "${mountpoint}/pkg-cache"; do
+for source in "${mountpoint}" "${mountpoint}/base-env" "${mountpoint}/base-tools" "${mountpoint}/pkg-cache" "${mountpoint}/warm-cache"; do
   if [[ -L "${source}" ]]; then
     fail "${sources_name}" "${source#"${mountpoint}"/} is a link"
   elif [[ ! -d "${source}" ]]; then
@@ -531,6 +555,7 @@ check_manifest
 check_links
 check_readable
 check_load_check
+check_warm_cache
 
 [[ "${#failures[@]}" -eq 0 ]] || stop
 echo "all base catalog checks passed (${image_name})"

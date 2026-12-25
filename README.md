@@ -15,6 +15,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
+- `warm/`: one script `<package>.py` for each package whose first calls the base catalog image must prove. The script makes the calls of a first analysis, and the image holds the Numba and Matplotlib caches that they make.
 - `images/`: the `Dockerfile` of the `runtime` and `provisioner` container images, their checks, and the offline check fixture (`images/smoke/`).
 - `scripts/base-catalog/`: the build, the check, the tests, and the publication of the SquashFS base catalog image, and the fixture of the tests (`scripts/base-catalog/smoke/`).
 - `scripts/dag-ci/`: incremental DAG planning, topological `rattler-build`, offline `runtime` gates, `ldd` comparison, two-phase R2 publication, anonymous smoke installation, and `scripts/dag-ci/test.sh`.
@@ -274,7 +275,7 @@ CAUTION: Do not delete a version with a tag `sources-<key>` or `sha256-<hex>-sou
 
 ## Build the SquashFS base catalog image
 
-`scripts/base-catalog/build.sh` packs `pixi.lock` into one deterministic read-only SquashFS image, `base-catalog-<version>-<arch>.sqfs`, with the layout of `ARCHITECTURE.md`. The same lockfile gives the same SHA-256 on each builder. The build runs in the `base-catalog` stage of `images/Dockerfile`:
+`scripts/base-catalog/build.sh` packs `pixi.lock` into one deterministic read-only SquashFS image, `base-catalog-<version>-<arch>.sqfs`, with the layout of `ARCHITECTURE.md`. The build runs in the `base-catalog` stage of `images/Dockerfile`:
 
 ```bash
 docker build -f images/Dockerfile --target runtime -t inflexa-runtime:base-catalog .
@@ -285,7 +286,11 @@ scripts/base-catalog/build.sh --builder inflexa-base-catalog:base-catalog \
 
 The output directory holds the image and its SHA-256 file. `base-env/` holds hardlinks into `pkg-cache/`. Thus a consumer mounts `base-env/` at `/opt/env` and mounts no `pkg-cache/`.
 
-`scripts/base-catalog/check.sh` mounts the image read-only with a loop device, compares it with the lockfile, and runs `inflexa-pkg load-check` in the `runtime` image with no network. The check gives `load-check` the `check-exceptions.toml` of the `runtime` image. Root is necessary on Linux:
+`warm-cache/` holds the caches of Numba and Matplotlib. `build.sh` runs each script of `warm/` whose package is in the catalog, and runs it again to find the entries that a later run loads. `warm-cache/record.json` holds these entries and the SHA-256 of each script. To add a workload, add `warm/<package>.py`. The script must use no network, must write no file, and must call the functions with the types of a real analysis, because Numba keys each entry on the types.
+
+Numba writes memory addresses into its entries. Thus two builds of one lockfile have different caches. `--warm-cache-from <image.sqfs>` takes the caches of another image, and then the same lockfile gives the same SHA-256.
+
+`scripts/base-catalog/check.sh` mounts the image read-only with a loop device, compares it with the lockfile, and runs `inflexa-pkg load-check` in the `runtime` image with no network. It also runs each script of `warm/` there on a copy of the caches. A recorded entry that does not load, or that compiles again, fails the check. The check gives `load-check` the `check-exceptions.toml` of the `runtime` image. Root is necessary on Linux:
 
 ```bash
 sudo scripts/base-catalog/check.sh --image dist/base-catalog-<version>-amd64.sqfs \
@@ -295,9 +300,9 @@ sudo scripts/base-catalog/check.sh --image dist/base-catalog-<version>-amd64.sqf
 
 On a runner whose user has docker and no sudo, `scripts/base-catalog/host-run.sh <command>` runs the command as root in the mount namespace of the host. `scripts/base-catalog/test.sh` builds the fixture of `scripts/base-catalog/smoke/` two times. It runs each scenario of the spec and each defect that a check reports. Run it as root, with docker.
 
-`scripts/base-catalog/publish.sh` writes the image and its SHA-256 file of each architecture to `s3://<bucket>/base-catalog/<file name>`. A version is published one time: a second write of the same key fails when the object has other bytes. `sha256-file.sh` reads a SHA-256 file: it must hold one line with the sha256 of the image and its file name. `publish.sh` also takes `--sha256 <arch>=<sha256>` for each architecture, the sha256 that `build` exported for the checked image. The image must have that sha256, or the script stops before the first write.
+`scripts/base-catalog/publish.sh` writes the image and its SHA-256 file of each architecture to `s3://<bucket>/base-catalog/<file name>`. A version is published one time: a second write of the same key fails when the object has other bytes. A new dispatch at the same commit makes other bytes. Thus, to finish a publication that stopped, run the failed `publish` job of the same run again within one day. After that day, publish a new commit. `sha256-file.sh` reads a SHA-256 file: it must hold one line with the sha256 of the image and its file name. `publish.sh` also takes `--sha256 <arch>=<sha256>` for each architecture, the sha256 that `build` exported for the checked image. The image must have that sha256, or the script stops before the first write.
 
-`.github/workflows/base-catalog.yml` has the jobs `test`, `build`, and `publish`. `test` runs on each pull request and on each push to `main` that changes the workflow, the scripts, or `images/Dockerfile`: it builds the fixture image, checks it, and runs the tests on GitHub-hosted runners. `build` makes the real catalog on the self-hosted builders, two times per architecture, and checks one image. It runs each week with `continue-on-error` and writes the image size and the result of the check into the run summary. It also runs on `workflow_dispatch`.
+`.github/workflows/base-catalog.yml` has the jobs `test`, `build`, and `publish`. `test` runs on each pull request and on each push to `main` that changes the workflow, the scripts, or `images/Dockerfile`: it builds the fixture image, checks it, and runs the tests on GitHub-hosted runners. `build` makes the real catalog on the self-hosted builders, two times per architecture, the second time with the warm caches of the first image, and checks one image. It runs each week with `continue-on-error` and writes the image size and the result of the check into the run summary. It also runs on `workflow_dispatch`.
 
 `publish` runs only from a dispatch on `main`, in the environment `base-catalog-publish`, and runs `publish.sh`. The job reads the repository variables `BASE_CATALOG_ROLE_ARN`, `BASE_CATALOG_BUCKET`, and `BASE_CATALOG_REGION`. When one is absent, the job fails before it assumes the role. On the builders, sudo is not necessary for the runner user: the check runs through `host-run.sh` in a privileged container.
 

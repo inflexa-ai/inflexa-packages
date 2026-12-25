@@ -239,7 +239,7 @@ for arch in "$@"; do
       echo "::error::s3://${bucket}/${key} is there without a stored SHA-256" >&2
       problems=$((problems + 1))
     elif [[ "${stored}" != "${object_digest["${name}"]}" ]]; then
-      echo "::error::s3://${bucket}/${key} is there with other bytes than ${file}: a version is published one time" >&2
+      echo "::error::s3://${bucket}/${key} is there with other bytes than ${file}: a version is published one time. To finish a publication that stopped, run the failed publish job of the first run again within one day, or publish a new commit" >&2
       problems=$((problems + 1))
     else
       object_state["${name}"]="already published"
