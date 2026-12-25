@@ -10,9 +10,7 @@ use rattler_lock::LockFile;
 use rattler_repodata_gateway::{ChannelRelationsMode, Gateway, RepoData, Source};
 use rattler_solve::SolveError;
 
-use super::conda::{
-    build_gateway, build_sources, keep_maximal_unused, map_gateway_error, pinned, run_resolvo,
-};
+use super::conda::{build_gateway, build_sources, map_gateway_error, pinned, run_resolvo};
 use super::resolve_target_platforms;
 use crate::config::DefaultChannels;
 use crate::error::{PkgError, Result};
@@ -178,4 +176,28 @@ impl<'a> HostSolver<'a> {
             ) => Err(PkgError::Solve(other.to_string())),
         }
     }
+}
+
+fn keep_maximal_unused(
+    kept: &mut Vec<PackageName>,
+    candidates: &[PackageName],
+    is_solvable: &dyn Fn(&[PackageName]) -> Result<bool>,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut trial = Vec::with_capacity(kept.len() + candidates.len());
+    trial.extend(kept.iter().cloned());
+    trial.extend(candidates.iter().cloned());
+    if is_solvable(&trial)? {
+        kept.extend(candidates.iter().cloned());
+        return Ok(());
+    }
+    if candidates.len() == 1 {
+        return Ok(());
+    }
+    let mid = candidates.len() / 2;
+    keep_maximal_unused(kept, &candidates[..mid], is_solvable)?;
+    keep_maximal_unused(kept, &candidates[mid..], is_solvable)?;
+    Ok(())
 }

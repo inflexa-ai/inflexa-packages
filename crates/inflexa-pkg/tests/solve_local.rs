@@ -1035,6 +1035,78 @@ packages:
     cpu.abort();
 }
 
+// uv permits a yanked version only beside its exact pin. `awrap` alone needs that version too, thus a
+// solve without the pin must have the same candidates, else `{awrap, yl}` is the chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_yanked_version_stays_a_candidate_of_each_solve() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
+    let mut pkgs = standard_local_pypi_packages();
+    for (name, requires) in [
+        ("zpulled", &[][..]),
+        ("awrap", &["zpulled"]),
+        ("yl", &["numpy>=2.4"]),
+        ("yr", &["numpy<2.4"]),
+    ] {
+        let wheel = PypiWheelEntry {
+            filename: format!("{name}-1.0.0-py3-none-any.whl"),
+            metadata: wheel_metadata(name, "1.0.0", requires),
+            is_wheel: true,
+        };
+        pkgs.insert(name, vec![wheel]);
+    }
+    let mut routes = build_pep503_routes(pkgs);
+    let (_, _, page) = routes.get_mut("/simple/zpulled/").expect("the index page");
+    let mut index: Value = serde_json::from_slice(page).expect("the index page parses");
+    index["files"][0]["yanked"] = json!("broken");
+    *page = index.to_string().into_bytes();
+    let (pypi_addr, _, server) = start_mock_http_server(routes).await;
+    let pypi_base = format!("http://{pypi_addr}");
+    let pypi_index = format!("{pypi_base}/simple");
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        write_base_lock_yaml(&cf_url, &bio_url, &pypi_index, &pypi_base, false),
+    )
+    .expect("write base.lock");
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{cf_url}\"]\npypi_indexes = [\"{pypi_index}\"]\n\n[tools]\nconda_channels = [\"{cf_url}\", \"{bio_url}\"]\n"
+        ),
+    )
+    .expect("write channels.toml");
+    let project = tmp.path().join("project.toml");
+    let solve = |requests: &str| {
+        fs::write(&project, format!("[pypi-dependencies]\n{requests}")).expect("project.toml");
+        solve_json(
+            &base_lock,
+            &project,
+            &config,
+            &tmp.path().join("project.lock"),
+            &tmp.path().join("cache"),
+        )
+    };
+    let unpinned = solve("awrap = \"*\"\n");
+    let pinned = solve("awrap = \"*\"\nzpulled = \"==1.0.0\"\n");
+    let conflict = solve("awrap = \"*\"\nzpulled = \"==1.0.0\"\nyl = \"*\"\nyr = \"*\"\n");
+    server.abort();
+
+    assert_eq!(unpinned.code, i32::from(EXIT_CONFLICT), "{}", unpinned.doc);
+    assert_eq!(pinned.code, i32::from(EXIT_OK), "{}", pinned.stderr);
+    assert_eq!(conflict.code, i32::from(EXIT_CONFLICT), "{}", conflict.doc);
+    assert_eq!(
+        conflict.doc["conflict"]["chain"],
+        json!([
+            requirement("yl", "*", "project"),
+            requirement("yr", "*", "project")
+        ]),
+        "{}",
+        conflict.doc
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_tier2_pypi_polars_newer_numpy_and_conda_overlapping_conflicts() {
     let tmp = TempDir::new().expect("tempdir");
@@ -2893,8 +2965,8 @@ async fn scenario_tier2_pypi_binary_split_fallback_handles_independent_conflicts
     let (cf_url, bio_url) = setup_local_conda_channels(tmp.path());
 
     // Two independent conflicting unused PyPI packages (`conflict-a` and `conflict-b`) both pin
-    // `numpy==2.1.0`. In Tier 1, PubGrub reports one conflict first, so dropping only the fast-path
-    // candidate still fails and forces the binary-split fallback (`keep_maximal_unused_pypi`).
+    // `numpy==2.1.0`. In Tier 1, PubGrub reports one conflict first, so the packages that it does
+    // not name still fail, and `Facts::keep_maximal` takes the names in their sorted order.
     let mut pkgs: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
     pkgs.insert(
         "numpy",
