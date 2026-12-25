@@ -1,0 +1,45 @@
+package:
+  name: rpy2-rinterface
+  version: "3.6.7"
+
+source:
+  - url:
+      - https://files.pythonhosted.org/packages/21/18/c667ef09738d1ede5402f2c042d228adcf0ea00ca9d3042942d2af906660/rpy2_rinterface-3.6.7.tar.gz
+    sha256: 3aee0b44b9204d96c2eb2503b2f9b03f6d9c9e525f9a2d1a2e194b3a789856c1
+
+build:
+  number: 0
+  script:
+    content:
+      - python -m pip wheel . --no-deps --no-build-isolation --no-index -vv --wheel-dir dist
+      - python -m pip install rpy2-rinterface --no-deps --no-index --find-links dist
+    env:
+      # In its default mode, setup.py leaves out the C extensions with no error when it cannot link against R.
+      RPY2_CFFI_MODE: API
+  dynamic_linking:
+    rpaths:
+      - lib/R/lib/
+      - lib/
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+  host:
+    - cffi >=1.15.1
+    - liblzma-devel
+    - pip
+    - python 3.12.*
+    - r-base ==4.6.2
+    - setuptools >=77
+    - zlib
+  run:
+    - cffi >=1.15.1
+    - python 3.12.*
+    - r-base ==4.6.2
+
+about:
+  homepage: https://rpy2.github.io
+  license: GPL-2.0-or-later
+  license_file:
+    - ${{ PREFIX }}/lib/R/share/licenses/GPL-2
+  summary: Low-level interface from Python to R

@@ -1,0 +1,36 @@
+package:
+  name: sorted_nearest
+  version: "0.0.42"
+
+source:
+  - url:
+      - https://files.pythonhosted.org/packages/55/d4/be043cce5bb6f00a34d214432dfb2d052da5a43094f140f26f4f8d97ab7f/sorted_nearest-0.0.42.tar.gz
+    sha256: 2a0b9694ff9890e485cd0c0d9de562131d6d0a6f685528e54cc8ddb3158ce7f3
+
+build:
+  number: 0
+  script:
+    - rm -r examples tests
+    - python -m pip wheel . --no-deps --no-build-isolation --no-index -vv --wheel-dir dist
+    - python -m pip install sorted_nearest --no-deps --no-index --find-links dist
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+  host:
+    - cython
+    - numpy
+    - pip
+    - python 3.12.*
+    - setuptools >=61.0.0
+    - setuptools-scm >=6.2
+  run:
+    - numpy
+    - python 3.12.*
+
+about:
+  homepage: https://github.com/pyranges/sorted_nearest
+  license: BSD-3-Clause
+  license_file:
+    - LICENSE.txt
+  summary: Search for the nearest intervals

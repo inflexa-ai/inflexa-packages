@@ -1,0 +1,44 @@
+package:
+  name: macs3
+  version: "3.0.5"
+
+source:
+  - url:
+      - https://files.pythonhosted.org/packages/b2/4b/d228c770577e48a11bdad778130590f0f68e7659e3d5bafa1bdef7ce25ad/macs3-3.0.5.tar.gz
+    sha256: 22cb5e22903ef0598e8078cc19d4593cb43be43870808335c98e0f7298597224
+
+build:
+  number: 0
+  script:
+    - python -m pip wheel . --no-deps --no-build-isolation --no-index -vv --wheel-dir dist
+    - python -m pip install macs3 --no-deps --no-index --find-links dist
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+  host:
+    - cython >=3.0
+    - numpy
+    - pip
+    - python 3.12.*
+    - setuptools >=80.0
+    - zlib
+  run:
+    - hmmlearn >=0.3.2
+    - numpy
+    - pandas >=2.0
+    - python 3.12.*
+    - scikit-learn >=1.3
+    - scipy >=1.12
+  run_constraints:
+    - anndata >=0.10
+
+about:
+  homepage: https://macs3-project.github.io/MACS/
+  license: BSD-3-Clause AND MIT
+  license_file:
+    - LICENSE
+    - MACS3/Signal/swalign.h
+    - MACS3/fermi-lite/ksw.c
+    - MACS3/fermi-lite/lib/x86/sse2.h
+  summary: Model-based analysis of ChIP-Seq data

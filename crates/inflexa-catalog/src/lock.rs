@@ -1,12 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::str::FromStr;
 
 use inflexa_pkg::config::parse_supported_platform;
 use inflexa_pkg::lockfile::{read_lockfile, require_env_records};
 use inflexa_pkg::repodata::write_repodata;
+use pep508_rs::ExtraName;
+use rattler_conda_types::PackageRecord;
 use rattler_lock::{LockFile, UrlOrPath};
 use serde::Deserialize;
+use uv_normalize::PackageName as PypiName;
 
+use crate::repodata::validate_repodata_file;
 use crate::{CatalogError, Result, read_file_bounded};
 
 pub const MAX_LOCK_BYTES: usize = 32 * 1024 * 1024;
@@ -206,6 +211,141 @@ pub fn write_lock_channel(
         write_repodata(out_dir, subdir, Some(&base_url), records)?;
     }
     Ok(runtime)
+}
+
+/// The TOML lines that give the packages of the channel `local_channel` their Python requirements in the
+/// `pixi.toml` of the package gate, after its `[dependencies]`.
+///
+/// `default` takes many Python packages as wheels, and a conda package cannot depend on a wheel. Thus a
+/// recipe names them in `run_constraints`. The result has each such wheel of the lock with its locked
+/// version, and each package of the lock that these wheels need. It takes a requirement of an extra only
+/// when another requirement asks for the extra: with all extras, `anndata` brings `torch`.
+pub fn gate_requirements(lock_path: &Path, platform: &str, local_channel: &Path) -> Result<String> {
+    let subdir = parse_supported_platform(platform)
+        .map_err(|err| CatalogError::Lock(format!("unsupported platform: {err}")))?;
+    let mut built = BTreeSet::new();
+    let mut pending = Vec::new();
+    for record in channel_records(local_channel, platform)? {
+        built.extend(pypi_name(record.name.as_normalized()));
+        pending.extend(
+            record
+                .constrains
+                .iter()
+                .filter_map(|spec| pypi_name(spec.split_whitespace().next()?)),
+        );
+    }
+
+    let records = require_env_records(&read_lockfile(lock_path)?, RUNTIME_ENV, subdir)?;
+    let wheels: BTreeMap<PypiName, _> = records
+        .pypi
+        .iter()
+        .filter(|package| package.location().inner().as_str().ends_with(".whl"))
+        .filter_map(|package| Some((pypi_name(package.name().as_ref())?, package)))
+        .collect();
+    let mut conda = BTreeMap::new();
+    for record in &records.conda {
+        let package = &record.package_record;
+        for purl in package.purls.iter().flatten() {
+            conda.extend(pypi_name(purl.name()).map(|name| (name, package.name.as_normalized())));
+        }
+    }
+
+    let mut pending: Vec<(PypiName, Vec<ExtraName>)> = pending
+        .into_iter()
+        .filter(|name| wheels.contains_key(name))
+        .map(|name| (name, Vec::new()))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut dependencies = BTreeSet::new();
+    let mut pypi_dependencies = BTreeSet::new();
+    while let Some((name, extras)) = pending.pop() {
+        if built.contains(&name) || !seen.insert((name.clone(), extras.clone())) {
+            continue;
+        }
+        if let Some(package) = conda.get(&name) {
+            dependencies.insert(format!("\"{package}\" = \"*\"\n"));
+        } else if let Some(wheel) = wheels.get(&name) {
+            let version = wheel.version().ok_or_else(|| {
+                CatalogError::Lock(format!("the wheel of {name} has no version in the lock"))
+            })?;
+            pypi_dependencies.insert(format!("\"{name}\" = \"=={version}\"\n"));
+            pending.extend(
+                wheel
+                    .requires_dist()
+                    .iter()
+                    .filter(|requirement| requirement.marker.evaluate_extras(&extras))
+                    .filter_map(|requirement| {
+                        let name = pypi_name(requirement.name.as_ref())?;
+                        Some((name, requirement.extras.clone()))
+                    }),
+            );
+        }
+    }
+    let mut toml: String = dependencies.into_iter().collect();
+    if !pypi_dependencies.is_empty() {
+        toml.push_str("\n[pypi-dependencies]\n");
+        toml.extend(pypi_dependencies);
+        // `pixi lock` runs the build of a source archive to read its requirements.
+        toml.push_str("\n[pypi-options]\nno-build = true\n");
+    }
+    Ok(toml)
+}
+
+/// The rows of `check-exceptions.toml` for the package gate, without the rows of each PyPI package of the
+/// lock that a package of the channel `local_channel` replaces: such a row is for the files of the PyPI
+/// package. Each other row of a package that we build stays, because `inflexa-pkg` refuses it.
+pub fn gate_exceptions(
+    exceptions: &Path,
+    lock_path: &Path,
+    platform: &str,
+    local_channel: &Path,
+) -> Result<String> {
+    let subdir = parse_supported_platform(platform)
+        .map_err(|err| CatalogError::Lock(format!("unsupported platform: {err}")))?;
+    let records = require_env_records(&read_lockfile(lock_path)?, RUNTIME_ENV, subdir)?;
+    let in_lock: BTreeSet<PypiName> = records
+        .pypi
+        .iter()
+        .filter_map(|package| pypi_name(package.name().as_ref()))
+        .collect();
+    let replaced: BTreeSet<PypiName> = channel_records(local_channel, platform)?
+        .iter()
+        .filter_map(|record| pypi_name(record.name.as_normalized()))
+        .filter(|name| in_lock.contains(name))
+        .collect();
+    let invalid =
+        |why: String| CatalogError::Lock(format!("invalid {}: {why}", exceptions.display()));
+    let mut doc: toml::Table = toml::from_str(&read_file_bounded(exceptions, MAX_LOCK_BYTES)?)
+        .map_err(|err| invalid(err.to_string()))?;
+    if let Some(rows) = doc.get_mut("exception") {
+        rows.as_array_mut()
+            .ok_or_else(|| invalid("`exception` is not a list".to_string()))?
+            .retain(|row| {
+                row.get("package")
+                    .and_then(toml::Value::as_str)
+                    .and_then(pypi_name)
+                    .is_none_or(|name| !replaced.contains(&name))
+            });
+    }
+    toml::to_string(&doc).map_err(|err| invalid(err.to_string()))
+}
+
+fn channel_records(channel: &Path, platform: &str) -> Result<Vec<PackageRecord>> {
+    let mut records = Vec::new();
+    for subdir in ["noarch", platform] {
+        let path = channel.join(subdir).join("repodata.json");
+        records.extend(
+            validate_repodata_file(subdir, &path, "local channel")?
+                .conda_packages
+                .into_values(),
+        );
+    }
+    Ok(records)
+}
+
+/// The normalized name, or `None` for a conda name that no Python package can have, for example `__glibc`.
+fn pypi_name(name: &str) -> Option<PypiName> {
+    PypiName::from_str(name).ok()
 }
 
 fn has_raw_path_smuggling(path: &str) -> bool {

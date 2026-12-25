@@ -1,0 +1,36 @@
+package:
+  name: pybigwig
+  version: "0.3.30"
+
+source:
+  - url:
+      - https://files.pythonhosted.org/packages/ce/b0/85e0ec7095b3b2d7a17da0837ee13f24756c1b7f8d283e8c3b443e5e2826/pybigwig-0.3.30.tar.gz
+    sha256: 0aadc9c43969c4cde2cd502902fe7931ba5e851462862e6c25d15758811ec6e0
+
+build:
+  number: 0
+  script:
+    - python -m pip wheel . --no-deps --no-build-isolation --no-index -vv --wheel-dir dist
+    - python -m pip install pybigwig --no-deps --no-index --find-links dist
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+  host:
+    - libcurl
+    - numpy >=2.0.0
+    - pip
+    - python 3.12.*
+    - setuptools
+    - setuptools-scm
+    - zlib
+  run:
+    - numpy
+    - python 3.12.*
+
+about:
+  homepage: https://github.com/deeptools/pyBigWig
+  license: MIT
+  license_file:
+    - LICENSE.txt
+  summary: Access to bigWig and bigBed files

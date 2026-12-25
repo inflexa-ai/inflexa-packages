@@ -12,6 +12,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
+- `python-recipes/`: one recipe for each Python package that has no Linux wheel and no usable conda-forge package.
 - `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
@@ -211,6 +212,18 @@ cargo run --locked -p inflexa-r-recipes -- lock --update-all
 To move a `[[github]]` or `[[git]]` package, change its `commit` in `r-sources.toml`, and run `lock`.
 
 A new row can bring a build script, patches, and other files that the build runs, and the diff of the lock shows only their hash. To read them, generate the recipes two times into different directories, and compare the directories with `diff -r`. For the old recipes, take `r-sources.toml` and `r-lock.json` together from the commit before the change, because the lock must agree with `r-sources.toml`. Set `GITHUB_TOKEN` for the two runs, as the part before this one tells.
+
+## Add or update a Python package of the channel
+
+A Python package gets a recipe in `python-recipes/<name>/recipe.yaml` only when PyPI has no wheel for one of the two platforms, and `conda-forge` has no build for the Python and the R of the catalog. To update a package, change the version, the URL, and the SHA-256 of its recipe. The next run of `packages.yml` builds and publishes each recipe whose version the channel does not have.
+
+- The source is the `.tar.gz` archive of PyPI, because the channel publishes it next to the package.
+- The recipe is not `noarch`. The package is for the Python version of the catalog.
+- `run` names a requirement that the catalog takes from `conda-forge`, or a requirement that only this package needs and `conda-forge` has.
+- `run_constraints` names a requirement that the catalog takes as a wheel. A conda package cannot depend on a wheel, and `pixi` does not read the Python requirements of a conda package. Thus `[pypi-dependencies]` of `pixi.toml` must also name it. The package gate installs these wheels with their versions in `pixi.lock`, and imports the package.
+- The build script makes a wheel first, and installs it by its name. Without this step, `pip` writes the path of the build machine into the package.
+- `license_file` names each license text of the code in the package. If the archive has none, put the text next to the recipe.
+- If the archive installs a `tests` or an `examples` directory next to the package, delete the directory in the build script. Two packages with the same file cannot be in one environment.
 
 ## Update the catalog and lockfile
 

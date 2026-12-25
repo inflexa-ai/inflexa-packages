@@ -390,6 +390,8 @@ case "${subcmd}" in
     # Ephemeral `rattler-index` in `${tmp_work}/tools` (never inside persistent `--cache-dir`, C295).
     rattler_index_bin="$(ensure_rattler_index_bin "${rattler_index_arg}" "${tmp_work}/tools")"
     run_index_channel_fs "${rattler_index_bin}" "${local_chan}" "${runtime_image}"
+    "${catalog_bin}" gate-exceptions --exceptions "${exceptions}" --lock "${lock}" \
+      --platform "${platform}" --local-channel "${local_chan}" > "${tmp_work}/check-exceptions.toml"
 
     # Filter out uninitialized cold channels (noarch 404/absent) via `inflexa-catalog probe-channel`.
     active_extra_channels=()
@@ -431,6 +433,8 @@ case "${subcmd}" in
         printf '"%s" = { version = "==%s", build = "%s", channel = "file://%s" }\n' \
           "${pkg_name}" "${pkg_ver}" "${pkg_build}" "${local_chan}"
       done < "${verified_specs_file}"
+      # A Python package of ours can need wheels, and no conda package can name them as a dependency.
+      "${catalog_bin}" gate-requirements --lock "${lock}" --platform "${platform}" --local-channel "${local_chan}"
     } > "${pixi_work}/pixi.toml"
 
     # Run `pixi lock` ONLY (zero package code, ephemeral lock cache inside tmp_work).

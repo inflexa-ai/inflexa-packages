@@ -1,0 +1,36 @@
+package:
+  name: ncls
+  version: "0.0.71"
+
+source:
+  - url:
+      - https://files.pythonhosted.org/packages/eb/69/0622c51819e36f51a1f28b21ca7f2d973ddb81d3bdf807c23181c90f07e2/ncls-0.0.71.tar.gz
+    sha256: 6aab15b42511dcf606d809cde4652db4f2086391f8db6079c03eaf8610f37bfc
+
+build:
+  number: 0
+  script:
+    - rm -r examples tests
+    - python -m pip wheel . --no-deps --no-build-isolation --no-index -vv --wheel-dir dist
+    - python -m pip install ncls --no-deps --no-index --find-links dist
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+  host:
+    - cython
+    - numpy
+    - pip
+    - python 3.12.*
+    - setuptools >=61.0.0
+    - setuptools-scm >=6.2
+  run:
+    - numpy
+    - python 3.12.*
+
+about:
+  homepage: https://github.com/pyranges/ncls
+  license: BSD-3-Clause
+  license_file:
+    - LICENSE
+  summary: Nested containment lists for interval overlap queries

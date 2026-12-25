@@ -50,6 +50,7 @@ on:
       - "crates/inflexa-r-recipes/**"
       - "r-sources.toml"
       - "r-lock.json"
+      - "python-recipes/**"
       - "images/Dockerfile"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -338,7 +339,7 @@ jobs:
           retention-days: 1
 
   plan:
-    name: Plan absent R package DAG against R2 repodata
+    name: Plan the absent packages against R2 repodata
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -406,6 +407,7 @@ jobs:
             --lock r-lock.json \
             --channel "${channel_url}" \
             --out "${RUNNER_TEMP}/recipes"
+          cp -R python-recipes/. "${RUNNER_TEMP}/recipes/"
 
           "${catalog_bin}" dag-plan \
             --recipes-dir "${RUNNER_TEMP}/recipes" \
