@@ -86,7 +86,7 @@ fn read_recipe_source(recipe_path: &Path, schemes: &[&str]) -> Result<(String, P
     let invalid = |err| refuse(&format!("invalid recipe: {err}"));
     let mut recipe: yaml_serde::Mapping = yaml_serde::from_str(&text).map_err(invalid)?;
     let ParsedRecipeHeader { name, version, .. } =
-        parse_recipe_header(&recipe, "recipe.yaml").map_err(|err| refuse(&err.to_string()))?;
+        parse_recipe_header(&recipe, "header").map_err(|err| refuse(&err.to_string()))?;
     let sources: Vec<RecipeSource> = match recipe.remove("source") {
         Some(sources) => yaml_serde::from_value(sources).map_err(invalid)?,
         None => Vec::new(),
@@ -281,6 +281,12 @@ fn write_commit_archive(
         git(repo)
             .env("GIT_ALLOW_PROTOCOL", protocols)
             .args(GIT_LOW_SPEED)
+            // A person extracts the archive. With this check, `git` refuses a commit with `..` or
+            // `.git` in a path, or with a link and a folder of one name.
+            .args(["-c", "fetch.fsckObjects=true"])
+            .args(["-c", "fetch.fsck.hasDotdot=error"])
+            .args(["-c", "fetch.fsck.hasDotgit=error"])
+            .args(["-c", "fetch.fsck.duplicateEntries=error"])
             .args(["fetch", "--quiet", "--depth", "1", "--no-tags", "--"])
             .args([url, rev]),
     )?;

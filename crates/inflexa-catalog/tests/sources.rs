@@ -170,12 +170,36 @@ impl Repo {
         assert!(status.success());
     }
 
+    /// The hash of the object that `git args` makes from `input`.
+    fn object(&self, args: &[&str], input: &str) -> String {
+        let file = TempDir::new().expect("tempdir");
+        let file = file.path().join("input");
+        fs::write(&file, input).expect("write input");
+        let output = self
+            .command()
+            .args(args)
+            .stdin(fs::File::open(&file).expect("open input"))
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_string()
+    }
+
     fn source(&self, rev: &str) -> String {
         format!(
             "source:\n- git: file://{}\n  rev: {rev}\n",
             self.0.path().display()
         )
     }
+}
+
+fn path_with_bytes(bytes: usize) -> String {
+    (1..=bytes)
+        .map(|byte| if byte % 1000 == 0 { '/' } else { 'p' })
+        .collect()
 }
 
 /// Path, mode, and content (or link target) of each entry.
@@ -451,7 +475,7 @@ async fn an_archive_of_a_commit_has_each_file_with_its_bytes_and_mode() {
     repo.add_to_index("120000", b"link \xe9", not_utf8);
     let longest_target = "t".repeat(100);
     repo.add_to_index("120000", b"longest link", &longest_target);
-    let longest_path = "p".repeat(8138);
+    let longest_path = path_with_bytes(8138);
     repo.add_to_index("100644", longest_path.as_bytes(), "longest\n");
     repo.git(&["commit", "--quiet", "--message", "c"]);
     let rev = repo.git(&["rev-parse", "HEAD"]);
@@ -502,7 +526,7 @@ async fn a_source_that_cannot_be_complete_stops_the_command() {
     symlink("d".repeat(101), repo.0.path().join("long-link")).expect("symlink");
     let with_long_link = repo.commit();
     repo.git(&["rm", "--quiet", "long-link"]);
-    repo.add_to_index("100644", "p".repeat(8139).as_bytes(), "a\n");
+    repo.add_to_index("100644", path_with_bytes(8139).as_bytes(), "a\n");
     repo.git(&["commit", "--quiet", "--message", "long path"]);
     let with_long_path = repo.git(&["rev-parse", "HEAD"]);
 
@@ -558,6 +582,43 @@ async fn a_source_that_cannot_be_complete_stops_the_command() {
             .expect_err(cause)
             .to_string();
         assert!(err.contains("r-a") && err.contains(cause), "{cause}: {err}");
+        assert!(!recipes.path("out.sha256").exists(), "{cause}");
+    }
+}
+
+/// Scenario: A commit that is not safe to extract stops the command.
+#[tokio::test]
+async fn a_path_that_is_not_safe_to_extract_stops_the_command() {
+    let repo = Repo::new();
+    let file = repo.object(&["hash-object", "-w", "--stdin"], "x\n");
+    let link = repo.object(&["hash-object", "-w", "--stdin"], "/tmp");
+    let folder = repo.object(&["mktree"], &format!("100644 blob {file}\tconfig\n"));
+    let parent = repo.object(&["mktree"], &format!("040000 tree {folder}\t..\n"));
+    // `tar` examines only the first 100 bytes of a path.
+    let long = "d".repeat(100);
+    for (tree, cause) in [
+        (format!("040000 tree {parent}\t{long}\n"), "hasDotdot"),
+        (format!("040000 tree {folder}\t.git\n"), "hasDotgit"),
+        (format!("040000 tree {folder}\t.GIT\n"), "hasDotgit"),
+        (
+            format!("120000 blob {link}\ta\n040000 tree {folder}\ta\n"),
+            "duplicateEntries",
+        ),
+    ] {
+        let tree = repo.object(&["mktree"], &tree);
+        let rev = repo.git(&["commit-tree", &tree, "-m", "c"]);
+        repo.git(&["update-ref", "refs/heads/main", &rev]);
+        let recipes = Recipes::new();
+        recipes.add("linux-64", "r-a", &repo.source(&rev));
+        let err = recipes
+            .fetch(&["linux-64"], "out")
+            .await
+            .expect_err(cause)
+            .to_string();
+        assert!(
+            err.contains("r-a: ") && err.contains(cause),
+            "{cause}: {err}"
+        );
         assert!(!recipes.path("out.sha256").exists(), "{cause}");
     }
 }
@@ -619,8 +680,8 @@ async fn the_files_of_a_commit_have_a_limit() {
         )
         .await
     };
-    let files_and_headers = 5 + 2 * 512;
-    let limit = files_and_headers;
+    // The files have 5 bytes, and each of the two has a header.
+    let limit = 5 + 2 * 512;
     run("fits", limit).await.expect("the limit");
     let err = run("large", limit - 1).await.expect_err("past the limit");
     assert!(
@@ -630,36 +691,51 @@ async fn the_files_of_a_commit_have_a_limit() {
     );
 }
 
+/// Scenario: A redirect goes to a permitted scheme only.
 #[tokio::test]
 async fn a_redirect_goes_to_a_permitted_scheme_only() {
-    let target = serve(&[("/a_1.0.tar.gz", b"GOOD")]).await;
     let recipes = Recipes::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let location = format!("{target}/a_1.0.tar.gz").replace("http://", "ftp://");
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            drop(socket.read(&mut [0u8; 4096]).await);
-            let answer = format!(
-                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
+            let mut request = [0u8; 4096];
+            let read = socket.read(&mut request).await.unwrap_or(0);
+            let answer = if request[..read].starts_with(b"GET /mirror/") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nGOOD".to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{port}/a_1.0.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
             drop(socket.write_all(answer.as_bytes()).await);
         }
     });
     let url = format!("http://127.0.0.1:{port}/a_1.0.tar.gz");
+    let mirror = format!("http://127.0.0.1:{port}/mirror/a_1.0.tar.gz");
+    let sha256 = sha256_bytes(b"GOOD");
     recipes.add(
         "linux-64",
         "r-a",
-        &archive_source(&[url], &sha256_bytes(b"GOOD")),
+        &archive_source(std::slice::from_ref(&url), &sha256),
     );
-    let err = recipes
-        .fetch(&["linux-64"], "out")
-        .await
-        .expect_err("redirect");
+    recipes.add("noarch", "r-a", &archive_source(&[url, mirror], &sha256));
+    // The production value is `https` only. This test turns the schemes, because it has no TLS server.
+    let opts = FetchSourcesOpts {
+        schemes: &["http"],
+        ..DEFAULT_FETCH_SOURCES_OPTS
+    };
+    let run = async |subdir: &str| {
+        let manifest = recipes.path(&format!("{subdir}.sha256"));
+        let out = recipes.path(&format!("{subdir}-out"));
+        fetch_sources(&[recipes.path(subdir)], &out, &manifest, &opts).await
+    };
+    let err = run("linux-64").await.expect_err("redirect").to_string();
     assert!(
-        err.to_string().contains("disallowed redirect scheme"),
+        err.contains("r-a: ") && err.contains("disallowed redirect scheme: \"https\""),
         "{err}"
     );
+    run("noarch").await.expect("the next URL");
 }
 
 /// Scenario: The URL of a source is `https`.
