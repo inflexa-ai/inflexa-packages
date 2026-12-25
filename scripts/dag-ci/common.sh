@@ -6,8 +6,8 @@
 readonly DAG_CI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DAG_CI_REPO_ROOT="$(cd "${DAG_CI_DIR}/../.." && pwd)"
 
-readonly DEFAULT_PROVISIONER_IMAGE="ghcr.io/inflexa-ai/provisioner:latest@sha256:6526a8e4a72688f305f5728f626e078169039570e6b6ad9d9d73bc1791cd20bc"
-readonly DEFAULT_RUNTIME_IMAGE="ghcr.io/inflexa-ai/runtime:latest@sha256:8fdbe0e98767d4da1df645d4f2faea9a24a8529f96a672f7066fe560aedfe512"
+readonly DEFAULT_PROVISIONER_IMAGE="ghcr.io/inflexa-ai/provisioner:latest@sha256:74980e29e708df943effacfaf1702d42ce7d41983a3d97fbcdb5fd69ed39b095"
+readonly DEFAULT_RUNTIME_IMAGE="ghcr.io/inflexa-ai/runtime:latest@sha256:4eedb6cc2359acd3f12a2014dc2c6325d1e0df08a4366363981f1d69e1a2c284"
 readonly DEFAULT_PIXI_IMAGE="ghcr.io/prefix-dev/pixi:0.86.0@sha256:6cfb5a02a0574a627495fd4b31e639342f8888d4fd54430072e09307c10f8a50"
 # GCC raises its own stack to 64 MiB, but not past the hard limit. With a hard limit of 8 MiB,
 # cc1plus crashes on a large initializer, for example `named_entities.h` of `marquee`.
