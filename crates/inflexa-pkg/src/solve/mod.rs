@@ -4,6 +4,7 @@ mod explain;
 mod explain_random;
 mod hint;
 mod host;
+mod openblas;
 mod pypi;
 mod result;
 
@@ -34,6 +35,7 @@ use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, conda_root, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver};
+use crate::solve::openblas::check_openblas;
 pub(crate) use crate::solve::pypi::pypi_names;
 use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
 pub use crate::solve::result::{
@@ -283,6 +285,13 @@ impl ProjectSolver<'_> {
                 },
             )
             .await?;
+            check_openblas(
+                env_name,
+                target.data.subdir,
+                requested_conda,
+                &base_conda,
+                &conda_out.records,
+            )?;
             if let Some(private) = private_channel {
                 let own = private.base_url.to_string();
                 for record in &mut conda_out.records {

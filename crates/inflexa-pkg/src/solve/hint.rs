@@ -75,6 +75,7 @@ impl ProjectSolver<'_> {
             |request: &Requirement| pypi.iter().find(|req| Requirement::pypi(req) == *request);
         match (conflict.root.ecosystem, chain.as_slice()) {
             (_, []) => None,
+            (Ecosystem::Conda, [_]) if conflict.is_library => None,
             (Ecosystem::Conda, [request]) => self.tools_hint(conda_spec(request)?).await,
             (Ecosystem::Pypi, [request]) => {
                 self.conda_section_hint(env_name, pypi_req(request)?, conda, pypi)

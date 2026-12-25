@@ -1,8 +1,8 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, LazyLock, Once};
 
 use rattler_conda_types::{GenericVirtualPackage, RepoDataRecord, Subdir};
 use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPath, Verbatim};
@@ -521,7 +521,22 @@ pub(crate) fn depends_on_python(record: &RepoDataRecord) -> bool {
         .any(|dep| matches!(dep.split_whitespace().next(), Some("python" | "python_abi")))
 }
 
-/// The PyPI packages that a conda package gives.
+/// The PyPI packages of the conda packages of conda-forge that give another one than their own name.
+static PYPI_NAMES: LazyLock<HashMap<&str, Vec<PackageName>>> = LazyLock::new(|| {
+    include_str!("conda_names/names.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut names = line.split(' ');
+            let conda = names.next()?;
+            // `inflexa-catalog conda-names` writes only normalized names.
+            let names = names.map(|name| PackageName::from_str(name).expect("PyPI name"));
+            Some((conda, names.collect()))
+        })
+        .collect()
+});
+
+/// The PyPI packages that a conda package gives, the ones of the list before its own name.
 pub(crate) fn pypi_names(record: &RepoDataRecord) -> Vec<PackageName> {
     match &record.package_record.purls {
         Some(purls) => purls
@@ -531,11 +546,17 @@ pub(crate) fn pypi_names(record: &RepoDataRecord) -> Vec<PackageName> {
             .collect(),
         None => {
             let conda_name = record.package_record.name.as_normalized();
-            if conda_name != "python" && depends_on_python(record) {
-                PackageName::from_str(conda_name).into_iter().collect()
-            } else {
-                Vec::new()
+            let mut names = PYPI_NAMES.get(conda_name).cloned().unwrap_or_default();
+            // PyPI can have one project under two names, and the archive has only one of them: the
+            // conda package `cvxpy-base` has the metadata of `cvxpy`.
+            if conda_name != "python"
+                && depends_on_python(record)
+                && let Ok(own) = PackageName::from_str(conda_name)
+                && !names.contains(&own)
+            {
+                names.push(own);
             }
+            names
         }
     }
 }
@@ -1739,5 +1760,89 @@ mod tests {
         // `strict` and of `lib`.
         assert_eq!(out.solves, 10);
         assert_eq!(solve_on_base(&users, false).await.solves, 7);
+    }
+
+    fn record(name: &str, depends: &[&str], purls: Option<&[&str]>) -> RepoDataRecord {
+        let mut record = serde_json::json!({
+            "name": name, "version": "1.0", "build": "0", "build_number": 0, "subdir": "noarch",
+            "depends": depends, "fn": format!("{name}-1.0-0.conda"),
+            "url": format!("https://conda.anaconda.org/conda-forge/noarch/{name}-1.0-0.conda"),
+        });
+        if let Some(purls) = purls {
+            record["purls"] = serde_json::json!(purls);
+        }
+        serde_json::from_value(record).expect("record")
+    }
+
+    fn names(record: &RepoDataRecord) -> Vec<String> {
+        pypi_names(record).iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_conda_package_gives_the_names_of_the_list_and_its_own() {
+        for (conda, pypi) in [
+            ("pytorch", &["torch", "pytorch"][..]),
+            ("msgpack-python", &["msgpack", "msgpack-python"]),
+            // PyPI has the same project under the two names, and the base has the wheel `cvxpy-base`.
+            ("cvxpy-base", &["cvxpy", "cvxpy-base"]),
+            (
+                "tensorflow-probability",
+                &["tfp-nightly", "tensorflow-probability"],
+            ),
+            // The names of all versions together have `fastjsonschema` for it.
+            ("jupyter-sphinx", &["jupyter-sphinx"]),
+            ("scanpy", &["scanpy"]),
+            ("python", &[]),
+        ] {
+            let record = record(conda, &["python >=3.12"], None);
+            assert_eq!(names(&record), pypi, "{conda}");
+        }
+        assert!(names(&record("zlib", &["libgcc"], None)).is_empty());
+        let in_row = record("python-spake2", &["libgcc"], None);
+        assert_eq!(names(&in_row), ["spake2"]);
+    }
+
+    #[test]
+    fn the_metadata_of_a_record_wins_over_the_list() {
+        let other = record("pytorch", &["python"], Some(&["pkg:pypi/other"]));
+        assert_eq!(names(&other), ["other"]);
+        assert!(names(&record("pytorch", &["python"], Some(&[]))).is_empty());
+    }
+
+    #[test]
+    fn the_list_has_the_names_of_the_base() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pixi.lock");
+        let lock = crate::lockfile::read_lockfile(&path).expect("pixi.lock");
+        let mut compared = 0;
+        let mut wrong = BTreeSet::new();
+        for platform in lock.platforms() {
+            let (conda, _) =
+                crate::lockfile::extract_env_records(&lock, "default", platform.subdir())
+                    .expect("records");
+            for mut record in conda {
+                let of_lock = names(&record);
+                if record.package_record.purls.take().is_none() || of_lock.is_empty() {
+                    continue;
+                }
+                compared += 1;
+                let conda_name = record.package_record.name.as_normalized();
+                let own = PackageName::from_str(conda_name).map(|name| name.to_string());
+                let of_list = names(&record);
+                let is_missing = of_lock.iter().any(|name| !of_list.contains(name));
+                let is_too_much = of_list
+                    .iter()
+                    .any(|name| !of_lock.contains(name) && Ok(name) != own.as_ref());
+                if is_missing || is_too_much {
+                    wrong.insert(record.package_record.name.as_normalized().to_string());
+                }
+            }
+        }
+        assert!(compared > 100, "only {compared} packages have PyPI names");
+        // The source of the list has not read the one archive of `nbconvert-core` in the channel.
+        let expected = BTreeSet::from(["nbconvert-core".to_string()]);
+        assert_eq!(
+            wrong, expected,
+            "run `inflexa-catalog conda-names`, and remove a package from `expected` when it has a row now"
+        );
     }
 }

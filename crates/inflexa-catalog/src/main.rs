@@ -13,6 +13,7 @@ use inflexa_catalog::cache_prep::{
     prepare_recipes_with_r_source_cache, skipped_recipes, verify_built_conda, verify_built_wheel,
     write_s3_auth_from_env,
 };
+use inflexa_catalog::conda_names::{PARSELMOUTH, write_conda_names};
 use inflexa_catalog::dag_common::{
     build_http_client, normalize_channel_url, sanitize_branch_slug, set_mode_0644,
     validate_smoke_channel_url, validate_test_prefix,
@@ -505,6 +506,15 @@ struct CheckBuildPathsArgs {
     pkg_cache: PathBuf,
     #[arg(long)]
     specs: PathBuf,
+}
+
+#[derive(Parser)]
+struct CondaNamesArgs {
+    #[arg(
+        long,
+        default_value = "crates/inflexa-pkg/src/solve/conda_names/names.txt"
+    )]
+    out: PathBuf,
 }
 
 #[derive(Parser)]
@@ -1083,6 +1093,15 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             println!("{}", check_build_paths(&a.pkg_cache, &a.specs)?);
             Ok(())
         }
+        "conda-names" => {
+            let Some(a) = parse_sub_args::<CondaNamesArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            for package in run_async(write_conda_names(&PARSELMOUTH, &a.out))? {
+                eprintln!("{package}: no names for its newest archives, thus no row");
+            }
+            Ok(())
+        }
         "write-s3-auth" => {
             let Some(a) = parse_sub_args::<WriteS3AuthArgs>(&cmd, args.collect())? else {
                 return Ok(());
@@ -1160,6 +1179,7 @@ Usage:
   inflexa-catalog check-repodata (--subdir <sd> --path <path> [--label <l>] | --dir <dir> --expected <path>)
   inflexa-catalog check-gate-json --kind <extract|materialize|elf-audit|load-check> --path <path> [--enforce-share]
   inflexa-catalog check-build-paths --pkg-cache <dir> --specs <path>
+  inflexa-catalog conda-names [--out <path>]
   inflexa-catalog write-s3-auth --out <path>"
         .to_string()
 }

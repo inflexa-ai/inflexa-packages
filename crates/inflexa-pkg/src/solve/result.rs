@@ -161,6 +161,9 @@ pub struct SolveConflict {
     suggestion: Option<Suggestion>,
     #[schemars(required, schema_with = "nullable::<String>")]
     pub(crate) hint: Option<String>,
+    /// The request gives a Python package, thus `tools` is not a way out.
+    #[serde(skip)]
+    pub(crate) is_library: bool,
 }
 
 // `schemars` drops `null` from a required `Option`, but a field of this schema is always present
@@ -211,7 +214,14 @@ impl SolveConflict {
             reason,
             suggestion,
             hint: None,
+            is_library: false,
         }
+    }
+
+    /// For a conflict that the newest version of the request has too.
+    pub(crate) fn without_relax_pin(mut self) -> Self {
+        self.suggestion = self.suggestion.map(|_| Suggestion::ReplaceOrRemove);
+        self
     }
 
     pub(crate) fn with_hint(mut self, hint: Option<String>) -> Self {

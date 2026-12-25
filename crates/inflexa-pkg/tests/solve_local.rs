@@ -5301,3 +5301,259 @@ async fn scenario_a_failed_query_of_the_explanation_keeps_the_conflict() {
         "`core >=2.0` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`"
     );
 }
+
+struct OpenblasProject {
+    tmp: TempDir,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl OpenblasProject {
+    /// A base with R, the wheels `cvxpy-base`, `msgpack`, and `torch`, and the build `base_build` of `libopenblas`. The
+    /// channel has the real requirements of `pytorch` of conda-forge.
+    async fn new(base_build: &'static str) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let package = |name, version, build, depends| CondaPkgSpec {
+            name,
+            version,
+            build,
+            subdir: "linux-64",
+            depends,
+        };
+        let forge = tmp.path().join("conda-forge");
+        write_conda_channel(
+            &forge,
+            &[
+                (
+                    "linux-64",
+                    vec![
+                        package("python", "3.12.16", "h0_0", vec![]),
+                        package("libopenblas", "0.3.34", "pthreads_h0_2", vec![]),
+                        package("libopenblas", "0.3.34", "openmp_h0_2", vec![]),
+                        package(
+                            "r-base",
+                            "4.6.2",
+                            "h0_0",
+                            vec!["libopenblas >=0.3.34,<1.0a0"],
+                        ),
+                        package("msgpack-python", "1.2.4", "py312_0", vec!["python"]),
+                        package(
+                            "librosa",
+                            "0.11.0",
+                            "h0_0",
+                            vec!["python", "msgpack-python"],
+                        ),
+                        package("cvxpy-base", "1.9.4", "h0_0", vec!["python"]),
+                        package("cvxpy", "1.9.4", "h0_0", vec!["cvxpy-base"]),
+                        package("libtorch", "2.15.0", "h0_0", vec!["libopenblas"]),
+                        package(
+                            "pytorch",
+                            "2.15.0",
+                            "h0_0",
+                            vec!["python", "libtorch 2.15.0"],
+                        ),
+                        package("timm", "1.0.0", "h0_0", vec!["python", "pytorch"]),
+                        package("pytorch-cpu", "2.15.0", "h0_0", vec!["pytorch 2.15.0"]),
+                        package("libtorch", "2.14.0", "h0_0", vec!["libopenblas"]),
+                        package("torch-legacy", "1.0.0", "h0_0", vec!["libtorch 2.14.0"]),
+                        package("plumed", "2.9.0", "h0_0", vec!["libopenblas * *openmp*"]),
+                    ],
+                ),
+                ("noarch", vec![]),
+            ],
+        );
+        let index = forge.join("linux-64/repodata.json");
+        let mut repodata: Value =
+            serde_json::from_str(&fs::read_to_string(&index).expect("read repodata.json"))
+                .expect("parse repodata.json");
+        repodata["packages.conda"]["libtorch-2.15.0-h0_0.conda"]["constrains"] =
+            json!(["libopenblas * openmp_*", "pytorch 2.15.0"]);
+        fs::write(&index, repodata.to_string()).expect("write repodata.json");
+
+        let wheel = |name: &str, version: &str| PypiWheelEntry {
+            filename: format!("{name}-{version}-py3-none-any.whl"),
+            metadata: wheel_metadata(name, version, &[]),
+            is_wheel: true,
+        };
+        let wheels = BTreeMap::from([
+            ("cvxpy-base", vec![wheel("cvxpy_base", "1.9.4")]),
+            ("msgpack", vec![wheel("msgpack", "1.2.4")]),
+            ("torch", vec![wheel("torch", "2.15.0")]),
+        ]);
+        let (pypi, _, server) = start_mock_http_server(build_pep503_routes(wheels)).await;
+        let forge = file_channel_url(&forge);
+        fs::write(
+            tmp.path().join("channels.toml"),
+            format!(
+                "[default]\nconda_channels = [\"{forge}\"]\npypi_indexes = [\"http://{pypi}/simple\"]\n\n[tools]\nconda_channels = [\"{forge}\"]\n"
+            ),
+        )
+        .expect("write channels.toml");
+
+        let conda = [
+            ("libopenblas-0.3.34-", base_build, ""),
+            ("python-3.12.16-", "h0_0", ""),
+            (
+                "r-base-4.6.2-",
+                "h0_0",
+                "  depends:\n  - libopenblas >=0.3.34,<1.0a0\n",
+            ),
+        ];
+        let mut lock = format!(
+            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: {forge}\n    indexes:\n    - http://{pypi}/simple\n    packages:\n      linux-64:\n"
+        );
+        let mut packages = String::from("packages:\n");
+        for (name, build, depends) in conda {
+            let url = format!("{forge}linux-64/{name}{build}.conda");
+            lock.push_str(&format!("      - conda: {url}\n"));
+            packages.push_str(&format!(
+                "- conda: {url}\n  subdir: linux-64\n  sha256: {SHA256_A}\n{depends}"
+            ));
+        }
+        for (name, version) in [
+            ("cvxpy-base", "1.9.4"),
+            ("msgpack", "1.2.4"),
+            ("torch", "2.15.0"),
+        ] {
+            let file = format!("{}-{version}-py3-none-any.whl", name.replace('-', "_"));
+            let url = format!("http://{pypi}/files/{file}");
+            lock.push_str(&format!("      - pypi: {url}\n"));
+            packages.push_str(&format!(
+                "- pypi: {url}\n  name: {name}\n  version: {version}\n  sha256: {}\n  requires_python: '>=3.12'\n",
+                fake_sha256(&file)
+            ));
+        }
+        fs::write(tmp.path().join("pixi.lock"), lock + &packages).expect("write base lock");
+        Self { tmp, server }
+    }
+
+    fn solve(&self, manifest: &str) -> json::JsonRun {
+        let path = |name: &str| self.tmp.path().join(name);
+        fs::write(path("project.toml"), manifest).expect("write project.toml");
+        solve_json(
+            &path("pixi.lock"),
+            &path("project.toml"),
+            &path("channels.toml"),
+            &self.lock(),
+            &path("cache"),
+        )
+    }
+
+    fn lock(&self) -> std::path::PathBuf {
+        self.tmp.path().join("project.lock")
+    }
+}
+
+impl Drop for OpenblasProject {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_with_another_python_name_replaces_the_wheel() {
+    let project = OpenblasProject::new("pthreads_h0_2").await;
+    let run = project.solve("[dependencies]\nlibrosa = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let conda = conda_versions_in_lock(&project.lock(), "default");
+    assert_eq!(conda["msgpack-python"], "1.2.4");
+    let wheels = pypi_versions_in_lock(&project.lock(), "default");
+    assert_eq!(wheels.keys().collect::<Vec<_>>(), ["cvxpy-base", "torch"]);
+
+    // The row of the conda package `cvxpy-base` has only `cvxpy`, and PyPI has the two names.
+    let run = project.solve("[dependencies]\ncvxpy = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let wheels = pypi_versions_in_lock(&project.lock(), "default");
+    assert_eq!(wheels.keys().collect::<Vec<_>>(), ["msgpack", "torch"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_that_changes_openblas_to_openmp_stops() {
+    let project = OpenblasProject::new("pthreads_h0_2").await;
+    let crash = "`libopenblas` of the base has the pthreads build, and the solution has the OpenMP build. With that build, a forked R process (`parallel::mclapply`) crashes after a BLAS call.";
+    for (manifest, environment, chain, reason, hint) in [
+        (
+            "[dependencies]\npytorch = '==2.15.0'",
+            "default",
+            &[("pytorch", "==2.15.0")][..],
+            "\n- `pytorch` needs `libtorch`, which permits only `libopenblas * openmp_*`\nA wheel does not change `libopenblas`. A package of PyPI can replace the one of conda, in `[pypi-dependencies]`, if PyPI has it: `torch` for `pytorch`.",
+            None,
+        ),
+        (
+            "[envs.deep.dependencies]\ntimm = '>=1'",
+            "deep",
+            &[("timm", ">=1")],
+            "\n- `timm` needs `pytorch`, which needs `libtorch`, which permits only `libopenblas * openmp_*`\nA wheel does not change `libopenblas`. A package of PyPI can replace the one of conda, in `[envs.deep.pypi-dependencies]`, if PyPI has it: `timm` for `timm`.",
+            None,
+        ),
+        // `librosa` has no part in it.
+        (
+            "[dependencies]\nlibrosa = '*'\npytorch = '*'\ntimm = '*'",
+            "default",
+            &[("pytorch", "*")],
+            "\n- `pytorch` needs `libtorch`, which permits only `libopenblas * openmp_*`\n- `timm` needs `pytorch`, which needs `libtorch`, which permits only `libopenblas * openmp_*`\nA wheel does not change `libopenblas`. A package of PyPI can replace the one of conda, in `[pypi-dependencies]`, if PyPI has it: `timm` for `timm`, `torch` for `pytorch`.",
+            None,
+        ),
+        // It gives no Python package itself, and it needs Python only through `pytorch`.
+        (
+            "[dependencies]\npytorch-cpu = '*'",
+            "default",
+            &[("pytorch-cpu", "*")],
+            "\n- `pytorch-cpu` needs `pytorch`, which needs `libtorch`, which permits only `libopenblas * openmp_*`\nA wheel does not change `libopenblas`. A package of PyPI can replace the one of conda, in `[pypi-dependencies]`, if PyPI has it: `torch` for `pytorch`.",
+            None,
+        ),
+        (
+            "[dependencies]\nplumed = '*'",
+            "default",
+            &[("plumed", "*")],
+            "\n- `plumed` permits only `libopenblas * *openmp*`",
+            Some("`plumed` solves in `tools`: request it in `[tools.dependencies]`"),
+        ),
+        (
+            "[dependencies]\nlibopenblas = '* openmp_*'\nr-base = '*'",
+            "default",
+            &[],
+            "",
+            None,
+        ),
+    ] {
+        let run = project.solve(manifest);
+        assert_eq!(
+            run.code,
+            i32::from(EXIT_CONFLICT),
+            "{manifest}: {}",
+            run.stderr
+        );
+        let conflict = &run.doc["conflict"];
+        let chain: Vec<Value> = chain
+            .iter()
+            .map(|(name, specifier)| requirement(name, specifier, "project"))
+            .collect();
+        assert_eq!(conflict["chain"], json!(chain), "{manifest}");
+        assert_eq!(conflict["root"]["environment"], environment, "{manifest}");
+        assert_eq!(conflict["reason"], format!("{crash}{reason}"), "{manifest}");
+        assert_eq!(conflict["hint"], json!(hint), "{manifest}");
+        // Another version of `pytorch` needs the same build, thus `relax-pin` is false.
+        let suggestion = (!chain.is_empty()).then_some("replace-or-remove");
+        assert_eq!(conflict["suggestion"], json!(suggestion), "{manifest}");
+        assert!(!project.lock().exists(), "{manifest}");
+    }
+    // `pytorch` alone solves with the OpenMP build, thus no hint names it.
+    let run = project.solve("[dependencies]\npytorch = '*'\ntorch-legacy = '*'");
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.stderr);
+    assert_eq!(
+        run.doc["conflict"]["hint"],
+        "`torch-legacy` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`"
+    );
+    // The way out that the first message names.
+    let run = project.solve("[pypi-dependencies]\ntorch = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_base_with_openmp_does_not_stop() {
+    let project = OpenblasProject::new("openmp_h0_2").await;
+    let run = project.solve("[dependencies]\npytorch = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let wheels = pypi_versions_in_lock(&project.lock(), "default");
+    assert_eq!(wheels.keys().collect::<Vec<_>>(), ["cvxpy-base", "msgpack"]);
+}

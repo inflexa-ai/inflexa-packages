@@ -8,3 +8,7 @@ This product includes the rule files of rstudio/r-system-requirements
 at commit 40d58f98d6d5e8d44d8e2a8a80cd72a6ff5fc5c0,
 Copyright (c) 2019 RStudio, Inc., under the MIT License
 (see crates/inflexa-r-recipes/src/sysreqs/LICENSE).
+
+This product includes data of prefix-dev/parselmouth,
+Copyright (c) 2023, prefix.dev GmbH, under the BSD 3-Clause License
+(see crates/inflexa-pkg/src/solve/conda_names/LICENSE).
