@@ -6,3 +6,6 @@
 !crates/
 !r-lock.json
 !check-exceptions.toml
+!images/SOURCES.txt
+!images/conda-info.sh
+!images/isl-LICENSE

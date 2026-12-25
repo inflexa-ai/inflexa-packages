@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests of images/check-pins.sh and images/layer-sizes.py, one case for each
-# condition that changes their result.
+# Tests of images/check-pins.sh, images/conda-info.sh, and images/layer-sizes.py,
+# one case for each condition that changes their result.
 #   images/test-check-tools.sh
 set -euo pipefail
 export LC_ALL=C
@@ -41,6 +41,8 @@ expect "pins: a FROM of a stage and of a per-arch stage passes" 0 "is pinned" \
   pins "${base}" 'FROM base AS a-amd64' 'FROM base AS a-arm64' "FROM a-\${TARGETARCH} AS a" 'FROM a AS b'
 expect "pins: a FROM of a per-arch stage with one architecture fails" 1 "unpinned image a-\${TARGETARCH}" \
   pins "${base}" 'FROM base AS a-amd64' "FROM a-\${TARGETARCH} AS a"
+expect "pins: a FROM scratch passes" 0 "is pinned" \
+  pins "${base}" 'FROM scratch AS files' 'COPY --from=base /x /y'
 expect "pins: COPY --from of an image fails" 1 "unpinned image alpine:3" \
   pins "${base}" 'COPY --from=alpine:3 /x /y'
 expect "pins: COPY --from of a stage passes" 0 "is pinned" \
@@ -103,6 +105,38 @@ expect "pins: apt in a RUN with a snapshot source passes" 0 "is pinned" \
   pins "${base}" 'ARG T=1' 'RUN echo "URIs: http://snapshot.debian.org/archive/debian/${T}" > /etc/apt/sources.list.d/debian.sources; apt-get update'
 expect "pins: a RUN without apt and without a mirror passes" 0 "is pinned" \
   pins "${base}" 'RUN echo adapt-get'
+
+# conda_info <package> <terms> [<text>]: run conda-info.sh in the Debian image of
+# the Dockerfile on one package, and print its license files.
+debian="$(sed -nE 's/^FROM (debian:[^ ]+) AS base$/\1/p' "${here}/Dockerfile")"
+readonly debian
+conda_info() {
+  rm -rf "${work}/conda"
+  mkdir -p "${work}/conda/prefix/conda-meta" "${work}/conda/cache/$1/info/recipe"
+  printf '{\n  "license": "%s",\n  "name": "x"\n}\n' "$2" > "${work}/conda/prefix/conda-meta/$1.json"
+  if [[ -n "${3:-}" ]]; then
+    mkdir "${work}/conda/cache/$1/info/licenses"
+    printf '%s\n' "$3" > "${work}/conda/cache/$1/info/licenses/OWN"
+  fi
+  docker run --rm --network none -v "${here}:/images:ro" -v "${work}/conda:/conda:ro" "${debian}" bash -ec '
+    /images/conda-info.sh /conda/prefix /conda/cache /out
+    cd /out/licenses/* && echo "texts:" $(ls)
+  '
+}
+long="$(printf 'text %.0s' {1..60})"
+readonly long
+expect "licenses: a package with its own text keeps it" 0 "texts: OWN" conda_info a-1-0 MIT "${long}"
+expect "licenses: each GNU text of the terms is there" 0 "texts: GPL-2 LGPL-2.1 OWN" \
+  conda_info a-1-0 "GPL-2.0-or-later AND LGPL-2.1-or-later" "${long}"
+expect "licenses: a package without a text gets the GNU text" 0 "texts: GPL-3" conda_info a-1-0 GPL-3.0-only
+expect "licenses: the compilers have the texts of their static libraries" 0 "texts: GPL-3 LGPL-3 copyright isl-LICENSE" \
+  conda_info gcc_impl_linux-64-1-0 "GPL-3.0-only WITH GCC-exception-3.1"
+expect "licenses: GNU terms without a text of Debian are an error" 1 "a-1-0: no license text /usr/share/common-licenses/GPLv2" \
+  conda_info a-1-0 GPLv2 "${long}"
+expect "licenses: unknown terms without a text are an error" 1 "a-1-0 holds no license text, and its terms are not known here: Other" \
+  conda_info a-1-0 Other
+expect "licenses: a text that only points to a file is an error" 1 "a-1-0 holds no license text" \
+  conda_info a-1-0 BSD-3-Clause "Please see the file LICENCE in the distribution."
 
 # Archives in the `docker save` layout. Each <kind>.want holds the expected
 # output: the gzip size, as `gzip -6` without a name or a time stamp gives it,

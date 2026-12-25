@@ -50,7 +50,7 @@ RUN set -eux; \
     install -d -m 1777 -o 1000 -g 1000 /home/sandbox; \
     install -d -m 0755 /opt/env /opt/tools /usr/local/share/inflexa
 COPY --from=fetch --chmod=0755 /fetch/inflexa-pkg /usr/local/bin/inflexa-pkg
-COPY --chmod=0644 check-exceptions.toml /usr/local/share/inflexa/check-exceptions.toml
+COPY --chmod=0644 check-exceptions.toml images/SOURCES.txt /usr/local/share/inflexa/
 ENV PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin \
     R_LIBS_SITE=/opt/env/lib/R/library \
     HOME=/home/sandbox \
@@ -65,7 +65,6 @@ ENV NUMBA_CPU_NAME=generic
 
 FROM runtime-${TARGETARCH} AS runtime
 LABEL org.opencontainers.image.source=https://github.com/inflexa-ai/inflexa-packages \
-      org.opencontainers.image.licenses=Apache-2.0 \
       org.opencontainers.image.description="Barebone Inflexa runtime: /opt/env contract and inflexa-pkg, no compilers"
 
 FROM runtime AS toolchain
@@ -75,6 +74,12 @@ COPY pixi.toml pixi.lock /src/
 RUN set -eux; \
     PIXI_CACHE_DIR=/tmp/pixi-cache pixi install --manifest-path /src/pixi.toml --frozen --environment build; \
     inflexa-pkg materialize --lock /src/pixi.lock --env build --prefix /opt/build --pkg-cache /tmp/pixi-cache/pkgs
+COPY images/conda-info.sh images/isl-LICENSE /src/
+RUN /src/conda-info.sh /opt/build /tmp/pixi-cache/pkgs /opt/conda-info
+
+# The input of images/source-bundle.sh.
+FROM scratch AS conda-recipes
+COPY --from=toolchain /opt/conda-info/recipes /
 
 FROM rust:slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS r-recipes
 WORKDIR /src
@@ -97,6 +102,7 @@ RUN set -eux; \
 
 FROM runtime AS provisioner
 COPY --from=toolchain /opt/build /opt/build
+COPY --from=toolchain /opt/conda-info/licenses /usr/local/share/licenses/conda
 COPY --from=r-recipes /src/target/release/inflexa-r-recipes /usr/local/bin/inflexa-r-recipes
 COPY --chmod=0644 r-lock.json /usr/local/share/inflexa/r-lock.json
 ENV PATH=/opt/env/bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin
