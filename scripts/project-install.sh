@@ -7,6 +7,8 @@ export LC_ALL=C
 
 # shellcheck source=scripts/dag-ci/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/dag-ci/common.sh"
+# shellcheck source=scripts/project-install/images.sh
+source "${DAG_CI_REPO_ROOT}/scripts/project-install/images.sh"
 
 usage() {
   cat >&2 <<'EOF'
@@ -44,8 +46,8 @@ project=""
 base=""
 cache=""
 config=""
-provisioner_image="${DEFAULT_PROVISIONER_IMAGE}"
-runtime_image="${DEFAULT_RUNTIME_IMAGE}"
+provisioner_image="${PROJECT_PROVISIONER_IMAGE}"
+runtime_image="${PROJECT_RUNTIME_IMAGE}"
 json="false"
 requests=()
 has_request="false"
