@@ -15,9 +15,11 @@ use inflexa_catalog::dag_common::{
     sha256_bytes, sha256_file, validate_smoke_channel_url, validate_test_prefix,
 };
 use inflexa_catalog::dag_plan::{
-    BuildOrder, check_plan_dir, compute_plan, read_build_order, write_plan_outputs,
+    BuildOrder, check_plan_dir, compute_plan, load_recipes, read_build_order, write_plan_outputs,
 };
-use inflexa_catalog::lock::{RuntimePackage, write_lock_channel};
+use inflexa_catalog::lock::{
+    RuntimePackage, gate_exceptions, gate_requirements, write_lock_channel,
+};
 use inflexa_catalog::manifest::{
     parse_archive_entry, parse_manifest_line, select_smoke_target, verify_manifests, write_manifest,
 };
@@ -3366,6 +3368,167 @@ fn runtime_lock(records: &[(&str, bool)]) -> String {
     )
 }
 
+/// Spec: "A Python package of the channel that needs wheels".
+#[test]
+fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
+    let tmp = TempDir::new().expect("tempdir");
+    let lock = tmp.path().join("pixi.lock");
+    let forge = "https://conda.anaconda.org/conda-forge/linux-64/numpy-2.5.5-py312_1.conda";
+    let pypi = "https://files.pythonhosted.org/packages";
+    let sha = "a".repeat(64);
+    let files = [
+        ("scvi-tools", "1.5.3", "scvi_tools-1.5.3-py3-none-any.whl"),
+        (
+            "torch",
+            "2.15.0",
+            "torch-2.15.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+        ),
+        ("cell2location", "0.1.5", "cell2location-0.1.5.tar.gz"),
+        ("airr", "2.0.0", "airr-2.0.0.tar.gz"),
+        ("sorted-nearest", "0.0.42", "sorted_nearest-0.0.42.tar.gz"),
+        ("seaborn", "0.13.2", "seaborn-0.13.2-py3-none-any.whl"),
+        ("matplotlib", "3.11.2", "matplotlib-3.11.2-py3-none-any.whl"),
+        ("latex", "1.0.2", "latex-1.0.2-py3-none-any.whl"),
+    ];
+    let mut env = format!("      - conda: {forge}\n");
+    let mut packages = format!("- conda: {forge}\n  sha256: {sha}\n  purls:\n  - pkg:pypi/numpy\n");
+    for (name, version, file) in files {
+        env.push_str(&format!("      - pypi: {pypi}/{file}\n"));
+        packages.push_str(&format!(
+            "- pypi: {pypi}/{file}\n  name: {name}\n  version: {version}\n  sha256: {sha}\n"
+        ));
+        if name == "scvi-tools" {
+            packages.push_str(
+                "  requires_dist:\n  - torch>=2\n  - NumPy>=1.21\n  - airr\n  - cell2location\n  - absent ; extra == 'dev'\n  - seaborn ; extra == 'plot'\n",
+            );
+        }
+        if name == "matplotlib" {
+            packages.push_str("  requires_dist:\n  - latex ; extra == 'tex'\n");
+        }
+        if name == "torch" {
+            packages.push_str("  requires_dist:\n  - scvi-tools\n  - matplotlib[tex]\n");
+        }
+    }
+    fs::write(
+        &lock,
+        format!(
+            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\n    packages:\n      linux-64:\n{env}packages:\n{packages}"
+        ),
+    )
+    .expect("write lock");
+
+    let gate = |name: &str, constrains: &[&str]| {
+        let channel = tmp.path().join(name);
+        for subdir in ["noarch", "linux-64"] {
+            let mut records = serde_json::Map::new();
+            if subdir == "linux-64" {
+                records.insert(
+                    format!("{name}-0.1.5-0.conda"),
+                    serde_json::json!({
+                        "name": name, "version": "0.1.5", "build": "0", "build_number": 0,
+                        "subdir": subdir, "depends": [], "constrains": constrains,
+                    }),
+                );
+            }
+            let dir = channel.join(subdir);
+            fs::create_dir_all(&dir).expect("mkdir");
+            let doc = serde_json::json!({
+                "info": { "subdir": subdir }, "packages": {}, "packages.conda": records,
+            });
+            fs::write(dir.join("repodata.json"), doc.to_string()).expect("repodata");
+        }
+        gate_requirements(&lock, "linux-64", &channel).expect("gate requirements")
+    };
+    assert_eq!(
+        gate("cell2location", &["scvi_tools >=1.3.0", "torch >=1.9.0"]),
+        "\"numpy\" = \"*\"\n\n[pypi-dependencies]\n\"latex\" = \"==1.0.2\"\n\"matplotlib\" = \"==3.11.2\"\n\"scvi-tools\" = \"==1.5.3\"\n\"torch\" = \"==2.15.0\"\n\n[pypi-options]\nno-build = true\n"
+    );
+    assert_eq!(gate("r-demo", &["__glibc >=2.17", "numpy >=2"]), "");
+
+    let exceptions = tmp.path().join("check-exceptions.toml");
+    let row = |package: &str| format!("[[exception]]\npackage = \"{package}\"\n");
+    let rows = [row("sorted-nearest"), row("dag-tool"), row("torch")];
+    fs::write(&exceptions, rows.join("\n")).expect("exceptions");
+    let rows_for = |built: &str| {
+        gate(built, &[]);
+        gate_exceptions(&exceptions, &lock, "linux-64", &tmp.path().join(built)).expect("rows")
+    };
+    assert_eq!(rows_for("sorted_nearest"), rows[1..].join("\n"));
+    assert_eq!(rows_for("dag-tool"), rows.join("\n"));
+}
+
+/// Spec: "The recipe of a Python package".
+#[test]
+fn each_python_recipe_has_one_pypi_archive_and_agrees_with_the_lock() {
+    let recipes = load_recipes(&repo_root().join("python-recipes")).expect("python recipes");
+    assert!(!recipes.is_empty());
+    let lock =
+        inflexa_pkg::lockfile::read_lockfile(&repo_root().join("pixi.lock")).expect("pixi.lock");
+    let wheels = [
+        rattler_conda_types::Subdir::Linux64,
+        rattler_conda_types::Subdir::LinuxAarch64,
+    ]
+    .map(|platform| {
+        let records = inflexa_pkg::lockfile::require_env_records(&lock, "default", platform)
+            .expect("records of default");
+        let wheels: BTreeMap<String, String> = records
+            .pypi
+            .iter()
+            .filter(|package| package.location().inner().as_str().ends_with(".whl"))
+            .map(|package| {
+                let version = package.version().expect("version");
+                (package.name().to_string(), version.to_string())
+            })
+            .collect();
+        (platform, wheels)
+    });
+    for (name, recipe) in &recipes {
+        assert!(
+            !recipe.noarch,
+            "{name}: an installer writes the programs of noarch: python"
+        );
+        let file = recipe.dir.as_ref().expect("dir").join("recipe.yaml");
+        let text = fs::read_to_string(file).expect("recipe");
+        let doc: yaml_serde::Value = yaml_serde::from_str(&text).expect("YAML");
+        let len = |list: &yaml_serde::Value| list.as_sequence().map_or(0, Vec::len);
+        let source = &doc["source"][0];
+        assert_eq!((len(&doc["source"]), len(&source["url"])), (1, 1), "{name}");
+        let url = source["url"][0].as_str().expect("URL");
+        assert!(
+            url.starts_with("https://files.pythonhosted.org/packages/")
+                && url.ends_with(&format!("-{}.tar.gz", recipe.version)),
+            "{name}: {url}"
+        );
+        assert_eq!(source["sha256"].as_str().map(str::len), Some(64), "{name}");
+        assert!(
+            len(&doc["about"]["license_file"]) > 0,
+            "{name}: the package has no license text"
+        );
+        for constraint in doc["requirements"]["run_constraints"]
+            .as_sequence()
+            .into_iter()
+            .flatten()
+        {
+            let constraint = constraint.as_str().expect("constraint");
+            let (wheel, bound) = constraint.split_once(' ').unwrap_or((constraint, "*"));
+            let bound = rattler_conda_types::VersionSpec::from_str(
+                bound,
+                rattler_conda_types::ParseStrictness::Strict,
+            )
+            .expect("bound");
+            for (platform, wheels) in &wheels {
+                let version = wheels.get(wheel).unwrap_or_else(|| {
+                    panic!("{name}: `default` has no wheel of {wheel} on {platform}")
+                });
+                assert!(
+                    bound.matches(&version.parse().expect("version")),
+                    "{name}: `default` has {wheel} {version} on {platform}, not {constraint}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn lock_channel_holds_the_conda_forge_records_of_the_runtime_only() {
     let tmp = TempDir::new().expect("tempdir");
@@ -3675,6 +3838,21 @@ async fn a_built_package_that_runs_code_at_the_user_is_refused() {
         (native, "include/other/demo.h", false),
         (native, "share/other/demo.txt", false),
         (native, "bin/.demo-post-link.sh", false),
+        (native, "lib/python3.12/site-packages/other/core.py", true),
+        (
+            native,
+            "lib/python3.12/site-packages/demo.cpython-312-x86_64-linux-gnu.so",
+            true,
+        ),
+        (native, "lib/python3.12/site-packages/demo.py", true),
+        (
+            native,
+            "lib/python3.12/site-packages/demo-1.0.0.dist-info/METADATA",
+            true,
+        ),
+        (native, "lib/python3.12/os.py", false),
+        (native, "lib/python3.12/lib-dynload/demo.so", false),
+        (native, "lib/python3.13/site-packages/demo/core.py", false),
     ];
     for path in [
         "etc/conda/activate.d/demo.sh",
@@ -3693,6 +3871,9 @@ async fn a_built_package_that_runs_code_at_the_user_is_refused() {
         "lib/R/library/base/R/Rprofile",
         "lib/python3.12/site-packages/demo.pth",
         sitecustomize,
+        "bin/pyvenv.cfg",
+        "lib/python3.12/site-packages/usercustomize.py",
+        "lib/python3.12/site-packages/sitecustomize/__init__.py",
         "lib/demo.so.pth",
     ] {
         rows.extend([(r, path, false), (native, path, false)]);
@@ -3721,6 +3902,19 @@ async fn a_built_package_that_runs_code_at_the_user_is_refused() {
         err.contains("etc/conda") && err.contains("`info/paths.json` does not name"),
         "{err}"
     );
+
+    let module = "lib/python3.12/site-packages/other/core.py";
+    let links = tmp.path().join("links");
+    write_built_package(&links, native, "lib/demo/data", module, &rendered(native));
+    fs::create_dir_all(links.join(module).parent().expect("parent")).expect("mkdir");
+    std::os::unix::fs::symlink("../../../demo/data", links.join(module)).expect("link");
+    let paths = links.join("info/paths.json");
+    let json = fs::read_to_string(&paths).expect("paths.json");
+    fs::write(&paths, json.replace("hardlink", "softlink")).expect("paths.json");
+    let err = verify(&links, native, "linux-64")
+        .await
+        .expect_err("a link in site-packages");
+    assert!(err.contains("is a link in a directory"), "{err}");
 
     for (kind, permitted) in [("generic", true), ("python", false)] {
         let dir = tmp.path().join(kind);

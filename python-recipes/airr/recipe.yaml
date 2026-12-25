@@ -1,0 +1,35 @@
+package:
+  name: airr
+  version: "2.0.0"
+
+source:
+  - url:
+      - https://files.pythonhosted.org/packages/78/a3/4c658427ba2db3fc86aaa27e882b2eb787093145fa101c0cb20b61e71605/airr-2.0.0.tar.gz
+    sha256: 3443d95e3088356ec9c5dc99f4879addd1ea1ee13fd43eb0a7ad9cf917838af3
+
+build:
+  number: 0
+  script:
+    - rm -r tests
+    - python -m pip wheel . --no-deps --no-build-isolation --no-index -vv --wheel-dir dist
+    - python -m pip install airr --no-deps --no-index --find-links dist
+
+requirements:
+  host:
+    - pip
+    - python 3.12.*
+    - setuptools
+  run:
+    - pandas >=0.24.0
+    - python 3.12.*
+    - pyyaml >=3.12
+  run_constraints:
+    - setuptools >=2.0
+    - yamlordereddictloader >=0.4.0
+
+about:
+  homepage: http://docs.airr-community.org
+  license: CC-BY-4.0
+  license_file:
+    - CC-BY-4.0.txt
+  summary: Reference library of the AIRR Community Data Representation Standard

@@ -861,9 +861,12 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
 fn run_plan(sandbox: &Sandbox, plan: &str, mode: &str, prefix: &str) -> StepRun {
     sandbox.script("path/cargo", "#!/bin/sh\nexit 0\n");
     let log = "#!/bin/sh\necho \"$*\" >> \"${RUNNER_TEMP}/commands\"\n";
-    sandbox.script("target/release/inflexa-r-recipes", log);
+    sandbox.script("python-recipes/cell2location/recipe.yaml", "");
+    let recipes = format!("{log}mkdir \"${{RUNNER_TEMP}}/recipes\"\n");
+    sandbox.script("target/release/inflexa-r-recipes", &recipes);
     let catalog = format!(
         r#"{log}[ "$1" = "dag-plan" ] || exit 0
+ls "${{RUNNER_TEMP}}/recipes" > "${{RUNNER_TEMP}}/planned"
 mkdir -p "${{RUNNER_TEMP}}/plan"
 printf '%s' '{plan}' > "${{RUNNER_TEMP}}/plan/plan.json"
 "#
@@ -934,6 +937,11 @@ fn the_plan_step_gives_one_channel_and_one_lock_to_the_two_commands() {
             let found = commands.lines().any(|line| line == command);
             assert!(found, "{mode} {prefix}: {command}\n{commands}");
         }
+        let planned = fs::read_to_string(sandbox.temp("planned")).expect("planned");
+        assert!(
+            planned.lines().any(|name| name == "cell2location"),
+            "{planned}"
+        );
     }
 }
 

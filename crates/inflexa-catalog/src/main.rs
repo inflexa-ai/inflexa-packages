@@ -21,7 +21,9 @@ use inflexa_catalog::dag_plan::{
     check_plan_dir, compute_plan, read_build_order, write_plan_outputs,
 };
 use inflexa_catalog::image_sources::fetch_recipe_sources;
-use inflexa_catalog::lock::{verify_lock_file, write_lock_channel};
+use inflexa_catalog::lock::{
+    gate_exceptions, gate_requirements, verify_lock_file, write_lock_channel,
+};
 use inflexa_catalog::manifest::{
     format_specs_for_platform, select_smoke_target, verify_manifests, write_manifest,
 };
@@ -130,6 +132,28 @@ struct LockChannelArgs {
     platform: String,
     #[arg(long)]
     out_dir: PathBuf,
+}
+
+#[derive(Parser)]
+struct GateRequirementsArgs {
+    #[arg(long)]
+    lock: PathBuf,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    local_channel: PathBuf,
+}
+
+#[derive(Parser)]
+struct GateExceptionsArgs {
+    #[arg(long)]
+    exceptions: PathBuf,
+    #[arg(long)]
+    lock: PathBuf,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    local_channel: PathBuf,
 }
 
 #[derive(Parser)]
@@ -629,6 +653,26 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             println!("{}", runtime.len());
             Ok(())
         }
+        "gate-requirements" => {
+            let Some(a) = parse_sub_args::<GateRequirementsArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            print!(
+                "{}",
+                gate_requirements(&a.lock, &a.platform, &a.local_channel)?
+            );
+            Ok(())
+        }
+        "gate-exceptions" => {
+            let Some(a) = parse_sub_args::<GateExceptionsArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            print!(
+                "{}",
+                gate_exceptions(&a.exceptions, &a.lock, &a.platform, &a.local_channel)?
+            );
+            Ok(())
+        }
         "build-channels" => {
             let Some(a) = parse_sub_args::<BuildChannelsArgs>(&cmd, args.collect())? else {
                 return Ok(());
@@ -1092,6 +1136,8 @@ Usage:
   inflexa-catalog probe-channel --channel <url> --platform <linux-64|linux-aarch64>
   inflexa-catalog dag-plan --recipes-dir <dir> --channel <url> --out-dir <dir> [--lock <path>] [--r-lock <path>]
   inflexa-catalog lock-channel --lock <path> --platform <plat> --out-dir <dir>
+  inflexa-catalog gate-requirements --lock <path> --platform <plat> --local-channel <dir>
+  inflexa-catalog gate-exceptions --exceptions <path> --lock <path> --platform <plat> --local-channel <dir>
   inflexa-catalog build-channels --recipes-dir <dir> --lock <path> --platform <plat> --own-channel <url>... --lock-channel <url> --lock-channel-dir <dir> --out <path>
   inflexa-catalog precheck --plan-dir <dir> --lock <path> --channel <url> --rattler-build <bin> --work-dir <abs-dir> --failures-out <path>
   inflexa-catalog output-keys --rendered <render.json|rendered_recipe.yaml> --recipes-dir <dir> --image <image@digest> --target-platform <plat> --noarch-build-platform <plat> --jobs <n> --build-script <path>...

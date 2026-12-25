@@ -16,6 +16,7 @@ use inflexa_pkg::materialize::pypi::{
     WheelEnvTarget, WheelFilenameTarget, validate_wheel_filename,
 };
 use inflexa_pkg::rendered::{RENDERED_RECIPE, parse_rendered};
+use rattler_conda_types::package::PathType;
 use rattler_conda_types::{Subdir, Version};
 use rattler_digest::{Sha256, parse_digest_from_hex};
 use rattler_lock::{CondaPackageData, LockFile, PypiPackageData};
@@ -955,7 +956,8 @@ pub struct BuiltCondaResult {
 /// channel can write a file that an installer, a shell, R, or Python runs by itself. Thus an R
 /// package has its files only in its own library. Another package has programs and libraries, and
 /// each directory below `lib/` and `share/` has the name of its package, so that no package can
-/// write through a link of another package.
+/// write through a link of another package. The packages share the directories of `site-packages`,
+/// thus `check_places` refuses a link there.
 fn is_permitted_place(path: &Path, package: &str) -> bool {
     let path = normalize_lexical_path(path);
     let parts: Option<Vec<&str>> = path
@@ -973,11 +975,32 @@ fn is_permitted_place(path: &Path, package: &str) -> bool {
             .strip_prefix("r-")
             .is_some_and(|name| library.eq_ignore_ascii_case(name)),
         _ if package.starts_with("r-") => false,
+        Some(["lib", "python3.12", "site-packages", rest @ ..]) => is_python_module_file(rest),
         Some(["lib", file]) => is_shared_library(file),
         Some(["include", _]) => true,
-        Some(["bin", program]) => !program.starts_with('.'),
+        // Python reads `pyvenv.cfg` next to its program at its start.
+        Some(["bin", program]) => !program.starts_with('.') && *program != "pyvenv.cfg",
         Some(["lib" | "share", dir, _, ..]) => *dir == package,
         _ => false,
+    }
+}
+
+/// Whether Python gets the file `path` of `site-packages` only when a program imports it. Python reads
+/// each `.pth` file of `site-packages` itself, and imports `sitecustomize` and `usercustomize` at its start.
+fn is_python_module_file(path: &[&str]) -> bool {
+    let runs_at_start = |module: &str| {
+        ["sitecustomize", "usercustomize"]
+            .iter()
+            .any(|name| module.eq_ignore_ascii_case(name))
+    };
+    let stem = path
+        .first()
+        .and_then(|name| name.split('.').next())
+        .unwrap_or_default();
+    match path {
+        [file] => (file.ends_with(".py") || file.ends_with(".so")) && !runs_at_start(stem),
+        [_, _, ..] => !runs_at_start(stem),
+        [] => false,
     }
 }
 
@@ -1007,7 +1030,14 @@ fn check_places(package: &CondaPackageDir, name: &str) -> Result<()> {
                 "is not in a place that a package can use: an installer or a shell can run it at the user",
             );
         }
-        listed.insert(normalize_lexical_path(&entry.relative_path));
+        let path = normalize_lexical_path(&entry.relative_path);
+        if entry.path_type == PathType::SoftLink && path.starts_with("lib/python3.12") {
+            return refuse(
+                &entry.relative_path,
+                "is a link in a directory that the packages share",
+            );
+        }
+        listed.insert(path);
     }
     for entry in WalkDir::new(&package.package_dir).min_depth(1) {
         let entry = entry.map_err(|err| {
