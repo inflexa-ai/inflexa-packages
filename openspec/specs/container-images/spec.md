@@ -25,7 +25,7 @@ The `runtime` image SHALL start from a digest-pinned `debian:trixie-slim` and ad
 - **THEN** both are directories without entries
 
 ### Requirement: Runtime user and environment contract
-The `runtime` image SHALL run as `1000:1000` with `HOME=/home/sandbox` (mode `1777`, owner `1000`). Its environment SHALL be exactly the `runtime` contract of `ARCHITECTURE.md`: `PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin`, `R_LIBS_SITE=/opt/env/lib/R/library`, `HOME`, `RGL_USE_NULL=TRUE`, and `NUMBA_CPU_NAME=generic` on `arm64` only, without `LD_LIBRARY_PATH` or `PYTHONPATH`.
+The `runtime` image SHALL run as `1000:1000` with `HOME=/home/sandbox` (mode `1777`, owner `1000`). Its environment SHALL be exactly the `runtime` contract of `ARCHITECTURE.md`: `PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin`, `R_LIBS_SITE=/opt/env/lib/R/library`, `HOME`, `RGL_USE_NULL=TRUE`, and `NUMBA_CPU_NAME=generic` on each architecture, without `LD_LIBRARY_PATH` or `PYTHONPATH`.
 
 #### Scenario: runtime runs as uid 1000 with HOME mode 1777
 - **WHEN** CI runs `id` and a `stat` of `HOME` in the `runtime` image with no `--user` option
@@ -33,7 +33,7 @@ The `runtime` image SHALL run as `1000:1000` with `HOME=/home/sandbox` (mode `17
 
 #### Scenario: runtime environment equals the contract
 - **WHEN** CI reads the environment of the `runtime` image config on each architecture
-- **THEN** it holds exactly `PATH`, `R_LIBS_SITE`, `HOME`, and `RGL_USE_NULL` of the contract, plus `NUMBA_CPU_NAME=generic` on `arm64` only
+- **THEN** it holds exactly `PATH`, `R_LIBS_SITE`, `HOME`, `RGL_USE_NULL`, and `NUMBA_CPU_NAME=generic` of the contract
 
 ### Requirement: Runtime materializes and checks a prefix offline
 The `runtime` image SHALL run `inflexa-pkg materialize` and `inflexa-pkg load-check` with no network, all Linux capabilities dropped, and uid `1000`, when the lockfile, the filled `pkg-cache/`, and the prefix are on one mount, and also when `pkg-cache/` is on another read-only mount and `materialize` links the prefix in symlink mode. `inflexa-pkg --version` SHALL print the version of the release tag that `images/Dockerfile` pins.
