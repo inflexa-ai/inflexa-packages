@@ -102,7 +102,7 @@ Each input that comes from outside the run, with its limits.
 | Object store, `PUT` | the endpoint of the account. The signature holds the sha256 | the file | below 1000 bytes a second for 60 s | 3 more requests (S13) |
 | Object store, `GET` for the comparison | the same | the stored source | the same | 3 more requests |
 
-On 2026-12-25, none of the 1066 archive URLs of the 747 recipes gave a redirect, and each recipe had one URL with HTTP 200. The largest commit has 0.42 GB.
+On 2026-12-25, none of the 1066 archive URLs of the 747 recipes gave a redirect, and each recipe had one URL with HTTP 200. The largest commit has 0.44 GB.
 
 ### Access
 
