@@ -6,7 +6,7 @@ Defines `inflexa-r-recipes`, the library and command that turn CRAN, Bioconducto
 ## Requirements
 
 ### Requirement: The generator reads the upstream indexes and the pinned descriptions
-`inflexa-r-recipes lock`, and `generate` with ad hoc roots, SHALL read CRAN `PACKAGES` and the Bioconductor `PACKAGES` files of `bioc`, `data/annotation`, and `data/experiment` for the version that `bioconductor` in `r-sources.toml` names (for ad hoc roots, the version of the lock, or `3.24` without a lock), parse each record in Debian control format with a format library, and read the `DESCRIPTION` of each `[[github]]` and `[[git]]` source at its pinned `commit` (of `subdir` when the entry sets it). Each read SHALL be bounded in size, also the output of a git command, and a `DESCRIPTION` over 4 MiB SHALL fail the run at the limit with exit code `2` on each path. The generator SHALL read no file of a source tree other than `DESCRIPTION` and the files that a published patch names: of the rest of the tree it asks only whether the package directory has a `src` entry. The scan of a source archive SHALL read each gzip member, SHALL find `DESCRIPTION` (a regular file only) and `src` by the components of each path, SHALL refuse a PAX or GNU long-name record over 4 MiB and each sparse entry before `tar` reads them into memory, and SHALL stop at 1 GiB expanded. The generator SHALL remove the archive, the published archive, and the unpacked source of a patch check when the package is done, thus at most 4 packages have files on disk at one time, and an archive of the CRAN `Archive/` stays until the run ends. The first failure of a package SHALL stop the run: no other archive starts to download after it. An `MD5sum` of an index record SHALL be 32 hex digits. The archive of an index package SHALL have the name, the version, the `MD5sum`, and the `Depends`, `Imports`, and `LinkingTo` of its record, because the closure takes the dependencies from the record: a difference SHALL fail the run. A `git` command SHALL stop a transfer that stays under 1000 bytes a second for 60 seconds, and SHALL stop after 60 seconds in all. An error message SHALL show each character of upstream text that is not a letter, a digit, ASCII punctuation, or a space as its escape, so that upstream text cannot start a line of the log. A `DESCRIPTION` field that holds `{{`, `{%`, or `{#` SHALL fail the parse, because `rattler-build` renders each string of the recipe as a template on the build host. The token of `GITHUB_TOKEN` SHALL go to `https://api.github.com` only.
+`inflexa-r-recipes lock`, and `generate` with ad hoc roots, SHALL read CRAN `PACKAGES` and the Bioconductor `PACKAGES` files of `bioc`, `data/annotation`, and `data/experiment` for the version that `bioconductor` in `r-sources.toml` names (for ad hoc roots, the version of the lock, or `3.24` without a lock), parse each record in Debian control format with a format library, and read the `DESCRIPTION` of each `[[github]]` and `[[git]]` source at its pinned `commit` (of `subdir` when the entry sets it). Each read SHALL be bounded in size, also the output of a git command, and a `DESCRIPTION` over 4 MiB SHALL fail the run at the limit with exit code `2` on each path. The generator SHALL read no file of a source tree other than `DESCRIPTION` and the files that a published patch or the patch of an override names: of the rest of the tree it asks only whether the package directory has a `src` entry. The scan of a source archive SHALL read each gzip member, SHALL find `DESCRIPTION` (a regular file only) and `src` by the components of each path, SHALL refuse a PAX or GNU long-name record over 4 MiB and each sparse entry before `tar` reads them into memory, and SHALL stop at 1 GiB expanded. The generator SHALL remove the archive, the published archive, and the unpacked source of a patch check when the package is done, thus at most 4 packages have files on disk at one time, and an archive of the CRAN `Archive/` stays until the run ends. The first failure of a package SHALL stop the run: no other archive starts to download after it. An `MD5sum` of an index record SHALL be 32 hex digits. The archive of an index package SHALL have the name, the version, the `MD5sum`, and the `Depends`, `Imports`, and `LinkingTo` of its record, because the closure takes the dependencies from the record: a difference SHALL fail the run. A `git` command SHALL stop a transfer that stays under 1000 bytes a second for 60 seconds, and SHALL stop after 60 seconds in all. An error message SHALL show each character of upstream text that is not a letter, a digit, ASCII punctuation, or a space as its escape, so that upstream text cannot start a line of the log. A `DESCRIPTION` field that holds `{{`, `{%`, or `{#` SHALL fail the parse, because `rattler-build` renders each string of the recipe as a template on the build host. The token of `GITHUB_TOKEN` SHALL go to `https://api.github.com` only.
 
 #### Scenario: The indexes and the pinned sources load
 - **WHEN** `inflexa-r-recipes lock` runs with no `r-lock.json`
@@ -407,3 +407,38 @@ For each other recipe, the generator SHALL write no `files` rule. The rule that 
 #### Scenario: The requirements of a recipe
 - **WHEN** a run with `--json` writes the recipe of a compiled package with `Imports: dep (>= 1.1)`, `LinkingTo: headers`, and a requirement for `rust`
 - **THEN** the package has `r-dep >=1.1` in `host` and `run`, `r-headers` in `host` only, and `rust` in `unmapped`
+
+### Requirement: An object with a path of the build is computed at its first use
+An object that a package computes from a folder while it installs holds a path of the build machine. The generator SHALL correct such a package with a patch of its own source, which changes the assignment of the object to a `delayedAssign`. The patch SHALL be a file of the generator in the table of overrides, by the name of the package. The generator SHALL write it into the recipe directory as `compute-at-first-use.patch`, and SHALL list it after the patches of the published recipe. The packages are `Azimuth` (`AzimuthUI`), `RcppParallel` (`TBB_LIB`, `TBB_INC`), `infercnv` (`pargs`), and `processx` (`client`).
+
+For a source archive, the generator SHALL make sure that the patch applies after the published patches, with the patcher that reads them. For a git source, it does not read the tree: `rattler-build` applies the patch.
+
+A file of the published recipe with the same name counts as a patch that does not apply, because one of the two would be lost.
+
+- For a package of the catalog, a patch that does not apply SHALL fail the run and name the package and the patch.
+- For an ad hoc package from an archive, a patch that does not apply SHALL stay out of the recipe, and the report SHALL name the package, the patch, and the effect.
+- An ad hoc package from a git source SHALL never get the patch, and the report SHALL say so, because a user can ask for each commit.
+
+#### Scenario: The patch goes into the recipe
+- **WHEN** the catalog has `RcppParallel`, and its published recipe has the patch `fix.patch`
+- **THEN** the recipe lists `fix.patch` and then `compute-at-first-use.patch`, and the recipe directory has the two files
+
+#### Scenario: The patch applies to the result of the published patches
+- **WHEN** a published patch changes the lines that `compute-at-first-use.patch` changes
+- **THEN** the run passes only when `compute-at-first-use.patch` applies to the changed lines
+
+#### Scenario: A patch that does not apply stops the catalog
+- **WHEN** the source of `RcppParallel` in the lock has another text where the patch changes it
+- **THEN** the run fails and names `RcppParallel`, `compute-at-first-use.patch`, and the version
+
+#### Scenario: A published file with the name of the patch
+- **WHEN** the published recipe of `RcppParallel` has a file `compute-at-first-use.patch`
+- **THEN** a run of the catalog fails and names the package and the file
+
+#### Scenario: A user gets another version without the patch
+- **WHEN** an ad hoc run gets a version of `RcppParallel` to which the patch does not apply
+- **THEN** the recipe has no patch, and the report says that the package installs without it
+
+#### Scenario: A user gets another commit without the patch
+- **WHEN** an ad hoc run gets `Azimuth` from a commit of GitHub
+- **THEN** the recipe has no patch, and the report says that the patch is for the commit of the catalog
