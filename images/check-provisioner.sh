@@ -176,6 +176,26 @@ check_toolchain() {
   fi
 }
 
+# The build script of some packages calls `ar` and `ranlib` without the triplet, for example `s2`.
+check_archiver() {
+  local name="provisioner has ar and ranlib, and no other plain name of binutils" out
+  out="$("${locked_run[@]}" --network none --tmpfs "/work:exec,uid=1000,gid=1000" --workdir /work "${image}" bash -c '
+    printf "int two(void) { return 2; }\n" > two.c
+    printf "int two(void);\nint main(void) { return two() - 2; }\n" > main.c
+    gcc -c two.c && ar rcs libtwo.a two.o && ranlib libtwo.a && gcc main.c libtwo.a -o main && ./main || echo "no static library"
+    tools="$(ls /opt/build/*-conda-linux-gnu/bin)"
+    grep -qx objdump <<<"${tools}" || echo "no list of the tools"
+    for tool in ${tools}; do
+      [[ "${tool}" == ar || "${tool}" == ranlib ]] || ! command -v "${tool}" || echo "has ${tool}"
+    done
+  ' 2>&1)"
+  if [[ -z "${out}" ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "$(tr '\n' ' ' <<<"${out}")"
+  fi
+}
+
 check_proxy() {
   local name="provisioner works under HTTP_PROXY with all capabilities dropped"
   local out rc=0 ready=0 subnet
@@ -257,6 +277,7 @@ check_r_lock
 check_licenses
 check_compiler_sources
 check_toolchain
+check_archiver
 check_proxy
 
 if [[ "${#failures[@]}" -ne 0 ]]; then
