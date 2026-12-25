@@ -2,12 +2,13 @@
 # Builds the SquashFS base catalog image from a lockfile in `pixi.lock` format
 # (openspec spec `squashfs-base-catalog`; the layout is in `ARCHITECTURE.md`).
 #   scripts/base-catalog/build.sh --builder <image> --manifest <pixi.toml> --lock <pixi.lock> \
-#     --arch amd64|arm64 --version <version> --out <directory>
+#     --arch amd64|arm64 --version <version> --out <directory> [--warm-cache-from <image.sqfs>]
 # The manifest and the lockfile are in one directory. Needs docker on Linux or
 # macOS. `--builder` is the `base-catalog` stage of images/Dockerfile.
 #
 # One run of the builder image does each step at a fixed path in its own root
-# filesystem, thus two builds of the same lockfile give the same bytes:
+# filesystem, thus two builds of the same lockfile with the same warm caches
+# give the same bytes:
 #   1. `pixi install --skip` each PyPI package gives the unpacked conda
 #      packages of `/pkg-cache`. Each wheel is downloaded over HTTPS, checked
 #      against the sha256 of the lockfile, and unpacked into
@@ -17,7 +18,11 @@
 #      and the prefixes are on one filesystem, thus `materialize` links with
 #      hardlinks, and `mksquashfs` stores a hardlinked file one time. (A hard
 #      link cannot cross a mount point, thus no docker volume is used here.)
-#   3. `mksquashfs` packs the tree with fixed times, root ownership, and zstd.
+#   3. `warm-cache.py prepare` runs the workloads of `warm/` beside the lockfile
+#      on /opt/env and makes `/warm-cache`. Numba writes memory addresses into
+#      its entries, thus two runs give other bytes: `--warm-cache-from` takes
+#      `/warm-cache` of another image instead.
+#   4. `mksquashfs` packs the tree with fixed times, root ownership, and zstd.
 #
 # The network inputs are the conda archives and the wheels of the lockfile,
 # both checked against its sha256. `inflexa-pkg sbom --pkg-cache` reads the
@@ -26,12 +31,12 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-  echo "usage: $0 --builder <image> --manifest <pixi.toml> --lock <pixi.lock> --arch amd64|arm64 --version <version> --out <directory>" >&2
+  echo "usage: $0 --builder <image> --manifest <pixi.toml> --lock <pixi.lock> --arch amd64|arm64 --version <version> --out <directory> [--warm-cache-from <image.sqfs>]" >&2
   echo "the manifest and the lockfile are in one directory" >&2
   exit 2
 }
 
-builder="" manifest="" lock="" arch="" version="" out=""
+builder="" manifest="" lock="" arch="" version="" out="" warm_from=""
 while [[ $# -ne 0 ]]; do
   case "$1" in
     --builder) builder="$2"; shift 2 ;;
@@ -40,6 +45,7 @@ while [[ $# -ne 0 ]]; do
     --arch) arch="$2"; shift 2 ;;
     --version) version="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
+    --warm-cache-from) warm_from="$2"; shift 2 ;;
     -h | --help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -62,6 +68,14 @@ if [[ "$(cd "$(dirname "${manifest}")" && pwd)" != "$(cd "$(dirname "${lock}")" 
   echo "the manifest and the lockfile must be in one directory: ${manifest}, ${lock}" >&2
   exit 2
 fi
+warm_mount=()
+if [[ -n "${warm_from}" ]]; then
+  if [[ ! -f "${warm_from}" ]]; then
+    echo "the image of --warm-cache-from is not a file: ${warm_from}" >&2
+    exit 2
+  fi
+  warm_mount=(--mount "type=bind,source=$(cd "$(dirname "${warm_from}")" && pwd)/$(basename "${warm_from}"),target=/warm-from.sqfs,readonly")
+fi
 builder_arch="$(docker image inspect --format '{{.Architecture}}' "${builder}" 2>/dev/null)" || {
   echo "builder image not found: ${builder}" >&2
   exit 2
@@ -82,7 +96,7 @@ readonly out name="base-catalog-${version}-${arch}.sqfs"
 docker run --rm \
   --mount "type=bind,source=${here},target=/catalog,readonly" \
   --mount "type=bind,source=${manifest_dir},target=/src,readonly" \
-  --mount "type=bind,source=${out},target=/out" \
+  --mount "type=bind,source=${out},target=/out" ${warm_mount[@]+"${warm_mount[@]}"} \
   --env "PLATFORM=${platform}" --env "MANIFEST=$(basename "${manifest}")" --env "LOCK=$(basename "${lock}")" \
   --env "VERSION=${version}" --env "NAME=${name}" \
   "${builder}" bash -euo pipefail -c '
@@ -110,7 +124,7 @@ docker run --rm \
     mv /work/pixi/pkgs /pkg-cache
     find /pkg-cache -maxdepth 1 -name "*.lock" -delete
 
-    install -d -m 0755 /pkg-cache/wheels /work/stage/warm-cache
+    install -d -m 0755 /pkg-cache/wheels
     python3 -I /catalog/lock-packages.py "${packages[@]}" |
       awk -F"\t" "\$1 == \"pypi\" { print \$4, \$5, \$6 }" >/work/wheels.list
 
@@ -144,6 +158,16 @@ docker run --rm \
       --pkg-cache /pkg-cache --prefix /opt/env --platform "${PLATFORM}"
     inflexa-pkg materialize --lock "${lock}" --env tools \
       --pkg-cache /pkg-cache --prefix /opt/tools --platform "${PLATFORM}"
+
+    # The workloads run as the user of a sandbox, which cannot write to /opt/env.
+    if [[ -f /warm-from.sqfs ]]; then
+      unsquashfs -quiet -no-progress -no-xattrs -dest /work/warm-from /warm-from.sqfs warm-cache
+      mv /work/warm-from/warm-cache /work/stage/warm-cache
+    else
+      install -d -m 0755 -o 1000 -g 1000 /work/stage/warm-cache
+      setpriv --reuid 1000 --regid 1000 --clear-groups \
+        /opt/env/bin/python3 -I /catalog/warm-cache.py prepare --scripts /src/warm --cache /work/stage/warm-cache
+    fi
     mv /opt/env /work/stage/base-env
     mv /opt/tools /work/stage/base-tools
     mv /pkg-cache /work/stage/pkg-cache
@@ -181,7 +205,11 @@ manifest = {
         }
         for environment, directory, prefix in (("default", "base-env", "/opt/env"), ("tools", "base-tools", "/opt/tools"))
     },
-    "warm_cache": {"directory": "warm-cache", "note": "empty until inflexa-packages#8 adds the warm caches"},
+    "warm_cache": {
+        "directory": "warm-cache",
+        "record": "warm-cache/record.json",
+        "sha256": digest(stage / "warm-cache/record.json"),
+    },
     "base_lock": {"file": "base.lock", "sha256": digest(stage / "base.lock")},
     "sbom": {"file": "sbom.cdx.json", "sha256": digest(stage / "sbom.cdx.json")},
 }

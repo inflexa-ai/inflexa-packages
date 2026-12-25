@@ -3,6 +3,7 @@
 # `zstdless` of the `python` dependencies, which need them. The PyPI wheels
 # cover a pure wheel (`six`), wheels with console scripts (`pygments`,
 # `markdown-it-py`), and a wheel with native code for each platform (`numpy`).
+# `numba` is the package of the warm workload `warm/numba.py`.
 [workspace]
 name = "base-catalog-smoke"
 channels = ["conda-forge"]
@@ -18,6 +19,7 @@ xorg-libx11 = "*"
 six = "*"
 rich = "*"
 numpy = "*"
+numba = "*"
 
 # `jq` is a CLI that links `libonig`: `load-check` runs `jq --help`.
 [feature.tools.dependencies]

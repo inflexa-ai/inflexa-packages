@@ -120,12 +120,14 @@ expect() {
   _assert_output "${name}" "${rc}" "${out}" "${want_rc}" "${want_text}"
 }
 
-# build <directory> <directory of the manifest and the lockfile> [version]
+# build <directory> <directory of the manifest and the lockfile> [version] [option...]
 build() {
-  mkdir -p "$1"
-  "${here}/build.sh" --builder "${builder}" --manifest "$2/pixi.toml" --lock "$2/pixi.lock" \
-    --arch "${arch}" --version "${3:-${version}}" --out "$1" >"$1/build.log" 2>&1 || {
-    cat "$1/build.log"
+  local out="$1" source="$2" build_version="${3:-${version}}"
+  shift $(($# < 3 ? $# : 3))
+  mkdir -p "${out}"
+  "${here}/build.sh" --builder "${builder}" --manifest "${source}/pixi.toml" --lock "${source}/pixi.lock" \
+    --arch "${arch}" --version "${build_version}" --out "${out}" "$@" >"${out}/build.log" 2>&1 || {
+    cat "${out}/build.log"
     return 1
   }
 }
@@ -1670,9 +1672,9 @@ UNIT
 
 echo "== determinism"
 build "${work}/a" "${fixture}"
-build "${work}/b" "${fixture}"
-expect "two builds of one lockfile give the same bytes" 0 "" cmp "$(image a)" "$(image b)"
-build "${work}/other" "${fixture}" other
+build "${work}/b" "${fixture}" "${version}" --warm-cache-from "$(image a)"
+expect "two builds of one lockfile with the same warm caches give the same bytes" 0 "" cmp "$(image a)" "$(image b)"
+build "${work}/other" "${fixture}" other --warm-cache-from "$(image a)"
 expect "another version gives other bytes" 1 "differ" cmp "$(image a)" "${work}/other/base-catalog-other-${arch}.sqfs"
 expect "another version names the other version in manifest.json" 0 "all base catalog checks passed" \
   check "${work}/other/base-catalog-other-${arch}.sqfs" other
@@ -1751,6 +1753,8 @@ sed 's#https://files.pythonhosted.org/packages/b7/#http://files.pythonhosted.org
   >"${work}/http/pixi.lock"
 expect "a wheel whose URL is not HTTPS fails the build before unzip" 1 \
   "cannot download six-1.17.0-py2.py3-none-any over HTTPS" build "${work}/refused" "${work}/http"
+expect "a warm cache of an absent image fails the build" 1 "the image of --warm-cache-from is not a file" \
+  build "${work}/refused" "${fixture}" "${version}" --warm-cache-from "${work}/absent.sqfs"
 expect "an unknown architecture fails the build" 2 "unknown arch" \
   "${here}/build.sh" --builder "${builder}" --manifest "${fixture}/pixi.toml" --lock "${fixture}/pixi.lock" \
   --arch riscv64 --version "${version}" --out "${work}/refused"
@@ -1828,6 +1832,44 @@ expect "a file that is not a SquashFS image fails the loop mount" 1 "the read-on
 cp "$(image a)" "${work}/othername/other-name.sqfs"
 cp "$(image a).sha256" "${work}/othername/other-name.sqfs.sha256"
 expect "an image without its contract name fails before the mount" 2 "must be named" check "${work}/othername/other-name.sqfs"
+
+echo "== the warm caches of the build"
+expect "the build prints a workload whose package is not in the catalog" 0 "absent-package: not run" \
+  cat "${work}/a/build.log"
+expect "the build prints an entry that each run compiles again" 0 "numba: 1 not recorded" cat "${work}/a/build.log"
+expect "the record does not hold an entry that each run compiles again" 1 "" \
+  grep -q closure_kernel "${work}/base-tree/warm-cache/record.json"
+# prepare_warm <directory of the workloads> [docker option...]: the command of
+# build.sh on the prefix of the good image.
+prepare_warm() {
+  local scripts="$1"
+  shift
+  docker run --rm --network none --user 1000:1000 "$@" \
+    --mount "type=bind,source=${work}/base-tree/base-env,target=/opt/env,readonly" \
+    --mount "type=bind,source=${scripts},target=/warm,readonly" \
+    --mount "type=bind,source=${here},target=/catalog,readonly" \
+    "${builder}" bash -ec 'mkdir /tmp/cache && /opt/env/bin/python3 -I /catalog/warm-cache.py prepare --scripts /warm --cache /tmp/cache && cat /tmp/cache/record.json'
+}
+mkdir -p "${work}/warm-none" "${work}/warm-fails" "${work}/warm-fonts" "${work}/warm-quote" "${work}/warm-empty"
+sed 's/^print(.*/with_closure(time.time_ns())(1)/' "${fixture}/warm/numba.py" >"${work}/warm-none/numba.py"
+echo 'raise SystemExit("the workload is broken")' >"${work}/warm-fails/six.py"
+echo 'import os; open(os.environ["MPLCONFIGDIR"] + "/fontlist.json", "w").close()' >"${work}/warm-fonts/six.py"
+# A warning can come between the text of a line of Numba and its end.
+cat >"${work}/warm-quote/six.py" <<'QUOTE'
+import os
+print(f"[cache] data loaded from '{os.environ['NUMBA_CACHE_DIR']}/a.nbc'FutureWarning: The argument 'b' is deprecated")
+QUOTE
+expect "a warning on the line of an entry does not change the name of the entry" 0 '"numba-cache/a.nbc"' \
+  prepare_warm "${work}/warm-quote"
+expect "a directory without a workload stops the build" 1 "/warm has no workload of an installed package" \
+  prepare_warm "${work}/warm-empty"
+expect "a CPU that is not the CPU of the contract stops the build" 1 "NUMBA_CPU_NAME is 'other', not 'generic'" \
+  prepare_warm "${fixture}/warm" --env NUMBA_CPU_NAME=other
+expect "a workload that loads none of its entries stops the build" 1 \
+  "numba compiled 1 entries, and a second run loads none" prepare_warm "${work}/warm-none"
+expect "a workload that fails stops the build" 1 "the workload of six exited 1" prepare_warm "${work}/warm-fails"
+expect "a cache that no workload loads stops the build" 1 "matplotlib_config holds files, and no workload loads" \
+  prepare_warm "${work}/warm-fonts"
 
 echo "== one defect per check"
 # mut-json.py <file> <statements on `value`>: the mutation of manifest.json or
@@ -2000,12 +2042,12 @@ for path in manifest_keys:
 defect("a manifest.json whose schema is a Boolean fails the check",
        '/usr/bin/python3 /w/mut-json.py manifest.json \'value["schema"] = True\'',
        1, "manifest.json schema is True, expected 1")
-defect("a manifest.json whose note is an object fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["note"] = {"built_at": "2026-01-01T00:00:00Z"}\'',
-       1, "manifest.json warm_cache.note is not a scalar")
-defect("a manifest.json whose note is another text fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["note"] = "other text"\'',
-       1, "manifest.json warm_cache.note is 'other text'")
+defect("a manifest.json whose record is an object fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["record"] = {"built_at": "2026-01-01T00:00:00Z"}\'',
+       1, "manifest.json warm_cache.record is not a scalar")
+defect("a manifest.json whose record is another path fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["record"] = "other text"\'',
+       1, "manifest.json warm_cache.record is 'other text'")
 defect("a manifest.json whose environment is not an object fails the check",
        '/usr/bin/python3 /w/mut-json.py manifest.json \'value["environments"]["default"] = "text"\'',
        1, "manifest.json environments.default is not an object")
@@ -2024,8 +2066,31 @@ defect("an sbom.cdx.json with a serial number fails the check",
 defect("a prefix without a package of its environment in the lockfile fails the check",
        'rm base-env/conda-meta/tzdata-*.json && /usr/bin/python3 /w/mut-json.py manifest.json \'value["environments"]["default"]["conda_packages"] -= 1\'',
        1, "has no package: conda tzdata")
-defect("an image without warm-cache/ fails the layout check",
-       "rm -rf warm-cache", 1, "missing: warm-cache/")
+defect("an image without the warm caches fails the layout check",
+       "rm -rf warm-cache/*", 1, "warm-cache (does not hold the two caches and their record only)")
+defect("a file beside the warm caches fails the layout check",
+       "touch warm-cache/stray", 1, "warm-cache (does not hold the two caches and their record only)")
+defect("a record with other bytes than the build fails the check",
+       "echo >>warm-cache/record.json", 1, "manifest.json warm_cache.sha256 is not the sha256 of warm-cache/record.json")
+defect("a warm cache without a recorded entry fails the check",
+       'rm "$(find warm-cache/numba-cache -name "*ufunc*.1.nbc" -print -quit)"', 1, "numba compiled again: numba-cache/")
+defect("a warm cache with an index of another version of Numba fails the check",
+       "find warm-cache/numba-cache -name '*.nbi' -exec sed -i 's/\\(0\\.[0-9]*\\.\\)[0-9]/\\1x/' {} +",
+       1, "2 recorded, 2 compiled again, 0 not loaded")
+defect("a recorded entry that no run loads fails the check",
+       '/usr/bin/python3 /w/mut-json.py warm-cache/record.json \'value["numba"]["entries"].append("numba-cache/other.nbc")\'',
+       1, "numba did not load: numba-cache/other.nbc")
+defect("a record without a workload fails the check",
+       "echo '{}' >warm-cache/record.json", 1, "the record has no workload numba")
+defect("a record with a workload that does not run fails the check",
+       '/usr/bin/python3 /w/mut-json.py warm-cache/record.json \'value["other"] = value["numba"]\'',
+       1, "the record has the workload other, which does not run here")
+defect("a record of another script fails the check",
+       '/usr/bin/python3 /w/mut-json.py warm-cache/record.json \'value["numba"]["script_sha256"] = "0" * 64\'',
+       1, "the script of numba is not the script of the record")
+defect("a Python of the prefix that does nothing does not pass the replay",
+       "printf '#!/bin/sh\\nexit 0\\n' >base-env/bin/true-python && chmod 0755 base-env/bin/true-python && ln -sfn true-python base-env/bin/python3",
+       1, "the replay exited 0")
 defect("a prefix placeholder that names another path fails the layout check",
        "sed -i 's#/opt/env#/other/env#g' base-env/bin/python3-config", 1, "names no /opt/env")
 defect("a link of the image that names a file of the host fails the layout check",
@@ -2042,6 +2107,10 @@ stops_at_case("a prefix that is a link fails the check before its mounts",
               "rm -rf base-env && ln -s / base-env", "base-env is a link")
 stops_at_case("a pkg-cache that is a link fails the check before its mounts",
               "rm -rf pkg-cache && ln -s / pkg-cache", "pkg-cache is a link")
+stops_at_case("a warm-cache that is a link fails the check before its mounts",
+              "rm -rf warm-cache && ln -s / warm-cache", "warm-cache is a link")
+stops_at_case("a link below the warm caches fails the check first and stops the check",
+              "ln -sfn /dev/zero warm-cache/record.json", "link in the warm caches: /base/warm-cache/record.json")
 stops_at_case("a FIFO in place of base.lock fails the check first and stops the check",
               "rm -f base.lock && mkfifo base.lock", "device, FIFO, or socket: /base/base.lock")
 defect("a base.lock that differs from the lockfile fails",
@@ -2206,7 +2275,8 @@ expect "the refused publication writes nothing" 0 "the bucket got 2" writes 2
 # The bucket holds another object under the name of the version, with its own
 # SHA-256, as a write of another publisher left it.
 printf 'other bytes' | tee "${object}" | openssl dgst -sha256 -binary | base64 >"${object}.stored"
-expect "an object of a version with other bytes fails the publication" 1 "other bytes" publish ok "${work}/a" "${version}" "${arch}"
+expect "an object of a version with other bytes fails the publication and names the way out" 1 \
+  "run the failed publish job of the first run again within one day" publish ok "${work}/a" "${version}" "${arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 2" writes 2
 stage_pair "${work}/absentdir" absent "${arch}"
 expect "a bucket that denies a write fails the publication" 1 "cannot write" \
