@@ -1886,6 +1886,24 @@ expect "a runtime image without touch fails the read-only check" 1 \
   "${here}/check.sh" --image "$(image a)" --builder "${builder}" --runtime "${runtime}-notouch" \
   --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
 
+# A row without its failure fails `load-check`. Thus this case shows that the check reads the file.
+docker build --quiet --tag "${runtime}-row" - >/dev/null <<EOF
+FROM ${runtime}
+COPY --chmod=0644 <<ROWS /usr/local/share/inflexa/check-exceptions.toml
+[[exception]]
+check = "load-check"
+platform = "${platform}"
+prefix = "/opt/tools"
+package = "jq"
+file = "bin/jq"
+failure = "a failure that jq does not have"
+reason = "A test."
+ROWS
+EOF
+expect "the load check reads the exceptions of the runtime image" 1 "the exception for \`jq\` has no failure" \
+  "${here}/check.sh" --image "$(image a)" --builder "${builder}" --runtime "${runtime}-row" \
+  --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
+
 expect "the prefix container in check_links does not mount pkg-cache" 0 "prefix container mounts no pkg-cache" \
   bash -ec '
     prefix_block="$(awk "/prefix_out=\"\\$\\(docker run/,/--scan \\/opt\\/env --scan \\/opt\\/tools/" "$1")"

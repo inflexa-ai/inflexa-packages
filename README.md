@@ -263,7 +263,7 @@ scripts/base-catalog/build.sh --builder inflexa-base-catalog:base-catalog \
 
 The output directory holds the image and its SHA-256 file. `base-env/` holds hardlinks into `pkg-cache/`. Thus a consumer mounts `base-env/` at `/opt/env` and mounts no `pkg-cache/`.
 
-`scripts/base-catalog/check.sh` mounts the image read-only with a loop device, compares it with the lockfile, and runs `inflexa-pkg load-check` in the `runtime` image with no network. Root is necessary on Linux:
+`scripts/base-catalog/check.sh` mounts the image read-only with a loop device, compares it with the lockfile, and runs `inflexa-pkg load-check` in the `runtime` image with no network. The check gives `load-check` the `check-exceptions.toml` of the `runtime` image. Root is necessary on Linux:
 
 ```bash
 sudo scripts/base-catalog/check.sh --image dist/base-catalog-<version>-amd64.sqfs \
