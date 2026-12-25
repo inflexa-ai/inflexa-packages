@@ -15,8 +15,8 @@ name: Packages DAG CI & R2 Publish
 #   builds. `publish` writes each source before the first package. In `dry-run` mode, `publish-dry-run`
 #   does the checks of `publish.sh` and prints each object, with no credentials.
 # - `plan`, `precheck`, `sources`, `build-inflexa-pkg-*`, `build-amd64`, `build-arm64`, `build-arm64-now`,
-#   `passed-gates`, `catalog-gate-*`, `publish`, `publish-dry-run`, and `smoke-live` run on
-#   `workflow_dispatch` only. Builders share
+#   `passed-gates`, `catalog-gate-*`, `publish`, `publish-dry-run`, `smoke-live`, and `acceptance` run on
+#   `workflow_dispatch` only. `acceptance` calls `acceptance.yml` after `smoke-live`. Builders share
 #   per-builder non-canceling concurrency groups, verify SHA-256 digests of the
 #   hosted static musl `inflexa-pkg` and `inflexa-catalog` artifacts, keep
 #   archive-only branch-scoped caches (a run that publishes has zero build-output caches, C295), and
@@ -1380,3 +1380,12 @@ jobs:
             --inflexa-catalog-bin "${catalog_bin}" \
             --manifest "${eff_manifest}" \
             --retry-seconds 90
+
+  acceptance:
+    name: Accept the published channel
+    needs: [plan, smoke-live]
+    # A job before `publish` is always skipped, thus an `if` without a status function is false.
+    if: ${{ !cancelled() && needs.smoke-live.result == 'success' }}
+    uses: ./.github/workflows/acceptance.yml
+    with:
+      channel: ${{ needs.plan.outputs.channel_url }}

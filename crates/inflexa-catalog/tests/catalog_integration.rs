@@ -2181,6 +2181,10 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         if let Some(after) = after_uses {
             uses_count += 1;
             let spec = after.trim();
+            // A workflow of this repository has the commit of its caller.
+            if spec == "./.github/workflows/acceptance.yml" {
+                continue;
+            }
             let (_repo, sha) = spec
                 .split_once('@')
                 .unwrap_or_else(|| panic!("action uses without @SHA pin: {spec}"));
@@ -2233,6 +2237,7 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
     assert_eq!(
         job_names,
         vec![
+            "acceptance",
             "build-amd64",
             "build-arm64",
             "build-arm64-now",
@@ -2343,6 +2348,10 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
     }
 
     for (name, body) in &jobs {
+        // GitHub permits no steps and no time limit in a job that calls a workflow.
+        if name == "acceptance" {
+            continue;
+        }
         let steps = parse_job_steps(body);
         let checkout_steps: Vec<&String> = steps
             .iter()
@@ -2754,8 +2763,8 @@ fn scenario_ci_rejects_yaml_and_ctypes_imports() {
     let root = repo_root();
 
     // C294 Rule 5 CI check: `.github/workflows/ci.yml` invokes `scripts/check-python-imports.py`,
-    // which passes on the repository and rejects `yaml` and `ctypes` imports (except `yaml` in
-    // `scripts/base-catalog/lock-packages.py`, while still banning `ctypes` even there).
+    // which passes on the repository and rejects `yaml` and `ctypes` imports (except `yaml` in the
+    // files of `YAML_ONLY_EXCEPTIONS`, while still banning `ctypes` even there).
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
     assert!(
         ci_yml.contains("python3 -I scripts/check-python-imports.py"),

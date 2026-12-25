@@ -107,7 +107,7 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 - **Rust** owns all code that parses, validates, plans, transforms, or unpacks package-system formats (`pixi.lock`, `project.toml`, `r-sources.toml`, `recipe.yaml`, `repodata.json`, `.conda`, `.tar.bz2`, `.whl`, `conda-meta/`, `*.dist-info/`, ELF, and SBOM) on pinned `rattler*`, `uv-*`, `zip`, and `goblin` crates.
 - **`inflexa-pkg`** (the shipped runtime binary) owns the environment lifecycle (`solve`, `fetch`, `materialize`, `load-check`, `elf-audit`, `sbom`, `install`) and the shared cache unpack (`inflexa-pkg extract`).
 - **`inflexa-catalog`** (CI and repository tools, never shipped) owns catalog validation (`check-r-sources`, `check-lock`), DAG planning (`dag-plan`), R2 repodata diff and channel probes, archive pre-caching (`prepare-recipes`, `fetch-cache`), the source archives of the packages (`fetch-sources`), and publish-manifest validation (`verify-manifest`).
-- **Python** uses the standard library only: no PyYAML (`yaml`) and no `ctypes`. Python is permitted only for standalone ops, CI, or test tools against external APIs or OS and tool output (`compare-ldd.py`, `strict_s3_proxy.py`, `r2_cost_guard.py`, `layer-sizes.py`, `check-links.py`, and `scripts/check-python-imports.py`). CI rejects `yaml` and `ctypes` imports across `.py` files, with `scripts/base-catalog/lock-packages.py` as the sole temporary exception.
+- **Python** uses the standard library only: no PyYAML (`yaml`) and no `ctypes`. Python is permitted only for standalone ops, CI, or test tools against external APIs or OS and tool output (`compare-ldd.py`, `strict_s3_proxy.py`, `r2_cost_guard.py`, `layer-sizes.py`, `check-links.py`, and `scripts/check-python-imports.py`). CI rejects `yaml` and `ctypes` imports across `.py` files, with two exceptions for `yaml`: `scripts/base-catalog/lock-packages.py` until its migration, and `scripts/acceptance/tests/pyyaml.py`, which tests this library.
 - **Bash** is thin process glue only: no format parsing and no graph algorithms.
 
 ### Builder cache and reproducibility invariants
@@ -161,7 +161,7 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 
 ### Materialization, caches, and Chromium traps
 
-- **Cross-mount hardlinks fail with `EXDEV`:** Hardlinks work only inside one filesystem. `inflexa-pkg materialize` must use symlinks from a read-only CSI SquashFS mount into container scratch storage, and hardlinks or reflinks on one local disk. In symlink mode, `materialize` copies each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path (#33).
+- **Cross-mount hardlinks fail with `EXDEV`:** Hardlinks work only inside one filesystem. `inflexa-pkg materialize` must use symlinks from a read-only CSI SquashFS mount into container scratch storage, and hardlinks or reflinks on one local disk. In symlink mode, `materialize` copies each file whose meaning depends on its real path: each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path (#33), and each script of `ld` (for example `libc.so` of the sysroot), because `ld` puts the sysroot in front of its paths only when its real path is in the sysroot.
 - **Numba cache safety and CPU parity:** Never share a writable Numba cache across analyses because `.nbc` files hold executable machine code. Numba skips read-only cache directories after a write probe, thus seed a writable copy per analysis. An entry loads only for a source at the same absolute path (`/opt/env`), with the same content, the same version of Numba, and the same CPU name and features. Each other entry is a silent miss, thus only a replay proves a cache. Pin `NUMBA_CPU_NAME=generic` on each architecture across `provisioner`, `runtime`, and `sandbox`.
 - **Chromium for `kaleido`:** `kaleido >= 1.x` ships no browser and drives `BROWSER_PATH` over CDP. Do not repackage Chromium into `/opt/env` or install it in `ghcr.io/inflexa-ai/runtime`. Install official signed Debian `chromium-headless-shell` (or `chromium`) directly in `ghcr.io/inflexa-ai/sandbox` on `amd64` and `arm64`, and set `BROWSER_PATH` there. `import kaleido` passes `load-check` in `runtime` with no browser, and `fig.write_image()` runs in `sandbox` acceptance tests.
 
@@ -172,6 +172,12 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 ### Existing format readers
 
 - **Find the reader by its verb and call it.** Before you write a reader for a format that this repository already reads (`pixi.lock`, `.conda` or `.whl` archive, ELF, or package path), find the reader by its verb and call it. Extend it where it lives, with its tests. Never copy it.
+
+### Acceptance of the published artifacts
+
+- **`scripts/acceptance/run.sh`** takes a channel by its URL and the images of `scripts/project-install/images.sh`, and no output of a commit. `.github/workflows/acceptance.yml` starts it by hand and after a publication. It is no gate of a pull request.
+- **One directory decides what the suite reads.** `--base` gives the mounted base catalog image. Without it, `base.sh` makes a directory with the same layout from the channel. This directory has no PyPI package, thus an absent Python library is a `WAITS` row, and the first line of the summary names the number of them. With `--base`, an absent library fails the run, and the suite only solves the packages of the channel.
+- **Two pairs of image pins.** The pins of `scripts/dag-ci/common.sh` are an input of each package build, and a change of them builds all packages again. The pins of `scripts/project-install/images.sh` are the images of a user install. Move the two together after each change of `r-lock.json`, because the provisioner has its own copy of this lock, and an install stops when a version in it is not the one of the base. Move them also when an install needs a newer `inflexa-pkg`.
 
 ### Checks of a built image
 

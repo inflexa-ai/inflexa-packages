@@ -1,0 +1,6 @@
+[pypi-dependencies]
+anndata = "==0.13.2"
+contourpy = "*"
+h5py = "*"
+matplotlib = "*"
+scanpy = "*"

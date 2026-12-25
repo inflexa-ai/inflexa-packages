@@ -21,6 +21,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `scripts/base-catalog/`: the build, the check, the tests, and the publication of the SquashFS base catalog image, and the fixture of the tests (`scripts/base-catalog/smoke/`).
 - `scripts/dag-ci/`: incremental DAG planning, topological `rattler-build`, offline `runtime` gates, `ldd` comparison, two-phase R2 publication, anonymous smoke installation, and `scripts/dag-ci/test.sh`.
 - `scripts/project-install.sh`: the installation of packages into one project, with its test in `scripts/project-install/`.
+- `scripts/acceptance/`: the acceptance suite of the published packages and images, with the library tests.
 - `scripts/`: public R2 channel index, R2 cost guard (`scripts/r2-cost-guard/`), and release binary verification scripts.
 
 ## Install a package into a project
@@ -54,7 +55,7 @@ A `hint:` of a conflict names a section of `project.toml`. The requests of the s
 | `[envs.<name>.dependencies]` | `--env <name> --conda` |
 | `[envs.<name>.pypi-dependencies]` | `--env <name> --pypi` |
 
-The two images and the base catalog must be from the same release, and `inflexa-pkg` of that release must have the subcommand `install`. The default images are the ones that `scripts/dag-ci/common.sh` pins. Give other images with `--provisioner-image` and `--runtime-image`.
+The two images and the base catalog must be from the same release, and `inflexa-pkg` of that release must have the subcommand `install`. The default images are the ones that `scripts/project-install/images.sh` pins. Give other images with `--provisioner-image` and `--runtime-image`.
 
 Limits, with the way out of each one:
 
@@ -338,7 +339,19 @@ scripts/dag-ci/test.sh \
 - `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes, and stops when a package has no source. Then it writes the source of each package and `README.txt`, and after them it runs write-once `rattler-build publish` and ETag-locked `rattler-index s3`. With `--publish-mode dry-run` it needs no credentials, and prints each object that a publication writes.
 - `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of sharded repodata and anonymous write rejection, and runs anonymous `pixi install` for the exact new build.
 
-`.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `sources`, `precheck`, `build-amd64`, `build-arm64` or `build-arm64-now`, `passed-gates`, `catalog-gate-amd64`, `catalog-gate-arm64`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), and `smoke-live`. A `dry-run` dispatch runs `publish-dry-run` in place of `publish`. When the plan has a new `noarch` package, `build-arm64` waits for `build-amd64`. When it has none, `build-arm64-now` builds `linux-aarch64` at the same time as `build-amd64`. A catalog gate does not do its checks again when a dispatch passed the full gate with the same inputs in the last 30 days, and its summary names that run. `r-sources.toml`, `r-lock.json`, and the documents are not inputs of the gate. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary. A failed package gate also does not stop a `dry-run` dispatch: the job uploads its packages and then fails, and the later jobs run.
+`.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `sources`, `precheck`, `build-amd64`, `build-arm64` or `build-arm64-now`, `passed-gates`, `catalog-gate-amd64`, `catalog-gate-arm64`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), `smoke-live`, and `acceptance`. A `dry-run` dispatch runs `publish-dry-run` in place of `publish`. When the plan has a new `noarch` package, `build-arm64` waits for `build-amd64`. When it has none, `build-arm64-now` builds `linux-aarch64` at the same time as `build-amd64`. A catalog gate does not do its checks again when a dispatch passed the full gate with the same inputs in the last 30 days, and its summary names that run. `r-sources.toml`, `r-lock.json`, and the documents are not inputs of the gate. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary. A failed package gate also does not stop a `dry-run` dispatch: the job uploads its packages and then fails, and the later jobs run.
+
+### Accept the published packages
+
+`scripts/acceptance/run.sh` takes the channel and the images as a user gets them. It runs the library tests of `scripts/acceptance/tests/`, the load check of each package, and some installs of a user. It needs Linux, Docker, `jq`, and about 40 GB of disk:
+
+```bash
+scripts/acceptance/run.sh --channel https://packages.inflexa.dev --out ~/acceptance
+```
+
+`--out` must be empty. Its `summary.md` has the result of each part and the table of all library tests. `packages.yml` starts the same suite after a publication, and the workflow `Acceptance` starts it by hand for one channel. With `--base <dir>`, the suite uses the mounted base catalog image. Without it, the suite makes a base from the channel, and each library of PyPI is a `WAITS` row.
+
+To add a library test, write `scripts/acceptance/tests/<library>.py` or `<library>.R`. A test must fail when the function of the library fails: do not catch its error, and do not skip a check without a failure. The last line of its output is the result, and `run-tests.py` gives the three forms.
 
 ### Find the source of a package
 

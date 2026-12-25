@@ -1,0 +1,26 @@
+# dag-ci-r2-publish
+
+## MODIFIED Requirements
+
+### Requirement: Workflow security, fork isolation, language-boundary CI check, and secret-free PR CI
+`.github/workflows/packages.yml` SHALL declare top-level `permissions: contents: read`, pin every `uses:` action to a 40-character lowercase hex SHA (a workflow of this repository has the commit of its caller), pin container images by `@sha256:` digest, set `persist-credentials: false` on every checkout, set `timeout-minutes` on every job with steps, install zero `python3-yaml` packages (`C294`), and never read `vars.*` for R2 configuration or use `::add-mask::`. Pull requests and pushes to `main` SHALL run ONLY the GitHub-hosted `test`, `changes`, and `project-install` jobs (`ubuntu-24.04` and `ubuntu-24.04-arm`) with zero repository secrets and zero access to self-hosted builders. The `test` job SHALL do zero live CRAN/Bioconductor/GitHub fetches (`plan`, `sources`, hosted musl `build-inflexa-pkg-*`, builders, `publish`, and `publish-dry-run` run on `workflow_dispatch` only per Q3). Self-hosted builder jobs (`["self-hosted", "inflexa-builder"]` and `["self-hosted", "inflexa-builder-arm64"]`) SHALL run ONLY on `workflow_dispatch`, share per-builder non-canceling concurrency groups (`inflexa-builder-amd64`, `inflexa-builder-arm64`) across `build-*` and `catalog-gate-*`, consume SHA-256-verified static musl `inflexa-pkg` and `inflexa-catalog` artifacts built on GitHub-hosted runners, use branch-scoped archive-only cache directories (`/var/cache/inflexa-builder/<branch-slug>/archives`), and hold zero R2 credentials and no `environment: r2-publish`. Only the GitHub-hosted `publish` job SHALL bind `environment: r2-publish` and read `secrets.R2_BUCKET`, `secrets.R2_ACCOUNT_ID`, `secrets.R2_ACCESS_KEY_ID`, and `secrets.R2_SECRET_ACCESS_KEY`, moving (never copying) downloaded `.conda` archives into staging, gated on `github.ref == 'refs/heads/main'`, `inputs.publish_mode != 'dry-run'`, and the result `success` of `plan`, `sources`, `build-inflexa-pkg-amd64`, `build-amd64`, one of `build-arm64` and `build-arm64-now`, `catalog-gate-amd64`, and `catalog-gate-arm64`, with non-canceling concurrency. Its `if` SHALL name each of these results, because one of the two `linux-aarch64` jobs is always skipped, and GitHub evaluates an `if` without a status function as false after a skipped job. In `dry-run` mode, the GitHub-hosted job `publish-dry-run` SHALL run the script of `publish` with no `environment` and no secret. It SHALL run when `sources` succeeds and the build jobs of the two platforms gave their manifests, also when a build job or a catalog gate fails. `smoke-live` SHALL run as a matrix across `amd64` (`linux-64`) and `arm64` (`linux-aarch64`) only after a successful `publish` with no `environment` and zero secrets, downloading only manifest and `inflexa-catalog` artifacts (never `.conda` payloads), and skipping empty `test-prefix` dispatches (`has_work != 'true'`). `acceptance` SHALL call `.github/workflows/acceptance.yml` with the `channel_url` of `plan`, only after a successful `smoke-live`, and with zero secrets. `.github/workflows/ci.yml` SHALL run `scripts/check-python-imports.py` to reject `yaml` and `ctypes` imports in every tracked `.py` file except `scripts/base-catalog/lock-packages.py` and `scripts/acceptance/tests/pyyaml.py`, the test of the library `yaml`, which can import `yaml` (`C294`). The `plan` job SHALL pass `--sources r-sources.toml --lock r-lock.json` to `inflexa-r-recipes generate`, so that the committed lock decides each R package.
+
+#### Scenario: Pull request runs hosted fixture tests without secrets or self-hosted builders
+- **WHEN** a pull request (including a fork PR) targets `main`
+- **THEN** only the GitHub-hosted `test`, `changes`, and `project-install` jobs run, with zero secrets, zero `environment`, and zero self-hosted runner labels
+
+#### Scenario: Dispatch in dry-run or test-prefix mode protects production bucket paths
+- **WHEN** `packages.yml` is dispatched with `publish_mode=dry-run`
+- **THEN** `publish` is skipped, `publish-dry-run` prints each object that a publication writes, and nothing writes to R2; AND when dispatched on `main` with `publish_mode=test-prefix` and `test_prefix=<prefix>`, `publish` writes ONLY under `s3://<R2_BUCKET>/<prefix>` and never to production root subdirs
+
+#### Scenario: A needed job without success stops the publication
+- **WHEN** a dispatch on `main` with `publish_mode=production` has the result failed, cancelled, or skipped for `plan`, `sources`, `build-inflexa-pkg-amd64`, `build-amd64`, the selected `linux-aarch64` build, or one catalog gate
+- **THEN** `publish`, `smoke-live`, and `acceptance` do not run
+
+#### Scenario: The skipped linux-aarch64 job does not stop the publication
+- **WHEN** each job of such a dispatch succeeds and one of `build-arm64` and `build-arm64-now` is skipped
+- **THEN** `publish`, `smoke-live`, and `acceptance` run
+
+#### Scenario: A run without new packages
+- **WHEN** the plan has no package to build, and the artifact of `sources` holds only its empty manifest, because an artifact drops an empty folder
+- **THEN** the script of `publish` and `publish-dry-run` exits `0` with zero object-storage writes

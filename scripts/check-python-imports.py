@@ -6,8 +6,9 @@ format parsing, planning, verification, and archive extraction. Python is stdlib
 and permitted only for standalone ops, CI, or test tools against external APIs or
 OS/tool output.
 
-Sole temporary exception: `scripts/base-catalog/lock-packages.py` is allowed to import
-`yaml` until its migration issue lands (it is still banned from importing `ctypes`).
+Two files can import `yaml`, but not `ctypes`: `scripts/base-catalog/lock-packages.py` until its
+migration issue lands, and `scripts/acceptance/tests/pyyaml.py`, because `yaml` is the library that it
+tests.
 """
 
 from __future__ import annotations
@@ -19,7 +20,9 @@ import sys
 from pathlib import Path
 
 BANNED_MODULES = frozenset({"yaml", "ctypes"})
-YAML_ONLY_EXCEPTIONS = frozenset({"scripts/base-catalog/lock-packages.py"})
+YAML_ONLY_EXCEPTIONS = frozenset(
+    {"scripts/base-catalog/lock-packages.py", "scripts/acceptance/tests/pyyaml.py"}
+)
 
 
 def _is_banned_name(name: str, allowed_yaml: bool) -> str | None:

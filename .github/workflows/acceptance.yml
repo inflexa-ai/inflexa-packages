@@ -1,0 +1,57 @@
+name: Acceptance
+
+# Takes the published packages and images as a user gets them, and proves that they work (openspec
+# spec `acceptance-suite`). It runs by hand, and `packages.yml` calls it after a publication. It is no
+# gate of a pull request, and it has no secret.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "The URL of the conda channel"
+        type: string
+        default: "https://packages.inflexa.dev"
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: Accept the published packages (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The place of the base catalog image: when it is published, mount it before this step, and give
+      # its directory with `--base`.
+      - name: Run the acceptance suite
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          # Only the step of an install that writes the recipes gets it, for the rate limit of the API.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          df -h "${RUNNER_TEMP}"
+          scripts/acceptance/run.sh --channel "${CHANNEL}" --out "${RUNNER_TEMP}/acceptance"
+
+      - name: Write the summary
+        if: always()
+        run: |
+          set -euo pipefail
+          df -h "${RUNNER_TEMP}"
+          cat "${RUNNER_TEMP}/acceptance/summary.md" >> "${GITHUB_STEP_SUMMARY}"

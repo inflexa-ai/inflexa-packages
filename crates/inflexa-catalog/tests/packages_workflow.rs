@@ -585,10 +585,9 @@ fn the_publication_needs_the_success_of_each_job() {
         .results(&workflow);
         assert_eq!(results["publish-dry-run"], "skipped");
         assert_eq!(results["publish"], "success", "arm64_waits {arm64_waits}");
-        assert_eq!(
-            results["smoke-live"], "success",
-            "arm64_waits {arm64_waits}"
-        );
+        for job in ["smoke-live", "acceptance"] {
+            assert_eq!(results[job], "success", "arm64_waits {arm64_waits}: {job}");
+        }
 
         for job in [
             "plan",
@@ -611,22 +610,25 @@ fn the_publication_needs_the_success_of_each_job() {
                     }
                     .results(&workflow);
                     let case = format!("arm64_waits {arm64_waits}, {job} {result}");
-                    assert_eq!(results["publish"], "skipped", "{case}");
-                    assert_eq!(results["smoke-live"], "skipped", "{case}");
+                    for job in ["publish", "smoke-live", "acceptance"] {
+                        assert_eq!(results[job], "skipped", "{case}: {job}");
+                    }
                 }
             }
         }
 
-        let results = Dispatch {
-            arm64_waits,
-            results: &[("publish", "failure")],
-            ..PUBLISHES
+        for (failed, later) in [("publish", "smoke-live"), ("smoke-live", "acceptance")] {
+            let results = Dispatch {
+                arm64_waits,
+                results: &[(failed, "failure")],
+                ..PUBLISHES
+            }
+            .results(&workflow);
+            assert_eq!(
+                results[later], "skipped",
+                "arm64_waits {arm64_waits}: {later}"
+            );
         }
-        .results(&workflow);
-        assert_eq!(
-            results["smoke-live"], "skipped",
-            "arm64_waits {arm64_waits}"
-        );
 
         for (mode, git_ref) in [
             ("dry-run", "refs/heads/main"),
@@ -640,7 +642,7 @@ fn the_publication_needs_the_success_of_each_job() {
                 ..PUBLISHES
             }
             .results(&workflow);
-            for job in ["publish", "smoke-live"] {
+            for job in ["publish", "smoke-live", "acceptance"] {
                 assert_eq!(results[job], "skipped", "{mode} on {git_ref}: {job}");
             }
         }
