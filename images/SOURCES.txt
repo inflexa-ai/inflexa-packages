@@ -1,0 +1,24 @@
+Source code of the programs in the images runtime and provisioner
+
+These images of ghcr.io/inflexa-ai hold programs under the GPL, the LGPL, and
+other licenses. An image that starts from one of them has more programs, and
+this file does not tell where their source is.
+
+License texts
+  /usr/share/doc/<package>/copyright       each Debian package
+  /usr/local/share/licenses/conda/         each conda package of /opt/build (provisioner only)
+
+Source code
+  The registry has one source bundle for each digest of the two images. Replace
+  "@sha256:<hex>" with ":sha256-<hex>-source" in the name:
+
+    ghcr.io/inflexa-ai/<image>@sha256:<hex>
+    ghcr.io/inflexa-ai/<image>:sha256-<hex>-source
+
+  These commands copy the sources into the folder "sources":
+
+    docker create --name sources ghcr.io/inflexa-ai/<image>:sha256-<hex>-source none
+    docker cp sources:/sources .
+    docker rm sources
+
+inflexa-pkg and inflexa-r-recipes: https://github.com/inflexa-ai/inflexa-packages

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Finds unpinned inputs in our reviewed Dockerfile: each image that it reads
 # (# syntax=, FROM, COPY --from=, RUN --mount=...,from=) and that is not a
-# stage of the file has a digest, each ADD has a --checksum=sha256: flag, no
+# stage of the file (or the empty `scratch`) has a digest, each ADD has a --checksum=sha256: flag, no
 # instruction names a live Debian mirror (a host of debian.org other than
 # snapshot.debian.org), and each RUN that calls apt names snapshot.debian.org.
 # A local file goes in with COPY. A download inside RUN other than apt is out
@@ -58,7 +58,7 @@ awk '
     if (cmd == "FROM") {
       ref = ""
       for (i = 2; i <= n; i++) if (w[i] !~ /^--/) { ref = w[i]; break }
-      pinned_or_stage(ref, line)
+      if (ref != "scratch") pinned_or_stage(ref, line)
       if (toupper(w[n - 1]) == "AS") stages[tolower(w[n])] = 1
     }
     if (cmd == "COPY") {

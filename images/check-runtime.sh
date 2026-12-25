@@ -121,6 +121,22 @@ check_exceptions() {
   fi
 }
 
+check_licenses() {
+  local name="runtime has each license text and no license label" label missing
+  label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "${image}")"
+  missing="$(docker run --rm --network none "${image}" sh -c '
+    dpkg-query -W -f "\${Package}\n" | while read -r p; do
+      [ -s "/usr/share/doc/$p/copyright" ] || echo "$p"
+    done
+    grep -q "sha256-<hex>-source" /usr/local/share/inflexa/SOURCES.txt || echo SOURCES.txt
+  ' 2>&1)"
+  if [[ -z "${label}" && -z "${missing}" ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "label '${label}', no text for: $(tr '\n' ' ' <<<"${missing}")"
+  fi
+}
+
 check_user() {
   local name="runtime runs as uid 1000 with HOME mode 1777" config_user ids home
   config_user="$(docker image inspect --format '{{.Config.User}}' "${image}")"
@@ -293,6 +309,7 @@ check_size
 check_inflexa_pkg_size
 check_compilers
 check_exceptions
+check_licenses
 check_user
 check_apt_source
 check_environment

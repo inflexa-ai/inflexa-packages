@@ -114,6 +114,27 @@ check_r_lock() {
   fi
 }
 
+check_licenses() {
+  local name="provisioner has the license texts of each conda package and no license label" label wrong
+  label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "${image}")"
+  wrong="$(docker run --rm --network none "${image}" bash -c '
+    texts=/usr/local/share/licenses/conda
+    diff <(cd /opt/build/conda-meta && ls -- *.json | sed "s/\.json$//") <(ls "$texts")
+    for package in "$texts"/*; do
+      [ -n "$(find -L "$package" -type f -size +0 -print -quit)" ] || echo "no text in $package"
+      find -L "$package" -type l
+    done
+    for text in gcc_impl_*/GPL-3 gcc_impl_*/copyright sysroot_*/LGPL-2.1 sysroot_*/GPL-2; do
+      [ -s "$texts"/$text ] || echo "no $text"
+    done
+  ' 2>&1)"
+  if [[ -z "${label}" && -z "${wrong}" ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "label '${label}', packages: $(tr '\n' ' ' <<<"${wrong}")"
+  fi
+}
+
 check_toolchain() {
   local name="provisioner compiles C, C++, and Fortran without capabilities" out rc=0
   out="$("${locked_run[@]}" --network none --tmpfs "/work:exec,uid=1000,gid=1000" --workdir /work "${image}" bash -ec '
@@ -217,6 +238,7 @@ check_from_runtime
 check_environment
 check_pinned
 check_r_lock
+check_licenses
 check_toolchain
 check_proxy
 
