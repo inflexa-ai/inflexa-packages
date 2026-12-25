@@ -36,7 +36,8 @@ fn with_request(section: &[MatchSpec], request: &Requirement) -> Option<Vec<Matc
 
 /// A hint is never false, because `solve` ran it: each hint names a request and a section, and
 /// comes only from a solve with that request in that section. A trial that fails for any reason
-/// gives no hint, and the conflict stays.
+/// gives no hint, and the conflict stays. A trial explains no move, no drop, and no conflict, because
+/// only its packages and its outcome count.
 impl ProjectSolver<'_> {
     /// Adds the hint to a conflict of the environment `env_name`, which is not `tools`.
     pub(super) async fn with_hint(
@@ -85,13 +86,11 @@ impl ProjectSolver<'_> {
                     let trial = match ecosystem {
                         Ecosystem::Conda => {
                             let spec = conda_spec(request)?.clone();
-                            self.env("<name>", &[spec], &[], &mut Vec::new(), &mut Vec::new())
-                                .await
+                            self.env("<name>", &[spec], &[], None).await
                         }
                         Ecosystem::Pypi => {
                             let req = pypi_req(request)?.clone();
-                            self.env("<name>", &[], &[req], &mut Vec::new(), &mut Vec::new())
-                                .await
+                            self.env("<name>", &[], &[req], None).await
                         }
                     };
                     if trial.is_ok() {
@@ -109,10 +108,7 @@ impl ProjectSolver<'_> {
 
     async fn tools_hint(&self, spec: &MatchSpec) -> Option<String> {
         let requested = with_request(&self.manifest.tools_conda, &Requirement::conda(spec))?;
-        let solved = self
-            .tools(&requested, &mut Vec::new(), &mut Vec::new())
-            .await
-            .ok()?;
+        let solved = self.tools(&requested, None).await.ok()?;
         // Python of `/opt/env` does not see a library of `/opt/tools`.
         let is_library = solved
             .values()
@@ -159,13 +155,7 @@ impl ProjectSolver<'_> {
         let with_spec = with_request(conda, &request)?;
         let without_req: Vec<_> = pypi.iter().filter(|other| *other != req).cloned().collect();
         let solved = self
-            .env(
-                env_name,
-                &with_spec,
-                &without_req,
-                &mut Vec::new(),
-                &mut Vec::new(),
-            )
+            .env(env_name, &with_spec, &without_req, None)
             .await
             .ok()?;
         let is_given = solved.values().all(|packages| {

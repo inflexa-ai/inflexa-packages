@@ -255,6 +255,10 @@ pub struct Moved {
 pub struct MoveAdvice {
     #[schemars(required, schema_with = "nullable::<MoveSuggestion>")]
     suggestion: Option<MoveSuggestion>,
+    /// The one project requirement of `needed_by`, with the newest version that the search found and
+    /// that keeps the base version of the package. A newer version can exist: for a
+    /// PyPI package, the search skips each post-release and each local version (`+label`) of a
+    /// version that it found.
     #[schemars(required, schema_with = "nullable::<Requirement>")]
     pin: Option<Requirement>,
 }

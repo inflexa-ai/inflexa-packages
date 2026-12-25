@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::{PkgError, Result};
 use crate::solve::result::{ConflictRoot, Requirement, SolveConflict};
 
 /// A direct requirement of the root of a solve: a project requirement by its index, a base
 /// package by its name, or a base package pinned to its base version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RootItem<N> {
     Project(usize),
     Base(N),
@@ -21,7 +21,8 @@ pub(crate) struct Relaxed {
     pub newer_than: Option<String>,
 }
 
-/// The solve of one ecosystem over root items.
+/// The solve of one ecosystem over root items. Each solve that is not relaxed has the same
+/// candidates.
 pub(crate) trait RootSolver<N> {
     type Output;
     type Failure;
@@ -34,13 +35,20 @@ pub(crate) trait RootSolver<N> {
         relaxed: Option<&Relaxed>,
     ) -> Result<std::result::Result<Self::Output, Self::Failure>>;
 
-    fn derivation(failure: Self::Failure) -> String;
+    fn derivation(failure: &Self::Failure) -> String;
+
+    /// The packages that `failure` names. They only select the next solve, thus a wrong or absent
+    /// name costs solves and changes no result.
+    fn named_in(failure: &Self::Failure) -> BTreeSet<N>;
 
     /// The text of the package name `name`.
     fn name(name: &N) -> String;
 
-    /// The base packages whose version in `output` differs from their base version.
-    fn moved_in(&self, output: &Self::Output) -> BTreeSet<N>;
+    /// The package of project requirement `index`.
+    fn requested(&self, index: usize) -> Option<&N>;
+
+    /// Each base package that `output` holds: pinned when it has its base version, else by name.
+    fn base_in(&self, output: &Self::Output) -> Vec<RootItem<N>>;
 
     /// A pin of project requirement `index` can keep the base: the requirement has a version
     /// constraint, and it does not name a base package, whose pin would undo the request.
@@ -52,113 +60,398 @@ pub(crate) trait RootSolver<N> {
     /// The project requirement on the base package `name` whose version constraint excludes
     /// the base version of `name`.
     fn excluding_request(&self, name: &N) -> Option<usize>;
-
-    /// The derivation of the failure of `items`, or `None` when they solve.
-    async fn fails(&self, items: &[RootItem<N>]) -> Result<Option<String>> {
-        Ok(self.solve(items, None).await?.err().map(Self::derivation))
-    }
 }
 
-/// A solver that counts the solves of `solver`.
-struct Counted<'a, S> {
+struct FailedSet<N> {
+    items: Vec<RootItem<N>>,
+    derivation: String,
+}
+
+/// The answers of `solver` to "do these items solve?". Only a solve gives an answer. It also answers
+/// for other sets, because one more requirement never makes a failed solve succeed: a solution
+/// answers for each set that it satisfies, and a failed set for each set that implies it.
+///
+/// `causes` holds the last different sets that `explain` found, the newest one first. They are only
+/// guesses.
+pub(crate) struct Facts<'a, N, S> {
     solver: &'a S,
-    solves: AtomicUsize,
+    project: usize,
+    solves: Cell<usize>,
+    satisfied: RefCell<Vec<BTreeSet<RootItem<N>>>>,
+    failed: RefCell<Vec<FailedSet<N>>>,
+    causes: RefCell<VecDeque<Vec<RootItem<N>>>>,
 }
 
-impl<N, S: RootSolver<N>> RootSolver<N> for Counted<'_, S> {
-    type Output = S::Output;
-    type Failure = S::Failure;
+/// Each guess of a wrong cause costs a solve, thus this count bounds the waste of one explanation.
+const MAX_CAUSES: usize = 4;
 
+/// A minimal subset of the candidates that cannot solve with `fixed`, and the derivation that the
+/// solver gives for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Explanation<N> {
+    pub set: Vec<RootItem<N>>,
+    pub derivation: String,
+}
+
+impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
+    /// `project` is the count of the project requirements of `solver`.
+    pub(crate) fn new(solver: &'a S, project: usize) -> Self {
+        Self {
+            solver,
+            project,
+            solves: Cell::new(0),
+            satisfied: RefCell::default(),
+            failed: RefCell::default(),
+            causes: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn solves(&self) -> usize {
+        self.solves.get()
+    }
+
+    /// The project requirements, then the packages of `names` by name.
+    pub(crate) fn with_project(&self, names: &[N]) -> Vec<RootItem<N>> {
+        (0..self.project)
+            .map(RootItem::Project)
+            .chain(names.iter().cloned().map(RootItem::Base))
+            .collect()
+    }
+
+    /// Whether `items` cannot solve.
+    pub(crate) async fn fails(&self, items: &[RootItem<N>]) -> Result<bool> {
+        match self.known_to_fail(items) {
+            Some(fails) => Ok(fails),
+            None => Ok(self.run(items).await?.is_err()),
+        }
+    }
+
+    /// Whether a kept answer decides that `items` fail, or `None` when no answer does.
+    fn known_to_fail(&self, items: &[RootItem<N>]) -> Option<bool> {
+        if self.is_satisfied(items) {
+            return Some(false);
+        }
+        self.smallest_failed(items).map(|_| true)
+    }
+
+    /// The solution of `items`, or `None` when they cannot solve.
+    async fn attempt(&self, items: &[RootItem<N>]) -> Result<Option<S::Output>> {
+        if self.smallest_failed(items).is_some() {
+            return Ok(None);
+        }
+        Ok(self.run(items).await?.ok())
+    }
+
+    /// Solves `items`. When they fail, also solves the ones whose packages the failure names: a
+    /// small failed set answers for many others.
+    async fn run(
+        &self,
+        items: &[RootItem<N>],
+    ) -> Result<std::result::Result<S::Output, S::Failure>> {
+        let solved = self.record(items).await?;
+        if let Err(failure) = &solved {
+            let names = S::named_in(failure);
+            let named: Vec<RootItem<N>> = items
+                .iter()
+                .filter(|item| match item {
+                    RootItem::Project(index) => self
+                        .solver
+                        .requested(*index)
+                        .is_some_and(|name| names.contains(name)),
+                    RootItem::Base(name) | RootItem::Pinned(name) => names.contains(name),
+                })
+                .cloned()
+                .collect();
+            if !named.is_empty() && named.len() < items.len() {
+                self.guess_fails(&named).await?;
+            }
+        }
+        Ok(solved)
+    }
+
+    /// As `fails`, for a small set: the names in its failure give no smaller one that helps.
+    async fn guess_fails(&self, items: &[RootItem<N>]) -> Result<bool> {
+        match self.known_to_fail(items) {
+            Some(fails) => Ok(fails),
+            None => Ok(self.record(items).await?.is_err()),
+        }
+    }
+
+    /// Solves `items`, and keeps the answer.
+    async fn record(
+        &self,
+        items: &[RootItem<N>],
+    ) -> Result<std::result::Result<S::Output, S::Failure>> {
+        let solved = self.solve(items, None).await?;
+        match &solved {
+            Ok(output) => {
+                let mut satisfied: BTreeSet<RootItem<N>> = items
+                    .iter()
+                    .filter(|item| matches!(item, RootItem::Project(_)))
+                    .cloned()
+                    .collect();
+                for item in self.solver.base_in(output) {
+                    if let RootItem::Pinned(name) = &item {
+                        satisfied.insert(RootItem::Base(name.clone()));
+                    }
+                    satisfied.insert(item);
+                }
+                self.satisfied.borrow_mut().push(satisfied);
+            }
+            Err(failure) => self.failed.borrow_mut().push(FailedSet {
+                items: items.to_vec(),
+                derivation: S::derivation(failure),
+            }),
+        }
+        Ok(solved)
+    }
+
+    /// Runs a solve. The answer of a relaxed one is not a fact, because it has other candidates.
     async fn solve(
         &self,
         items: &[RootItem<N>],
         relaxed: Option<&Relaxed>,
-    ) -> Result<std::result::Result<Self::Output, Self::Failure>> {
-        self.solves.fetch_add(1, Ordering::Relaxed);
+    ) -> Result<std::result::Result<S::Output, S::Failure>> {
+        self.solves.set(self.solves.get() + 1);
         self.solver.solve(items, relaxed).await
     }
 
-    fn derivation(failure: Self::Failure) -> String {
-        S::derivation(failure)
+    fn is_satisfied(&self, items: &[RootItem<N>]) -> bool {
+        self.satisfied
+            .borrow()
+            .iter()
+            .any(|satisfied| items.iter().all(|item| satisfied.contains(item)))
     }
 
-    fn name(name: &N) -> String {
-        S::name(name)
+    /// The smallest set that failed and that `items` imply.
+    fn smallest_failed(&self, items: &[RootItem<N>]) -> Option<Vec<RootItem<N>>> {
+        let present: BTreeSet<&RootItem<N>> = items.iter().collect();
+        let pinned: BTreeSet<&N> = items
+            .iter()
+            .filter_map(|item| match item {
+                RootItem::Pinned(name) => Some(name),
+                RootItem::Project(_) | RootItem::Base(_) => None,
+            })
+            .collect();
+        let is_implied = |item: &RootItem<N>| {
+            present.contains(item) || matches!(item, RootItem::Base(name) if pinned.contains(name))
+        };
+        self.failed
+            .borrow()
+            .iter()
+            .filter(|set| set.items.iter().all(is_implied))
+            .min_by_key(|set| set.items.len())
+            .map(|set| set.items.clone())
     }
 
-    fn moved_in(&self, output: &Self::Output) -> BTreeSet<N> {
-        self.solver.moved_in(output)
+    /// The derivation of the failure of exactly `items`, in their order, or `None` when they solve.
+    pub(crate) async fn derivation(&self, items: &[RootItem<N>]) -> Result<Option<String>> {
+        let known = self
+            .failed
+            .borrow()
+            .iter()
+            .find(|set| set.items == items)
+            .map(|set| set.derivation.clone());
+        if known.is_some() {
+            return Ok(known);
+        }
+        Ok(self
+            .record(items)
+            .await?
+            .err()
+            .map(|failure| S::derivation(&failure)))
     }
 
-    fn relaxable(&self, index: usize) -> bool {
-        self.solver.relaxable(index)
+    /// Finds a minimal subset `C` of `candidates` such that `fixed + C` cannot solve (QuickXplain,
+    /// Junker 2004).
+    ///
+    /// `forcing` is a guess of `C`: project requirements of `candidates` in their order. It, then the
+    /// last causes, get a solve until one of them fails. When that one is `C`, no other solve can be
+    /// necessary, and when it is not, `C` is the same.
+    ///
+    /// The caller knows that `fixed + candidates` cannot solve. Minimality holds because one more
+    /// requirement never makes a failed solve succeed. `C` keeps the order of `candidates`.
+    pub(crate) async fn explain(
+        &self,
+        fixed: &[RootItem<N>],
+        candidates: &[RootItem<N>],
+        forcing: &[RootItem<N>],
+    ) -> Result<Explanation<N>> {
+        for guess in self.guesses(candidates, forcing) {
+            if self.guess_fails(&[fixed, &guess].concat()).await? {
+                break;
+            }
+        }
+        let mut chosen = if self.fails(fixed).await? {
+            Vec::new()
+        } else {
+            let all: Vec<usize> = (0..candidates.len()).collect();
+            self.quick_xplain(fixed, candidates, &[], false, &all)
+                .await?
+        };
+        chosen.sort_unstable();
+        let trial = with(fixed, candidates, &chosen);
+        let Some(derivation) = self.derivation(&trial).await? else {
+            return Err(PkgError::Solve(
+                "a failed solve succeeded when it ran again; the solver is not deterministic"
+                    .to_string(),
+            ));
+        };
+        let set: Vec<RootItem<N>> = chosen.iter().map(|&i| candidates[i].clone()).collect();
+        let mut causes = self.causes.borrow_mut();
+        causes.retain(|cause| *cause != set);
+        causes.push_front(set.clone());
+        causes.truncate(MAX_CAUSES);
+        Ok(Explanation { set, derivation })
     }
 
-    fn version_in(&self, output: &Self::Output, index: usize) -> Option<String> {
-        self.solver.version_in(output, index)
+    fn guesses(
+        &self,
+        candidates: &[RootItem<N>],
+        forcing: &[RootItem<N>],
+    ) -> Vec<Vec<RootItem<N>>> {
+        let candidates: BTreeSet<&RootItem<N>> = candidates.iter().collect();
+        let causes = self.causes.borrow();
+        let known = causes
+            .iter()
+            .filter(|cause| cause.iter().all(|item| candidates.contains(item)))
+            .cloned();
+        std::iter::once(forcing.to_vec()).chain(known).collect()
     }
 
-    fn excluding_request(&self, name: &N) -> Option<usize> {
-        self.solver.excluding_request(name)
+    async fn quick_xplain(
+        &self,
+        fixed: &[RootItem<N>],
+        candidates: &[RootItem<N>],
+        base: &[usize],
+        added: bool,
+        remaining: &[usize],
+    ) -> Result<Vec<usize>> {
+        if added && self.fails(&with(fixed, candidates, base)).await? {
+            return Ok(Vec::new());
+        }
+        if remaining.len() <= 1 {
+            return Ok(remaining.to_vec());
+        }
+        let (first, second) = remaining.split_at(remaining.len() / 2);
+        let base_first: Vec<usize> = base.iter().chain(first).copied().collect();
+        let from_second =
+            Box::pin(self.quick_xplain(fixed, candidates, &base_first, true, second)).await?;
+        let base_second: Vec<usize> = base.iter().chain(&from_second).copied().collect();
+        let is_added = !from_second.is_empty();
+        let from_first =
+            Box::pin(self.quick_xplain(fixed, candidates, &base_second, is_added, first)).await?;
+        Ok(from_first.into_iter().chain(from_second).collect())
+    }
+
+    /// The packages of `names` that stay beside the project requirements: each one that solves with
+    /// the ones before it that stay.
+    pub(crate) async fn keep_maximal(&self, names: &[N]) -> Result<Vec<N>> {
+        // This loop only finds answers. The split decides, because a removed name can still stay.
+        // `seen` has the names of the conflicts. A solve of them is much faster than one of `rest`, thus
+        // `rest` gets a solve only when they have no conflict.
+        let mut rest = names.to_vec();
+        let mut seen: BTreeSet<N> = BTreeSet::new();
+        loop {
+            let of_seen: Vec<N> = rest.iter().filter(|n| seen.contains(n)).cloned().collect();
+            let mut items = self.with_project(&of_seen);
+            if of_seen.is_empty() || !self.fails(&items).await? {
+                items = self.with_project(&rest);
+                if !self.fails(&items).await? {
+                    break;
+                }
+            }
+            let Some(conflict) = self
+                .smallest_failed(&items)
+                .filter(|conflict| conflict.len() < self.project + rest.len())
+            else {
+                break;
+            };
+            let named: BTreeSet<N> = conflict
+                .into_iter()
+                .filter_map(|item| match item {
+                    RootItem::Base(name) | RootItem::Pinned(name) => Some(name),
+                    RootItem::Project(_) => None,
+                })
+                .collect();
+            let Some(last) = rest.iter().rposition(|name| named.contains(name)) else {
+                break;
+            };
+            rest.remove(last);
+            seen.extend(named);
+        }
+        let mut kept = Vec::new();
+        self.keep_split(&mut kept, names).await?;
+        Ok(kept)
+    }
+
+    async fn keep_split(&self, kept: &mut Vec<N>, candidates: &[N]) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let trial: Vec<N> = kept.iter().chain(candidates).cloned().collect();
+        if !self.fails(&self.with_project(&trial)).await? {
+            kept.extend_from_slice(candidates);
+            return Ok(());
+        }
+        if candidates.len() > 1 {
+            let (first, second) = candidates.split_at(candidates.len() / 2);
+            Box::pin(self.keep_split(kept, first)).await?;
+            Box::pin(self.keep_split(kept, second)).await?;
+        }
+        Ok(())
+    }
+
+    /// The project requirements in the smallest known conflict of `items`.
+    pub(crate) fn forcing(&self, items: &[RootItem<N>]) -> Vec<RootItem<N>> {
+        self.smallest_failed(items)
+            .into_iter()
+            .flatten()
+            .filter(|item| matches!(item, RootItem::Project(_)))
+            .collect()
+    }
+
+    /// Solves `pinned` at the base versions beside the project requirements that do not force
+    /// `failed` to fail, or alone when they cannot. An explanation asks for many subsets of these
+    /// items, and one solution answers for each of them.
+    pub(crate) async fn solve_unforced(
+        &self,
+        pinned: impl Iterator<Item = N>,
+        failed: &[RootItem<N>],
+    ) -> Result<()> {
+        let forcing = self.forcing(failed);
+        let pins: Vec<RootItem<N>> = pinned.map(RootItem::Pinned).collect();
+        let unforced = self
+            .with_project(&[])
+            .into_iter()
+            .filter(|item| !forcing.contains(item))
+            .chain(pins.iter().cloned())
+            .collect::<Vec<_>>();
+        if self.fails(&unforced).await? {
+            self.fails(&pins).await?;
+        }
+        Ok(())
     }
 }
 
-/// A minimal subset of the candidates that cannot solve with `fixed`, the derivation that the
-/// solver gives for it, and the count of solves that the search used.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Explanation<T> {
-    pub set: Vec<T>,
-    pub derivation: String,
-    pub solves: usize,
+/// The conflict of a solve that explains nothing.
+pub(crate) fn unexplained_conflict(root: ConflictRoot) -> PkgError {
+    PkgError::Conflict(Box::new(SolveConflict::new(
+        root,
+        Vec::new(),
+        String::new(),
+    )))
 }
 
-/// Finds a minimal subset `C` of `candidates` such that `fixed + C` cannot solve (QuickXplain,
-/// Junker 2004). `solve` returns `Ok(None)` when its requirements solve, `Ok(Some(derivation))`
-/// when they cannot, and `Err` on an operational failure, which stops the search.
-///
-/// The caller knows that `fixed + candidates` cannot solve. Minimality holds because one more
-/// requirement never makes a failed solve succeed. `C` keeps the order of `candidates`.
-pub(crate) async fn explain<T: Clone>(
-    fixed: &[T],
-    candidates: &[T],
-    solve: &impl AsyncFn(&[T]) -> Result<Option<String>>,
-) -> Result<Explanation<T>> {
-    let solves = AtomicUsize::new(0);
-    let solve = async |items: &[T]| {
-        solves.fetch_add(1, Ordering::Relaxed);
-        solve(items).await
-    };
-    let mut chosen = if solve(fixed).await?.is_some() {
-        Vec::new()
-    } else {
-        let all: Vec<usize> = (0..candidates.len()).collect();
-        quick_xplain(fixed, candidates, &[], false, &all, &solve).await?
-    };
-    chosen.sort_unstable();
-    let set: Vec<T> = chosen.iter().map(|&i| candidates[i].clone()).collect();
-    let trial = with(fixed, candidates, &chosen);
-    let Some(derivation) = solve(&trial).await? else {
-        return Err(PkgError::Solve(
-            "a failed solve succeeded when it ran again; the solver is not deterministic"
-                .to_string(),
-        ));
-    };
-    Ok(Explanation {
-        set,
-        derivation,
-        solves: solves.into_inner(),
-    })
-}
-
-/// The conflict of a failed solve, or the operational error that stopped its explanation.
-pub(crate) async fn explain_conflict<T: Clone>(
+/// The conflict of `items`, which cannot solve, or the operational error that stopped its
+/// explanation.
+pub(crate) async fn explain_conflict<N: Clone + Ord, S: RootSolver<N>>(
     root: ConflictRoot,
-    fixed: &[T],
-    candidates: &[T],
-    solve: &impl AsyncFn(&[T]) -> Result<Option<String>>,
-    requirement: impl Fn(&T) -> Requirement,
+    facts: &Facts<'_, N, S>,
+    items: &[RootItem<N>],
+    requirement: impl Fn(&RootItem<N>) -> Requirement,
 ) -> PkgError {
-    match explain(fixed, candidates, solve).await {
+    match facts.explain(&[], items, &[]).await {
         Ok(explanation) => PkgError::Conflict(Box::new(SolveConflict::new(
             root,
             explanation.set.iter().map(requirement).collect(),
@@ -173,7 +466,7 @@ pub(crate) async fn explain_conflict<T: Clone>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MoveExplanation<N> {
     pub moved: N,
-    pub explanation: Explanation<RootItem<N>>,
+    pub explanation: Explanation<N>,
     pub pin: Option<(usize, String)>,
 }
 
@@ -186,8 +479,9 @@ pub(crate) enum Settled<O, F, N> {
     NoSolution(F),
 }
 
-/// Solves the `project` requirements with the `base` packages in two passes, and explains each
-/// move. `unused` are the base packages with no project requirement, a subset of `base`.
+/// Solves the project requirements with the `base` packages in two passes, and explains each move
+/// when `explains` is true. `unused` are the base packages with no project requirement, a subset of
+/// `base`.
 ///
 /// - A base package whose project requirement excludes its base version moves by the request.
 ///   No pass pins it, and its move names that requirement.
@@ -197,24 +491,18 @@ pub(crate) enum Settled<O, F, N> {
 /// - Then each base package that pass 2 moved is pinned again, in the order of `base`, and stays
 ///   pinned when the solve still succeeds. The packages that stay moved are an inclusion-minimal
 ///   set of moves, and the last solve that succeeded is the output.
-///
-/// Returns the result and the count of solves.
 pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
-    solver: &S,
-    project: usize,
+    facts: &Facts<'_, N, S>,
     base: &[N],
     unused: &[N],
-) -> Result<(Settled<S::Output, S::Failure, N>, usize)> {
+    explains: bool,
+) -> Result<Settled<S::Output, S::Failure, N>> {
     debug_assert!(
         unused.iter().all(|name| base.contains(name)),
         "each unused package is a base package"
     );
-    let solver = Counted {
-        solver,
-        solves: AtomicUsize::new(0),
-    };
-    let fails = async |items: &[RootItem<N>]| solver.fails(items).await;
-    let project_items = || (0..project).map(RootItem::Project);
+    let solver = facts.solver;
+    let project_items = || (0..facts.project).map(RootItem::Project);
 
     let requested: BTreeMap<&N, usize> = base
         .iter()
@@ -225,9 +513,9 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
         .filter(|name| !requested.contains_key(name))
         .collect();
     let mut found: BTreeMap<&N, MoveExplanation<N>> = BTreeMap::new();
-    for (&name, &index) in &requested {
+    for (&name, &index) in requested.iter().filter(|_| explains) {
         let items = [RootItem::Pinned(name.clone()), RootItem::Project(index)];
-        let Some(derivation) = fails(&items).await? else {
+        let Some(derivation) = facts.derivation(&items).await? else {
             return Err(PkgError::Solve(
                 "a request that excludes a base version solved with that version".to_string(),
             ));
@@ -235,7 +523,6 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
         let explanation = Explanation {
             set: vec![RootItem::Project(index)],
             derivation,
-            solves: 1,
         };
         found.insert(
             name,
@@ -254,70 +541,86 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
                 .map(|name| RootItem::Pinned((*name).clone())),
         )
         .collect();
-    let pass1_failure = match solver.solve(&pass1, None).await? {
-        Ok(output) => {
-            reported(&solver, base, &output, &found)?;
-            let moves = in_base_order(base, found);
-            return Ok((
-                Settled::Solved { output, moves },
-                solver.solves.into_inner(),
-            ));
-        }
-        Err(failure) => failure,
-    };
-    if pinnable.is_empty() {
-        // Each unused package is pinnable, thus pass 2 has the same items as pass 1.
-        return Ok((
-            Settled::NoSolution(pass1_failure),
-            solver.solves.into_inner(),
-        ));
+    // Without a package to pin, pass 2 has the items of pass 1.
+    if !pinnable.is_empty()
+        && let Some(output) = facts.attempt(&pass1).await?
+    {
+        reported(solver, base, &output, &requested.into_keys().collect())?;
+        let moves = in_base_order(base, found);
+        return Ok(Settled::Solved { output, moves });
     }
-    let pass2: Vec<RootItem<N>> = project_items()
-        .chain(unused.iter().cloned().map(RootItem::Base))
-        .collect();
-    let mut output = match solver.solve(&pass2, None).await? {
+    let pass2: Vec<RootItem<N>> = facts.with_project(unused);
+    let mut output = match facts.run(&pass2).await? {
         Ok(output) => output,
-        Err(failure) => return Ok((Settled::NoSolution(failure), solver.solves.into_inner())),
+        Err(failure) => return Ok(Settled::NoSolution(failure)),
     };
 
     let unused_set: BTreeSet<&N> = unused.iter().collect();
-    let first_moves = solver.moved_in(&output);
-    let candidates: Vec<&N> = pinnable
+    let first_moves = moved_in(solver, &output);
+    let (candidates, unmoved): (Vec<&N>, Vec<&N>) = pinnable
         .iter()
         .copied()
-        .filter(|n| first_moves.contains(n))
-        .collect();
-    let mut kept: BTreeSet<&N> = pinnable
-        .iter()
-        .copied()
-        .filter(|n| !first_moves.contains(n))
-        .collect();
+        .partition(|n| first_moves.contains(n));
+    let mut kept: BTreeSet<&N> = unmoved.into_iter().collect();
     let mut moved: Vec<&N> = Vec::new();
+    let mut forcing: Vec<Vec<RootItem<N>>> = Vec::new();
+    // Most moves have the cause of the move before them. `cause` is only a guess of the next set to
+    // solve, and it starts with the project requirements that pass 1 cannot have.
+    let mut cause = facts.forcing(&pass1);
     for (index, candidate) in candidates.iter().enumerate() {
-        if moved.is_empty() && index + 1 == candidates.len() {
-            // Each earlier candidate stays pinned, thus the trial has the items of pass 1, which
-            // failed.
-            moved.push(candidate);
-            continue;
-        }
-        let by_name = moved
+        let by_name: Vec<RootItem<N>> = moved
             .iter()
             .chain(&candidates[index + 1..])
             .filter(|n| unused_set.contains(**n))
-            .map(|n| RootItem::Base((*n).clone()));
+            .map(|n| RootItem::Base((*n).clone()))
+            .collect();
         let pinned = base
             .iter()
             .filter(|n| kept.contains(n) || n == candidate)
             .cloned()
             .map(RootItem::Pinned);
-        let items: Vec<RootItem<N>> = project_items().chain(pinned).chain(by_name).collect();
-        match solver.solve(&items, None).await? {
-            Ok(trial) => {
-                kept.insert(candidate);
-                output = trial;
-            }
-            Err(_) => moved.push(candidate),
+        let items: Vec<RootItem<N>> = project_items()
+            .chain(pinned)
+            .chain(by_name.iter().cloned())
+            .collect();
+        let pin = RootItem::Pinned((*candidate).clone());
+        if facts.smallest_failed(&items).is_none() {
+            let guess: Vec<RootItem<N>> = std::iter::once(pin.clone())
+                .chain(by_name)
+                .chain(cause.iter().cloned())
+                .collect();
+            facts.guess_fails(&guess).await?;
         }
+        if let Some(trial) = facts.attempt(&items).await? {
+            kept.insert(candidate);
+            output = trial;
+        } else {
+            moved.push(candidate);
+            cause = facts
+                .smallest_failed(&items)
+                .into_iter()
+                .flatten()
+                .filter(|item| *item != pin && !matches!(item, RootItem::Base(_)))
+                .collect();
+            forcing.push(facts.forcing(&items));
+        }
+    }
+    reported(
+        solver,
+        base,
+        &output,
+        &requested.into_keys().chain(moved.iter().copied()).collect(),
+    )?;
+    if !explains {
+        return Ok(Settled::Solved {
+            output,
+            moves: Vec::new(),
+        });
+    }
+    if !moved.is_empty() {
+        facts
+            .solve_unforced(pinnable.iter().copied().cloned(), &pass1)
+            .await?;
     }
 
     // The project and `kept` solve, and `kept` with the pin of a moved package cannot solve
@@ -339,10 +642,10 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
     };
     let mut explanations = Vec::with_capacity(moved.len());
     let mut forced: BTreeMap<usize, Vec<&N>> = BTreeMap::new();
-    for package in &moved {
+    for (package, forcing) in moved.iter().zip(forcing) {
         let mut fixed = vec![RootItem::Pinned((*package).clone())];
         fixed.extend(moved_by_name(&[package]));
-        let explanation = explain(&fixed, &kept_items, &fails).await?;
+        let explanation = facts.explain(&fixed, &kept_items, &forcing).await?;
         let mut project_set = explanation.set.iter().filter_map(|item| match item {
             RootItem::Project(index) => Some(*index),
             RootItem::Base(_) | RootItem::Pinned(_) => None,
@@ -370,7 +673,7 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
             index,
             newer_than: None,
         };
-        while let Ok(solved) = solver.solve(&items, Some(&relaxed)).await? {
+        while let Ok(solved) = facts.solve(&items, Some(&relaxed)).await? {
             let Some(version) = solver.version_in(&solved, index) else {
                 break;
             };
@@ -400,27 +703,34 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
             },
         );
     }
-    reported(&solver, base, &output, &found)?;
     let moves = in_base_order(base, found);
-    Ok((
-        Settled::Solved { output, moves },
-        solver.solves.into_inner(),
-    ))
+    Ok(Settled::Solved { output, moves })
 }
 
-/// Gives an error when `output` moves a base package that `found` does not report. Each pin
-/// keeps its package at the base version, thus only a pin that admits another version, or a
-/// solver that does not obey a pin, gives this error.
+/// The base packages whose version in `output` differs from their base version.
+fn moved_in<N: Ord, S: RootSolver<N>>(solver: &S, output: &S::Output) -> BTreeSet<N> {
+    solver
+        .base_in(output)
+        .into_iter()
+        .filter_map(|item| match item {
+            RootItem::Base(name) => Some(name),
+            RootItem::Project(_) | RootItem::Pinned(_) => None,
+        })
+        .collect()
+}
+
+/// Gives an error when `output` moves a base package that is not in `moved`. Each pin keeps its
+/// package at the base version, thus only a pin that admits another version, or a solver that does
+/// not obey a pin, gives this error.
 fn reported<N: Ord, S: RootSolver<N>>(
     solver: &S,
     base: &[N],
     output: &S::Output,
-    found: &BTreeMap<&N, MoveExplanation<N>>,
+    moved: &BTreeSet<&N>,
 ) -> Result<()> {
-    let silent: Vec<String> = solver
-        .moved_in(output)
+    let silent: Vec<String> = moved_in(solver, output)
         .iter()
-        .filter(|name| base.contains(name) && !found.contains_key(name))
+        .filter(|name| base.contains(name) && !moved.contains(name))
         .map(S::name)
         .collect();
     if silent.is_empty() {
@@ -446,69 +756,58 @@ fn with<T: Clone>(fixed: &[T], candidates: &[T], indices: &[usize]) -> Vec<T> {
     trial
 }
 
-async fn quick_xplain<T: Clone>(
-    fixed: &[T],
-    candidates: &[T],
-    base: &[usize],
-    added: bool,
-    remaining: &[usize],
-    solve: &impl AsyncFn(&[T]) -> Result<Option<String>>,
-) -> Result<Vec<usize>> {
-    if added && solve(&with(fixed, candidates, base)).await?.is_some() {
-        return Ok(Vec::new());
-    }
-    if remaining.len() <= 1 {
-        return Ok(remaining.to_vec());
-    }
-    let (first, second) = remaining.split_at(remaining.len() / 2);
-    let base_first: Vec<usize> = base.iter().chain(first).copied().collect();
-    let from_second = Box::pin(quick_xplain(
-        fixed,
-        candidates,
-        &base_first,
-        true,
-        second,
-        solve,
-    ))
-    .await?;
-    let base_second: Vec<usize> = base.iter().chain(&from_second).copied().collect();
-    let from_first = Box::pin(quick_xplain(
-        fixed,
-        candidates,
-        &base_second,
-        !from_second.is_empty(),
-        first,
-        solve,
-    ))
-    .await?;
-    Ok(from_first.into_iter().chain(from_second).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
 
     use super::*;
 
-    /// A fake solver: a set of requirements fails when it holds each member of a conflict.
-    fn fake(conflicts: &[&[u32]], items: &[u32]) -> Option<String> {
+    /// The derivation of a set of requirements that holds each member of a conflict.
+    fn conflict_in<'c>(conflicts: &[&'c [u32]], items: &[u32]) -> Option<&'c [u32]> {
         conflicts
             .iter()
+            .copied()
             .find(|conflict| conflict.iter().all(|member| items.contains(member)))
-            .map(|conflict| format!("conflict {conflict:?}"))
     }
 
-    fn run(fixed: &[u32], candidates: &[u32], conflicts: &[&[u32]]) -> Explanation<u32> {
-        let calls = Cell::new(0);
-        let solve = async |items: &[u32]| -> Result<Option<String>> {
-            calls.set(calls.get() + 1);
-            Ok(fake(conflicts, items))
+    fn now<T>(future: impl Future<Output = T>) -> T {
+        futures_util::FutureExt::now_or_never(future).expect("the fake solve never waits")
+    }
+
+    fn pins(names: &[u32]) -> Vec<RootItem<u32>> {
+        names.iter().copied().map(RootItem::Pinned).collect()
+    }
+
+    struct Explained {
+        set: Vec<u32>,
+        derivation: String,
+        solves: usize,
+    }
+
+    fn run(fixed: &[u32], candidates: &[u32], conflicts: &[&[u32]]) -> Explained {
+        let base: Vec<u32> = fixed.iter().chain(candidates).copied().collect();
+        let fake = Fake {
+            base: &base,
+            conflicts,
+            uv_moves: &base,
+            ..Fake::default()
         };
-        let explanation = futures_util::FutureExt::now_or_never(explain(fixed, candidates, &solve))
-            .expect("the fake solve never waits")
-            .expect("explain");
-        assert_eq!(explanation.solves, calls.get());
-        explanation
+        let facts = Facts::new(&fake, 0);
+        let explanation =
+            now(facts.explain(&pins(fixed), &pins(candidates), &[])).expect("explain");
+        assert_eq!(facts.solves(), fake.calls.get());
+        Explained {
+            set: explanation
+                .set
+                .into_iter()
+                .map(|item| match item {
+                    RootItem::Pinned(name) => name,
+                    RootItem::Project(_) | RootItem::Base(_) => panic!("a pin"),
+                })
+                .collect(),
+            derivation: explanation.derivation,
+            solves: facts.solves(),
+        }
     }
 
     #[test]
@@ -527,18 +826,13 @@ mod tests {
     #[test]
     fn result_is_minimal_when_conflicts_overlap() {
         let got = run(&[], &[1, 2, 3, 4, 5, 6], &[&[1, 2, 3], &[2, 5]]);
-        let derivation = fake(&[&[1, 2, 3], &[2, 5]], &got.set).expect("the set fails");
-        assert!(got.set == vec![2, 5] || got.set == vec![1, 2, 3], "{got:?}");
+        assert!(got.set == [2, 5] || got.set == [1, 2, 3], "{:?}", got.set);
         for skip in 0..got.set.len() {
             let mut smaller = got.set.clone();
             smaller.remove(skip);
-            assert_eq!(
-                fake(&[&[1, 2, 3], &[2, 5]], &smaller),
-                None,
-                "not minimal: {got:?}"
-            );
+            assert_eq!(conflict_in(&[&[1, 2, 3], &[2, 5]], &smaller), None);
         }
-        assert_eq!(got.derivation, derivation);
+        assert_eq!(got.derivation, format!("conflict {:?}", got.set));
     }
 
     #[test]
@@ -552,7 +846,7 @@ mod tests {
         let got = run(&[100], &[1, 2, 3], &[&[100]]);
         assert!(got.set.is_empty());
         assert_eq!(got.derivation, "conflict [100]");
-        assert_eq!(got.solves, 2);
+        assert_eq!(got.solves, 1);
     }
 
     #[test]
@@ -596,19 +890,33 @@ mod tests {
         not_relaxable: &'a [usize],
         excluding: &'a [(u32, usize)],
         network_error: bool,
+        /// A failure names no package.
+        names_nothing: bool,
+        /// Packages that each failure names beside its conflict.
+        also_named: &'a [u32],
+        /// A solution does not hold these base packages.
+        absent: &'a [u32],
         calls: Cell<usize>,
         relaxed_calls: Cell<usize>,
     }
 
+    struct FakeFailure {
+        derivation: String,
+        named: BTreeSet<u32>,
+    }
+
+    /// The package of each project requirement of the fakes.
+    const PROJECT: [u32; 4] = [100, 101, 102, 103];
+
     impl RootSolver<u32> for Fake<'_> {
         type Output = Vec<u32>;
-        type Failure = String;
+        type Failure = FakeFailure;
 
         async fn solve(
             &self,
             items: &[RootItem<u32>],
             relaxed: Option<&Relaxed>,
-        ) -> Result<std::result::Result<Vec<u32>, String>> {
+        ) -> Result<std::result::Result<Vec<u32>, FakeFailure>> {
             self.calls.set(self.calls.get() + 1);
             if relaxed.is_some() {
                 self.relaxed_calls.set(self.relaxed_calls.get() + 1);
@@ -635,8 +943,12 @@ mod tests {
                 })
                 .collect();
             keys.sort_unstable();
-            if let Some(derivation) = fake(self.conflicts, &keys) {
-                return Ok(Err(derivation));
+            if let Some(conflict) = conflict_in(self.conflicts, &keys) {
+                let named = conflict.iter().filter(|_| !self.names_nothing);
+                return Ok(Err(FakeFailure {
+                    derivation: format!("conflict {conflict:?}"),
+                    named: named.chain(self.also_named).copied().collect(),
+                }));
             }
             if let Some(relaxed) = relaxed {
                 let newer_than: Option<u32> = relaxed
@@ -650,34 +962,52 @@ mod tests {
                     .flat_map(|(_, versions)| versions.iter().copied())
                     .find(|version| newer_than.is_none_or(|newer| *version > newer))
                 else {
-                    return Ok(Err("no newer version".to_string()));
+                    return Ok(Err(FakeFailure {
+                        derivation: "no newer version".to_string(),
+                        named: BTreeSet::new(),
+                    }));
                 };
                 keys.push(10_000 + version);
             }
             Ok(Ok(keys))
         }
 
-        fn derivation(failure: String) -> String {
-            failure
+        fn derivation(failure: &FakeFailure) -> String {
+            failure.derivation.clone()
+        }
+
+        fn named_in(failure: &FakeFailure) -> BTreeSet<u32> {
+            failure.named.clone()
+        }
+
+        fn requested(&self, index: usize) -> Option<&u32> {
+            PROJECT.get(index)
         }
 
         fn name(name: &u32) -> String {
             name.to_string()
         }
 
-        fn moved_in(&self, keys: &Vec<u32>) -> BTreeSet<u32> {
-            let moved: BTreeSet<u32> = if keys.iter().all(|key| *key >= 100) {
-                self.uv_moves.iter().copied().collect()
-            } else {
-                self.base
-                    .iter()
-                    .copied()
-                    .filter(|n| !keys.contains(n))
-                    .collect()
+        fn base_in(&self, keys: &Vec<u32>) -> Vec<RootItem<u32>> {
+            let has_pins = keys.iter().any(|key| *key < 100);
+            let is_moved = |name: &u32| {
+                self.inexact.contains(name)
+                    || if has_pins {
+                        !keys.contains(name)
+                    } else {
+                        self.uv_moves.contains(name)
+                    }
             };
-            moved
-                .into_iter()
-                .chain(self.inexact.iter().copied())
+            self.base
+                .iter()
+                .filter(|name| !self.absent.contains(name))
+                .map(|name| {
+                    if is_moved(name) {
+                        RootItem::Base(*name)
+                    } else {
+                        RootItem::Pinned(*name)
+                    }
+                })
                 .collect()
         }
 
@@ -705,19 +1035,17 @@ mod tests {
         fake: &Fake<'_>,
         project: usize,
         unused: &[u32],
-    ) -> (Settled<Vec<u32>, String, u32>, usize) {
-        let (settled, solves) =
-            futures_util::FutureExt::now_or_never(settle(fake, project, fake.base, unused))
-                .expect("the fake solve never waits")
-                .expect("settle");
-        assert_eq!(solves, fake.calls.get());
-        (settled, solves)
+    ) -> (Settled<Vec<u32>, FakeFailure, u32>, usize) {
+        let facts = Facts::new(fake, project);
+        let settled = now(settle(&facts, fake.base, unused, true)).expect("settle");
+        assert_eq!(facts.solves(), fake.calls.get());
+        (settled, facts.solves())
     }
 
-    fn moves(settled: &Settled<Vec<u32>, String, u32>) -> &[MoveExplanation<u32>] {
+    fn moves(settled: &Settled<Vec<u32>, FakeFailure, u32>) -> &[MoveExplanation<u32>] {
         match settled {
             Settled::Solved { moves, .. } => moves,
-            Settled::NoSolution(failure) => panic!("no solution: {failure}"),
+            Settled::NoSolution(failure) => panic!("no solution: {}", failure.derivation),
         }
     }
 
@@ -767,7 +1095,7 @@ mod tests {
         );
         match &settled {
             Settled::Solved { output, .. } => assert_eq!(output, &vec![2, 3, 100]),
-            Settled::NoSolution(failure) => panic!("{failure}"),
+            Settled::NoSolution(failure) => panic!("{}", failure.derivation),
         }
     }
 
@@ -785,6 +1113,40 @@ mod tests {
         let got = moves(&settled);
         assert_eq!(got.iter().map(|m| m.moved).collect::<Vec<_>>(), [3]);
         assert_eq!(got[0].explanation.set, vec![RootItem::Project(0)]);
+    }
+
+    #[test]
+    fn a_move_does_not_get_the_cause_of_the_move_before_it() {
+        let causes = |conflicts: &[&[u32]], uv_moves: &[u32]| {
+            let fake = Fake {
+                base: &[1, 2, 3],
+                conflicts,
+                uv_moves,
+                ..Fake::default()
+            };
+            let (settled, _) = run_settle(&fake, 1, &[1, 2, 3]);
+            let causes: Vec<_> = moves(&settled)
+                .iter()
+                .map(|m| (m.moved, m.explanation.set.clone()))
+                .collect();
+            causes
+        };
+        let request = RootItem::Project(0);
+        // The cause of the move before is too small, then too large: `[1, 3, 100]` also fails.
+        assert_eq!(
+            causes(&[&[1, 100], &[2, 3, 100]], &[1, 3]),
+            [
+                (1, vec![request.clone()]),
+                (3, vec![request.clone(), RootItem::Pinned(2)])
+            ]
+        );
+        assert_eq!(
+            causes(&[&[1, 2, 100], &[3, 100]], &[2, 3]),
+            [
+                (2, vec![request.clone(), RootItem::Pinned(1)]),
+                (3, vec![request])
+            ]
+        );
     }
 
     #[test]
@@ -880,9 +1242,9 @@ mod tests {
         );
         // The solve that finds `9`, and the solve that finds no newer version.
         assert_eq!(fake.relaxed_calls.get(), 2);
-        // Pass 1, pass 2, three trials to pin again, the three searches, and the pin search.
-        let searches: usize = got.iter().map(|m| m.explanation.solves).sum();
-        assert_eq!(solves, 2 + 3 + searches + 2);
+        // Pass 1 and the set that its failure names, pass 2, a guess for each move but the first,
+        // the base alone, the derivation of the first move, and the pin search.
+        assert_eq!(solves, 2 + 1 + 2 + 1 + 1 + 2);
     }
 
     #[test]
@@ -929,8 +1291,7 @@ mod tests {
             excluding: &[(1, 0)],
             ..Fake::default()
         };
-        let result = futures_util::FutureExt::now_or_never(settle(&fake, 1, fake.base, &[]))
-            .expect("the fake solve never waits");
+        let result = now(settle(&Facts::new(&fake, 1), fake.base, &[], true));
         assert!(
             matches!(&result, Err(PkgError::Solve(message))
                 if message == "a request that excludes a base version solved with that version"),
@@ -940,8 +1301,7 @@ mod tests {
     }
 
     fn settle_error(fake: &Fake<'_>, unused: &[u32]) -> PkgError {
-        futures_util::FutureExt::now_or_never(settle(fake, 1, fake.base, unused))
-            .expect("the fake solve never waits")
+        now(settle(&Facts::new(fake, 1), fake.base, unused, true))
             .err()
             .expect("settle gives an error")
     }
@@ -1003,8 +1363,9 @@ mod tests {
         let (settled, solves) = run_settle(&fake, 1, &[1, 2]);
         let got = moves(&settled);
         assert_eq!(got.iter().map(|m| m.moved).collect::<Vec<_>>(), [1]);
-        // Pass 1, pass 2, the search, and the 2 solves of the pin search.
-        assert_eq!(solves, 2 + got[0].explanation.solves + 2);
+        // Pass 1 and the set that its failure names, pass 2, the base alone, the derivation, and
+        // the 2 solves of the pin search.
+        assert_eq!(solves, 2 + 1 + 1 + 1 + 2);
     }
 
     #[test]
@@ -1016,10 +1377,11 @@ mod tests {
         };
         let (settled, solves) = run_settle(&fake, 1, &[1]);
         match settled {
-            Settled::NoSolution(failure) => assert_eq!(failure, "conflict [100]"),
+            Settled::NoSolution(failure) => assert_eq!(failure.derivation, "conflict [100]"),
             Settled::Solved { .. } => panic!("pass 2 has no solution"),
         }
-        assert_eq!(solves, 2);
+        // Pass 1 and the set that its failure names, and pass 2.
+        assert_eq!(solves, 3);
     }
 
     #[test]
@@ -1040,8 +1402,7 @@ mod tests {
             network_error: true,
             ..Fake::default()
         };
-        let result = futures_util::FutureExt::now_or_never(settle(&fake, 1, fake.base, &[1]))
-            .expect("the fake solve never waits");
+        let result = now(settle(&Facts::new(&fake, 1), fake.base, &[1], true));
         assert!(matches!(result, Err(PkgError::Network { .. })));
         assert_eq!(fake.calls.get(), 1);
     }
@@ -1054,11 +1415,11 @@ mod tests {
             base: &[1],
             ..Fake::default()
         };
-        let _ = futures_util::FutureExt::now_or_never(settle(&fake, 1, fake.base, &[2]));
+        settle_error(&fake, &[2]);
     }
 
     #[test]
-    fn moves_cost_grows_with_log_of_the_base() {
+    fn moves_of_one_cause_share_its_search() {
         let base: Vec<u32> = (0..90).collect();
         let fake = Fake {
             base: &base,
@@ -1069,43 +1430,181 @@ mod tests {
         };
         let (settled, solves) = run_settle(&fake, 4, &base);
         assert_eq!(moves(&settled).len(), 2);
-        // Pass 1, pass 2, 2 trials, 2 searches over 92 candidates (4 project requirements and 88
-        // kept pins) of at most 2 log2(92) + 2 solves each, and the 2 solves of the pin search.
-        assert!(solves <= 2 + 2 + 2 * 16 + 2, "{solves} solves");
+        // Pass 1 and the set that its failure names, pass 2, the guess of the second move, the base
+        // alone, the derivation of the first move, and the pin search.
+        assert_eq!(solves, 2 + 1 + 1 + 1 + 1 + 2);
+
+        // Without a name in a failure: at most 2 log2(92) + 2 solves for each of the 2 searches.
+        let fake = Fake {
+            names_nothing: true,
+            calls: Cell::new(0),
+            ..fake
+        };
+        let (_, solves) = run_settle(&fake, 4, &base);
+        assert!(solves <= 2 + 2 + 2 + 1 + 2 * 16 + 2, "{solves} solves");
+    }
+
+    /// Each failure names the pins of 90 to 95, thus the cause of a trial is too large, and only the
+    /// causes that `explain` found are exact.
+    #[test]
+    fn the_last_causes_are_the_first_guesses() {
+        let base: Vec<u32> = (0..99).collect();
+        let solves_of = |kept: &[u32]| {
+            let conflicts: Vec<Vec<u32>> = kept
+                .iter()
+                .zip(1..)
+                .map(|(k, m)| vec![m, *k, 100])
+                .collect();
+            let conflicts: Vec<&[u32]> = conflicts.iter().map(Vec::as_slice).collect();
+            let uv_moves: Vec<u32> = (1..).take(kept.len()).collect();
+            let fake = Fake {
+                base: &base,
+                conflicts: &conflicts,
+                uv_moves: &uv_moves,
+                also_named: &[90, 91, 92, 93, 94, 95],
+                ..Fake::default()
+            };
+            let (settled, solves) = run_settle(&fake, 1, &base);
+            for (found, kept) in moves(&settled).iter().zip(kept) {
+                assert_eq!(
+                    found.explanation.set,
+                    vec![RootItem::Project(0), RootItem::Pinned(*kept)]
+                );
+            }
+            assert_eq!(moves(&settled).len(), kept.len());
+            solves
+        };
+        let one_more = |kept: &[u32]| solves_of(kept) - solves_of(&kept[..kept.len() - 1]);
+        // The guess of the trial, the derivation, and the guesses of `explain`: 4 causes at most, thus the
+        // cause of the first move is found after 3 other ones and not after 4.
+        assert_eq!(one_more(&[90, 91, 92, 93, 90]), 10);
+        assert_eq!(one_more(&[90, 91, 92, 93, 94, 90]), 15);
+        assert_eq!(one_more(&[90, 91, 92, 93, 94]), 18);
+    }
+
+    #[test]
+    fn two_requests_that_force_each_move_share_the_solve_of_the_pins() {
+        // Requirement 1 also excludes the pins of the moves, thus only the pins alone solve.
+        let fake = Fake {
+            base: &[1, 2, 3, 4, 5],
+            conflicts: &[
+                &[1, 100],
+                &[1, 101],
+                &[2, 100],
+                &[2, 101],
+                &[3, 100],
+                &[3, 101],
+            ],
+            uv_moves: &[1, 2, 3],
+            not_relaxable: &[0, 1],
+            ..Fake::default()
+        };
+        let (settled, solves) = run_settle(&fake, 2, &[1, 2, 3, 4, 5]);
+        let got = moves(&settled);
+        assert_eq!(got.len(), 3);
+        assert!(got.iter().all(|found| found.explanation.set.len() == 1));
+        assert_eq!(solves, 9);
     }
 
     #[test]
     fn an_operational_error_stops_the_search() {
-        let solve = async |items: &[u32]| -> Result<Option<String>> {
-            if items.len() < 3 {
-                Err(PkgError::Network {
-                    target: "pypi".to_string(),
-                    detail: "connection refused".to_string(),
-                })
-            } else {
-                Ok(fake(&[&[1, 2]], items))
-            }
+        let fake = Fake {
+            base: &[1, 2, 3, 4],
+            network_error: true,
+            ..Fake::default()
         };
-        let err = futures_util::FutureExt::now_or_never(explain(&[], &[1, 2, 3, 4], &solve))
-            .expect("the fake solve never waits")
-            .expect_err("the error must stop explain");
-        assert!(matches!(err, PkgError::Network { .. }), "got: {err}");
+        let facts = Facts::new(&fake, 0);
+        let result = now(facts.explain(&[], &pins(&[1, 2, 3, 4]), &[]));
+        assert!(matches!(result, Err(PkgError::Network { .. })));
+        assert_eq!(facts.solves(), 1);
+        assert!(facts.satisfied.borrow().is_empty() && facts.failed.borrow().is_empty());
+    }
+
+    /// Whether `asked` fails, and the count of solves that the answer cost.
+    fn ask(facts: &Facts<'_, u32, Fake<'_>>, asked: &[RootItem<u32>]) -> (bool, usize) {
+        let before = facts.solves();
+        let fails = now(facts.fails(asked)).expect("an answer");
+        (fails, facts.solves() - before)
     }
 
     #[test]
-    fn a_set_that_solves_again_is_an_error() {
-        let flips = Cell::new(0);
-        let solve = async |items: &[u32]| -> Result<Option<String>> {
-            flips.set(flips.get() + 1);
-            if items.is_empty() || flips.get() >= 3 {
-                Ok(None)
-            } else {
-                Ok(fake(&[&[1]], items))
-            }
+    fn a_solution_answers_only_for_what_it_holds() {
+        use RootItem::{Base, Pinned, Project};
+        let fake = Fake {
+            base: &[1, 2, 3],
+            absent: &[3],
+            ..Fake::default()
         };
-        let err = futures_util::FutureExt::now_or_never(explain(&[], &[1, 2], &solve))
-            .expect("the fake solve never waits")
-            .expect_err("a non-deterministic solver must be an error");
-        assert!(matches!(err, PkgError::Solve(_)), "got: {err}");
+        let known = [Project(0), Pinned(1)];
+        for (asked, solves) in [
+            (vec![Project(0), Base(1), Base(2)], 0),
+            (vec![Pinned(1), Base(2)], 0),
+            // The solution has 2 in another version, no 3, and not the requirement 1.
+            (vec![Project(0), Pinned(2)], 1),
+            (vec![Project(0), Base(3)], 1),
+            (vec![Project(1)], 1),
+        ] {
+            let facts = Facts::new(&fake, 2);
+            assert_eq!(ask(&facts, &known), (false, 1));
+            assert_eq!(ask(&facts, &asked), (false, solves), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_set_answers_only_for_a_stronger_set() {
+        use RootItem::{Base, Pinned, Project};
+        let fake = Fake {
+            base: &[1, 2, 3],
+            conflicts: &[&[100]],
+            names_nothing: true,
+            ..Fake::default()
+        };
+        for (known, asked, solves) in [
+            (
+                [Project(0), Base(1)],
+                vec![Pinned(2), Base(1), Project(0)],
+                0,
+            ),
+            ([Project(0), Base(1)], vec![Project(0), Pinned(1)], 0),
+            ([Project(0), Base(1)], vec![Project(0), Pinned(2)], 1),
+            ([Project(0), Pinned(1)], vec![Project(0), Base(1)], 1),
+            ([Project(0), Pinned(1)], vec![Project(0)], 1),
+        ] {
+            let facts = Facts::new(&fake, 1);
+            assert_eq!(ask(&facts, &known), (true, 1));
+            assert_eq!(ask(&facts, &asked), (true, solves), "{known:?} {asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_relaxed_solve_leaves_no_answer() {
+        let fake = Fake {
+            base: &[1],
+            relaxed: &[(0, &[5])],
+            ..Fake::default()
+        };
+        let facts = Facts::new(&fake, 1);
+        for (newer_than, solves) in [(None, true), (Some("5".to_string()), false)] {
+            let relaxed = Relaxed {
+                index: 0,
+                newer_than,
+            };
+            let solved = now(facts.solve(&[RootItem::Project(0)], Some(&relaxed))).expect("solve");
+            assert_eq!(solved.is_ok(), solves);
+        }
+        assert!(facts.satisfied.borrow().is_empty() && facts.failed.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_set_that_solves_is_an_error() {
+        let fake = Fake {
+            base: &[1],
+            ..Fake::default()
+        };
+        let result = now(Facts::new(&fake, 0).explain(&[], &pins(&[1]), &[]));
+        assert!(
+            matches!(&result, Err(PkgError::Solve(message)) if message.contains("not deterministic")),
+            "{result:?}"
+        );
     }
 }

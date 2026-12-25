@@ -1,5 +1,7 @@
 mod conda;
 mod explain;
+#[cfg(test)]
+mod explain_random;
 mod hint;
 mod host;
 mod pypi;
@@ -106,6 +108,13 @@ struct SolvedPlatformPackages {
     pypi: Vec<PypiPackageData>,
 }
 
+/// What a solve does to the base.
+#[derive(Default)]
+struct Changes {
+    dropped: Vec<Dropped>,
+    moved: Vec<Moved>,
+}
+
 pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
     validate_named_env_output_paths(
         &request.output_lock_path,
@@ -131,8 +140,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
 
     let gateway = build_gateway(cache_dir)?;
 
-    let mut dropped = Vec::new();
-    let mut moved = Vec::new();
+    let mut changes = Changes::default();
 
     let solver = ProjectSolver {
         gateway: &gateway,
@@ -148,8 +156,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
             "default",
             &request.manifest.default_conda,
             &request.manifest.default_pypi,
-            &mut dropped,
-            &mut moved,
+            &mut changes,
         )
         .await?;
 
@@ -157,7 +164,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         base_lock.environment("tools").is_some() || !request.manifest.tools_conda.is_empty();
     let tools_solved = if include_tools {
         solver
-            .tools(&request.manifest.tools_conda, &mut dropped, &mut moved)
+            .tools(&request.manifest.tools_conda, Some(&mut changes))
             .await?
     } else {
         BTreeMap::new()
@@ -171,8 +178,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
                 env_name,
                 &env_manifest.conda,
                 &env_manifest.pypi,
-                &mut dropped,
-                &mut moved,
+                &mut changes,
             )
             .await?;
 
@@ -206,8 +212,8 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
             .map(|target| target.data.subdir.to_string())
             .collect(),
         envs,
-        dropped,
-        moved,
+        dropped: changes.dropped,
+        moved: changes.moved,
     })
 }
 
@@ -229,11 +235,10 @@ impl ProjectSolver<'_> {
         env_name: &str,
         requested_conda: &[rattler_conda_types::MatchSpec],
         requested_pypi: &[pep508_rs::Requirement],
-        dropped: &mut Vec<Dropped>,
-        moved: &mut Vec<Moved>,
+        changes: &mut Changes,
     ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
         match self
-            .env(env_name, requested_conda, requested_pypi, dropped, moved)
+            .env(env_name, requested_conda, requested_pypi, Some(changes))
             .await
         {
             Ok(solved) => Ok(solved),
@@ -243,14 +248,14 @@ impl ProjectSolver<'_> {
         }
     }
 
-    /// Solves `default` or a named environment, which starts from `default` of the base.
+    /// Solves `default` or a named environment, which starts from `default` of the base. Without
+    /// `changes`, the solve explains nothing, and its packages are the same.
     async fn env(
         &self,
         env_name: &str,
         requested_conda: &[rattler_conda_types::MatchSpec],
         requested_pypi: &[pep508_rs::Requirement],
-        dropped: &mut Vec<Dropped>,
-        moved: &mut Vec<Moved>,
+        mut changes: Option<&mut Changes>,
     ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
         let mut solved = BTreeMap::new();
         let base_indexes = base_indexes(self.base_lock);
@@ -274,6 +279,7 @@ impl ProjectSolver<'_> {
                     base_records: &base_conda,
                     previous_records: previous_conda,
                     requested: requested_conda,
+                    explains: changes.is_some(),
                 },
             )
             .await?;
@@ -288,8 +294,10 @@ impl ProjectSolver<'_> {
                 }
             }
 
-            dropped.extend(conda_out.dropped);
-            moved.extend(conda_out.moved);
+            if let Some(changes) = &mut changes {
+                changes.dropped.extend(conda_out.dropped);
+                changes.moved.extend(conda_out.moved);
+            }
 
             let base_python = find_python_version(&base_conda);
             let solved_python = find_python_version(&conda_out.records);
@@ -316,10 +324,13 @@ impl ProjectSolver<'_> {
                         .is_none_or(|minor| Some(minor) == python_minor(&base_conda)),
                     requested: requested_pypi,
                     cache_dir: self.cache_dir,
+                    explains: changes.is_some(),
                 })
                 .await?;
-                dropped.extend(pypi_out.dropped);
-                moved.extend(pypi_out.moved);
+                if let Some(changes) = &mut changes {
+                    changes.dropped.extend(pypi_out.dropped);
+                    changes.moved.extend(pypi_out.moved);
+                }
                 pypi_out.packages
             };
 
@@ -337,8 +348,7 @@ impl ProjectSolver<'_> {
     async fn tools(
         &self,
         requested: &[rattler_conda_types::MatchSpec],
-        dropped: &mut Vec<Dropped>,
-        moved: &mut Vec<Moved>,
+        mut changes: Option<&mut Changes>,
     ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
         let mut solved = BTreeMap::new();
         for target in self.targets {
@@ -367,13 +377,16 @@ impl ProjectSolver<'_> {
                     base_records: &base_conda,
                     previous_records: previous_conda,
                     requested,
+                    explains: changes.is_some(),
                 },
             )
             .await?;
 
             validate_tools_records(&conda_out.records, target.data.subdir, requested)?;
-            dropped.extend(conda_out.dropped);
-            moved.extend(conda_out.moved);
+            if let Some(changes) = &mut changes {
+                changes.dropped.extend(conda_out.dropped);
+                changes.moved.extend(conda_out.moved);
+            }
 
             solved.insert(
                 target.data.name.as_str().to_string(),

@@ -507,6 +507,12 @@ fn scenario_schema_without_the_required_arguments() {
             "a conflict without `{field}` must not validate"
         );
     }
+
+    let pin = &schema["$defs"]["Moved"]["properties"]["pin"]["description"];
+    let pin = pin.as_str().expect("the schema describes `pin`");
+    for limit in ["post-release", "local version"] {
+        assert!(pin.contains(limit), "{pin}");
+    }
 }
 
 #[test]

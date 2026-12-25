@@ -56,7 +56,8 @@ use crate::lockfile::{
     strip_url_credentials,
 };
 use crate::solve::explain::{
-    MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain, explain_conflict, settle,
+    Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict, settle,
+    unexplained_conflict,
 };
 use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Requirement as SolveRequirement,
@@ -83,12 +84,23 @@ pub struct PypiSolveInput<'a> {
     pub has_base_python: bool,
     pub requested: &'a [pep508_rs::Requirement],
     pub cache_dir: &'a Path,
+    /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the packages
+    /// and the outcome are the same.
+    pub explains: bool,
 }
 
 pub struct PypiSolveOutput {
     pub packages: Vec<PypiPackageData>,
     pub dropped: Vec<Dropped>,
     pub moved: Vec<Moved>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the tests of the cost read the count of solves"
+        )
+    )]
+    pub solves: usize,
 }
 
 type RootReq = RootItem<PackageName>;
@@ -118,6 +130,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
             packages: Vec::new(),
             dropped: Vec::new(),
             moved: Vec::new(),
+            solves: 0,
         });
     }
 
@@ -218,17 +231,9 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         environment: input.environment,
         subdir: input.subdir,
     };
-    let solve = async |items: &[RootReq]| root.fails(items).await;
-    let project: Vec<RootReq> = (0..requested_uv.len()).map(RootReq::Project).collect();
-    let with_unused = |names: &[PackageName]| -> Vec<RootReq> {
-        project
-            .iter()
-            .cloned()
-            .chain(names.iter().cloned().map(RootReq::Base))
-            .collect()
-    };
+    let facts = Facts::new(&root, requested_uv.len());
     let settle_base = async |base: &[PackageName], unused: &[PackageName]| {
-        let (settled, _) = settle(&root, requested_uv.len(), base, unused).await?;
+        let settled = settle(&facts, base, unused, input.explains).await?;
         Ok::<_, PkgError>(match settled {
             Settled::Solved { output, moves } => {
                 let moved = moved_entries(input, &base_versions, &output, moves);
@@ -236,6 +241,15 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
             }
             Settled::NoSolution(err) => Err(err),
         })
+    };
+    let conflict = async |items: &[RootReq]| {
+        if !input.explains {
+            return unexplained_conflict(pypi_root(input));
+        }
+        explain_conflict(pypi_root(input), &facts, items, |item| {
+            requirement(item, input.requested, &base_versions)
+        })
+        .await
     };
 
     // Tier 1: pin each base version, else prefer the base versions and report each move.
@@ -245,77 +259,58 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
                 packages,
                 dropped: Vec::new(),
                 moved,
+                solves: facts.solves(),
             });
         }
         Err(err) => err,
     };
 
     // Check whether the requested packages alone are satisfiable. If not, report Tier 4 conflict.
-    if solve(&project).await?.is_some() {
-        return Err(
-            explain_conflict(pypi_root(input), &[], &project, &solve, |item| {
-                requirement(item, input.requested, &base_versions)
-            })
-            .await,
-        );
+    let project = facts.with_project(&[]);
+    if facts.fails(&project).await? {
+        return Err(conflict(&project).await);
     }
 
-    // Tier 2 fast path: try dropping unused packages named in PubGrub's conflict derivation tree,
-    // then verify inclusion-minimality by re-adding candidates in sorted order.
-    let unused_set: BTreeSet<PackageName> = unused_sorted.iter().cloned().collect();
-    let mut conflict_candidates: Vec<PackageName> = tier1_conflict
-        .packages()
-        .filter(|name| unused_set.contains(*name))
+    // Tier 2: the packages that the conflict names give way to the other ones, when these solve.
+    let named = PypiRoot::named_in(&tier1_conflict);
+    let (named, mut order): (Vec<PackageName>, Vec<PackageName>) = unused_sorted
+        .iter()
         .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-
-    let mut kept_unused = if !conflict_candidates.is_empty() {
-        let candidate_set: BTreeSet<&PackageName> = conflict_candidates.iter().collect();
-        let mut base_kept: Vec<PackageName> = unused_sorted
-            .iter()
-            .filter(|name| !candidate_set.contains(name))
-            .cloned()
-            .collect();
-        if solve(&with_unused(&base_kept)).await?.is_none() {
-            for candidate in conflict_candidates.drain(..) {
-                base_kept.push(candidate);
-                if solve(&with_unused(&base_kept)).await?.is_some() {
-                    let _ = base_kept.pop();
-                }
-            }
-            base_kept
-        } else {
-            let mut kept = Vec::new();
-            keep_maximal_unused_pypi(&solve, &with_unused, &mut kept, &unused_sorted).await?;
-            kept
-        }
+        .partition(|name| named.contains(name));
+    if !named.is_empty() && !facts.fails(&facts.with_project(&order)).await? {
+        order.extend(named);
     } else {
-        let mut kept = Vec::new();
-        keep_maximal_unused_pypi(&solve, &with_unused, &mut kept, &unused_sorted).await?;
-        kept
-    };
-
+        order.clone_from(&unused_sorted);
+    }
+    let mut kept_unused = facts.keep_maximal(&order).await?;
     kept_unused.sort();
     let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
-    let root_reqs = with_unused(&kept_unused);
+    let root_reqs = facts.with_project(&kept_unused);
     let mut dropped = Vec::new();
-    for name in unused_sorted.iter().filter(|name| !kept_set.contains(name)) {
-        let explanation = explain(&[RootReq::Base(name.clone())], &root_reqs, &solve).await?;
-        dropped.push(Dropped {
-            name: name.to_string(),
-            version: base_versions[name].to_string(),
-            ecosystem: Ecosystem::Pypi,
-            environment: input.environment.to_string(),
-            platform: input.subdir.to_string(),
-            reason: explanation.derivation,
-            needed_by: explanation
-                .set
-                .iter()
-                .map(|item| requirement(item, input.requested, &base_versions))
-                .collect(),
-        });
+    if input.explains {
+        let failed = facts.with_project(&unused_sorted);
+        facts
+            .solve_unforced(unused_sorted.iter().cloned(), &failed)
+            .await?;
+        let forcing = facts.forcing(&failed);
+        for name in unused_sorted.iter().filter(|name| !kept_set.contains(name)) {
+            let explanation = facts
+                .explain(&[RootReq::Base(name.clone())], &root_reqs, &forcing)
+                .await?;
+            dropped.push(Dropped {
+                name: name.to_string(),
+                version: base_versions[name].to_string(),
+                ecosystem: Ecosystem::Pypi,
+                environment: input.environment.to_string(),
+                platform: input.subdir.to_string(),
+                reason: explanation.derivation,
+                needed_by: explanation
+                    .set
+                    .iter()
+                    .map(|item| requirement(item, input.requested, &base_versions))
+                    .collect(),
+            });
+        }
     }
 
     let final_base: Vec<PackageName> = base_sorted
@@ -328,13 +323,9 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
             packages,
             dropped,
             moved,
+            solves: facts.solves(),
         }),
-        Err(_) => Err(
-            explain_conflict(pypi_root(input), &[], &root_reqs, &solve, |item| {
-                requirement(item, input.requested, &base_versions)
-            })
-            .await,
-        ),
+        Err(_) => Err(conflict(&root_reqs).await),
     }
 }
 
@@ -468,20 +459,33 @@ impl RootSolver<PackageName> for PypiRoot<'_> {
         }
     }
 
-    fn derivation(failure: Self::Failure) -> String {
+    fn derivation(failure: &Self::Failure) -> String {
         failure.to_string()
+    }
+
+    fn named_in(failure: &Self::Failure) -> BTreeSet<PackageName> {
+        failure.packages().cloned().collect()
+    }
+
+    fn requested(&self, index: usize) -> Option<&PackageName> {
+        Some(&self.requested[index].name)
     }
 
     fn name(name: &PackageName) -> String {
         name.to_string()
     }
 
-    fn moved_in(&self, output: &ResolverOutput) -> BTreeSet<PackageName> {
-        let solved = output_versions(output);
-        self.base_versions
-            .iter()
-            .filter(|(name, version)| solved.get(name).is_some_and(|solved| solved != version))
-            .map(|(name, _)| name.clone())
+    fn base_in(&self, output: &ResolverOutput) -> Vec<RootReq> {
+        output_versions(output)
+            .into_iter()
+            .filter_map(|(name, version)| {
+                let base = self.base_versions.get(name)?;
+                Some(if base == version {
+                    RootReq::Pinned(name.clone())
+                } else {
+                    RootReq::Base(name.clone())
+                })
+            })
             .collect()
     }
 
@@ -507,43 +511,6 @@ impl RootSolver<PackageName> for PypiRoot<'_> {
             .get(&self.requested[index].name)
             .map(ToString::to_string)
     }
-}
-
-async fn keep_maximal_unused_pypi(
-    solve: &impl AsyncFn(&[RootReq]) -> Result<Option<String>>,
-    with_unused: &impl Fn(&[PackageName]) -> Vec<RootReq>,
-    kept: &mut Vec<PackageName>,
-    candidates: &[PackageName],
-) -> Result<()> {
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let mut trial = Vec::with_capacity(kept.len() + candidates.len());
-    trial.extend(kept.iter().cloned());
-    trial.extend(candidates.iter().cloned());
-    if solve(&with_unused(&trial)).await?.is_none() {
-        kept.extend(candidates.iter().cloned());
-        return Ok(());
-    }
-    if candidates.len() == 1 {
-        return Ok(());
-    }
-    let mid = candidates.len() / 2;
-    Box::pin(keep_maximal_unused_pypi(
-        solve,
-        with_unused,
-        kept,
-        &candidates[..mid],
-    ))
-    .await?;
-    Box::pin(keep_maximal_unused_pypi(
-        solve,
-        with_unused,
-        kept,
-        &candidates[mid..],
-    ))
-    .await?;
-    Ok(())
 }
 
 pub(crate) fn depends_on_python(record: &RepoDataRecord) -> bool {
@@ -660,6 +627,10 @@ struct PypiSolveRunner<'a> {
     locked_sdist_names: Arc<HashSet<PackageName>>,
     locked_sdists: Arc<HashSet<(PackageName, Version)>>,
     flat_index: FlatIndex,
+    /// Each solve shares these version lists, and the first solve that reads the index of a package
+    /// decides which yanked versions its list permits. That solve has the request and the pin of the
+    /// package, or its request excludes the base version. Thus each solve has the same candidates, and
+    /// `Facts` needs that.
     in_memory: InMemoryIndex,
     hasher: HashStrategy,
     downloads_semaphore: Arc<Semaphore>,
@@ -1630,5 +1601,143 @@ mod tests {
         assert!(!contains("2.5.1"));
         assert!(!contains("2.5.1+cpu"));
         assert!(!contains("2.5.0"));
+    }
+
+    /// An index of `(name, version, requires_dist)` wheels.
+    async fn serve(wheels: &[(&str, &str, &[&str])]) -> (Url, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut pages: BTreeMap<String, String> = BTreeMap::new();
+        let mut files: BTreeMap<&str, Vec<serde_json::Value>> = BTreeMap::new();
+        for (index, (name, version, requires)) in wheels.iter().enumerate() {
+            let file = format!("{name}-{version}-py3-none-any.whl");
+            let requires: String = requires
+                .iter()
+                .map(|requirement| format!("Requires-Dist: {requirement}\n"))
+                .collect();
+            pages.insert(
+                format!("/files/{file}.metadata"),
+                format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requires}"),
+            );
+            files.entry(name).or_default().push(serde_json::json!({
+                "filename": file,
+                "url": format!("/files/{file}"),
+                // uv identifies a wheel by its hash.
+                "hashes": { "sha256": format!("{index:064}") },
+                "core-metadata": true,
+            }));
+        }
+        for (name, files) in files {
+            let page = serde_json::json!({
+                "meta": { "api-version": "1.1" }, "name": name, "files": files,
+            });
+            pages.insert(format!("/simple/{name}/"), page.to_string());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 8192];
+                let read = stream.read(&mut request).await.expect("a request");
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let page = request.split(' ').nth(1).and_then(|path| pages.get(path));
+                let (status, body) = page.map_or(("404 Not Found", ""), |page| ("200 OK", page));
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/vnd.pypi.simple.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("a response");
+            }
+        });
+        let index = Url::parse(&format!("http://{address}/simple")).expect("index URL");
+        (index, server)
+    }
+
+    /// The base has `lib` in version 1, eight packages that no request touches, and `users`.
+    async fn solve_on_base(users: &[(&str, &str)], explains: bool) -> PypiSolveOutput {
+        let others: Vec<String> = (0..8).map(|index| format!("other{index}")).collect();
+        let mut wheels: Vec<(&str, &str, &[&str])> = vec![
+            ("lib", "1.0", &[]),
+            ("lib", "2.0", &[]),
+            ("app", "1.0", &["lib>=2"]),
+            ("free", "1.0", &["lib>=1"]),
+            ("strict", "1.0", &["lib<2"]),
+        ];
+        wheels.extend(others.iter().map(|name| (name.as_str(), "1.0", &[][..])));
+        let (index, server) = serve(&wheels).await;
+        let base: Vec<PypiPackageData> = users
+            .iter()
+            .copied()
+            .chain([("lib", "1.0")])
+            .chain(others.iter().map(|name| (name.as_str(), "1.0")))
+            .map(|(name, version)| {
+                let file = format!("{index}/files/{name}-{version}-py3-none-any.whl");
+                PypiPackageData::from(PypiDistributionData {
+                    name: name.parse().expect("name"),
+                    version: version.parse().expect("version"),
+                    location: Verbatim::from(UrlOrPath::Url(Url::parse(&file).expect("URL"))),
+                    index_url: None,
+                    hash: None,
+                    requires_dist: Vec::new(),
+                    requires_python: None,
+                })
+            })
+            .collect();
+        let virtual_packages = [GenericVirtualPackage {
+            name: rattler_conda_types::PackageName::new_unchecked("__glibc"),
+            version: rattler_conda_types::Version::from_str("2.28").expect("version"),
+            build_string: "0".parse().expect("build string"),
+        }];
+        let cache = tempfile::TempDir::new().expect("tempdir");
+        let solved = solve_pypi(&PypiSolveInput {
+            environment: "default",
+            subdir: Subdir::Linux64,
+            python_version: "3.12.0",
+            virtual_packages: &virtual_packages,
+            indexes: std::slice::from_ref(&index),
+            base_indexes: std::slice::from_ref(&index),
+            conda_records: &[],
+            base_packages: &base,
+            previous_packages: &[],
+            has_base_python: true,
+            requested: &["app".parse().expect("request")],
+            cache_dir: cache.path(),
+            explains,
+        })
+        .await;
+        server.abort();
+        solved.expect("solve")
+    }
+
+    // `app` needs `lib >=2`, and `free` permits it.
+    #[tokio::test]
+    async fn a_pypi_move_costs_a_known_count_of_solves() {
+        let out = solve_on_base(&[("free", "1.0")], true).await;
+        assert!(out.dropped.is_empty());
+        let moved: Vec<&str> = out.moved.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(moved, ["lib"]);
+        // Pass 1 and the set that its failure names, pass 2, the base alone, and the derivation.
+        assert_eq!(out.solves, 5);
+        assert_eq!(solve_on_base(&[("free", "1.0")], false).await.solves, 3);
+    }
+
+    // `strict` permits only `lib <2`, thus Tier 2 drops it.
+    #[tokio::test]
+    async fn a_pypi_drop_costs_a_known_count_of_solves() {
+        let users = [("free", "1.0"), ("strict", "1.0")];
+        let out = solve_on_base(&users, true).await;
+        let dropped: Vec<&str> = out.dropped.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(dropped, ["strict"]);
+        let moved: Vec<&str> = out.moved.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(moved, ["lib"]);
+        // Pass 1 and pass 2, each with the set that its failure names, the project alone, the packages
+        // that the failure does not name, and the last pass 2. Then the base alone, and the `reason` of
+        // `strict` and of `lib`.
+        assert_eq!(out.solves, 10);
+        assert_eq!(solve_on_base(&users, false).await.solves, 7);
     }
 }

@@ -19,7 +19,8 @@ use rattler_solve::{ChannelPriority, RepoDataIter, SolveError, SolverImpl, Solve
 
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::solve::explain::{
-    MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain, explain_conflict, settle,
+    Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict, settle,
+    unexplained_conflict,
 };
 use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Requirement, SolveConflict,
@@ -46,6 +47,9 @@ pub struct CondaSolveInput<'a> {
     /// Each one is preferred to the base record of its name.
     pub previous_records: &'a [RepoDataRecord],
     pub requested: &'a [MatchSpec],
+    /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the records and
+    /// the outcome are the same.
+    pub explains: bool,
 }
 
 pub struct CondaSolveOutput {
@@ -56,18 +60,10 @@ pub struct CondaSolveOutput {
         not(test),
         expect(
             dead_code,
-            reason = "only the test of the Tier 2 explanation cost reads the count of solves"
+            reason = "only the tests of the cost read the count of solves"
         )
     )]
-    pub explain_solves: usize,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only the test of the cost of the two passes reads the count of solves"
-        )
-    )]
-    pub pass_solves: usize,
+    pub solves: usize,
     #[cfg_attr(
         not(test),
         expect(
@@ -107,8 +103,7 @@ pub async fn solve_conda(
             records: Vec::new(),
             dropped: Vec::new(),
             moved: Vec::new(),
-            explain_solves: 0,
-            pass_solves: 0,
+            solves: 0,
             relaxed_queries: 0,
         });
     }
@@ -118,8 +113,7 @@ pub async fn solve_conda(
             records: input.base_records.to_vec(),
             dropped: Vec::new(),
             moved: Vec::new(),
-            explain_solves: 0,
-            pass_solves: 0,
+            solves: 0,
             relaxed_queries: 0,
         });
     }
@@ -178,79 +172,68 @@ pub async fn solve_conda(
         relaxed_queries: AtomicUsize::new(0),
         locked: preferred_records(input),
     };
-    let solve = async |items: &[RootSpec]| root.fails(items).await;
-    let project: Vec<RootSpec> = (0..input.requested.len()).map(RootSpec::Project).collect();
-    let with_unused = |names: &[PackageName]| -> Vec<RootSpec> {
-        project
-            .iter()
-            .cloned()
-            .chain(names.iter().cloned().map(RootSpec::Base))
-            .collect()
-    };
+    let facts = Facts::new(&root, input.requested.len());
+    let project = facts.with_project(&[]);
     let settle_base = async |base: &[PackageName], unused: &[PackageName]| {
-        let (settled, solves) = settle(&root, input.requested.len(), base, unused).await?;
-        Ok::<_, PkgError>((
-            match settled {
-                Settled::Solved {
-                    output: mut records,
-                    moves,
-                } => {
-                    let moved = moved_entries(input, &base_versions, &records, moves);
-                    preserve_base_purls(&mut records, input.base_records);
-                    Some((records, moved))
-                }
-                Settled::NoSolution(_) => None,
-            },
-            solves,
-        ))
+        let settled = settle(&facts, base, unused, input.explains).await?;
+        Ok::<_, PkgError>(match settled {
+            Settled::Solved {
+                output: mut records,
+                moves,
+            } => {
+                let moved = moved_entries(input, &base_versions, &records, moves);
+                preserve_base_purls(&mut records, input.base_records);
+                Some((records, moved))
+            }
+            Settled::NoSolution(_) => None,
+        })
     };
 
     // Tier 1: pin each base version, else prefer the base versions and report each move.
-    let (tier1, mut pass_solves) = settle_base(&base_sorted, &unused_sorted).await?;
-    if let Some((records, moved)) = tier1 {
+    if let Some((records, moved)) = settle_base(&base_sorted, &unused_sorted).await? {
         return Ok(CondaSolveOutput {
             records,
             dropped: Vec::new(),
             moved,
-            explain_solves: 0,
-            pass_solves,
+            solves: facts.solves(),
             relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
         });
     }
 
     // Check whether the requested specs alone are satisfiable. If not, report Tier 4 conflict.
-    if solve(&project).await?.is_some() {
-        return Err(root.conflict(&project).await);
+    if facts.fails(&project).await? {
+        return Err(root.conflict(&facts, &project).await);
     }
 
     // Tier 2: find a deterministic inclusion-minimal drop set over sorted unused catalog packages.
-    let mut kept_unused = Vec::new();
-    keep_maximal_unused(&mut kept_unused, &unused_sorted, &|trial| {
-        Ok(root
-            .resolve(&root.repodata, &with_unused(trial), None)?
-            .is_ok())
-    })?;
-
+    let kept_unused = facts.keep_maximal(&unused_sorted).await?;
     let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
-    let root_specs = with_unused(&kept_unused);
+    let root_specs = facts.with_project(&kept_unused);
     let mut dropped = Vec::new();
-    let mut explain_solves = 0;
-    for name in unused_sorted.iter().filter(|name| !kept_set.contains(name)) {
-        let explanation = explain(&[RootSpec::Base(name.clone())], &root_specs, &solve).await?;
-        explain_solves += explanation.solves;
-        dropped.push(Dropped {
-            name: name.as_normalized().to_string(),
-            version: base_versions[name].to_string(),
-            ecosystem: Ecosystem::Conda,
-            environment: input.environment.to_string(),
-            platform: input.subdir.to_string(),
-            reason: explanation.derivation,
-            needed_by: explanation
-                .set
-                .iter()
-                .map(|item| requirement(item, input.requested, &base_versions))
-                .collect(),
-        });
+    if input.explains {
+        let failed = facts.with_project(&unused_sorted);
+        facts
+            .solve_unforced(unused_sorted.iter().cloned(), &failed)
+            .await?;
+        let forcing = facts.forcing(&failed);
+        for name in unused_sorted.iter().filter(|name| !kept_set.contains(name)) {
+            let explanation = facts
+                .explain(&[RootSpec::Base(name.clone())], &root_specs, &forcing)
+                .await?;
+            dropped.push(Dropped {
+                name: name.as_normalized().to_string(),
+                version: base_versions[name].to_string(),
+                ecosystem: Ecosystem::Conda,
+                environment: input.environment.to_string(),
+                platform: input.subdir.to_string(),
+                reason: explanation.derivation,
+                needed_by: explanation
+                    .set
+                    .iter()
+                    .map(|item| requirement(item, input.requested, &base_versions))
+                    .collect(),
+            });
+        }
     }
 
     let final_base: Vec<PackageName> = base_sorted
@@ -258,18 +241,15 @@ pub async fn solve_conda(
         .filter(|name| requested_names.contains(*name) || kept_set.contains(name))
         .cloned()
         .collect();
-    let (settled, solves) = settle_base(&final_base, &kept_unused).await?;
-    pass_solves += solves;
-    let Some((records, moved)) = settled else {
-        return Err(root.conflict(&root_specs).await);
+    let Some((records, moved)) = settle_base(&final_base, &kept_unused).await? else {
+        return Err(root.conflict(&facts, &root_specs).await);
     };
 
     Ok(CondaSolveOutput {
         records,
         dropped,
         moved,
-        explain_solves,
-        pass_solves,
+        solves: facts.solves(),
         relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
     })
 }
@@ -327,23 +307,28 @@ impl<'a> CondaRoot<'a> {
     }
 
     /// The conflict of `items`, which cannot solve.
-    async fn conflict(&self, items: &[RootSpec]) -> PkgError {
+    async fn conflict(
+        &self,
+        facts: &Facts<'_, PackageName, CondaRoot<'_>>,
+        items: &[RootSpec],
+    ) -> PkgError {
         let input = self.input;
         let root = conda_root(input.environment, input.subdir, input.requested);
+        if !input.explains {
+            return unexplained_conflict(root);
+        }
         let query_error = match self.with_each_version().await {
             Ok(each_version) => {
-                return explain_conflict(
-                    root,
-                    &[],
-                    items,
-                    &async |items: &[RootSpec]| each_version.fails(items).await,
-                    |item| requirement(item, input.requested, self.base_versions),
-                )
+                // The candidates are not the ones of `facts`, thus the answers are other ones.
+                let facts = Facts::new(&each_version, input.requested.len());
+                return explain_conflict(root, &facts, items, |item| {
+                    requirement(item, input.requested, self.base_versions)
+                })
                 .await;
             }
             Err(err) => err,
         };
-        match self.fails(items).await {
+        match facts.derivation(items).await {
             Ok(reason) => {
                 let chain = root.requested.clone();
                 let reason = format!(
@@ -502,23 +487,47 @@ impl RootSolver<PackageName> for CondaRoot<'_> {
         self.resolve(repodata, items, relaxed)
     }
 
-    fn derivation(failure: Vec<String>) -> String {
+    fn derivation(failure: &Vec<String>) -> String {
         failure.join("\n")
+    }
+
+    /// `rattler_solve` gives only a text. Each line of its first level starts with a root
+    /// requirement of the conflict, after an optional label: `├─ (A) numpy ==2.5.5 can be ...`.
+    fn named_in(failure: &Vec<String>) -> BTreeSet<PackageName> {
+        failure
+            .iter()
+            .flat_map(|text| text.lines())
+            .filter_map(|line| {
+                let line = line
+                    .strip_prefix("├─ ")
+                    .or_else(|| line.strip_prefix("└─ "))?;
+                let mut words = line.split_whitespace();
+                let name = words.find(|word| !word.starts_with('('))?;
+                PackageName::from_str(name).ok()
+            })
+            .collect()
     }
 
     fn name(name: &PackageName) -> String {
         name.as_source().to_string()
     }
 
-    fn moved_in(&self, records: &Vec<RepoDataRecord>) -> BTreeSet<PackageName> {
+    fn requested(&self, index: usize) -> Option<&PackageName> {
+        self.input.requested[index].name.as_exact()
+    }
+
+    fn base_in(&self, records: &Vec<RepoDataRecord>) -> Vec<RootSpec> {
         records
             .iter()
-            .filter(|record| {
-                self.base_versions
-                    .get(&record.package_record.name)
-                    .is_some_and(|base| base.version() != record.package_record.version.version())
+            .filter_map(|record| {
+                let package = &record.package_record;
+                let base = self.base_versions.get(&package.name)?;
+                Some(if base.version() == package.version.version() {
+                    RootSpec::Pinned(package.name.clone())
+                } else {
+                    RootSpec::Base(package.name.clone())
+                })
             })
-            .map(|record| record.package_record.name.clone())
             .collect()
     }
 
@@ -792,30 +801,6 @@ pub(super) fn run_resolvo(
     Ok(result.records)
 }
 
-pub(super) fn keep_maximal_unused(
-    kept: &mut Vec<PackageName>,
-    candidates: &[PackageName],
-    is_solvable: &dyn Fn(&[PackageName]) -> Result<bool>,
-) -> Result<()> {
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let mut trial = Vec::with_capacity(kept.len() + candidates.len());
-    trial.extend(kept.iter().cloned());
-    trial.extend(candidates.iter().cloned());
-    if is_solvable(&trial)? {
-        kept.extend(candidates.iter().cloned());
-        return Ok(());
-    }
-    if candidates.len() == 1 {
-        return Ok(());
-    }
-    let mid = candidates.len() / 2;
-    keep_maximal_unused(kept, &candidates[..mid], is_solvable)?;
-    keep_maximal_unused(kept, &candidates[mid..], is_solvable)?;
-    Ok(())
-}
-
 pub(crate) fn map_gateway_error(err: GatewayError, target: &str) -> PkgError {
     PkgError::Network {
         target: target.to_string(),
@@ -940,13 +925,134 @@ mod tests {
                 .is_some_and(|r| r.contains("core")),
             "{moved}"
         );
-        assert_eq!(out.explain_solves, 0);
-        // Pass 1, pass 2, 5 for `needed_by` over 8 candidates (the check of `fixed`, 3 halves,
-        // the derivation), and 2 relaxed solves of `alpha`: `1.0.0`, then no version newer than
-        // `1.0.0` keeps `core`. The trial of `core` alone has the items of pass 1, thus it does
-        // not run.
-        assert_eq!(out.pass_solves, 9);
+        // Pass 1 and the set that its failure names, pass 2, the base alone, the derivation of the
+        // move, and 2 relaxed solves of `alpha`: `1.0.0`, then no version newer than `1.0.0` keeps
+        // `core`.
+        assert_eq!(out.solves, 7);
         assert_eq!(out.relaxed_queries, 1);
+    }
+
+    /// The trial of a hint needs only the records and the outcome.
+    #[tokio::test]
+    async fn a_solve_without_explanations_gives_the_same_records_with_fewer_solves() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let channel = write_channel(&tmp.path().join("channel"));
+        let mut names = vec!["core", "slot", "alpha", "beta", "delta", "gamma"];
+        names.extend(INDEPENDENT);
+        // `alpha` moves `core` in Tier 1. `core` drops `beta` and `gamma` in Tier 2.
+        for (base, request, solves, explained) in [
+            (&["core", "slot"][..], "alpha >=2.0", 3, 7),
+            (&names[..], "core >=2.0", 14, 22),
+        ] {
+            let base = base_records_at_one(&channel, tmp.path(), base);
+            let solve = async |explains| {
+                let channel = channel.clone();
+                let subdir = Subdir::Linux64;
+                solve_on(tmp.path(), channel, subdir, &base, &[request], explains).await
+            };
+            let (silent, full) = (solve(false).await, solve(true).await);
+            assert_eq!(silent.records, full.records);
+            assert!(silent.moved.is_empty() && silent.dropped.is_empty());
+            assert!(!full.moved.is_empty());
+            assert_eq!(silent.relaxed_queries, 0);
+            assert_eq!(
+                (silent.solves, full.solves),
+                (solves, explained),
+                "{request}"
+            );
+        }
+    }
+
+    // The records of `linux-aarch64` in the lockfile of the catalog, and the ones in the solution of
+    // `gdal 3.9.*` on conda-forge (2026-12-25).
+    #[tokio::test]
+    async fn gdal_moves_many_libraries_with_a_known_count_of_solves() {
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs_err::read_to_string("tests/fixtures/conda-gdal/records.json").expect("fixture"),
+        )
+        .expect("JSON");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("channel");
+        let mut base_records = Vec::new();
+        let channel = Channel::from_url(url::Url::from_directory_path(&dir).expect("file URL"));
+        for subdir in ["linux-aarch64", "noarch"] {
+            let packages: serde_json::Map<String, serde_json::Value> = fixture["records"]
+                .as_object()
+                .expect("records")
+                .iter()
+                .filter(|(_, record)| record["subdir"] == subdir)
+                .map(|(file, record)| (file.clone(), record.clone()))
+                .collect();
+            let path = dir.join(subdir).join("repodata.json");
+            fs_err::create_dir_all(dir.join(subdir)).expect("channel subdir");
+            let repodata = json!({
+                "info": { "subdir": subdir },
+                "packages": {},
+                "packages.conda": packages,
+            });
+            fs_err::write(&path, repodata.to_string()).expect("repodata.json");
+            base_records.extend(
+                rattler_conda_types::RepoData::from_path(&path)
+                    .expect("repodata")
+                    .into_repo_data_records(&channel)
+                    .into_iter()
+                    .filter(|record| {
+                        let file = record.identifier.to_file_name();
+                        fixture["base"]
+                            .as_array()
+                            .expect("base")
+                            .contains(&json!(file))
+                    }),
+            );
+        }
+        let requested = ["gdal 3.9.*"];
+        let subdir = Subdir::LinuxAarch64;
+        let out = solve_on(tmp.path(), channel, subdir, &base_records, &requested, true).await;
+        let of_gdal = vec![Requirement::conda(
+            &MatchSpec::from_str("gdal 3.9.*", ParseStrictness::Lenient).expect("spec"),
+        )];
+        for (name, needed_by) in out
+            .dropped
+            .iter()
+            .map(|dropped| (&dropped.name, &dropped.needed_by))
+            .chain(
+                out.moved
+                    .iter()
+                    .map(|moved| (&moved.name, &moved.needed_by)),
+            )
+        {
+            assert_eq!(needed_by, &of_gdal, "{name}");
+        }
+        let dropped: Vec<&str> = out.dropped.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            dropped,
+            [
+                "libharfbuzz",
+                "libharfbuzz-devel",
+                "libpango",
+                "libpango-devel",
+                "libraqm",
+                "libxml2-16",
+                "libxml2-devel",
+            ]
+        );
+        let moved: Vec<&str> = out.moved.iter().map(|m| m.name.as_str()).collect();
+        let expected = "
+            aws-c-auth aws-c-cal aws-c-common aws-c-compression aws-c-http aws-c-io
+            aws-c-s3 aws-c-sdkutils aws-checksums azure-core-cpp azure-identity-cpp
+            azure-storage-blobs-cpp azure-storage-common-cpp
+            azure-storage-files-datalake-cpp backports.zstd brotli brotli-bin
+            brotli-python cairo curl dbus gdk-pixbuf geos giflib glib glib-tools graphviz
+            gtk3 harfbuzz hdf5 icu imagemagick json-c libabseil libarchive libarrow
+            libbrotlicommon libbrotlidec libbrotlienc libcups libcurl libdeflate
+            libgdal-core libgit2 libglib libgoogle-cloud libgoogle-cloud-storage libgrpc
+            libhwy libjxl libnetcdf libopentelemetry-cpp libopentelemetry-cpp-headers
+            libprotobuf libre2-11 librsvg libsqlite libxkbcommon libxml2 libxslt lxml
+            lz4-c matplotlib-base openexr openjph orc pango pcre2 perl proj python r-base
+            re2 s2n snappy sqlite xerces-c zstd";
+        assert_eq!(moved, expected.split_whitespace().collect::<Vec<_>>());
+        // Without a known answer, the 78 moves alone cost about 10 solves each (#47).
+        assert_eq!(out.solves, 108);
     }
 
     async fn run_conda(
@@ -955,6 +1061,26 @@ mod tests {
         base_records: &[RepoDataRecord],
         requested: &[&str],
     ) -> CondaSolveOutput {
+        solve_on(dir, channel, Subdir::Linux64, base_records, requested, true).await
+    }
+
+    async fn solve_on(
+        dir: &Path,
+        channel: Channel,
+        subdir: Subdir,
+        base_records: &[RepoDataRecord],
+        requested: &[&str],
+        explains: bool,
+    ) -> CondaSolveOutput {
+        let virtual_packages: Vec<GenericVirtualPackage> = ["__glibc", "__linux", "__unix"]
+            .iter()
+            .zip(["2.28", "4.18", "0"])
+            .map(|(name, version)| GenericVirtualPackage {
+                name: PackageName::new_unchecked(*name),
+                version: Version::from_str(version).expect("version"),
+                build_string: "0".parse().expect("build string"),
+            })
+            .collect();
         let requested: Vec<MatchSpec> = requested
             .iter()
             .map(|spec| MatchSpec::from_str(spec, ParseStrictness::Lenient).expect("spec"))
@@ -964,16 +1090,17 @@ mod tests {
             &gateway,
             &CondaSolveInput {
                 environment: "default",
-                subdir: Subdir::Linux64,
+                subdir,
                 channels: &[channel],
                 r2_channel: None,
                 private_channel: None,
                 kept: None,
                 are_replaceable: false,
-                virtual_packages: &[],
+                virtual_packages: &virtual_packages,
                 base_records,
                 previous_records: &[],
                 requested: &requested,
+                explains,
             },
         )
         .await
@@ -1064,7 +1191,7 @@ mod tests {
             .map(|record| record.package_record.build.as_str())
             .collect();
         assert_eq!(eta, ["h1_0"]);
-        assert_eq!(out.pass_solves, 1);
+        assert_eq!(out.solves, 1);
         assert_eq!(out.relaxed_queries, 0);
     }
 
@@ -1091,8 +1218,6 @@ mod tests {
     }
 
     // `core >=2.0` drops `beta` (against the kept `alpha`) and `gamma` (against the kept `delta`).
-    // Each explanation searches 9 candidates: QuickXplain uses 6 and 7 solves, where a linear
-    // filter uses 11 each.
     #[tokio::test]
     async fn tier2_drop_explanation_costs_a_known_count_of_solves() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1115,7 +1240,11 @@ mod tests {
         let out = run_conda(tmp.path(), channel, &base_records, &["core >=2.0"]).await;
         let dropped: Vec<&str> = out.dropped.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(dropped, ["beta", "gamma"]);
-        assert_eq!(out.explain_solves, 13);
+        // 14 solves without the explanations (`a_solve_without_explanations_...`), then for the drops
+        // the base alone, for each one the set without `core` and the derivation, and for `gamma` the
+        // cause of `beta`, which is wrong. The last two each give a `reason`: of the request that moves
+        // `core`, and of the move of `alpha`.
+        assert_eq!(out.solves, 22);
         // `core >=2.0` names a base package, thus no relaxed solve and no relaxed query.
         assert_eq!(out.relaxed_queries, 0);
     }
