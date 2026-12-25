@@ -1625,17 +1625,17 @@ async fn a_malformed_github_root_is_a_usage_error() {
 }
 
 /// `rattler-build` renders each string of the recipe as a template on the
-/// build host, so a `DESCRIPTION` that holds a Jinja delimiter is refused,
-/// from a GitHub source and from an archive. Spec: "A `DESCRIPTION` that
-/// holds a template delimiter is refused".
+/// build host, so a field of a `DESCRIPTION` that holds a Jinja delimiter is
+/// refused, from a GitHub source and from an archive. Spec: "A
+/// `DESCRIPTION` that holds a template delimiter is refused".
 #[tokio::test]
-async fn a_description_that_holds_a_template_delimiter_is_refused() {
+async fn a_field_that_holds_a_template_delimiter_is_refused() {
     let commit = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
     let mut fake = FakeFetch::empty();
     fake.add_github(
         "example/pkg",
         commit,
-        "Package: pkg\nTitle: Templates ${{ env.SECRET }} for R\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
+        "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nURL: https://x.org/${{ env.SECRET }}\n",
     );
     let out = out_dir();
     let err = run(
@@ -1647,11 +1647,11 @@ async fn a_description_that_holds_a_template_delimiter_is_refused() {
         &fake,
     )
     .await
-    .expect_err("the Title holds a template expression");
+    .expect_err("the URL holds a template expression");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
     assert!(
         err.to_string().contains(
-            "invalid github root example/pkg/DESCRIPTION: record \"pkg\": Title holds the Jinja delimiter \"{{\""
+            "invalid github root example/pkg/DESCRIPTION: record \"pkg\": URL holds the Jinja delimiter \"{{\""
         ),
         "{err}"
     );
@@ -1666,7 +1666,7 @@ async fn a_description_that_holds_a_template_delimiter_is_refused() {
         "https://cran.r-project.org/src/contrib/alpha_1.0.tar.gz".to_string(),
         common::tarball_gz(
             "alpha",
-            "Package: alpha\nTitle: T\nVersion: 1.0\nDescription: Render {% raw %}x{% endraw %}.\nLicense: MIT\n",
+            "Package: alpha\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nSystemRequirements: {% raw %}x{% endraw %}\n",
             &[],
         ),
     );
@@ -1678,12 +1678,44 @@ async fn a_description_that_holds_a_template_delimiter_is_refused() {
         &fake,
     )
     .await
-    .expect_err("the Description holds a Jinja statement");
+    .expect_err("SystemRequirements holds a Jinja statement");
     assert!(
         err.to_string().contains(
-            "alpha_1.0.tar.gz/DESCRIPTION: record \"alpha\": Description holds the Jinja delimiter \"{%\""
+            "alpha_1.0.tar.gz/DESCRIPTION: record \"alpha\": SystemRequirements holds the Jinja delimiter \"{%\""
         ),
         "{err}"
+    );
+}
+
+/// `whisker` has `{{mustache}}` in its Title. Spec: "A template delimiter in
+/// the Title or the Description is plain text".
+#[tokio::test]
+async fn a_template_delimiter_in_the_free_text_is_plain_text_of_the_recipe() {
+    let commit = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    let mut fake = FakeFetch::empty();
+    fake.add_github(
+        "example/whisker",
+        commit,
+        "Package: whisker\nTitle: {{mustache}} for R\nVersion: 1.0\nDescription: Render {{{x}}} and ${{ env.get('TOKEN')\n    }} with {% raw %} and {# this #}.\nLicense: MIT\n",
+    );
+    let out = out_dir();
+    run(
+        &GenerateRequest {
+            github_roots: vec![format!("example/whisker@{commit}")],
+            out_dir: out.clone(),
+            ..request()
+        },
+        &fake,
+    )
+    .await
+    .expect("the free text is no reason to stop");
+    let recipe = std::fs::read_to_string(out.join("r-whisker/recipe.yaml")).expect("the recipe");
+    let (_, about) = recipe.split_once("\nabout:\n").expect("the about section");
+    let about: serde_json::Value = serde_saphyr::from_str(about).expect("YAML");
+    assert_eq!(about["summary"], "{ {mustache}} for R");
+    assert_eq!(
+        about["description"],
+        "Render { { {x}}} and ${ { env.get('TOKEN')\n}} with { % raw %} and { # this #}."
     );
 }
 
