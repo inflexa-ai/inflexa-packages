@@ -50,6 +50,9 @@ pub struct CondaSolveInput<'a> {
     /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the records and
     /// the outcome are the same.
     pub explains: bool,
+    /// Whether the solve can drop a base package. When it cannot, a request that needs a drop is a
+    /// conflict.
+    pub may_drop: bool,
 }
 
 pub struct CondaSolveOutput {
@@ -198,6 +201,11 @@ pub async fn solve_conda(
             solves: facts.solves(),
             relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
         });
+    }
+
+    if !input.may_drop {
+        let root = conda_root(input.environment, input.subdir, input.requested);
+        return Err(unexplained_conflict(root));
     }
 
     // Check whether the requested specs alone are satisfiable. If not, report Tier 4 conflict.
@@ -1101,6 +1109,7 @@ mod tests {
                 previous_records: &[],
                 requested: &requested,
                 explains,
+                may_drop: true,
             },
         )
         .await

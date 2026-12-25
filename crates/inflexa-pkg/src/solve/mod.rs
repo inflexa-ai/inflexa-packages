@@ -240,7 +240,13 @@ impl ProjectSolver<'_> {
         changes: &mut Changes,
     ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
         match self
-            .env(env_name, requested_conda, requested_pypi, Some(changes))
+            .env(
+                env_name,
+                requested_conda,
+                requested_pypi,
+                true,
+                Some(changes),
+            )
             .await
         {
             Ok(solved) => Ok(solved),
@@ -251,12 +257,14 @@ impl ProjectSolver<'_> {
     }
 
     /// Solves `default` or a named environment, which starts from `default` of the base. Without
-    /// `changes`, the solve explains nothing, and its packages are the same.
+    /// `changes`, the solve explains nothing, and its packages are the same. Without `may_drop`, a
+    /// request that needs the drop of a base package is a conflict.
     async fn env(
         &self,
         env_name: &str,
         requested_conda: &[rattler_conda_types::MatchSpec],
         requested_pypi: &[pep508_rs::Requirement],
+        may_drop: bool,
         mut changes: Option<&mut Changes>,
     ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
         let mut solved = BTreeMap::new();
@@ -282,6 +290,7 @@ impl ProjectSolver<'_> {
                     previous_records: previous_conda,
                     requested: requested_conda,
                     explains: changes.is_some(),
+                    may_drop,
                 },
             )
             .await?;
@@ -334,6 +343,7 @@ impl ProjectSolver<'_> {
                     requested: requested_pypi,
                     cache_dir: self.cache_dir,
                     explains: changes.is_some(),
+                    may_drop,
                 })
                 .await?;
                 if let Some(changes) = &mut changes {
@@ -387,6 +397,7 @@ impl ProjectSolver<'_> {
                     previous_records: previous_conda,
                     requested,
                     explains: changes.is_some(),
+                    may_drop: true,
                 },
             )
             .await?;
