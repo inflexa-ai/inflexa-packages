@@ -192,7 +192,18 @@ pub(crate) fn redact_url_userinfo(input: &str) -> Cow<'_, str> {
 pub fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in redact_url_userinfo(input).chars() {
-        if ch.is_control() {
+        // A format character can change the order in which a terminal shows the line.
+        let is_format = matches!(
+            ch,
+            '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}'
+                | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}'
+                | '\u{110cd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        );
+        if is_format {
+            out.push_str(&ch.escape_unicode().to_string());
+        } else if ch.is_control() {
             out.push_str(&ch.escape_debug().to_string());
         } else {
             out.push(ch);

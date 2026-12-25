@@ -49,7 +49,8 @@ const R_DONE_PREFIX: &str = "LOAD_CHECK_R_DONE\t";
 const PYTHON_DRIVER_SCRIPT: &str = r#"import importlib, sys
 name = sys.argv[1]
 try:
-    importlib.import_module(name)
+    if name:
+        importlib.import_module(name)
 except ImportError as err:
     last = name.rpartition(".")[2]
     no_export = "dynamic module does not define module export function (PyInit_%s)"
@@ -97,8 +98,9 @@ pub struct LoadCheckRequest {
     pub prefixes: Vec<PathBuf>,
     pub pkg_cache: Option<PathBuf>,
     pub exceptions: Vec<Exception>,
-    /// The packages to check, by conda name or name of a wheel. Empty for each package.
-    pub packages: BTreeSet<String>,
+    /// What an install loads, after one start of each interpreter that it needs. `None` for each
+    /// target of the prefixes.
+    pub(crate) targets: Option<Targets>,
     pub r_batch_size: usize,
     pub jobs: usize,
     pub module_timeout: Duration,
@@ -142,7 +144,7 @@ impl LoadCheckRequest {
             prefixes,
             pkg_cache,
             exceptions: Vec::new(),
-            packages: BTreeSet::new(),
+            targets: None,
             r_batch_size,
             jobs: resolved_jobs,
             module_timeout: DEFAULT_MODULE_TIMEOUT,
@@ -168,7 +170,12 @@ pub struct PrefixLoadReport {
     pub cli_binaries_checked: usize,
     /// The failures that a row of `--exceptions` accepts.
     pub accepted: Vec<CheckFailure>,
+    #[serde(skip)]
+    pub(crate) r_batches: RBatches,
 }
+
+/// The R namespaces of each batch, by the target of a failure of the batch.
+pub(crate) type RBatches = BTreeMap<String, Vec<String>>;
 
 impl Report for LoadCheckSummary {
     fn format_report(&self) -> String {
@@ -212,6 +219,9 @@ pub struct CheckFailure {
     pub target: String,
     #[serde(serialize_with = "serialize_redacted")]
     pub detail: String,
+    /// The check itself failed, and no package.
+    #[serde(skip)]
+    pub(crate) is_of_check: bool,
 }
 
 /// The failures of a `load-check` run, with the counts of each prefix.
@@ -371,20 +381,17 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
         )?;
     }
 
-    let selections = select_packages(&request.packages, &canonical_prefixes, pkg_cache.as_deref())?;
-
     let semaphore = Arc::new(Semaphore::new(request.jobs));
     let mut reports = Vec::with_capacity(canonical_prefixes.len());
     let mut all_failures = BTreeSet::new();
 
-    for (prefix, selection) in canonical_prefixes.iter().zip(&selections) {
+    for prefix in &canonical_prefixes {
         let (mut report, mut failures) = check_single_prefix(
             Roots {
                 prefix,
                 pkg_cache: pkg_cache.as_deref(),
             },
             &request,
-            selection.as_ref(),
             cwd_dir.path(),
             &path_env,
             Arc::clone(&semaphore),
@@ -419,6 +426,7 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
                         category,
                         target,
                         detail,
+                        is_of_check: false,
                     }
                 },
                 |failure| failure,
@@ -459,88 +467,55 @@ fn cli_target(rel_path: &Path, package: &str) -> String {
     format!("{} (package `{package}`)", rel_path.display())
 }
 
-/// What the named packages own in one prefix.
-struct Selection {
-    /// The reads that failed, thus the selection is not complete.
-    failures: Vec<CheckFailure>,
-    files: HashSet<PathBuf>,
-    modules: HashSet<String>,
+/// The path of the program in a `cli_target`. A target that is a path stays as it is.
+pub(crate) fn program_of_target(target: &str) -> &str {
+    target
+        .split_once(" (package `")
+        .map_or(target, |(path, _)| path)
 }
 
-/// One selection for each prefix, or `None` for each when `packages` is empty.
-fn select_packages(
-    packages: &BTreeSet<String>,
-    prefixes: &[PathBuf],
-    pkg_cache: Option<&Path>,
-) -> Result<Vec<Option<Selection>>> {
-    if packages.is_empty() {
-        return Ok(prefixes.iter().map(|_| None).collect());
+const SEMAPHORE_CLOSED: &str = "worker semaphore closed unexpectedly";
+const R_BATCH_NOT_FINISHED: &str = "R batch did not finish all";
+
+fn r_batch_label(index: usize, batch: &[String]) -> String {
+    format!(
+        "batch-{} ({}..{})",
+        index + 1,
+        batch.first().map(String::as_str).unwrap_or(""),
+        batch.last().map(String::as_str).unwrap_or(""),
+    )
+}
+
+/// A failure of the check itself, which belongs to no package.
+fn worker_failure(prefix: &Path, category: CheckCategory, detail: String) -> CheckFailure {
+    CheckFailure {
+        prefix: prefix.to_path_buf(),
+        category,
+        target: "<worker>".to_string(),
+        detail,
+        is_of_check: true,
     }
-    let mut absent: BTreeSet<&String> = packages.iter().collect();
-    let mut selections = Vec::with_capacity(prefixes.len());
-    for prefix in prefixes {
-        let reader = PrefixReader {
-            roots: Roots { prefix, pkg_cache },
-            category: CheckCategory::Cli,
-        };
-        // The discovery of the check reads the same records and reports each failed read.
-        let mut unread = Vec::new();
-        let mut files = HashSet::new();
-        let mut failures = Vec::new();
-        // The record of a conda package lists its files, thus it needs no `RECORD`.
-        let mut conda_dist_infos = HashSet::new();
-        for record in reader.conda_records(&mut unread) {
-            conda_dist_infos.extend(
-                conda_files(&record)
-                    .filter_map(Path::parent)
-                    .filter(|dir| dir.extension() == Some(OsStr::new("dist-info")))
-                    .map(|dir| prefix.join(dir)),
-            );
-            let name = record.name().as_normalized();
-            if packages.contains(name) {
-                absent.retain(|package| *package != name);
-                files.extend(conda_files(&record).map(Path::to_path_buf));
-            }
-        }
-        let mut dist_infos = reader.dist_infos(&mut unread);
-        dist_infos.retain(|dist_info| !conda_dist_infos.contains(dist_info));
-        for dist_info in dist_infos {
-            let Some(name) = wheel_name(&dist_info).filter(|name| packages.contains(name)) else {
-                continue;
-            };
-            absent.retain(|package| **package != name);
-            match reader.wheel_files(&dist_info) {
-                Ok(paths) => files.extend(
-                    paths
-                        .iter()
-                        .filter_map(|path| installed_wheel_file(prefix, &dist_info, path)),
-                ),
-                Err(failure) => failures.push(failure),
-            }
-        }
-        let mut modules = HashSet::new();
-        for file in files.iter().filter_map(|file| file.to_str()) {
-            if let Some(LoadTarget::PythonModule(module)) = load_target(file) {
-                // `top_level.txt` can name a parent that has no file of its own.
-                let parents = module.match_indices('.').map(|(end, _)| &module[..end]);
-                modules.extend(parents.map(str::to_string));
-                modules.insert(module);
-            }
-        }
-        selections.push(Some(Selection {
-            failures,
-            files,
-            modules,
-        }));
-    }
-    if absent.is_empty() {
-        return Ok(selections);
-    }
-    let names: Vec<&str> = absent.iter().map(|name| name.as_str()).collect();
-    Err(PkgError::Usage(format!(
-        "no prefix has the package `{}`",
-        names.join("`, `")
-    )))
+}
+
+/// What the check loads in one prefix. A program has the name of its package.
+#[derive(Debug, Clone)]
+pub(crate) struct Targets {
+    pub(crate) modules: Vec<String>,
+    pub(crate) namespaces: Vec<String>,
+    pub(crate) programs: BTreeMap<PathBuf, String>,
+}
+
+pub(crate) fn discover_targets(roots: Roots<'_>) -> (Targets, Vec<CheckFailure>) {
+    let (modules, mut failures) = discover_python_modules(roots);
+    let (namespaces, of_r) = discover_r_namespaces(roots);
+    let (programs, of_cli) = discover_cli_binaries(roots);
+    failures.extend(of_r.into_iter().chain(of_cli));
+    let targets = Targets {
+        modules,
+        namespaces,
+        programs,
+    };
+    (targets, failures)
 }
 
 /// The normalized name of the wheel of a `.dist-info` folder.
@@ -560,44 +535,30 @@ pub(crate) fn installed_wheel_file(prefix: &Path, dist_info: &Path, path: &str) 
 async fn check_single_prefix(
     roots: Roots<'_>,
     request: &LoadCheckRequest,
-    selection: Option<&Selection>,
     isolated_cwd: &Path,
     path_env: &OsStr,
     semaphore: Arc<Semaphore>,
 ) -> Result<(PrefixLoadReport, BTreeSet<CheckFailure>)> {
     let prefix = roots.prefix;
-    let mut failures = BTreeSet::new();
-
-    let (mut python_modules, py_disc_failures) = discover_python_modules(roots);
-    if let Some(selection) = selection {
-        failures.extend(selection.failures.iter().cloned());
-        python_modules.retain(|module| selection.modules.contains(module));
-    }
-    failures.extend(py_disc_failures);
-    let python_checked = python_modules.len();
+    let (targets, failures) = match &request.targets {
+        Some(targets) => (targets.clone(), Vec::new()),
+        None => discover_targets(roots),
+    };
+    let mut failures = BTreeSet::from_iter(failures);
     check_python_modules(
         roots,
-        &python_modules,
+        &targets.modules,
+        request,
         isolated_cwd,
         path_env,
-        request.module_timeout,
         Arc::clone(&semaphore),
         &mut failures,
     )
     .await;
 
-    let (mut r_namespaces, r_disc_failures) = discover_r_namespaces(roots);
-    if let Some(selection) = selection {
-        r_namespaces.retain(|name| {
-            let description = Path::new("lib/R/library").join(name).join("DESCRIPTION");
-            selection.files.contains(&description)
-        });
-    }
-    failures.extend(r_disc_failures);
-    let r_checked = r_namespaces.len();
     let r_phase = check_r_namespaces(
         roots,
-        &r_namespaces,
+        &targets.namespaces,
         request,
         isolated_cwd,
         path_env,
@@ -613,20 +574,16 @@ async fn check_single_prefix(
                 category: CheckCategory::R,
                 target: "bin/Rscript".to_string(),
                 detail: err.to_string(),
+                is_of_check: true,
             });
             0
         }
         r_phase => r_phase?,
     };
 
-    let (mut cli_binaries, meta_failures) = discover_cli_binaries(roots);
-    if let Some(selection) = selection {
-        cli_binaries.retain(|path, _| selection.files.contains(path));
-    }
-    failures.extend(meta_failures);
     let cli_checked = check_cli_binaries(
         roots,
-        &cli_binaries,
+        &targets.programs,
         isolated_cwd,
         path_env,
         request.cli_timeout,
@@ -638,11 +595,17 @@ async fn check_single_prefix(
     Ok((
         PrefixLoadReport {
             prefix: prefix.to_path_buf(),
-            python_modules_checked: python_checked,
-            r_namespaces_checked: r_checked,
+            python_modules_checked: targets.modules.len(),
+            r_namespaces_checked: targets.namespaces.len(),
             r_batches_run,
             cli_binaries_checked: cli_checked,
             accepted: Vec::new(),
+            r_batches: targets
+                .namespaces
+                .chunks(request.r_batch_size)
+                .enumerate()
+                .map(|(index, batch)| (r_batch_label(index, batch), batch.to_vec()))
+                .collect(),
         },
         failures,
     ))
@@ -667,6 +630,7 @@ impl PrefixReader<'_> {
             category: self.category,
             target: display_rel(path, self.roots.prefix),
             detail: detail.into(),
+            is_of_check: false,
         }
     }
 
@@ -820,6 +784,7 @@ impl PrefixReader<'_> {
             }
         }
         dirs.sort();
+        dirs.dedup();
         dirs
     }
 
@@ -892,6 +857,15 @@ pub(crate) fn conda_files(record: &PrefixRecord) -> impl Iterator<Item = &Path> 
                 .filter(|_| paths.is_empty())
                 .map(PathBuf::as_path),
         )
+}
+
+/// The `.dist-info` folders of a conda package, which need no `RECORD`.
+pub(crate) fn conda_dist_infos(prefix: &Path, record: &PrefixRecord) -> HashSet<PathBuf> {
+    conda_files(record)
+        .filter_map(Path::parent)
+        .filter(|dir| dir.extension() == Some(OsStr::new("dist-info")))
+        .map(|dir| prefix.join(dir))
+        .collect()
 }
 
 pub(crate) fn python_module_stem(file_name: &str) -> Option<&str> {
@@ -1130,9 +1104,9 @@ fn find_python_interpreter(reader: &PrefixReader<'_>) -> (Option<PathBuf>, Vec<C
 async fn check_python_modules(
     roots: Roots<'_>,
     modules: &[String],
+    request: &LoadCheckRequest,
     isolated_cwd: &Path,
     path_env: &OsStr,
-    timeout: Duration,
     semaphore: Arc<Semaphore>,
     failures: &mut BTreeSet<CheckFailure>,
 ) {
@@ -1156,6 +1130,7 @@ async fn check_python_modules(
                     "discovered {} Python module(s) in site-packages, but no `bin/python` or `bin/python3` is a regular file inside the prefix",
                     modules.len()
                 ),
+                is_of_check: true,
             });
         }
         failures.extend(read_failures);
@@ -1163,36 +1138,23 @@ async fn check_python_modules(
     };
     failures.extend(read_failures);
 
-    let mut join_set = JoinSet::new();
-
-    for module in modules {
+    let timeout = request.module_timeout;
+    let load = |module_owned: String| {
         let permit = Arc::clone(&semaphore);
         let python_bin = python_bin.clone();
         let prefix_owned = prefix.to_path_buf();
-        let module_owned = module.clone();
         let path_env = path_env.to_os_string();
         let cwd_owned = isolated_cwd.to_path_buf();
 
-        join_set.spawn(async move {
+        async move {
+            let of_worker = |detail| worker_failure(&prefix_owned, CheckCategory::Python, detail);
             let Ok(_guard) = permit.acquire_owned().await else {
-                return Some(CheckFailure {
-                    prefix: prefix_owned,
-                    category: CheckCategory::Python,
-                    target: module_owned,
-                    detail: "worker semaphore closed unexpectedly".to_string(),
-                });
+                return Some(of_worker(SEMAPHORE_CLOSED.to_string()));
             };
 
             let scratch = match WorkerScratch::new() {
                 Ok(s) => s,
-                Err(detail) => {
-                    return Some(CheckFailure {
-                        prefix: prefix_owned,
-                        category: CheckCategory::Python,
-                        target: module_owned,
-                        detail,
-                    });
-                }
+                Err(detail) => return Some(of_worker(detail)),
             };
 
             let mut cmd = Command::new(&python_bin);
@@ -1223,16 +1185,30 @@ async fn check_python_modules(
                     category: CheckCategory::Python,
                     target: module_owned,
                     detail: format_process_failure(&res),
+                    is_of_check: false,
                 }),
                 Err(err) => Some(CheckFailure {
                     prefix: prefix_owned,
                     category: CheckCategory::Python,
                     target: module_owned,
+                    is_of_check: !matches!(err, CommandError::TimedOut(_)),
                     detail: err.into_detail(),
                 }),
             }
+        }
+    };
+
+    if request.targets.is_some()
+        && let Some(failure) = load(String::new()).await
+    {
+        failures.insert(CheckFailure {
+            target: "<interpreter>".to_string(),
+            is_of_check: true,
+            ..failure
         });
+        return;
     }
+    let mut join_set: JoinSet<_> = modules.iter().cloned().map(load).collect();
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
@@ -1241,12 +1217,8 @@ async fn check_python_modules(
             }
             Ok(None) => {}
             Err(err) => {
-                failures.insert(CheckFailure {
-                    prefix: prefix.to_path_buf(),
-                    category: CheckCategory::Python,
-                    target: "<worker>".to_string(),
-                    detail: format!("Python load-check task panicked or cancelled: {err}"),
-                });
+                let detail = format!("Python load-check task panicked or cancelled: {err}");
+                failures.insert(worker_failure(prefix, CheckCategory::Python, detail));
             }
         }
     }
@@ -1345,8 +1317,13 @@ async fn check_r_namespaces(
         )),
         Err(failure) => Err(failure),
     };
+    let no_interpreter = |failure| CheckFailure {
+        target: "bin/Rscript".to_string(),
+        is_of_check: true,
+        ..failure
+    };
     if let Err(failure) = interpreter {
-        failures.insert(failure);
+        failures.insert(no_interpreter(failure));
         return Ok(0);
     }
 
@@ -1379,11 +1356,7 @@ async fn check_r_namespaces(
     }
 
     let r_lib_site = prefix.join("lib/R/library");
-    let mut join_set = JoinSet::new();
-    let mut batches_run = 0usize;
-
-    for (batch_idx, chunk) in namespaces.chunks(batch_size).enumerate() {
-        batches_run += 1;
+    let load = |batch_idx: usize, batch_pkgs: Vec<String>| {
         let permit = Arc::clone(&semaphore);
         let rscript_bin = rscript_bin.clone();
         let r_script_path = r_script_path.clone();
@@ -1391,37 +1364,18 @@ async fn check_r_namespaces(
         let r_lib_site = r_lib_site.clone();
         let path_env = path_env.to_os_string();
         let cwd_owned = isolated_cwd.to_path_buf();
-        let batch_pkgs: Vec<String> = chunk.to_vec();
 
-        join_set.spawn(async move {
+        async move {
             let mut batch_failures = Vec::new();
-            let batch_label = format!(
-                "batch-{} ({}..{})",
-                batch_idx + 1,
-                batch_pkgs.first().map(String::as_str).unwrap_or(""),
-                batch_pkgs.last().map(String::as_str).unwrap_or(""),
-            );
+            let batch_label = r_batch_label(batch_idx, &batch_pkgs);
+            let of_worker = |detail| worker_failure(&prefix_owned, CheckCategory::R, detail);
             let Ok(_guard) = permit.acquire_owned().await else {
-                batch_failures.push(CheckFailure {
-                    prefix: prefix_owned,
-                    category: CheckCategory::R,
-                    target: batch_label,
-                    detail: "worker semaphore closed unexpectedly".to_string(),
-                });
-                return batch_failures;
+                return vec![of_worker(SEMAPHORE_CLOSED.to_string())];
             };
 
             let scratch = match WorkerScratch::new() {
                 Ok(s) => s,
-                Err(detail) => {
-                    batch_failures.push(CheckFailure {
-                        prefix: prefix_owned,
-                        category: CheckCategory::R,
-                        target: batch_label,
-                        detail,
-                    });
-                    return batch_failures;
-                }
+                Err(detail) => return vec![of_worker(detail)],
             };
 
             let mut stdin_payload = String::new();
@@ -1461,6 +1415,7 @@ async fn check_r_namespaces(
                                 category: CheckCategory::R,
                                 target: pkg,
                                 detail: msg,
+                                is_of_check: false,
                             });
                         }
                     }
@@ -1471,6 +1426,7 @@ async fn check_r_namespaces(
                             target: batch_label.clone(),
                             detail: "R batch emitted more failure lines than the capture cap"
                                 .to_string(),
+                            is_of_check: false,
                         });
                     }
                     let expected_count = batch_pkgs.len();
@@ -1483,10 +1439,11 @@ async fn check_r_namespaces(
                             category: CheckCategory::R,
                             target: batch_label,
                             detail: format!(
-                                "R batch did not finish all {expected_count} namespaces (completed: {:?}): {}",
+                                "{R_BATCH_NOT_FINISHED} {expected_count} namespaces (completed: {:?}): {}",
                                 res.stderr.r_done_count,
                                 format_process_failure(&res)
                             ),
+                            is_of_check: false,
                         });
                     } else if !res.status.success() && (!parsed_any || abnormal_exit) {
                         batch_failures.push(CheckFailure {
@@ -1494,6 +1451,7 @@ async fn check_r_namespaces(
                             category: CheckCategory::R,
                             target: batch_label,
                             detail: format_process_failure(&res),
+                            is_of_check: false,
                         });
                     }
                 }
@@ -1502,13 +1460,27 @@ async fn check_r_namespaces(
                         prefix: prefix_owned,
                         category: CheckCategory::R,
                         target: batch_label,
+                        is_of_check: !matches!(err, CommandError::TimedOut(_)),
                         detail: err.into_detail(),
                     });
                 }
             }
             batch_failures
-        });
+        }
+    };
+
+    if request.targets.is_some() {
+        let not_started = load(0, Vec::new()).await;
+        if !not_started.is_empty() {
+            failures.extend(not_started.into_iter().map(no_interpreter));
+            return Ok(0);
+        }
     }
+    let mut join_set = JoinSet::new();
+    for (index, batch) in namespaces.chunks(batch_size).enumerate() {
+        join_set.spawn(load(index, batch.to_vec()));
+    }
+    let batches_run = join_set.len();
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
@@ -1516,12 +1488,8 @@ async fn check_r_namespaces(
                 failures.extend(batch_failures);
             }
             Err(err) => {
-                failures.insert(CheckFailure {
-                    prefix: prefix.to_path_buf(),
-                    category: CheckCategory::R,
-                    target: "<worker>".to_string(),
-                    detail: format!("R batch load-check task panicked or cancelled: {err}"),
-                });
+                let detail = format!("R batch load-check task panicked or cancelled: {err}");
+                failures.insert(worker_failure(prefix, CheckCategory::R, detail));
             }
         }
     }
@@ -1565,7 +1533,7 @@ fn discover_cli_binaries(roots: Roots<'_>) -> (BTreeMap<PathBuf, String>, Vec<Ch
 
 // The kernel starts an ELF file and a file with an interpreter line. conda also gives the execute
 // bit to text files, such as the configuration file of a compiler.
-fn is_program_file(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_program_file(path: &Path) -> std::io::Result<bool> {
     let mut start = Vec::with_capacity(4);
     fs::File::open(path)?.take(4).read_to_end(&mut start)?;
     Ok(start.starts_with(b"\x7fELF") || start.starts_with(b"#!"))
@@ -1626,13 +1594,12 @@ async fn check_cli_binaries(
 
         join_set.spawn(async move {
             let target = cli_target(&rel_owned, &pkg_owned);
+            let of_worker = |detail| {
+                let failure = worker_failure(&prefix_owned, CheckCategory::Cli, detail);
+                CliCheckOutcome::PreflightFailed(failure)
+            };
             let Ok(_guard) = permit.acquire_owned().await else {
-                return CliCheckOutcome::PreflightFailed(CheckFailure {
-                    prefix: prefix_owned,
-                    category: CheckCategory::Cli,
-                    target,
-                    detail: "worker semaphore closed unexpectedly".to_string(),
-                });
+                return of_worker(SEMAPHORE_CLOSED.to_string());
             };
 
             let full_path = prefix_owned.join(&rel_owned);
@@ -1686,14 +1653,7 @@ async fn check_cli_binaries(
 
             let scratch = match WorkerScratch::new() {
                 Ok(s) => s,
-                Err(detail) => {
-                    return CliCheckOutcome::PreflightFailed(CheckFailure {
-                        prefix: prefix_owned,
-                        category: CheckCategory::Cli,
-                        target,
-                        detail,
-                    });
-                }
+                Err(detail) => return of_worker(detail),
             };
 
             let mut cmd = Command::new(&full_path);
@@ -1719,24 +1679,24 @@ async fn check_cli_binaries(
                         category: CheckCategory::Cli,
                         target,
                         detail,
+                        is_of_check: false,
                     });
                     CliCheckOutcome::Executed(failure)
                 }
-                Err(CommandError::SpawnFailed(detail)) => {
-                    CliCheckOutcome::PreflightFailed(CheckFailure {
+                Err(err) => {
+                    let is_started = matches!(err, CommandError::TimedOut(_));
+                    let failure = CheckFailure {
                         prefix: prefix_owned,
                         category: CheckCategory::Cli,
                         target,
-                        detail,
-                    })
-                }
-                Err(CommandError::RuntimeFailed(detail)) => {
-                    CliCheckOutcome::Executed(Some(CheckFailure {
-                        prefix: prefix_owned,
-                        category: CheckCategory::Cli,
-                        target,
-                        detail,
-                    }))
+                        is_of_check: matches!(err, CommandError::OfCheck(_)),
+                        detail: err.into_detail(),
+                    };
+                    if is_started {
+                        CliCheckOutcome::Executed(Some(failure))
+                    } else {
+                        CliCheckOutcome::PreflightFailed(failure)
+                    }
                 }
             }
         });
@@ -1757,12 +1717,8 @@ async fn check_cli_binaries(
             }
             Ok(CliCheckOutcome::Skipped) => {}
             Err(err) => {
-                failures.insert(CheckFailure {
-                    prefix: roots.prefix.to_path_buf(),
-                    category: CheckCategory::Cli,
-                    target: "<worker>".to_string(),
-                    detail: format!("CLI load-check task panicked or cancelled: {err}"),
-                });
+                let detail = format!("CLI load-check task panicked or cancelled: {err}");
+                failures.insert(worker_failure(roots.prefix, CheckCategory::Cli, detail));
             }
         }
     }
@@ -1781,14 +1737,32 @@ fn evaluate_cli_result(res: &CommandResult) -> std::result::Result<(), String> {
 }
 
 enum CommandError {
-    SpawnFailed(String),
-    RuntimeFailed(String),
+    /// The system refuses the file of the program.
+    NotStarted(String),
+    TimedOut(String),
+    /// The check cannot start a process or read its output.
+    OfCheck(String),
 }
 
 impl CommandError {
     fn into_detail(self) -> String {
         match self {
-            Self::SpawnFailed(s) | Self::RuntimeFailed(s) => s,
+            Self::NotStarted(s) | Self::TimedOut(s) | Self::OfCheck(s) => s,
+        }
+    }
+
+    fn of_spawn(err: &std::io::Error) -> Self {
+        // `ErrorKind` has no stable name for `ENOEXEC`.
+        const ENOEXEC: i32 = 8;
+        let is_of_file = matches!(
+            err.kind(),
+            ErrorKind::NotFound | ErrorKind::PermissionDenied
+        ) || err.raw_os_error() == Some(ENOEXEC);
+        let detail = format!("failed to spawn process: {err}");
+        if is_of_file {
+            Self::NotStarted(detail)
+        } else {
+            Self::OfCheck(detail)
         }
     }
 }
@@ -1808,19 +1782,17 @@ async fn run_command_bounded(
     .stderr(Stdio::piped())
     .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| CommandError::SpawnFailed(format!("failed to spawn process: {err}")))?;
+    let mut child = cmd.spawn().map_err(|err| CommandError::of_spawn(&err))?;
 
     let child_stdin = child.stdin.take();
     let child_stdout = child
         .stdout
         .take()
-        .ok_or_else(|| CommandError::RuntimeFailed("child stdout pipe unavailable".to_string()))?;
+        .ok_or_else(|| CommandError::OfCheck("child stdout pipe unavailable".to_string()))?;
     let child_stderr = child
         .stderr
         .take()
-        .ok_or_else(|| CommandError::RuntimeFailed("child stderr pipe unavailable".to_string()))?;
+        .ok_or_else(|| CommandError::OfCheck("child stderr pipe unavailable".to_string()))?;
 
     let mut stdout = CapturedStream::default();
     let mut stderr = CapturedStream::default();
@@ -1855,22 +1827,23 @@ async fn run_command_bounded(
         Ok::<ExitStatus, String>(status)
     };
 
-    let mut detail = match tokio::time::timeout(timeout, run_future).await {
-        Ok(Ok(status)) => {
-            return Ok(CommandResult {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-        Ok(Err(detail)) => detail,
-        Err(_) => {
-            // Best-effort cleanup on timeout; kill fails only if the child already exited.
-            child.kill().await.ok();
-            child.wait().await.ok();
-            time_limit_detail(timeout)
-        }
-    };
+    let (mut detail, kind): (_, fn(String) -> CommandError) =
+        match tokio::time::timeout(timeout, run_future).await {
+            Ok(Ok(status)) => {
+                return Ok(CommandResult {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(Err(detail)) => (detail, CommandError::OfCheck),
+            Err(_) => {
+                // Best-effort cleanup on timeout; kill fails only if the child already exited.
+                child.kill().await.ok();
+                child.wait().await.ok();
+                (time_limit_detail(timeout), CommandError::TimedOut)
+            }
+        };
     // This detail has no other output of the process.
     let loader_errors: Vec<String> = [stderr.loader_error, stdout.loader_error]
         .into_iter()
@@ -1882,7 +1855,7 @@ async fn run_command_bounded(
             indent_child_output(&loader_errors.join("\n"))
         );
     }
-    Err(CommandError::RuntimeFailed(detail))
+    Err(kind(detail))
 }
 
 fn time_limit_detail(timeout: Duration) -> String {
@@ -2051,6 +2024,61 @@ fn render_detail(detail: &str) -> String {
     out
 }
 
+const MAX_CAUSE_CHARS: usize = 300;
+const TRACEBACK: &str = "Traceback (most recent call last):";
+
+/// The cause of a failure in one line, without a traceback.
+pub(crate) fn one_line_cause(detail: &str) -> String {
+    let mut lines: Vec<&str> = detail
+        .lines()
+        .map(|line| line.strip_prefix(CHILD_OUTPUT_INDENT).unwrap_or(line))
+        .collect();
+    let first = lines.first().copied().unwrap_or_default();
+    let of_batch = first.starts_with(R_BATCH_NOT_FINISHED);
+    let first = match first.split_once("): ").filter(|_| of_batch) {
+        Some((_, of_process)) => of_process,
+        None => first,
+    };
+    let (status, output) = first.split_once(": ").unwrap_or((first, ""));
+    let mut cause = first.to_string();
+    if first.contains(TRACEBACK) {
+        cause = status.to_string();
+    }
+    // The output explains an exit code. It does not explain a signal or a time limit.
+    if status.starts_with("exited with status") {
+        lines[0] = output;
+        let is_loader_error =
+            |line: &&&str| CLI_LOADER_ERROR_PATTERNS.iter().any(|of| line.contains(of));
+        if let Some(error) = lines.iter().find(is_loader_error) {
+            cause = error.to_string();
+        } else if let Some(error) = python_error(&lines) {
+            cause = error;
+        }
+    }
+    let cause = sanitize_single_line(cause.trim());
+    cause.chars().take(MAX_CAUSE_CHARS).collect()
+}
+
+/// The error after the last traceback that ended the process. An `ExceptionGroup` has an indent in
+/// each line, thus it has no such error.
+fn python_error(lines: &[&str]) -> Option<String> {
+    let is_header = |at: usize| {
+        let ignored = ["Exception ignored", "Exception in thread"];
+        let before = at.checked_sub(1).map_or("", |before| lines[before]);
+        lines[at] == TRACEBACK && !ignored.iter().any(|text| before.contains(text))
+    };
+    let header = (0..lines.len()).rfind(|at| is_header(*at))?;
+    // Python puts an indent before each line of a frame.
+    let mut after = lines[header + 1..].iter();
+    let error = after.find(|line| !line.is_empty() && !line.starts_with(' '))?;
+    // The message can start on a later line.
+    let message = after.find(|line| !line.trim().is_empty());
+    match message.filter(|_| error.trim_end().ends_with(':')) {
+        Some(message) => Some(format!("{} {}", error.trim_end(), message.trim())),
+        None => Some(error.to_string()),
+    }
+}
+
 fn indent_child_output(text: &str) -> String {
     text.replace('\n', &format!("\n{CHILD_OUTPUT_INDENT}"))
 }
@@ -2093,6 +2121,106 @@ fn production_path(prefixes: &[PathBuf]) -> Result<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cause_is_the_line_that_explains_the_failure() {
+        let frames = "Traceback (most recent call last):\n  File \"a.py\", line 1, in <module>\n    import b\n";
+        let absent = "ModuleNotFoundError: No module named 'aiohttp'";
+        let git = "ImportError: Failed to initialize: Bad git executable.";
+        let loader = "x: error while loading shared libraries: libopenblas.so.0: cannot open shared object file";
+        let group = "  + Exception Group Traceback (most recent call last):\n  |   File \"a.py\", line 1\n  | ExceptionGroup: all (1 sub-exception)\n  +-+---------------- 1 ----------------\n    | Traceback (most recent call last):\n    | ValueError: 1\n    +------------------------------------";
+        let failed = "exited with status 1: ";
+        let long = "x".repeat(MAX_CAUSE_CHARS + 1);
+        for (detail, cause) in [
+            (format!("{failed}{frames}{absent}"), absent),
+            (
+                format!(
+                    "{failed}{frames}ImportError: Bad git executable.\nmore\n\nThe above exception was the direct cause of the following exception:\n\n{frames}{git}\nThe git executable must be specified:\n    - in $PATH\n\nExample:\n    export GIT_PYTHON_REFRESH=quiet"
+                ),
+                git,
+            ),
+            (
+                format!(
+                    "{failed}{frames}{absent}\nException ignored in: <function Client.__del__ at 0x1>\n{frames}AttributeError: no session"
+                ),
+                absent,
+            ),
+            (
+                format!(
+                    "{failed}Exception in thread Thread-1 (run):\n{frames}OSError: 1\n{frames}{absent}"
+                ),
+                absent,
+            ),
+            (
+                format!("{failed}{frames}ImportError: \n\nIMPORTANT: PLEASE READ THIS\n\nmore"),
+                "ImportError: IMPORTANT: PLEASE READ THIS",
+            ),
+            (
+                format!("{failed}a line before\n{frames}{absent}\r\n").replace(":\n", ":\r\n"),
+                absent,
+            ),
+            (format!("{failed}{group}"), "exited with status 1"),
+            (
+                format!("exited with status 127: WARNING: ignoring R_HOME\n{loader}"),
+                loader,
+            ),
+            (
+                format!(
+                    "R batch did not finish all 2 namespaces (completed: None): exited with status 127: WARNING: ignoring R_HOME\n{loader}"
+                ),
+                loader,
+            ),
+            (
+                format!("{failed}no such option\nusage: x"),
+                "exited with status 1: no such option",
+            ),
+            (
+                format!("terminated by signal 11: {frames}{absent}"),
+                "terminated by signal 11",
+            ),
+            (
+                "process timed out after 30s".to_string(),
+                "process timed out after 30s",
+            ),
+            (
+                "read file: larger than 9 bytes".to_string(),
+                "read file: larger than 9 bytes",
+            ),
+            (
+                "a\u{1b}[31m b\u{202e}c\u{61c}\u{ad}\u{e0041}".to_string(),
+                "a\\u{1b}[31m b\\u{202e}c\\u{61c}\\u{ad}\\u{e0041}",
+            ),
+            (long[1..].to_string(), &long[1..]),
+            (long.clone(), &long[1..]),
+        ] {
+            let detail = indent_child_output(&detail);
+            assert_eq!(one_line_cause(&detail), cause, "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_that_reaches_the_time_limit_is_a_failure_of_its_package() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60"]);
+        let result = run_command_bounded(cmd, None, Duration::from_millis(50), false).await;
+        assert!(matches!(result, Err(CommandError::TimedOut(_))));
+    }
+
+    #[test]
+    fn a_lack_of_resources_is_no_failure_of_a_program() {
+        let is_of_check = |code| {
+            let err = std::io::Error::from_raw_os_error(code);
+            matches!(CommandError::of_spawn(&err), CommandError::OfCheck(_))
+        };
+        // ENOENT, ENOEXEC, and EACCES.
+        for code in [2, 8, 13] {
+            assert!(!is_of_check(code), "{code}");
+        }
+        // ENOMEM, ENFILE, EMFILE, and EAGAIN of Linux and of macOS.
+        for code in [12, 23, 24, 11, 35] {
+            assert!(is_of_check(code), "{code}");
+        }
+    }
 
     #[test]
     fn python_and_r_name_validation() {

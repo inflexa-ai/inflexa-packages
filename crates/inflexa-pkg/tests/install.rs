@@ -112,14 +112,21 @@ impl Pkg {
         let mut entries = Vec::new();
         for (file, content) in &self.files {
             let path = tree.path().join(file);
-            write_file(&path, content);
-            if file.starts_with("bin/") {
+            let link = content.strip_prefix("link to ");
+            if let Some(target) = link {
+                fs::create_dir_all(path.parent().expect("folder")).expect("create folder");
+                std::os::unix::fs::symlink(target, &path).expect("link");
+            } else {
+                write_file(&path, content);
+            }
+            // Another program reads a file with this suffix, thus it has no execute bit.
+            if file.starts_with("bin/") && !file.ends_with(".sh") {
                 set_mode(&path, 0o755);
             }
             entries.push(json!({
                 "_path": file,
-                "path_type": "hardlink",
-                "sha256": hex_of_file(&path),
+                "path_type": if link.is_some() { "softlink" } else { "hardlink" },
+                "sha256": if link.is_some() { hex(&[0; 32]) } else { hex_of_file(&path) },
                 "size_in_bytes": content.len(),
             }));
             paths.push(path);
@@ -229,10 +236,10 @@ impl World {
         let tmp = TempDir::new().expect("tempdir");
         let root = fs::canonicalize(tmp.path()).expect("canonical tempdir");
         let world = Self { _tmp: tmp, root };
-        for dir in ["project", "built", "bin", "cache"] {
+        for dir in ["project", "built", "bin", "cache", "tmp"] {
             fs::create_dir(world.path(dir)).expect("create dir");
         }
-        for channel in ["forge", "tools"] {
+        for channel in ["forge", "tools", "own"] {
             for subdir in ["noarch", PLATFORM] {
                 world.write_index(channel, subdir, serde_json::Map::new());
             }
@@ -456,7 +463,7 @@ done
         ))
         .expect("PATH");
         run_json_in(&format!("install {step}"), args, |command| {
-            command.env("PATH", path);
+            command.env("PATH", path).env("TMPDIR", self.path("tmp"));
         })
     }
 
@@ -1189,7 +1196,7 @@ fn an_archive_that_does_not_say_what_its_build_used_is_refused() {
 
 fn failed_targets(run: &JsonRun) -> Vec<&str> {
     assert_eq!(run.code, 1, "{}\n{}", run.doc, run.stderr);
-    assert_eq!(run.doc["outcome"], "failed");
+    assert_eq!(run.doc["outcome"], "failed", "{}", run.doc);
     run.doc["failures"]
         .as_array()
         .expect("failures")
@@ -1226,6 +1233,702 @@ fn scenario_a_moved_package_breaks_a_package_of_the_base() {
     assert_eq!(lock.doc["moved"][0]["name"], "lib", "{}", lock.doc);
     let run = world.check("one");
     assert_eq!(failed_targets(&run), ["bin/app (package `app`)"]);
+}
+
+/// The result of `check` for `requests`, which can fail.
+fn check_of(world: &World, id: &str, requests: &[&str]) -> JsonRun {
+    passed(world.plan(id, requests));
+    passed(world.build(id));
+    passed(world.lock(id));
+    world.check(id)
+}
+
+#[test]
+fn scenario_a_dependency_that_nobody_asked_for_does_not_load() {
+    let packages = [
+        pkg("flow", "1.0").depends(&["helper"]).program(STARTS),
+        pkg("helper", "1.0").program(CRASHES),
+    ];
+    let world = World::new(&base(), &packages);
+    for package in &packages {
+        world.publish("tools", package);
+    }
+    for (id, request, environment) in [
+        ("one", &["--conda", "flow"] as &[&str], "default"),
+        ("two", &["--env", "x", "--conda", "flow"], "x"),
+        ("three", &["--tool", "flow"], "tools"),
+    ] {
+        let check = passed(check_of(&world, id, request));
+        let warnings = json!([{
+            "environment": environment,
+            "packages": ["helper"],
+            "target": "bin/helper (package `helper`)",
+            "cause": "terminated by signal 9",
+        }]);
+        assert_eq!(check.doc["warnings"], warnings);
+        let warning = format!(
+            "warning: in `{environment}`, a dependency that no request names does not load: `helper`: bin/helper (package `helper`): terminated by signal 9"
+        );
+        let summary = format!("checked `{environment}`: flow, helper");
+        let lines: Vec<&str> = check.stderr.lines().collect();
+        assert_eq!(lines, [warning, summary]);
+        let active = passed(world.activate(id));
+        assert_eq!(active.doc["warnings"], warnings);
+    }
+    assert!(world.path("project/gen-3").exists());
+}
+
+#[test]
+fn scenario_the_program_of_a_request_is_in_a_dependency() {
+    let mut minimal = pkg("flow-minimal", "1.0");
+    minimal
+        .files
+        .push(("bin/flow".to_string(), CRASHES.to_string()));
+    let world = World::new(
+        &base(),
+        &[pkg("flow", "1.0").depends(&["flow-minimal"]), minimal],
+    );
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/flow (package `flow-minimal`)"]);
+}
+
+#[test]
+fn a_request_must_load_also_when_its_program_is_in_a_dependency() {
+    let with = |name: &str, file: &str, script: &str| {
+        let mut package = pkg(name, "1.0");
+        package.files.push((file.to_string(), script.to_string()));
+        package
+    };
+    let flow = with("flow", "bin/flow-more", CRASHES).depends(&["flow-minimal"]);
+    let world = World::new(&base(), &[flow, with("flow-minimal", "bin/flow", STARTS)]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/flow-more (package `flow`)"]);
+}
+
+/// The name of the request shows its content, thus the other packages that it requires are only
+/// dependencies.
+#[test]
+fn a_package_that_the_request_requires_next_to_its_program_can_fail() {
+    let mut minimal = pkg("flow-minimal", "1.0");
+    minimal
+        .files
+        .push(("bin/flow".to_string(), STARTS.to_string()));
+    let flow = pkg("flow", "1.0").depends(&["flow-minimal", "helper"]);
+    let helper = pkg("helper", "1.0").program(CRASHES);
+    let world = World::new(&base(), &[flow, minimal, helper]);
+    let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+    assert_eq!(run.doc["warnings"][0]["packages"], json!(["helper"]));
+}
+
+#[test]
+fn a_module_with_the_name_of_a_request_must_load() {
+    let mut core = pkg("big-flow-core", "1.0");
+    core.files.push((
+        "lib/python3.12/site-packages/big_flow/__init__.py".to_string(),
+        String::new(),
+    ));
+    let world = World::new(
+        &[python_without("big_flow")],
+        &[
+            pkg("big-flow", "1.0")
+                .depends(&["big-flow-core"])
+                .program(STARTS),
+            core,
+        ],
+    );
+    let run = check_of(&world, "one", &["--conda", "big-flow"]);
+    assert_eq!(failed_targets(&run), ["big_flow"]);
+}
+
+#[test]
+fn a_tool_or_a_wheel_that_does_not_load_stops_the_install() {
+    let world = World::new(&[python_without("demo")], &[]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "demo", &["1.0"], &[]);
+    world.publish("tools", &pkg("broken", "1.0").program(CRASHES));
+    let run = check_of(&world, "wheel", &["--pypi", "Demo"]);
+    assert_eq!(failed_targets(&run), ["demo"]);
+    let run = check_of(&world, "tool", &["--tool", "broken"]);
+    assert_eq!(failed_targets(&run), ["bin/broken (package `broken`)"]);
+}
+
+/// The base has the request, thus its extra adds only a dependency.
+#[test]
+fn an_install_can_add_only_a_dependency() {
+    let mut packages = base();
+    packages.push(python());
+    let world = World::new(&packages, &[]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    let requires = ["helper ; extra == \"more\""];
+    publish_wheels(&routes, "demo", &["1.0"], &requires);
+    publish_wheels(&routes, "helper", &["1.0"], &[]);
+    world.add_base_wheel(&address, "demo", &requires);
+    let run = passed(check_of(&world, "one", &["--pypi", "demo[more]"]));
+    let environment = &run.doc["environments"][0];
+    assert_eq!(environment["packages"], json!(["helper"]));
+    assert_eq!(environment["report"]["python_modules_checked"], 1);
+    assert_eq!(environment["report"]["cli_binaries_checked"], 0);
+    assert_eq!(run.doc["warnings"], json!([]));
+}
+
+#[test]
+fn an_error_before_the_check_of_the_dependencies_stops_the_install() {
+    let replaces = "#!/bin/sh\nprefix=$(cd \"$(dirname \"$0\")/..\" && pwd)\nmv \"$prefix\" \"$prefix.old\"; ln -s \"$prefix.old\" \"$prefix\"\n";
+    let world = World::new(
+        &base(),
+        &[
+            pkg("flow", "1.0").depends(&["helper"]).program(replaces),
+            pkg("helper", "1.0").program(CRASHES),
+        ],
+    );
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    let message = refused(&run, 1);
+    assert!(message.contains("is not a folder any more"), "{message}");
+    assert!(!run.stderr.contains("does not load"), "{}", run.stderr);
+    assert!(world.path("env.old/bin/helper").exists());
+    assert!(refused(&world.activate("one"), 1).contains("not a passed check"));
+}
+
+#[test]
+fn a_request_of_an_earlier_install_must_still_load() {
+    let app = pkg("mine", "1.0").depends(&["low"]).program(
+        "#!/bin/sh\nread -r version < \"$(dirname \"$0\")/../share/low/version\" || :\n[ \"$version\" = 1.0 ] || kill -9 $$\n",
+    );
+    let world = World::new(&base(), &[app, pkg("low", "1.0")]);
+    world.install("one", &["--conda", "mine"]);
+    world.publish("forge", &pkg("low", "2.0"));
+    let run = check_of(&world, "two", &["--conda", "low >=2"]);
+    assert_eq!(failed_targets(&run), ["bin/mine (package `mine`)"]);
+    assert!(!world.path("project/gen-2").exists());
+}
+
+#[test]
+fn scenario_a_later_request_names_a_dependency_that_gave_a_warning() {
+    let forge = [
+        pkg("flow", "1.0").depends(&["helper"]).program(STARTS),
+        pkg("helper", "1.0").program(CRASHES),
+    ];
+    let world = World::new(&base(), &forge);
+    let check = world.install("one", &["--conda", "flow"]);
+    assert_eq!(check.doc["warnings"].as_array().map(Vec::len), Some(1));
+    let run = check_of(&world, "two", &["--conda", "helper"]);
+    assert_eq!(failed_targets(&run), ["bin/helper (package `helper`)"]);
+}
+
+/// Nothing imports these files, thus only the search for modules and packages finds them.
+#[test]
+fn a_file_of_a_dependency_that_the_check_cannot_read_gives_one_warning() {
+    let top_level = "lib/python3.12/site-packages/helper-1.0.dist-info/top_level.txt";
+    let mut helper = pkg("helper", "1.0");
+    helper.files.extend([
+        (top_level.to_string(), "helper\n".repeat(1 << 20)),
+        // The Python of conda-forge has this link.
+        (
+            "lib/python3.1".to_string(),
+            "link to python3.12".to_string(),
+        ),
+        ("lib/R/library/x_y/DESCRIPTION".to_string(), String::new()),
+        ("lib/R/library/x_y/NAMESPACE".to_string(), String::new()),
+    ]);
+    let flow = pkg("flow", "1.0").depends(&["helper"]).program(STARTS);
+    let world = World::new(&base(), &[flow, helper]);
+    let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    let of = |field: &str| -> Vec<&Value> { warnings.iter().map(|of| &of[field]).collect() };
+    assert_eq!(of("target"), [top_level, "lib/R/library/x_y"]);
+    assert_eq!(of("packages"), [&json!(["helper"]), &json!(["helper"])]);
+}
+
+/// `top_level.txt` names a parent that has no file, and the name of the wheel is not the one of the
+/// conda package.
+#[test]
+fn a_module_belongs_to_the_conda_package_that_has_its_files() {
+    let site = "lib/python3.12/site-packages";
+    let mut helper = pkg("py-helper", "1.0");
+    helper.files.extend([
+        (format!("{site}/parent/child.py"), String::new()),
+        (
+            format!("{site}/helper-1.0.dist-info/top_level.txt"),
+            "parent\n".to_string(),
+        ),
+        (
+            format!("{site}/helper-1.0.dist-info/RECORD"),
+            "parent/child.py,,\nhelper-1.0.dist-info/RECORD,,\n".to_string(),
+        ),
+    ]);
+    let mut packages = base();
+    packages.push(python_without("parent"));
+    let flow = pkg("flow", "1.0").depends(&["py-helper"]).program(STARTS);
+    let world = World::new(&packages, &[flow, helper]);
+    let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{}", run.doc);
+    assert_eq!(warnings[0]["target"], "parent");
+    assert_eq!(warnings[0]["packages"], json!(["py-helper"]));
+}
+
+#[test]
+fn a_dependency_that_replaces_a_program_of_the_base_must_load() {
+    let mut helper = pkg("helper", "1.0").depends(&["app"]);
+    helper
+        .files
+        .push(("bin/app".to_string(), CRASHES.to_string()));
+    let flow = pkg("flow", "1.0").depends(&["helper"]).program(STARTS);
+    let world = World::new(&base(), &[flow, helper]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/app (package `helper`)"]);
+}
+
+/// As `opencv-python` and `opencv-python-headless`, which both have the module `cv2`.
+#[test]
+fn a_wheel_that_replaces_a_module_of_the_base_must_load() {
+    let world = World::new(&[python_without("demo")], &[]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "demo", &["1.0"], &[]);
+    publish_wheels(&routes, "demo-headless", &["1.0"], &[]);
+    publish_wheels(&routes, "flow", &["1.0"], &["demo-headless"]);
+    world.add_base_wheel(&address, "demo", &[]);
+    let run = check_of(&world, "one", &["--pypi", "flow"]);
+    assert_eq!(failed_targets(&run), ["demo"]);
+}
+
+/// As `tensorflow-gpu`, `tensorflow`, and `tensorflow-base`. The check loads no file of the first two.
+#[test]
+fn scenario_a_request_with_nothing_to_load() {
+    // No package has the name of the last requirement, which is a fact of the machine.
+    let mut meta = pkg("meta", "1.0").depends(&["py-meta", "__unix"]);
+    meta.files.extend([
+        ("bin/.meta-post-link.sh".to_string(), STARTS.to_string()),
+        ("bin/meta-functions.sh".to_string(), STARTS.to_string()),
+        ("bin/meta.cfg".to_string(), "--sysroot=/x\n".to_string()),
+        (
+            "lib/R/library/translations/DESCRIPTION".to_string(),
+            String::new(),
+        ),
+    ]);
+    let mut content = pkg("py-meta-base", "1.0").depends(&["helper"]);
+    content
+        .files
+        .push(("bin/other".to_string(), CRASHES.to_string()));
+    let forge = [
+        meta,
+        pkg("py-meta", "1.0").depends(&["py-meta-base"]),
+        content,
+        pkg("helper", "1.0").program(CRASHES),
+    ];
+    let world = World::new(&base(), &forge);
+    let run = check_of(&world, "one", &["--conda", "meta"]);
+    assert_eq!(failed_targets(&run), ["bin/other (package `py-meta-base`)"]);
+}
+
+/// As `pyqt6-webengine`, whose files are in the folder `PyQt6` of `pyqt6`.
+#[test]
+fn a_request_below_the_module_of_a_dependency_must_load() {
+    let file = |name: &str| format!("lib/python3.12/site-packages/big/{name}");
+    let mut big = pkg("big", "1.0");
+    big.files.push((file("__init__.py"), String::new()));
+    let mut web = pkg("big-web", "1.0").depends(&["big"]);
+    web.files.push((file("web.py"), String::new()));
+    let world = World::new(&[python_without("big")], &[big, web]);
+    let run = check_of(&world, "one", &["--conda", "big-web"]);
+    assert_eq!(failed_targets(&run), ["big"]);
+}
+
+#[test]
+fn a_dependency_of_the_inflexa_channel_must_load() {
+    let flow = pkg("flow", "1.0").depends(&["r-low"]).program(STARTS);
+    let world = World::new(&base(), &[flow]);
+    world.write_config(&format!("r2_channel = \"{}\"", world.url("own")));
+    world.publish("own", &pkg("r-low", "0.1").program(CRASHES));
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/r-low (package `r-low`)"]);
+}
+
+/// The interpreter is no package that the install checks: it needs `low` only through `mid`.
+#[test]
+fn scenario_an_interpreter_does_not_start() {
+    let needs_low = |script: &str| {
+        script.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\nread -r version < \"$(dirname \"$0\")/../share/low/version\" || :\n[ \"$version\" = 1.0 ] || kill -9 $$\n",
+            1,
+        )
+    };
+    let mut module = pkg("helper", "1.0");
+    module.files.push((
+        "lib/python3.12/site-packages/helper.py".to_string(),
+        String::new(),
+    ));
+    for (interpreter, dependency, target) in [
+        (python(), module, "<interpreter>"),
+        (rscript(), r_package("good"), "bin/Rscript"),
+    ] {
+        let mut interpreter = interpreter.depends(&["mid"]);
+        for (_, script) in &mut interpreter.files {
+            *script = needs_low(script);
+        }
+        let mid = pkg("mid", "1.0").depends(&["low"]);
+        let flow = pkg("flow", "1.0")
+            .depends(&["low >=2", &dependency.name])
+            .program(STARTS);
+        let world = World::new(
+            &[interpreter, mid, pkg("low", "1.0")],
+            &[pkg("low", "2.0"), flow, dependency],
+        );
+        let run = check_of(&world, "one", &["--conda", "flow"]);
+        assert_eq!(failed_targets(&run), [target]);
+    }
+}
+
+#[test]
+fn a_program_that_the_system_cannot_start_is_a_failure_of_its_package() {
+    let forge = [
+        pkg("flow", "1.0").depends(&["helper"]).program(STARTS),
+        pkg("helper", "1.0").program("#!/no/such/interpreter\n"),
+    ];
+    let world = World::new(&base(), &forge);
+    let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+    assert_eq!(run.doc["warnings"][0]["packages"], json!(["helper"]));
+}
+
+#[test]
+fn a_row_of_the_base_accepts_a_target_that_a_dependency_also_has() {
+    for (file, target) in [
+        ("lib/python3.12/site-packages/docs/conf.py", "docs.conf"),
+        ("bin/shared", "bin/shared (package `helper`)"),
+    ] {
+        let with_file = |mut package: Pkg| {
+            package.files.push((file.to_string(), CRASHES.to_string()));
+            package
+        };
+        let world = World::new(
+            &[python_without("docs.conf"), with_file(pkg("old", "1.0"))],
+            &[
+                pkg("flow", "1.0").depends(&["helper"]).program(STARTS),
+                with_file(pkg("helper", "1.0")),
+            ],
+        );
+        write_file(
+            &world.path("rows.toml"),
+            format!(
+                "[[exception]]\ncheck = \"load-check\"\nplatform = \"{PLATFORM}\"\nprefix = \"/opt/env\"\npackage = \"old\"\nfile = \"{file}\"\nfailure = \"a text\"\nreason = \"a test\"\n"
+            ),
+        );
+        let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+        let accepted = &run.doc["environments"][0]["report"]["accepted"];
+        assert_eq!(accepted[0]["target"], target, "{}", run.doc);
+        assert_eq!(run.doc["warnings"], json!([]));
+    }
+}
+
+/// As `jupyter`, which has nothing to load: `jupyter_core` of the base has its name, and
+/// `jupyter_console` is new.
+#[test]
+fn a_package_of_the_base_with_the_name_of_a_request_is_not_its_content() {
+    let mut core = pkg("meta-core", "1.0");
+    core.files
+        .push(("bin/meta".to_string(), STARTS.to_string()));
+    let meta = pkg("meta", "1.0").depends(&["meta-core", "meta-console"]);
+    let console = pkg("meta-console", "1.0").program(CRASHES);
+    let world = World::new(&[core], &[meta, console]);
+    let run = check_of(&world, "one", &["--conda", "meta"]);
+    assert_eq!(
+        failed_targets(&run),
+        ["bin/meta-console (package `meta-console`)"]
+    );
+}
+
+#[test]
+fn scenario_a_package_that_the_check_does_not_find() {
+    let world = World::new(&[python_without("dash_demo")], &[]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "dash-demo", &["1.0"], &[]);
+    let run = check_of(&world, "one", &["--pypi", "dash-demo"]);
+    let message = refused(&run, 1);
+    assert!(message.contains("`dash-demo`"), "{message}");
+    assert!(refused(&world.activate("one"), 1).contains("not a passed check"));
+}
+
+/// A file with the prefix of the build is written again, thus `materialize` must read it.
+#[test]
+fn a_file_of_the_base_that_nobody_can_read_leaves_an_empty_prefix() {
+    let world = World::new(&base(), &[pkg("extra", "1.0")]);
+    fs::create_dir(world.path("env")).expect("the mount point");
+    let package = world.path("base/pkg-cache/bystander-1.0-0");
+    let paths = package.join("info/paths.json");
+    let text = fs::read_to_string(&paths).expect("read paths.json");
+    let mut doc: Value = serde_json::from_str(&text).expect("parse paths.json");
+    for entry in doc["paths"].as_array_mut().expect("paths") {
+        entry["prefix_placeholder"] = "/build/prefix".into();
+        entry["file_mode"] = "text".into();
+    }
+    write_file(&paths, doc.to_string());
+    set_mode(&package.join("bin/bystander"), 0o000);
+    let run = check_of(&world, "one", &["--conda", "extra"]);
+    let message = refused(&run, 1);
+    assert!(message.contains("bystander"), "{message}");
+    assert_eq!(names(&world.path("env")), [] as [&str; 0]);
+}
+
+#[test]
+fn a_check_that_has_no_place_to_work_stops_the_install() {
+    let shuts = "#!/bin/sh\nchmod 0555 \"$TMPDIR/../..\"\n";
+    let mut python = python();
+    for (_, script) in &mut python.files {
+        *script = shuts.to_string();
+    }
+    let mut helper = pkg("helper", "1.0").program(STARTS);
+    helper.files.push((
+        "lib/python3.12/site-packages/helper.py".to_string(),
+        String::new(),
+    ));
+    let mut packages = base();
+    packages.push(python);
+    let flow = pkg("flow", "1.0").depends(&["helper"]).program(STARTS);
+    let world = World::new(&packages, &[flow, helper]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    set_mode(&world.path("tmp"), 0o755);
+    assert_eq!(failed_targets(&run), ["<worker>", "<worker>"]);
+}
+
+#[test]
+fn a_row_accepts_no_failure_of_another_package() {
+    let module = "lib/python3.12/site-packages/demo.py";
+    let mut broken = pkg("broken", "1.0");
+    broken.files.push((module.to_string(), String::new()));
+    let world = World::new(&[python_without("demo")], &[broken, pkg("fixed", "1.0")]);
+    write_file(
+        &world.path("rows.toml"),
+        format!(
+            "[[exception]]\ncheck = \"load-check\"\nplatform = \"{PLATFORM}\"\nprefix = \"/opt/env\"\npackage = \"fixed\"\nfile = \"{module}\"\nfailure = \"a text\"\nreason = \"a test\"\n"
+        ),
+    );
+    let run = check_of(&world, "one", &["--conda", "broken", "--conda", "fixed"]);
+    assert_eq!(failed_targets(&run), ["demo"]);
+}
+
+#[test]
+fn a_package_that_an_earlier_install_built_must_still_load() {
+    let needs_low = "#!/bin/sh\nread -r version < \"$(dirname \"$0\")/../share/low/version\" || :\n[ \"$version\" = 1.0 ] || kill -9 $$\n";
+    let world = World::new(&base(), &[pkg("low", "1.0")]);
+    world.builds(
+        &[
+            ("r-dep", "0.1", "noarch", json!(null)),
+            ("r-demo", "0.1", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-dep", "0.1").depends(&["low"]).program(needs_low),
+            pkg("r-demo", "0.1").depends(&["r-dep"]).program(STARTS),
+        ],
+    );
+    world.install("one", &["--cran", "demo"]);
+    world.install("two", &["--env", "x", "--conda", "r-demo"]);
+    world.publish("forge", &pkg("low", "2.0"));
+    for (id, request) in [
+        ("three", &["--conda", "low >=2"] as &[&str]),
+        ("four", &["--env", "x", "--conda", "low >=2"]),
+    ] {
+        let run = check_of(&world, id, request);
+        assert_eq!(failed_targets(&run), ["bin/r-dep (package `r-dep`)"]);
+    }
+}
+
+#[test]
+fn a_package_with_the_pypi_name_of_a_package_of_the_base_must_load() {
+    let mut lib = pkg("py-lib", "2.0").pypi_name("lib-on-pypi");
+    lib.files
+        .push(("bin/other".to_string(), CRASHES.to_string()));
+    let world = World::new(
+        &[python(), pkg("lib", "1.0").pypi_name("lib-on-pypi")],
+        &[pkg("flow", "1.0").depends(&["py-lib"]).program(STARTS), lib],
+    );
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/other (package `py-lib`)"]);
+}
+
+#[test]
+fn a_dependency_that_the_project_built_must_load() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[
+            ("r-low", "0.1", "noarch", json!(null)),
+            ("r-demo", "0.1", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-low", "0.1").program(CRASHES),
+            pkg("r-demo", "0.1").depends(&["r-low"]),
+        ],
+    );
+    let run = check_of(&world, "one", &["--cran", "demo"]);
+    assert_eq!(failed_targets(&run), ["bin/r-low (package `r-low`)"]);
+}
+
+#[test]
+fn a_moved_package_of_the_base_must_load() {
+    let world = World::new(
+        &[pkg("lib", "1.0")],
+        &[
+            pkg("lib", "2.0").program(CRASHES),
+            pkg("new", "1.0").depends(&["lib >=2"]),
+        ],
+    );
+    let run = check_of(&world, "one", &["--conda", "new"]);
+    assert_eq!(failed_targets(&run), ["bin/lib (package `lib`)"]);
+}
+
+#[test]
+fn scenario_a_failure_that_belongs_to_no_package() {
+    let mut r = pkg("r-base", "4.6.2");
+    let script = "#!/bin/sh\nn=0\nwhile read -r _; do n=1; done\n[ $n = 0 ] || printf '\\nLOAD_CHECK_R_FAIL\\tghost\\tno symbol\\n' >&2\nprintf '\\nLOAD_CHECK_R_DONE\\t%s\\n' $n >&2\nexit $n\n";
+    r.files
+        .push(("bin/Rscript".to_string(), script.to_string()));
+    let flow = pkg("flow", "1.0").depends(&["r-good"]).program(STARTS);
+    let world = World::new(&[r], &[flow, r_package("good")]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["ghost"]);
+}
+
+/// The base has no R, thus R is a dependency too. Nothing shows then that `r-good` loads.
+#[test]
+fn an_interpreter_that_is_a_dependency_must_start() {
+    let mut r = pkg("r-base", "4.6.2");
+    r.files
+        .push(("bin/Rscript".to_string(), CRASHES.to_string()));
+    let flow = pkg("flow", "1.0")
+        .depends(&["r-good", "r-base"])
+        .program(STARTS);
+    let world = World::new(&base(), &[r, flow, r_package("good")]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/Rscript"]);
+}
+
+/// A package of R with a namespace, and an `r-base` whose `Rscript` crashes for `dies` and does not
+/// load `bad`.
+fn r_package(name: &str) -> Pkg {
+    let mut package = pkg(&format!("r-{name}"), "1.0");
+    for file in ["DESCRIPTION", "NAMESPACE"] {
+        let path = format!("lib/R/library/{name}/{file}");
+        package.files.push((path, format!("Package: {name}\n")));
+    }
+    package
+}
+
+fn rscript() -> Pkg {
+    let mut r = pkg("r-base", "4.6.2");
+    let script = r#"#!/bin/sh
+count=0
+while read -r name; do
+  [ "$name" != dies ] || kill -9 $$
+  [ "$name" != bad ] || { printf '\nLOAD_CHECK_R_FAIL\tbad\tno symbol\n' >&2; failed=1; }
+  count=$((count + 1))
+done
+printf '\nLOAD_CHECK_R_DONE\t%s\n' "$count" >&2
+exit "${failed:-0}"
+"#;
+    r.files
+        .push(("bin/Rscript".to_string(), script.to_string()));
+    r
+}
+
+#[test]
+fn scenario_a_dependency_stops_r() {
+    let mut packages = base();
+    packages.push(rscript());
+    // A module of the base with the name of the R package has nothing to do with it.
+    let mut module = pkg("py-bad", "1.0");
+    module.files.push((
+        "lib/python3.12/site-packages/bad.py".to_string(),
+        String::new(),
+    ));
+    packages.push(module);
+    let forge = [
+        r_package("dies"),
+        r_package("good").depends(&["r-dies"]),
+        r_package("bad").depends(&["r-dies"]),
+    ];
+    let world = World::new(&packages, &forge);
+    let run = check_of(&world, "bad", &["--conda", "r-bad"]);
+    assert_eq!(failed_targets(&run), ["bad"]);
+    // The check of the dependencies did not start.
+    assert_eq!(run.doc["prefixes"][0]["r_namespaces_checked"], 1);
+    assert!(!run.stderr.contains("warning: "), "{}", run.stderr);
+
+    let run = passed(check_of(&world, "good", &["--conda", "r-good"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{}", run.doc);
+    assert_eq!(warnings[0]["packages"], json!(["r-dies"]));
+
+    world.publish("forge", &r_package("other").depends(&["r-bad"]));
+    let run = passed(check_of(&world, "other", &["--conda", "r-other"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    let packages: Vec<&Value> = warnings.iter().map(|of| &of["packages"]).collect();
+    assert_eq!(packages, [&json!(["r-bad"]), &json!(["r-bad", "r-dies"])]);
+}
+
+#[test]
+fn a_warning_has_the_last_error_of_a_traceback_in_one_line() {
+    let mut python = pkg("python", "3.12.16").arch();
+    let script = r#"#!/bin/sh
+for module; do :; done
+[ "$module" != git ] || { cat "$(dirname "$0")/../share/python/traceback" >&2; exit 1; }
+"#;
+    for file in ["bin/python3.12", "bin/python"] {
+        python.files.push((file.to_string(), script.to_string()));
+    }
+    // The text of GitPython without the program `git`, with a shorter middle.
+    python.files.push((
+        "share/python/traceback".to_string(),
+        r#"Traceback (most recent call last):
+  File "/opt/tools/lib/python3.12/site-packages/git/cmd.py", line 926, in refresh
+    raise ImportError(err)
+ImportError: Bad git executable.
+The git executable must be specified in one of the following ways:
+    - be included in your $PATH
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "/opt/tools/lib/python3.12/site-packages/git/__init__.py", line 298, in <module>
+    raise ImportError(f"Failed to initialize: {_exc}") from _exc
+ImportError: Failed to initialize: Bad git executable.
+The git executable must be specified in one of the following ways:
+    - be included in your $PATH
+
+Example:
+    export GIT_PYTHON_REFRESH=quiet
+"#
+        .to_string(),
+    ));
+    let mut gitpython = pkg("gitpython", "3.1");
+    gitpython.files.push((
+        "lib/python3.12/site-packages/git/__init__.py".to_string(),
+        String::new(),
+    ));
+    let mut packages = base();
+    packages.push(python);
+    let flow = pkg("flow", "1.0").depends(&["gitpython"]).program(STARTS);
+    let world = World::new(&packages, &[flow, gitpython]);
+    let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+    assert_eq!(
+        run.doc["warnings"],
+        json!([{
+            "environment": "default",
+            "packages": ["gitpython"],
+            "target": "git",
+            "cause": "ImportError: Failed to initialize: Bad git executable.",
+        }])
+    );
+    assert!(!run.stderr.contains("Traceback"), "{}", run.stderr);
+    assert_eq!(run.stderr.lines().count(), 2, "{}", run.stderr);
 }
 
 #[test]
@@ -2467,6 +3170,10 @@ fn the_rows_of_the_base_do_not_stop_an_install() {
         )
     };
     let world = World::new(&base(), &[pkg("broken", "1.0").program(CRASHES)]);
+    world.publish(
+        "forge",
+        &pkg("flow", "1.0").depends(&["broken"]).program(STARTS),
+    );
     world.publish("forge", &pkg("fixed", "2.0").program(STARTS));
     write_file(
         &world.path("rows.toml"),
@@ -2477,15 +3184,20 @@ fn the_rows_of_the_base_do_not_stop_an_install() {
         ]
         .concat(),
     );
-    let check = world.install("one", &["--conda", "broken", "--conda", "fixed"]);
-    assert!(
-        check.stderr.contains("known failure") && check.stderr.contains("bin/broken"),
-        "{}",
-        check.stderr
-    );
-    let accepted = &check.doc["environments"][0]["report"]["accepted"];
-    assert_eq!(accepted.as_array().map(Vec::len), Some(1), "{}", check.doc);
-    assert_eq!(accepted[0]["target"], "bin/broken (package `broken`)");
+    let request: &[&str] = &["--conda", "broken", "--conda", "fixed"];
+    let dependency: &[&str] = &["--env", "x", "--conda", "flow", "--conda", "fixed"];
+    for (id, requests) in [("one", request), ("two", dependency)] {
+        let check = world.install(id, requests);
+        assert!(
+            check.stderr.contains("known failure") && check.stderr.contains("bin/broken"),
+            "{}",
+            check.stderr
+        );
+        let accepted = &check.doc["environments"][0]["report"]["accepted"];
+        assert_eq!(accepted.as_array().map(Vec::len), Some(1), "{}", check.doc);
+        assert_eq!(accepted[0]["target"], "bin/broken (package `broken`)");
+        assert_eq!(check.doc["warnings"], json!([]));
+    }
 }
 
 #[test]
@@ -2637,10 +3349,18 @@ fn serve(routes: &Routes) -> String {
     address
 }
 
-/// The file name and the bytes of a wheel with one empty module, and its `METADATA`.
+/// The file name and the bytes of a wheel with one empty module, and its `METADATA`. `<name>-headless`
+/// has the module of `<name>`. The metadata folder of `dash-<name>` keeps the `-`, which the installer
+/// permits.
 fn wheel(name: &str, version: &str, requires: &[&str]) -> (String, Vec<u8>, String) {
-    let module = name.replace('-', "_");
-    let info = format!("{module}-{version}.dist-info");
+    let distribution = name.replace('-', "_");
+    let module = distribution.trim_end_matches("_headless");
+    let folder = if name.starts_with("dash-") {
+        name
+    } else {
+        &distribution
+    };
+    let info = format!("{folder}-{version}.dist-info");
     let mut metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
     for requirement in requires {
         metadata.push_str(&format!("Requires-Dist: {requirement}\n"));
@@ -2667,7 +3387,7 @@ fn wheel(name: &str, version: &str, requires: &[&str]) -> (String, Vec<u8>, Stri
     }
     let bytes = zip.finish().expect("finish wheel").into_inner();
     (
-        format!("{module}-{version}-py3-none-any.whl"),
+        format!("{distribution}-{version}-py3-none-any.whl"),
         bytes,
         metadata,
     )
@@ -2701,6 +3421,21 @@ fn python() -> Pkg {
     let mut python = pkg("python", "3.12.16").arch();
     for file in ["bin/python3.12", "bin/python"] {
         python.files.push((file.to_string(), STARTS.to_string()));
+    }
+    python
+}
+
+/// A Python that crashes when it imports `module`.
+fn python_without(module: &str) -> Pkg {
+    let mut python = python();
+    for (_, script) in python
+        .files
+        .iter_mut()
+        .filter(|(file, _)| file.starts_with("bin/"))
+    {
+        *script = format!(
+            "#!/bin/sh\nfor module; do :; done\n[ \"$module\" != {module} ] || kill -9 $$\n"
+        );
     }
     python
 }
@@ -2832,6 +3567,12 @@ fn the_input_of_the_build_has_no_credential() {
     assert_eq!(
         fs::metadata(&input).expect("stat").permissions().mode() & 0o777,
         0o755
+    );
+    let plan = world.text("project/.install-one/plan.json");
+    assert!(plan.contains(&format!("http://{address}/own")), "{plan}");
+    assert!(
+        !plan.contains("s3cret") && !plan.contains("alice"),
+        "{plan}"
     );
 }
 

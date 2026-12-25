@@ -428,6 +428,7 @@ mod tests {
             let plan = Plan {
                 generation: 2,
                 platform: Subdir::Linux64,
+                r2_channel: None,
                 builds: Vec::new(),
                 moved: BTreeMap::new(),
                 roots: vec![Root {
