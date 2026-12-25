@@ -1516,9 +1516,8 @@ pub(crate) fn create_symlink_replacing_existing(source: &Path, destination: &Pat
     }
 }
 
-// Symlink mode places a cache file as a copy when it executes, else as a symlink. `ld.so` takes
-// `$ORIGIN` of a program from its canonical path, thus a symlinked program searches its cache
-// package, not the flat prefix (#33). Gives the conda path type and the bytes copied by this rule.
+// Symlink mode places a cache file as a copy when its meaning depends on its real path, else as a
+// symlink. Gives the conda path type and the bytes copied by this rule.
 pub(crate) fn place_cache_file(
     source: &Path,
     destination: &Path,
@@ -1529,7 +1528,7 @@ pub(crate) fn place_cache_file(
     };
     let mut file = fs::File::open(source).map_err(source_err)?;
     let meta = file.metadata().map_err(source_err)?;
-    if !executes(&mut file, &meta).map_err(source_err)? {
+    if !depends_on_real_path(source, &mut file, &meta).map_err(source_err)? {
         create_symlink_replacing_existing(source, destination)?;
         return Ok((prefix_record::PathType::SoftLink, 0));
     }
@@ -1562,12 +1561,23 @@ fn copy_to_new_file(
     to.set_permissions(permissions)
 }
 
+// Two readers take the canonical path of a file, and then search its cache package and not the flat
+// prefix. `ld.so` takes `$ORIGIN` of a program from it (#33). `ld` puts the sysroot in front of the
+// paths of a script only when the script is in the sysroot.
 #[cfg(unix)]
-fn executes(file: &mut fs::File, meta: &fs::Metadata) -> std::io::Result<bool> {
+fn depends_on_real_path(
+    source: &Path,
+    file: &mut fs::File,
+    meta: &fs::Metadata,
+) -> std::io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
 
-    if read_at_most(file, 2)? == b"#!" {
+    let head = read_at_most(file, 8)?;
+    if head.starts_with(b"#!") {
         return Ok(meta.permissions().mode() & 0o111 != 0);
+    }
+    if is_ld_script(source, &head) {
+        return Ok(true);
     }
     match read_elf_head(file, meta.len()) {
         Ok(head) => Ok(head.is_some_and(|head| head.can_be_proc_self_exe())),
@@ -1576,8 +1586,24 @@ fn executes(file: &mut fs::File, meta: &fs::Metadata) -> std::io::Result<bool> {
     }
 }
 
+// `ld` reads a library that is neither ELF nor an archive as a script.
+#[cfg(unix)]
+fn is_ld_script(source: &Path, head: &[u8]) -> bool {
+    source
+        .extension()
+        .is_some_and(|ext| ext == "so" || ext == "a")
+        && !head.is_empty()
+        && ![&b"\x7fELF"[..], b"!<arch>\n", b"!<thin>\n"]
+            .iter()
+            .any(|magic| head.starts_with(magic))
+}
+
 #[cfg(not(unix))]
-fn executes(_file: &mut fs::File, _meta: &fs::Metadata) -> std::io::Result<bool> {
+fn depends_on_real_path(
+    _source: &Path,
+    _file: &mut fs::File,
+    _meta: &fs::Metadata,
+) -> std::io::Result<bool> {
     Err(ErrorKind::Unsupported.into())
 }
 
