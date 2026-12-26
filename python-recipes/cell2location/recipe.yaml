@@ -24,6 +24,8 @@ requirements:
     - numpy
     - pandas
     - python 3.12.*
+    # One file of the conda package of numba (scvi-tools) links libtbb.so.12, and numba does not require tbb.
+    - tbb
   run_constraints:
     - opencv-python
     - pyro-ppl >=1.8.0,<1.9.2

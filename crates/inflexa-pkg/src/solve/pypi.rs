@@ -1846,8 +1846,9 @@ mod tests {
             }
         }
         assert!(compared > 100, "only {compared} packages have PyPI names");
-        // The source of the list has not read the one archive of `nbconvert-core` in the channel.
-        let expected = BTreeSet::from(["nbconvert-core".to_string()]);
+        // The source of the list has not read the one archive of `nbconvert-core` in the channel. It
+        // knows no name for `tbb` and `tcm`, which have no Python metadata: `pixi.toml` gives them.
+        let expected = BTreeSet::from(["nbconvert-core", "tbb", "tcm"].map(String::from));
         assert_eq!(
             wrong, expected,
             "run `inflexa-catalog conda-names`, and remove a package from `expected` when it has a row now"
