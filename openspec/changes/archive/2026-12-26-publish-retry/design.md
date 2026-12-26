@@ -8,7 +8,7 @@ A loop around `rattler-build publish` with an index after each failure was the a
 
 `curl` sends a package in one part. R2 permits 5 GiB for one part, and the largest source of `r-lock.json` has 731 MB (`BSgenome.Hsapiens.UCSC.hg38`). A fault sends the complete package again.
 
-After an object with other bytes, the run can never pass. Thus it starts no other upload, because the objects are write-once, and an index of the bucket would publish packages of two builds together. The uploads that already run come to their end, thus some objects of the second build can be there.
+After an object with other bytes, the run can never pass. Thus it starts no other upload, because the objects are write-once, and an index of the bucket would publish packages of two builds together. `xargs` does not wait for the uploads that already run, thus they can still end after `publish.sh`, and some objects of the second build can be there. An upload is complete or absent. The number of these objects depends on the time of the comparison.
 
 ## The time of a publication
 
@@ -21,9 +21,9 @@ The base is a hosted runner that sent 808 MiB to GHCR in 51 seconds in one strea
 | Upload of the packages | 4.6 GB | 5 minutes |
 | The index reads each new package | 4.6 GB | 5 minutes |
 | **First run** | | **16 minutes** |
-| Second run after a fault in the last package: the comparison downloads each stored object | 8.5 GB more, and at most 8.5 GB of bodies that the store refuses | 26 to 34 minutes |
+| Second run after a fault in the last package: it downloads each stored object for the comparison, and sends at most the 8.5 GB again | 8.5 to 17 GB | 16 to 25 minutes |
 
-The limit of the job is 60 minutes. When it stops the job, the next run continues.
+The limit of the job is 60 minutes. When it stops the job, "Re-run failed jobs" continues.
 
 ## The index at the end of each publication
 
@@ -35,7 +35,7 @@ The limit of the job is 60 minutes. When it stops the job, the next run continue
 | --- | --- | --- | --- | --- |
 | P1 | No byte of a stored source or package changes. The note and the index are written again | `If-None-Match: *` in `_upload` of `publish.sh` | `test.sh`: other bytes in `ci-smoke/run1`; the strict proxy refuses a `PUT` without the header | 128-K7 |
 | P2 | The uploaded bytes are the bytes that `verify-manifest` compared | `--write-archives` gives the sha256, and `put_object` signs it | `test.sh`: the index has the sha256 of the manifest after the second run | 128-C1, 128-T1, 128-K3 |
-| P3 | An object gets three attempts with a pause of 10 seconds, or of `Retry-After`, in 30 minutes | `retry`, `retry-delay`, `retry-max-time` in `curl.conf` | `test.sh`: three `PUT` with HTTP 503. No test measures the pause | 128-K5 |
+| P3 | An object gets three attempts with a pause of 10 seconds, or of `Retry-After`. A failure after 30 minutes is the last one | `retry`, `retry-delay`, `retry-max-time` in `curl.conf` | `test.sh`: three `PUT` with HTTP 503. No test measures the pause | 128-K5 |
 | P4 | A failed upload does not stop the others, and the run then fails and names it. Each stop after the first write tells how to continue | `upload_all`, `advice` | `test.sh`: `package-503.log`, `old-shards.log` | 128-K4, 128-K8 |
 | P5a | Other bytes stop the list, and the run gives no advice to run it again | exit code 255 of `_upload` | `test.sh`: `conflict-new.log`, 100 packages | 128-K1 |
 | P5 | The same publication continues after a fault | the comparison in `_upload` | `test.sh`: `after-crash.log` | F1 |
