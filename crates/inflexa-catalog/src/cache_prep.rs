@@ -159,8 +159,8 @@ fn resolve_local_archive(
     Ok(Some(resolved))
 }
 
-const FETCH_ATTEMPTS: u32 = 3;
-const FETCH_PAUSE: Duration = Duration::from_secs(3);
+pub(crate) const FETCH_ATTEMPTS: u32 = 3;
+pub(crate) const FETCH_PAUSE: Duration = Duration::from_secs(3);
 
 /// Ensure `<store_dir>/<expected_sha256><ext>` exists with exact `expected_sha256` (atomic rename).
 ///

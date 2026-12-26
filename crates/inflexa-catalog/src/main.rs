@@ -21,6 +21,9 @@ use inflexa_catalog::dag_plan::{
     check_plan_dir, compute_plan, read_build_order, write_plan_outputs,
 };
 use inflexa_catalog::image_sources::fetch_recipe_sources;
+use inflexa_catalog::license_texts::{
+    CRATES_IO, LicenseTextsInput, Program, installed_rust, license_texts,
+};
 use inflexa_catalog::lock::{
     gate_exceptions, gate_requirements, verify_lock_file, write_lock_channel,
 };
@@ -377,6 +380,27 @@ struct FetchRecipeSourcesArgs {
     /// A new directory
     #[arg(long)]
     out_dir: PathBuf,
+}
+
+#[derive(Parser)]
+struct LicenseTextsArgs {
+    /// The source tree of the program
+    #[arg(long)]
+    source: PathBuf,
+    /// A package of the source tree
+    #[arg(long, requires = "targets", required_unless_present = "binary")]
+    package: Option<String>,
+    /// Each target that the package is built for
+    #[arg(long = "target", requires = "package")]
+    targets: Vec<String>,
+    /// An ELF binary that `cargo auditable` built from the source tree
+    #[arg(long, conflicts_with = "package")]
+    binary: Option<PathBuf>,
+    /// The texts of the crates that have none
+    #[arg(long, default_value = "crates/inflexa-catalog/license-texts")]
+    texts: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(Parser)]
@@ -874,6 +898,29 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             println!("fetch-recipe-sources: {count} source archive(s)");
             Ok(())
         }
+        "license-texts" => {
+            let Some(a) = parse_sub_args::<LicenseTextsArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let program = match (a.package, a.binary) {
+                (_, Some(binary)) => Program::Binary(binary),
+                (name, None) => Program::Package {
+                    name: name.unwrap_or_default(),
+                    targets: a.targets,
+                },
+            };
+            let text = run_async(license_texts(&LicenseTextsInput {
+                program: &program,
+                source: &a.source,
+                texts: &a.texts,
+                rust: &installed_rust()?,
+                registry: CRATES_IO,
+            }))?;
+            fs::write(&a.out, text).map_err(|source| CatalogError::Io {
+                path: a.out.display().to_string(),
+                source,
+            })
+        }
         "verify-manifest" => {
             let Some(a) = parse_sub_args::<VerifyManifestArgs>(&cmd, args.collect())? else {
                 return Ok(());
@@ -1158,6 +1205,7 @@ Usage:
   inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-archives <path>] [--write-specs <path> --platform <plat>] [--sources-dir <dir> --sources-manifest <sha256:path> --write-sources <path>]
   inflexa-catalog fetch-sources --recipes-dir <dir>... --out-dir <new-dir> --manifest-out <path>
   inflexa-catalog fetch-recipe-sources --recipes-dir <dir>... --pins <path> --out-dir <new-dir>
+  inflexa-catalog license-texts --source <dir> (--package <name> --target <triple>... | --binary <elf>) [--texts <dir>] --out <path>
   inflexa-catalog write-manifest --packages-dir <dir> --out <path> --subdir <sd>...
   inflexa-catalog fetch-cache --lock <path> --cache-dir <dir> --run-archives-dir <dir> --platform <plat> --env <name>... [--local-channel-map <c=h>...] [--built-packages-dir <dir>... --built-channel <url>...] [--sdist-plan-out <path>] [--sdist-rows-out <path>] [--conda-lock-dir <dir>]
   inflexa-catalog verify-built-wheel --out-dir <dir> --name <n> --version <v> --platform <plat> [--python-version <maj.min>] [--glibc <maj.min>]
