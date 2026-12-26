@@ -1,0 +1,7 @@
+Package: jobsr
+Title: Rules That Wait for Each Other
+Version: 1.0
+Description: A test.
+License: Apache License 2.0
+Author: Nobody
+Maintainer: Nobody <nobody@example.org>
