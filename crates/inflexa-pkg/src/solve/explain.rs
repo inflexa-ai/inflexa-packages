@@ -37,8 +37,9 @@ pub(crate) trait RootSolver<N> {
 
     fn derivation(failure: &Self::Failure) -> String;
 
-    /// The packages that `failure` names. They only select the next solve, thus a wrong or absent
-    /// name costs solves and changes no result.
+    /// The packages that `failure` names. For the solver they only select the next solve, thus a
+    /// wrong or absent name costs solves and changes no result. The names of an `Explanation` are of
+    /// the failure of its set.
     fn named_in(failure: &Self::Failure) -> BTreeSet<N>;
 
     /// The text of the package name `name`.
@@ -64,7 +65,14 @@ pub(crate) trait RootSolver<N> {
 
 struct FailedSet<N> {
     items: Vec<RootItem<N>>,
-    derivation: String,
+    failure: Derivation<N>,
+}
+
+/// The text of a failure, and the packages that it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Derivation<N> {
+    pub text: String,
+    pub named: BTreeSet<N>,
 }
 
 /// The answers of `solver` to "do these items solve?". Only a solve gives an answer. It also answers
@@ -77,6 +85,7 @@ pub(crate) struct Facts<'a, N, S> {
     solver: &'a S,
     project: usize,
     solves: Cell<usize>,
+    limit: usize,
     satisfied: RefCell<Vec<BTreeSet<RootItem<N>>>>,
     failed: RefCell<Vec<FailedSet<N>>>,
     causes: RefCell<VecDeque<Vec<RootItem<N>>>>,
@@ -90,7 +99,7 @@ const MAX_CAUSES: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Explanation<N> {
     pub set: Vec<RootItem<N>>,
-    pub derivation: String,
+    pub derivation: Derivation<N>,
 }
 
 impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
@@ -100,10 +109,16 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
             solver,
             project,
             solves: Cell::new(0),
+            limit: usize::MAX,
             satisfied: RefCell::default(),
             failed: RefCell::default(),
             causes: RefCell::default(),
         }
+    }
+
+    /// After `limit` solves, each other solve is an error.
+    pub(crate) fn with_limit(self, limit: usize) -> Self {
+        Self { limit, ..self }
     }
 
     pub(crate) fn solves(&self) -> usize {
@@ -200,7 +215,7 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
             }
             Err(failure) => self.failed.borrow_mut().push(FailedSet {
                 items: items.to_vec(),
-                derivation: S::derivation(failure),
+                failure: derivation_of::<N, S>(failure),
             }),
         }
         Ok(solved)
@@ -212,6 +227,9 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
         items: &[RootItem<N>],
         relaxed: Option<&Relaxed>,
     ) -> Result<std::result::Result<S::Output, S::Failure>> {
+        if self.solves.get() >= self.limit {
+            return Err(limit_error());
+        }
         self.solves.set(self.solves.get() + 1);
         self.solver.solve(items, relaxed).await
     }
@@ -245,13 +263,13 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
     }
 
     /// The derivation of the failure of exactly `items`, in their order, or `None` when they solve.
-    pub(crate) async fn derivation(&self, items: &[RootItem<N>]) -> Result<Option<String>> {
+    pub(crate) async fn derivation(&self, items: &[RootItem<N>]) -> Result<Option<Derivation<N>>> {
         let known = self
             .failed
             .borrow()
             .iter()
             .find(|set| set.items == items)
-            .map(|set| set.derivation.clone());
+            .map(|set| set.failure.clone());
         if known.is_some() {
             return Ok(known);
         }
@@ -259,7 +277,7 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
             .record(items)
             .await?
             .err()
-            .map(|failure| S::derivation(&failure)))
+            .map(|failure| derivation_of::<N, S>(&failure)))
     }
 
     /// Finds a minimal subset `C` of `candidates` such that `fixed + C` cannot solve (QuickXplain,
@@ -434,6 +452,17 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
     }
 }
 
+fn derivation_of<N, S: RootSolver<N>>(failure: &S::Failure) -> Derivation<N> {
+    Derivation {
+        text: S::derivation(failure),
+        named: S::named_in(failure),
+    }
+}
+
+pub(crate) fn limit_error() -> PkgError {
+    PkgError::Solve("the limit of solves of this explanation is reached".to_string())
+}
+
 /// The conflict of a solve that explains nothing.
 pub(crate) fn unexplained_conflict(root: ConflictRoot) -> PkgError {
     PkgError::Conflict(Box::new(SolveConflict::new(
@@ -455,7 +484,7 @@ pub(crate) async fn explain_conflict<N: Clone + Ord, S: RootSolver<N>>(
         Ok(explanation) => PkgError::Conflict(Box::new(SolveConflict::new(
             root,
             explanation.set.iter().map(requirement).collect(),
-            explanation.derivation,
+            explanation.derivation.text,
         ))),
         Err(err) => err,
     }
@@ -805,7 +834,7 @@ mod tests {
                     RootItem::Project(_) | RootItem::Base(_) => panic!("a pin"),
                 })
                 .collect(),
-            derivation: explanation.derivation,
+            derivation: explanation.derivation.text,
             solves: facts.solves(),
         }
     }
@@ -1279,7 +1308,7 @@ mod tests {
             (got[0].moved, &got[0].explanation.set, &got[0].pin),
             (1, &vec![RootItem::Project(0)], &None)
         );
-        assert_eq!(got[0].explanation.derivation, "conflict [1, 100]");
+        assert_eq!(got[0].explanation.derivation.text, "conflict [1, 100]");
         // The derivation of the request, and pass 1.
         assert_eq!(solves, 2);
     }

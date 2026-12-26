@@ -16,7 +16,7 @@ use super::channels::{Installed, is_own, planned_packages, versions_of, write_bu
 use super::sources::{self, Recipe, Requirements, Sources};
 use super::{
     InstallDir, MovedForBuild, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Root, Source,
-    active_generation, create_dir, generation_name, solve_into, write_json,
+    active_generation, create_dir, generation_name, solve_request, write_json,
 };
 use crate::config::ChannelConfig;
 use crate::error::{
@@ -27,7 +27,7 @@ use crate::lockfile::{
 };
 use crate::output::Report;
 use crate::project::ProjectFile;
-use crate::solve::{HostSolveInput, HostSolver, SolveConflict};
+use crate::solve::{HostSolveInput, HostSolver, SolveConflict, SolveRequest, solve_project};
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
 
@@ -414,7 +414,7 @@ impl<'a> Inputs<'a> {
             for_solver.are_replaceable = true;
         }
         let folder = dir.root().join(folder);
-        solve_into(
+        let solve = solve_request(
             &folder,
             &request.base_lock,
             requests.project.manifest()?,
@@ -422,7 +422,11 @@ impl<'a> Inputs<'a> {
             &request.cache_dir,
             plan.platform,
             for_solver.for_solver(&dir.root().join("private"), plan.platform)?,
-        )
+        );
+        solve_project(SolveRequest {
+            solves_for_holders: 0,
+            ..solve
+        })
         .await?;
         let lock = read_lockfile(&folder.join(PROJECT_LOCK))?;
         let records = require_env_records(&lock, "default", plan.platform)?.conda;

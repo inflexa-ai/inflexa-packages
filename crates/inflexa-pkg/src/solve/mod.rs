@@ -6,8 +6,10 @@ mod hint;
 mod host;
 mod openblas;
 mod pypi;
+mod replaced;
 mod result;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,16 +34,21 @@ pub(crate) use crate::lockfile::strip_url_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
-use crate::solve::conda::{CondaSolveInput, conda_root, solve_conda};
+use crate::solve::conda::{CondaSolveInput, conda_root, holders, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver};
 use crate::solve::openblas::check_openblas;
 pub(crate) use crate::solve::pypi::pypi_names;
-use crate::solve::pypi::{PypiSolveInput, conda_changes_require_pypi_resolve, solve_pypi};
+use crate::solve::pypi::{
+    PypiSolveInput, PypiSolveOutput, conda_changes_require_pypi_resolve, solve_pypi,
+};
+use crate::solve::replaced::CondaChanges;
 pub use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, Moved, Requirement, RequirementSource, SolveConflict,
     SolveResult, SolveSummary, Solver, Suggestion,
 };
+/// A conda solve of the catalog takes 0.1 s to 0.5 s.
+pub const MAX_SOLVES_FOR_HOLDERS: usize = 40;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -55,6 +62,9 @@ pub struct SolveRequest {
     pub platforms: Option<Vec<Subdir>>,
     pub cache_dir: Option<PathBuf>,
     pub installed: InstalledProject,
+    /// The most solves that find who holds a replaced package down. `0` for a caller that does not
+    /// report the moves.
+    pub solves_for_holders: usize,
 }
 
 /// What earlier installs put into the project. Empty for a solve from the base alone.
@@ -152,6 +162,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         manifest: &request.manifest,
         cache_dir,
         installed: &request.installed,
+        solves_for_holders: Cell::new(request.solves_for_holders),
     };
     let default_solved = solver
         .env_or_hint(
@@ -228,6 +239,8 @@ struct ProjectSolver<'a> {
     manifest: &'a ProjectManifest,
     cache_dir: &'a Path,
     installed: &'a InstalledProject,
+    /// The solves that `holders` can still do.
+    solves_for_holders: Cell<usize>,
 }
 
 impl ProjectSolver<'_> {
@@ -275,25 +288,22 @@ impl ProjectSolver<'_> {
             let (previous_conda, previous_pypi) =
                 self.installed.records(env_name, target.data.subdir);
             let private_channel = self.installed.private_channel.as_ref();
-            let mut conda_out = solve_conda(
-                self.gateway,
-                &CondaSolveInput {
-                    environment: env_name,
-                    subdir: target.data.subdir,
-                    channels: &self.config.default.conda_channels,
-                    r2_channel: self.config.default.r2_channel.as_ref(),
-                    private_channel,
-                    kept: (env_name == "default").then_some(&self.installed.kept),
-                    are_replaceable: self.installed.are_replaceable,
-                    virtual_packages: &target.virtual_packages,
-                    base_records: &base_conda,
-                    previous_records: previous_conda,
-                    requested: requested_conda,
-                    explains: changes.is_some(),
-                    may_drop,
-                },
-            )
-            .await?;
+            let conda_input = CondaSolveInput {
+                environment: env_name,
+                subdir: target.data.subdir,
+                channels: &self.config.default.conda_channels,
+                r2_channel: self.config.default.r2_channel.as_ref(),
+                private_channel,
+                kept: (env_name == "default").then_some(&self.installed.kept),
+                are_replaceable: self.installed.are_replaceable,
+                virtual_packages: &target.virtual_packages,
+                base_records: &base_conda,
+                previous_records: previous_conda,
+                requested: requested_conda,
+                explains: changes.is_some(),
+                may_drop,
+            };
+            let mut conda_out = solve_conda(self.gateway, &conda_input).await?;
             check_openblas(
                 env_name,
                 target.data.subdir,
@@ -312,23 +322,40 @@ impl ProjectSolver<'_> {
                 }
             }
 
-            if let Some(changes) = &mut changes {
-                changes.dropped.extend(conda_out.dropped);
-                changes.moved.extend(conda_out.moved);
-            }
+            let conda_changes = if changes.is_some() {
+                let changes = CondaChanges::new(
+                    env_name,
+                    target.data.subdir,
+                    requested_conda,
+                    &base_conda,
+                    &base_pypi,
+                    &conda_out,
+                );
+                let held_down = changes.held_down();
+                let left = &self.solves_for_holders;
+                let (holders, error) = holders(self.gateway, &conda_input, &held_down, left).await;
+                Some(changes.with_holders(held_down, holders, error))
+            } else {
+                None
+            };
 
             let base_python = find_python_version(&base_conda);
             let solved_python = find_python_version(&conda_out.records);
-            let pypi_packages = if requested_pypi.is_empty()
+            let pypi_out = if requested_pypi.is_empty()
                 && base_python == solved_python
                 && !conda_changes_require_pypi_resolve(&base_conda, &conda_out.records, &base_pypi)
             {
-                base_pypi
+                PypiSolveOutput {
+                    packages: base_pypi.clone(),
+                    dropped: Vec::new(),
+                    moved: Vec::new(),
+                    solves: 0,
+                }
             } else {
                 let py_ver = solved_python
                     .or(base_python)
                     .unwrap_or_else(|| "3.12.0".to_string());
-                let pypi_out = solve_pypi(&PypiSolveInput {
+                solve_pypi(&PypiSolveInput {
                     environment: env_name,
                     subdir: target.data.subdir,
                     python_version: &py_ver,
@@ -342,22 +369,28 @@ impl ProjectSolver<'_> {
                         .is_none_or(|minor| Some(minor) == python_minor(&base_conda)),
                     requested: requested_pypi,
                     cache_dir: self.cache_dir,
-                    explains: changes.is_some(),
+                    conda_changes: conda_changes.as_ref(),
                     may_drop,
                 })
-                .await?;
-                if let Some(changes) = &mut changes {
-                    changes.dropped.extend(pypi_out.dropped);
-                    changes.moved.extend(pypi_out.moved);
-                }
-                pypi_out.packages
+                .await?
             };
+            let replaced = conda_changes
+                .as_ref()
+                .map(|changes| changes.moves(&pypi_out.packages))
+                .unwrap_or_default();
+            if let Some(changes) = &mut changes {
+                changes.dropped.extend(conda_out.dropped);
+                changes.dropped.extend(pypi_out.dropped);
+                changes.moved.extend(conda_out.moved);
+                changes.moved.extend(replaced);
+                changes.moved.extend(pypi_out.moved);
+            }
 
             solved.insert(
                 target.data.name.as_str().to_string(),
                 SolvedPlatformPackages {
                     conda: conda_out.records,
-                    pypi: pypi_packages,
+                    pypi: pypi_out.packages,
                 },
             );
         }

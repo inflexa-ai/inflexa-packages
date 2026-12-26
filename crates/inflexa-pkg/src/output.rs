@@ -17,6 +17,11 @@ pub struct CliOutput {
 
 pub trait Report {
     fn format_report(&self) -> String;
+
+    /// Each one is a line on stderr, with and without `--json`.
+    fn warnings(&self) -> Vec<&str> {
+        Vec::new()
+    }
 }
 
 /// Serializes a path as the text of `Path::display`, as the text reports print it, so that a
@@ -144,20 +149,24 @@ pub fn emit<S: Report, T: Serialize>(
     run: Result<S, PkgError>,
     to_result: impl FnOnce(Result<S, PkgError>) -> T,
 ) -> CliOutput {
-    let (report, error_text, code) = match &run {
-        Ok(summary) => (summary.format_report(), String::new(), 0),
+    let (report, messages, code) = match &run {
+        Ok(summary) => {
+            let warnings = summary.warnings();
+            let lines = warnings.iter().map(|text| format!("warning: {text}\n"));
+            (summary.format_report(), lines.collect(), 0)
+        }
         Err(err) => (String::new(), format!("{err}\n"), err.code()),
     };
     if !json {
         return CliOutput {
             stdout: report,
-            stderr: error_text,
+            stderr: messages,
             code,
         };
     }
     CliOutput {
         stdout: render_json(to_result(run)),
-        stderr: report + &error_text,
+        stderr: report + &messages,
         code,
     }
 }

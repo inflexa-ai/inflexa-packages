@@ -1,6 +1,6 @@
 mod json;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -565,7 +565,7 @@ fn solve_json(
     output: &Path,
     cache_dir: &Path,
 ) -> json::JsonRun {
-    json::run_json(
+    let run = json::run_json(
         "solve",
         [
             "--base-lock".as_ref(),
@@ -579,7 +579,127 @@ fn solve_json(
             "--cache-dir".as_ref(),
             cache_dir.as_os_str(),
         ],
-    )
+    );
+    if run.doc["outcome"] == "solved" {
+        assert_reports_each_change(base_lock, output, &run.doc);
+    }
+    run
+}
+
+/// A package of an environment: its source, its name there, and its version.
+type Locked = (&'static str, String, String);
+
+/// Each Python package of an environment, with the packages that give it in a known version. The
+/// second value has the names whose version is not known.
+fn python_packages(
+    lock_path: &Path,
+    environment: &str,
+    platform: &str,
+) -> (BTreeMap<String, Vec<Locked>>, BTreeSet<String>) {
+    let normalize = |name: &str| name.to_lowercase().replace(['_', '.'], "-");
+    let raw = fs::read_to_string(lock_path).expect("read lockfile");
+    let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse lockfile");
+    let env = lock.environment(environment).expect("environment");
+    let platform = lock.platform(platform).expect("platform");
+    let mut packages: BTreeMap<String, Vec<Locked>> = BTreeMap::new();
+    let mut unknown = BTreeSet::new();
+    for package in env.conda_packages(platform).into_iter().flatten() {
+        let record = package.record().expect("binary conda record");
+        let conda = record.name.as_normalized();
+        let own = normalize(conda);
+        let row = include_str!("../src/solve/conda_names/names.txt")
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{conda} ")));
+        let mut names: Vec<String> = match &record.purls {
+            Some(purls) => purls.iter().map(|purl| purl.name().to_string()).collect(),
+            None => row
+                .into_iter()
+                .flat_map(|row| row.split(' '))
+                .map(str::to_string)
+                .collect(),
+        };
+        if names.contains(&own) {
+            names.retain(|name| *name != own);
+            unknown.append(&mut names.drain(..).collect());
+            names.push(own);
+        } else if record.purls.is_none()
+            && conda != "python"
+            && record.depends.iter().any(|of| of.starts_with("python"))
+        {
+            names.push(own);
+        }
+        for name in names {
+            let locked = ("conda", conda.to_string(), record.version.to_string());
+            packages.entry(name).or_default().push(locked);
+        }
+    }
+    for package in env.pypi_packages(platform).into_iter().flatten() {
+        let name = package.name().to_string();
+        let locked = ("pypi", name.clone(), package.version_string());
+        packages.entry(name).or_default().push(locked);
+    }
+    (packages, unknown)
+}
+
+/// Compares the Python packages of the base and of each lock with `moved` and `dropped`, with a
+/// reader of its own (M1, M2, M3).
+fn assert_reports_each_change(base_lock: &Path, output: &Path, doc: &Value) {
+    let text = |value: &Value| value.as_str().expect("a string").to_string();
+    let platforms = doc["platforms"].as_array().expect("platforms");
+    let named = doc["envs"].as_object().expect("envs");
+    let locks = named
+        .iter()
+        .map(|(name, path)| (name.as_str(), text(path)))
+        .chain([("default", output.display().to_string())]);
+    for (environment, lock) in locks {
+        for platform in platforms.iter().map(text) {
+            let entries = |list: &str| -> Vec<Value> {
+                let all = doc[list].as_array().expect("a list").iter();
+                all.filter(|of| of["environment"] == environment && of["platform"] == platform)
+                    .cloned()
+                    .collect()
+            };
+            let (moved, dropped) = (entries("moved"), entries("dropped"));
+            let (base, _) = python_packages(base_lock, "default", &platform);
+            let (solved, unknown) = python_packages(Path::new(&lock), environment, &platform);
+            for (python, from) in &base {
+                let (source, name, version) = &from[0];
+                if unknown.contains(python) {
+                    assert!(moved.iter().all(|of| of["name"] != *python), "{doc}");
+                    continue;
+                }
+                let is_dropped = dropped
+                    .iter()
+                    .any(|of| of["name"] == *name && of["ecosystem"] == *source);
+                let Some(to) = solved.get(python) else {
+                    assert!(is_dropped, "`{python}` is absent in {environment}: {doc}");
+                    continue;
+                };
+                let same = to.iter().find(|of| (of.0, &of.1) == (*source, name));
+                let (to_source, to_name, to_version) = same.unwrap_or(&to[0]);
+                let of_package: Vec<&Value> = moved
+                    .iter()
+                    .filter(|of| of["name"] == *name && of["ecosystem"] == *source)
+                    .collect();
+                let parse = |version: &str| {
+                    version
+                        .parse::<rattler_conda_types::Version>()
+                        .expect("version")
+                };
+                if parse(version) == parse(to_version) {
+                    assert!(of_package.is_empty(), "`{python}` did not change: {doc}");
+                    continue;
+                }
+                let [entry] = of_package[..] else {
+                    panic!("`{python}` {version} -> {to_version} has no single entry: {doc}");
+                };
+                assert_eq!(entry["from"], *version, "{doc}");
+                assert_eq!(entry["to"], *to_version, "{doc}");
+                assert_eq!(entry["to_ecosystem"], *to_source, "{doc}");
+                assert_eq!(entry["to_package"], *to_name, "{doc}");
+            }
+        }
+    }
 }
 
 fn requirement(name: &str, specifier: &str, source: &str) -> serde_json::Value {
@@ -2906,8 +3026,7 @@ packages:
         "python 3.13 upgrade must drop py312-only, stderr: {}",
         run.stderr
     );
-    // The PyPI base `numpy ==2.1.0` has no cp313 wheel, thus its base version does not solve
-    // alone and no requirement is named.
+    // The PyPI base `numpy ==2.1.0` has no cp313 wheel, thus the request for Python is the cause.
     let moved: Vec<Value> = run.doc["moved"]
         .as_array()
         .expect("moved")
@@ -2934,7 +3053,8 @@ packages:
             }),
             json!({
                 "name": "numpy", "ecosystem": "pypi", "from": "2.1.0", "to": "2.4.0",
-                "needed_by": [], "suggestion": null, "pin": null,
+                "needed_by": [requirement("python", "==3.13.2", "project")],
+                "suggestion": null, "pin": null,
             }),
         ],
         "{}",
@@ -2942,7 +3062,7 @@ packages:
     );
     assert!(
         run.stderr.contains(
-            "moved pypi base package `numpy` in `default` (linux-64): 2.1.0 -> 2.4.0, the base version does not solve alone\n"
+            "moved pypi base package `numpy` in `default` (linux-64): 2.1.0 -> 2.4.0, needed by python ==3.13.2\n"
         ),
         "{}",
         run.stderr
@@ -2951,11 +3071,19 @@ packages:
     assert_eq!(pypi_313.get("numpy").map(String::as_str), Some("2.4.0"));
     assert!(!pypi_313.contains_key("py312-only"));
     assert!(!pypi_313.contains_key("annoy"), "{pypi_313:?}");
+    let dropped = run.doc["dropped"].as_array().expect("dropped");
     assert!(
-        run.doc["dropped"].to_string().contains("\"annoy\""),
+        dropped.iter().any(|of| of["name"] == "annoy"),
         "{}",
         run.doc
     );
+    for of in dropped {
+        assert_eq!(
+            of["needed_by"],
+            json!([requirement("python", "==3.13.2", "project")]),
+            "{of}"
+        );
+    }
     assert_eq!(downloads.load(Ordering::SeqCst), 0);
 }
 
@@ -3810,8 +3938,8 @@ packages:
         .arg(tmp.path().join("cache"))
         .output()
         .expect("run conda packaging upgrade solve");
-    // The conda layer is not a requirement of the PyPI root: the drop names no requirement, and
-    // its reason names the conda package.
+    // The conda layer is not a requirement of the PyPI root. The reason names the conda package, and
+    // `needed_by` names its request.
     let run = solve_json(
         &base_lock,
         &project,
@@ -3828,7 +3956,11 @@ packages:
         (&"old-consumer".into(), &"pypi".into()),
         "{dropped}"
     );
-    assert_eq!(dropped[0]["needed_by"], serde_json::json!([]), "{dropped}");
+    assert_eq!(
+        dropped[0]["needed_by"],
+        json!([requirement("packaging", "==26.4", "project")]),
+        "{dropped}"
+    );
     assert!(
         dropped[0]["reason"]
             .as_str()
@@ -4305,6 +4437,7 @@ packages:
         platforms: None,
         cache_dir: Some(tmp.path().join("cache-marker")),
         installed: inflexa_pkg::solve::InstalledProject::default(),
+        solves_for_holders: inflexa_pkg::solve::MAX_SOLVES_FOR_HOLDERS,
     })
     .await
     .expect("marker solve must succeed");
@@ -5380,83 +5513,55 @@ async fn scenario_a_failed_query_of_the_explanation_keeps_the_conflict() {
     );
 }
 
-struct OpenblasProject {
+/// A project with a base lock, a conda channel, and a package index of its own.
+struct LocalProject {
     tmp: TempDir,
     server: tokio::task::JoinHandle<()>,
 }
 
-impl OpenblasProject {
-    /// A base with R, the wheels `cvxpy-base`, `msgpack`, and `torch`, and the build `base_build` of `libopenblas`. The
-    /// channel has the real requirements of `pytorch` of conda-forge.
-    async fn new(base_build: &'static str) -> Self {
-        let tmp = TempDir::new().expect("tempdir");
-        let package = |name, version, build, depends| CondaPkgSpec {
-            name,
-            version,
-            build,
-            subdir: "linux-64",
-            depends,
-        };
-        let forge = tmp.path().join("conda-forge");
-        write_conda_channel(
-            &forge,
-            &[
-                (
-                    "linux-64",
-                    vec![
-                        package("python", "3.12.16", "h0_0", vec![]),
-                        package("libopenblas", "0.3.34", "pthreads_h0_2", vec![]),
-                        package("libopenblas", "0.3.34", "openmp_h0_2", vec![]),
-                        package(
-                            "r-base",
-                            "4.6.2",
-                            "h0_0",
-                            vec!["libopenblas >=0.3.34,<1.0a0"],
-                        ),
-                        package("msgpack-python", "1.2.4", "py312_0", vec!["python"]),
-                        package(
-                            "librosa",
-                            "0.11.0",
-                            "h0_0",
-                            vec!["python", "msgpack-python"],
-                        ),
-                        package("cvxpy-base", "1.9.4", "h0_0", vec!["python"]),
-                        package("cvxpy", "1.9.4", "h0_0", vec!["cvxpy-base"]),
-                        package("libtorch", "2.15.0", "h0_0", vec!["libopenblas"]),
-                        package(
-                            "pytorch",
-                            "2.15.0",
-                            "h0_0",
-                            vec!["python", "libtorch 2.15.0"],
-                        ),
-                        package("timm", "1.0.0", "h0_0", vec!["python", "pytorch"]),
-                        package("pytorch-cpu", "2.15.0", "h0_0", vec!["pytorch 2.15.0"]),
-                        package("libtorch", "2.14.0", "h0_0", vec!["libopenblas"]),
-                        package("torch-legacy", "1.0.0", "h0_0", vec!["libtorch 2.14.0"]),
-                        package("plumed", "2.9.0", "h0_0", vec!["libopenblas * *openmp*"]),
-                    ],
-                ),
-                ("noarch", vec![]),
-            ],
-        );
-        let index = forge.join("linux-64/repodata.json");
-        let mut repodata: Value =
-            serde_json::from_str(&fs::read_to_string(&index).expect("read repodata.json"))
-                .expect("parse repodata.json");
-        repodata["packages.conda"]["libtorch-2.15.0-h0_0.conda"]["constrains"] =
-            json!(["libopenblas * openmp_*", "pytorch 2.15.0"]);
-        fs::write(&index, repodata.to_string()).expect("write repodata.json");
+/// `(name, version, build, depends)`.
+type CondaRow = (&'static str, &'static str, &'static str, Vec<&'static str>);
+/// `(name, version, requires_dist)`.
+type WheelRow<'a> = (&'a str, &'a str, &'a [&'a str]);
 
-        let wheel = |name: &str, version: &str| PypiWheelEntry {
-            filename: format!("{name}-{version}-py3-none-any.whl"),
-            metadata: wheel_metadata(name, version, &[]),
-            is_wheel: true,
-        };
-        let wheels = BTreeMap::from([
-            ("cvxpy-base", vec![wheel("cvxpy_base", "1.9.4")]),
-            ("msgpack", vec![wheel("msgpack", "1.2.4")]),
-            ("torch", vec![wheel("torch", "2.15.0")]),
-        ]);
+impl LocalProject {
+    /// `edit` changes the repodata of the channel. The base has `conda` and `wheels`, which are names
+    /// and versions of the channel and of the index.
+    async fn new(
+        channel: &[CondaRow],
+        index: &[WheelRow<'_>],
+        base_conda: &[(&str, &str, &str)],
+        base_wheels: &[(&str, &str)],
+        edit: impl FnOnce(&mut Value),
+    ) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let forge = tmp.path().join("conda-forge");
+        let packages = channel
+            .iter()
+            .map(|(name, version, build, depends)| CondaPkgSpec {
+                name,
+                version,
+                build,
+                subdir: "linux-64",
+                depends: depends.clone(),
+            })
+            .collect();
+        write_conda_channel(&forge, &[("linux-64", packages), ("noarch", vec![])]);
+        let repodata_path = forge.join("linux-64/repodata.json");
+        let mut repodata: Value =
+            serde_json::from_str(&fs::read_to_string(&repodata_path).expect("read repodata.json"))
+                .expect("parse repodata.json");
+        edit(&mut repodata);
+        fs::write(&repodata_path, repodata.to_string()).expect("write repodata.json");
+
+        let mut wheels: BTreeMap<&str, Vec<PypiWheelEntry>> = BTreeMap::new();
+        for (name, version, requires) in index {
+            wheels.entry(name).or_default().push(PypiWheelEntry {
+                filename: format!("{}-{version}-py3-none-any.whl", name.replace('-', "_")),
+                metadata: wheel_metadata(name, version, requires),
+                is_wheel: true,
+            });
+        }
         let (pypi, _, server) = start_mock_http_server(build_pep503_routes(wheels)).await;
         let forge = file_channel_url(&forge);
         fs::write(
@@ -5467,36 +5572,25 @@ impl OpenblasProject {
         )
         .expect("write channels.toml");
 
-        let conda = [
-            ("libopenblas-0.3.34-", base_build, ""),
-            ("python-3.12.16-", "h0_0", ""),
-            (
-                "r-base-4.6.2-",
-                "h0_0",
-                "  depends:\n  - libopenblas >=0.3.34,<1.0a0\n",
-            ),
-        ];
         let mut lock = format!(
             "version: 6\nenvironments:\n  default:\n    channels:\n    - url: {forge}\n    indexes:\n    - http://{pypi}/simple\n    packages:\n      linux-64:\n"
         );
         let mut packages = String::from("packages:\n");
-        for (name, build, depends) in conda {
-            let url = format!("{forge}linux-64/{name}{build}.conda");
-            lock.push_str(&format!("      - conda: {url}\n"));
+        for (name, version, build) in base_conda {
+            let file = format!("{name}-{version}-{build}.conda");
+            let depends = &repodata["packages.conda"][&file]["depends"];
+            assert!(depends.is_array(), "the channel has no {file}");
+            lock.push_str(&format!("      - conda: {forge}linux-64/{file}\n"));
             packages.push_str(&format!(
-                "- conda: {url}\n  subdir: linux-64\n  sha256: {SHA256_A}\n{depends}"
+                "- conda: {forge}linux-64/{file}\n  subdir: linux-64\n  sha256: {SHA256_A}\n  depends: {depends}\n"
             ));
         }
-        for (name, version) in [
-            ("cvxpy-base", "1.9.4"),
-            ("msgpack", "1.2.4"),
-            ("torch", "2.15.0"),
-        ] {
+        for (name, version) in base_wheels {
             let file = format!("{}-{version}-py3-none-any.whl", name.replace('-', "_"));
             let url = format!("http://{pypi}/files/{file}");
             lock.push_str(&format!("      - pypi: {url}\n"));
             packages.push_str(&format!(
-                "- pypi: {url}\n  name: {name}\n  version: {version}\n  sha256: {}\n  requires_python: '>=3.12'\n",
+                "- pypi: {url}\n  name: {name}\n  version: '{version}'\n  sha256: {}\n  requires_python: '>=3.12'\n",
                 fake_sha256(&file)
             ));
         }
@@ -5521,15 +5615,75 @@ impl OpenblasProject {
     }
 }
 
-impl Drop for OpenblasProject {
+impl Drop for LocalProject {
     fn drop(&mut self) {
         self.server.abort();
     }
 }
 
+/// A base with R, the wheels `cvxpy-base`, `msgpack`, and `torch`, and the build `base_build` of
+/// `libopenblas`. The channel has the real requirements of `pytorch` of conda-forge.
+async fn openblas_project(base_build: &str) -> LocalProject {
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("libopenblas", "0.3.34", "pthreads_h0_2", vec![]),
+        ("libopenblas", "0.3.34", "openmp_h0_2", vec![]),
+        (
+            "r-base",
+            "4.6.2",
+            "h0_0",
+            vec!["libopenblas >=0.3.34,<1.0a0"],
+        ),
+        ("msgpack-python", "1.2.4", "py312_0", vec!["python"]),
+        (
+            "librosa",
+            "0.11.0",
+            "h0_0",
+            vec!["python", "msgpack-python"],
+        ),
+        ("cvxpy-base", "1.9.4", "h0_0", vec!["python"]),
+        ("cvxpy", "1.9.4", "h0_0", vec!["cvxpy-base"]),
+        ("libtorch", "2.15.0", "h0_0", vec!["libopenblas"]),
+        (
+            "pytorch",
+            "2.15.0",
+            "h0_0",
+            vec!["python", "libtorch 2.15.0"],
+        ),
+        ("timm", "1.0.0", "h0_0", vec!["python", "pytorch"]),
+        ("pytorch-cpu", "2.15.0", "h0_0", vec!["pytorch 2.15.0"]),
+        ("libtorch", "2.14.0", "h0_0", vec!["libopenblas"]),
+        ("torch-legacy", "1.0.0", "h0_0", vec!["libtorch 2.14.0"]),
+        ("plumed", "2.9.0", "h0_0", vec!["libopenblas * *openmp*"]),
+    ];
+    LocalProject::new(
+        &channel,
+        &[
+            ("cvxpy-base", "1.9.4", &[]),
+            ("msgpack", "1.2.4", &[]),
+            ("torch", "2.15.0", &[]),
+        ],
+        &[
+            ("libopenblas", "0.3.34", base_build),
+            ("python", "3.12.16", "h0_0"),
+            ("r-base", "4.6.2", "h0_0"),
+        ],
+        &[
+            ("cvxpy-base", "1.9.4"),
+            ("msgpack", "1.2.4"),
+            ("torch", "2.15.0"),
+        ],
+        |repodata| {
+            repodata["packages.conda"]["libtorch-2.15.0-h0_0.conda"]["constrains"] =
+                json!(["libopenblas * openmp_*", "pytorch 2.15.0"]);
+        },
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_a_conda_package_with_another_python_name_replaces_the_wheel() {
-    let project = OpenblasProject::new("pthreads_h0_2").await;
+    let project = openblas_project("pthreads_h0_2").await;
     let run = project.solve("[dependencies]\nlibrosa = '*'");
     assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
     let conda = conda_versions_in_lock(&project.lock(), "default");
@@ -5546,7 +5700,7 @@ async fn scenario_a_conda_package_with_another_python_name_replaces_the_wheel() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_a_request_that_changes_openblas_to_openmp_stops() {
-    let project = OpenblasProject::new("pthreads_h0_2").await;
+    let project = openblas_project("pthreads_h0_2").await;
     let crash = "`libopenblas` of the base has the pthreads build, and the solution has the OpenMP build. With that build, a forked R process (`parallel::mclapply`) crashes after a BLAS call.";
     for (manifest, environment, chain, reason, hint) in [
         (
@@ -5629,9 +5783,685 @@ async fn scenario_a_request_that_changes_openblas_to_openmp_stops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_a_base_with_openmp_does_not_stop() {
-    let project = OpenblasProject::new("openmp_h0_2").await;
+    let project = openblas_project("openmp_h0_2").await;
     let run = project.solve("[dependencies]\npytorch = '*'");
     assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
     let wheels = pypi_versions_in_lock(&project.lock(), "default");
     assert_eq!(wheels.keys().collect::<Vec<_>>(), ["cvxpy-base", "msgpack"]);
+}
+
+/// A base whose wheels a conda request can replace.
+async fn replaced_project() -> LocalProject {
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("python", "3.13.2", "h0_0", vec![]),
+        ("fsspec", "2026.9.0", "h0_0", vec!["python"]),
+        ("fsspec", "2022.11.0", "h0_0", vec!["python"]),
+        (
+            "s3fs",
+            "2022.11.0",
+            "h0_0",
+            vec!["python", "fsspec 2022.11.0"],
+        ),
+        ("reader", "1.0", "h0_0", vec!["python", "fsspec >=0.6"]),
+        ("msgpack-python", "1.3.0", "h0_0", vec!["python"]),
+        (
+            "librosa",
+            "0.11.0",
+            "h0_0",
+            vec!["python", "msgpack-python"],
+        ),
+        ("tables", "2.0", "h0_0", vec!["python"]),
+        ("tables", "1.0", "h0_0", vec!["python", "codecs >=2"]),
+        ("codecs", "3.0", "h0_0", vec!["python"]),
+        ("old-array", "1.0", "h0_0", vec!["tables <2"]),
+        ("rdkit", "2026.09.3", "h0_0", vec!["python"]),
+        ("rpy2", "3.6.9", "h0_0", vec!["python"]),
+        ("numlib", "2.0", "h0_0", vec![]),
+        ("numlib", "1.0", "h0_0", vec![]),
+        ("flowio", "1.4.0", "h0_0", vec!["python", "numlib >=2"]),
+    ];
+    let index: [WheelRow; 17] = [
+        ("fsspec", "2026.9.0", &[]),
+        ("gcsfs", "2026.9.0", &["fsspec>=2026.9.0"]),
+        ("gcsfs", "2022.11.0", &["fsspec==2022.11.0"]),
+        ("strictfs", "1.0", &["fsspec>=2026"]),
+        ("msgpack", "1.2.4", &[]),
+        ("codecs", "2.5", &[]),
+        ("rdkit", "2026.9.3", &[]),
+        ("rpy2", "3.6.9", &[]),
+        ("rpy2-rinterface", "3.6.7", &[]),
+        ("flowio", "0.9.13", &[]),
+        ("flowkit", "1.0", &["flowio>=0.9"]),
+        ("free", "1.43", &[]),
+        ("free", "1.27", &[]),
+        ("app", "1.0", &["free<1.40"]),
+        ("epoch", "1!1.0", &[]),
+        ("epoch", "2.0", &[]),
+        ("old-epoch", "1.0", &["epoch<1!0"]),
+    ];
+    LocalProject::new(
+        &channel,
+        &index,
+        &[
+            ("python", "3.12.16", "h0_0"),
+            ("tables", "2.0", "h0_0"),
+            ("numlib", "2.0", "h0_0"),
+            ("flowio", "1.4.0", "h0_0"),
+        ],
+        &[
+            ("fsspec", "2026.9.0"),
+            ("gcsfs", "2026.9.0"),
+            ("strictfs", "1.0"),
+            ("msgpack", "1.2.4"),
+            ("codecs", "2.5"),
+            ("rdkit", "2026.9.3"),
+            ("rpy2", "3.6.9"),
+            ("rpy2-rinterface", "3.6.7"),
+            ("flowkit", "1.0"),
+            ("free", "1.43"),
+            ("epoch", "1!1.0"),
+        ],
+        |_| {},
+    )
+    .await
+}
+
+fn entry<'a>(doc: &'a Value, list: &str, name: &str) -> &'a Value {
+    let mut entries = doc[list].as_array().expect("a list").iter();
+    entries
+        .find(|of| of["name"] == name)
+        .unwrap_or_else(|| panic!("no `{name}` in `{list}`: {doc}"))
+}
+
+fn names_of(doc: &Value, list: &str) -> Vec<String> {
+    let entries = doc[list].as_array().expect("a list").iter();
+    let mut names: Vec<String> = entries
+        .map(|of| of["name"].as_str().expect("name").to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_replaces_a_wheel_with_an_older_version() {
+    let project = replaced_project().await;
+    // `reader` permits the version of the base, thus it is not a cause.
+    let run = project.solve("[dependencies]\ns3fs = '==2022.11.0'\nreader = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "moved"), ["fsspec", "gcsfs"]);
+    assert_eq!(names_of(&run.doc, "dropped"), ["strictfs"]);
+    let request = json!([requirement("s3fs", "==2022.11.0", "project")]);
+    let fsspec = entry(&run.doc, "moved", "fsspec");
+    assert_eq!(
+        *fsspec,
+        json!({
+            "name": "fsspec", "from": "2026.9.0", "to": "2022.11.0",
+            "ecosystem": "pypi", "to_ecosystem": "conda", "to_package": "fsspec",
+            "environment": "default", "platform": "linux-64",
+            "reason": "conda gives `fsspec` 2022.11.0 in place of the package of the base\n`s3fs` 2022.11.0 requires `fsspec 2022.11.0`",
+            "needed_by": request, "suggestion": null, "pin": null,
+            "warning": "`fsspec` goes to a lower major version in `default` (linux-64): 2026.9.0 -> 2022.11.0",
+        })
+    );
+    assert_eq!(entry(&run.doc, "moved", "gcsfs")["needed_by"], request);
+    assert_eq!(entry(&run.doc, "dropped", "strictfs")["needed_by"], request);
+    assert!(
+        run.stderr.contains(
+            "moved pypi base package `fsspec` in `default` (linux-64): 2026.9.0 -> 2022.11.0 of conda `fsspec`, needed by s3fs ==2022.11.0\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains(
+            "warning: `fsspec` goes to a lower major version in `default` (linux-64): 2026.9.0 -> 2022.11.0\n"
+        ),
+        "{}",
+        run.stderr
+    );
+
+    // Without `--json`, the report is on stdout and the warnings are on stderr.
+    let path = |name: &str| project.tmp.path().join(name);
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--base-lock"])
+        .arg(path("pixi.lock"))
+        .arg("--project")
+        .arg(path("project.toml"))
+        .arg("--config")
+        .arg(path("channels.toml"))
+        .arg("--output")
+        .arg(project.lock())
+        .arg("--cache-dir")
+        .arg(path("cache"))
+        .output()
+        .expect("run solve");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_OK)));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warned: Vec<&str> = stderr.lines().collect();
+    assert_eq!(warned.len(), 2, "{stderr}");
+    assert!(warned.iter().all(|line| line.starts_with("warning: ")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_each_request_that_brings_the_conda_package_is_named() {
+    let project = replaced_project().await;
+    // No requirement excludes 1.2.4 of the base, thus the two requests bring the newer version.
+    let run = project.solve(
+        "[dependencies]\nlibrosa = '*'\nmsgpack-python = '*'\nreader = '*'\n[envs.other.dependencies]\nlibrosa = '*'",
+    );
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "moved"), ["msgpack", "msgpack"]);
+    let moved = &run.doc["moved"];
+    assert_eq!(moved[0]["to_package"], "msgpack-python");
+    assert_eq!(
+        moved[0]["needed_by"],
+        json!([
+            requirement("librosa", "*", "project"),
+            requirement("msgpack-python", "*", "project")
+        ])
+    );
+    assert_eq!(moved[1]["environment"], "other");
+    assert_eq!(
+        moved[1]["needed_by"],
+        json!([requirement("librosa", "*", "project")])
+    );
+    assert!(moved[0]["warning"].is_null(), "{moved}");
+    assert!(!run.stderr.contains("warning"), "{}", run.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_package_of_the_base_that_moved_brings_the_conda_package() {
+    let project = replaced_project().await;
+    let run = project.solve("[dependencies]\nold-array = '*'\nreader = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "moved"), ["codecs", "tables"]);
+    let codecs = entry(&run.doc, "moved", "codecs");
+    assert_eq!(
+        codecs["needed_by"],
+        json!([requirement("old-array", "*", "project")])
+    );
+    assert_eq!(
+        codecs["reason"],
+        "conda gives `codecs` 3.0 in place of the package of the base\n`tables` moved from 2.0 to 1.0\n`tables` 1.0 requires `codecs >=2`"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_replacement_with_the_same_version_is_no_move() {
+    let project = replaced_project().await;
+    // The second Python package of `rpy2` has a version that the channel does not tell.
+    let run = project.solve("[dependencies]\nrdkit = '*'\nrpy2 = '*'\nreader = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let wheels = pypi_versions_in_lock(&project.lock(), "default");
+    for name in ["rdkit", "rpy2", "rpy2-rinterface", "fsspec"] {
+        assert!(!wheels.contains_key(name), "{wheels:?}");
+    }
+    assert_eq!(run.doc["moved"], json!([]));
+    assert_eq!(run.doc["dropped"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_wheel_takes_the_place_of_a_dropped_conda_package() {
+    let project = replaced_project().await;
+    let run = project.solve("[dependencies]\nnumlib = '<2'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "dropped"), ["flowio"]);
+    let dropped = entry(&run.doc, "dropped", "flowio");
+    let moved = entry(&run.doc, "moved", "flowio");
+    for (key, value) in [
+        ("ecosystem", "conda"),
+        ("from", "1.4.0"),
+        ("to_ecosystem", "pypi"),
+        ("to", "0.9.13"),
+        ("to_package", "flowio"),
+    ] {
+        assert_eq!(moved[key], value, "{moved}");
+    }
+    assert_eq!(moved["needed_by"], dropped["needed_by"]);
+    assert_eq!(moved["reason"], dropped["reason"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conflict_of_pypi_alone_names_no_conda_request() {
+    let project = replaced_project().await;
+    let run = project.solve(
+        "[dependencies]\npython = '3.13.*'\n[pypi-dependencies]\napp = '*'\nold-epoch = '*'",
+    );
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let free = entry(&run.doc, "moved", "free");
+    assert_eq!(
+        free["needed_by"],
+        json!([requirement("app", "*", "project")])
+    );
+    // 1.43 -> 1.27 keeps the major version, and the epoch is a part of it.
+    assert!(free["warning"].is_null(), "{free}");
+    let epoch = entry(&run.doc, "moved", "epoch");
+    assert_eq!(epoch["from"], "1!1.0");
+    assert!(epoch["warning"].is_string(), "{epoch}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_move_can_name_a_request_of_each_source() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("fsspec", "2022.11.0", "h0_0", vec!["python"]),
+        ],
+        &[
+            ("fsspec", "2026.9.0", &[]),
+            ("engine", "1.0", &["fsspec>=2026"]),
+            ("engine", "2.0", &[]),
+            ("engine", "3.0", &[]),
+            ("writer", "1.0", &["engine<3"]),
+            ("writer", "2.0", &[]),
+            ("picky", "1.0", &["engine!=2.0"]),
+        ],
+        &[("python", "3.12.16", "h0_0")],
+        &[("fsspec", "2026.9.0"), ("engine", "1.0"), ("writer", "1.0")],
+        |_| {},
+    )
+    .await;
+    let run = project.solve("[dependencies]\nfsspec = '*'\n[pypi-dependencies]\npicky = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(
+        entry(&run.doc, "moved", "writer")["needed_by"],
+        json!([
+            requirement("picky", "*", "project"),
+            requirement("fsspec", "*", "project")
+        ])
+    );
+}
+
+/// `numcodecs` as in `conda-forge`, and some packages that hold another one down.
+async fn held_down_project() -> LocalProject {
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("numpy", "2.0", "h0_0", vec!["python"]),
+        ("numpy", "1.26", "h0_0", vec!["python"]),
+        ("numcodecs", "0.18.0", "h0_0", vec!["python", "numpy >=2"]),
+        ("numcodecs", "0.17.1", "h0_0", vec!["python", "numpy >=2"]),
+        ("numcodecs", "0.16.6", "h0_0", vec!["python", "numpy"]),
+        ("fsspec", "2026.9.0", "h0_0", vec!["python"]),
+        ("fsspec", "2022.11.0", "h0_0", vec!["python"]),
+        ("reader", "1.0", "h0_0", vec!["python", "fsspec >=0.6"]),
+        ("strict", "1.0", "h0_0", vec!["python"]),
+        ("zstd", "2.0", "h0_0", vec![]),
+        ("zstd", "1.0", "h0_0", vec![]),
+        ("codecs", "2.0", "h0_0", vec!["python", "zstd >=2"]),
+        ("codecs", "1.0", "h0_0", vec!["python"]),
+        ("filters", "2.0", "h0_0", vec!["python", "zstd >=2"]),
+        ("filters", "1.0", "h0_0", vec!["python"]),
+        ("chain", "1.0", "h0_0", vec!["python", "middle >=1,<2"]),
+        ("middle", "1.0", "h0_0", vec!["python", "leaf >=1,<2"]),
+        ("leaf", "1.0", "h0_0", vec!["python"]),
+        ("user", "1.0", "h0_0", vec!["middle >=1"]),
+        ("viewer", "1.0", "h0_0", vec!["python", "store"]),
+        ("store", "3.0", "h0_0", vec!["python", "numpy >=2"]),
+        ("store", "2.0", "h0_0", vec!["python", "tree"]),
+        ("tree", "0.3", "h0_0", vec!["python"]),
+    ];
+    let wheels = [
+        ("numcodecs", "0.17.1"),
+        ("fsspec", "2026.9.0"),
+        ("codecs", "2.0"),
+        ("filters", "2.0"),
+        ("middle", "2.0"),
+        ("leaf", "2.0"),
+        ("store", "3.0"),
+        ("tree", "1.0"),
+    ];
+    LocalProject::new(
+        &channel,
+        &wheels.map(|(name, version)| (name, version, &[][..])),
+        &[
+            ("python", "3.12.16", "h0_0"),
+            ("numpy", "2.0", "h0_0"),
+            ("zstd", "1.0", "h0_0"),
+        ],
+        &wheels,
+        |repodata| {
+            repodata["packages.conda"]["strict-1.0-h0_0.conda"]["constrains"] =
+                json!(["fsspec <2023"]);
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_that_holds_the_version_down_is_named() {
+    let project = held_down_project().await;
+    let run = project.solve("[dependencies]\nnumcodecs = '*'\nnumpy = '<2'\nchain = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let numcodecs = entry(&run.doc, "moved", "numcodecs");
+    assert_eq!(numcodecs["to"], "0.16.6");
+    assert_eq!(
+        numcodecs["needed_by"],
+        json!([
+            requirement("numcodecs", "*", "project"),
+            requirement("numpy", "<2", "project")
+        ])
+    );
+    assert!(
+        !text(&numcodecs["reason"]).contains("can hold"),
+        "{numcodecs}"
+    );
+
+    let run = project.solve("[dependencies]\nnumcodecs = '*'\nchain = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let numcodecs = entry(&run.doc, "moved", "numcodecs");
+    assert_eq!(numcodecs["to"], "0.18.0");
+    assert_eq!(
+        numcodecs["needed_by"],
+        json!([requirement("numcodecs", "*", "project")])
+    );
+
+    // `strict` only constrains `fsspec`, and does not bring it.
+    let run = project.solve("[dependencies]\nreader = '*'\nstrict = '*'\nchain = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(
+        entry(&run.doc, "moved", "fsspec")["needed_by"],
+        json!([
+            requirement("reader", "*", "project"),
+            requirement("strict", "*", "project")
+        ])
+    );
+}
+
+/// As `napari` with `s3fs ==2022.11.0`: only the old `zarr` needs `asciitree`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_an_old_version_brings_another_package() {
+    let project = held_down_project().await;
+    let run = project.solve("[dependencies]\nviewer = '*'\nnumpy = '<2'\nchain = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    for name in ["store", "tree"] {
+        let moved = entry(&run.doc, "moved", name);
+        assert_eq!(
+            moved["needed_by"],
+            json!([
+                requirement("numpy", "<2", "project"),
+                requirement("viewer", "*", "project")
+            ]),
+            "{moved}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_solver_does_not_find_what_holds_the_version_down() {
+    let project = held_down_project().await;
+    // `zstd` of the base holds `codecs` down, and no request does.
+    let run = project.solve("[dependencies]\ncodecs = '*'\nreader = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let codecs = entry(&run.doc, "moved", "codecs");
+    assert_eq!(
+        codecs["needed_by"],
+        json!([requirement("codecs", "*", "project")])
+    );
+    let fallback = "the requests bring `codecs`, and a different request or a package of the base can hold its version down";
+    assert!(text(&codecs["reason"]).ends_with(fallback), "{codecs}");
+}
+
+impl LocalProject {
+    /// The entries of `solve` with a limit of its own for the solves that find who holds a version
+    /// down.
+    async fn moved_with_limit(&self, manifest: &str, solves_for_holders: usize) -> Value {
+        let path = |name: &str| self.tmp.path().join(name);
+        fs::write(path("project.toml"), manifest).expect("write project.toml");
+        let summary = inflexa_pkg::solve::solve_project(inflexa_pkg::solve::SolveRequest {
+            base_lock_path: path("pixi.lock"),
+            output_lock_path: self.lock(),
+            envs_dir: path("envs"),
+            config: inflexa_pkg::config::ChannelConfig::from_file(&path("channels.toml"))
+                .expect("channels.toml"),
+            manifest: inflexa_pkg::project::ProjectManifest::from_file(&path("project.toml"))
+                .expect("project.toml"),
+            platforms: None,
+            cache_dir: Some(path("cache")),
+            installed: inflexa_pkg::solve::InstalledProject::default(),
+            solves_for_holders,
+        })
+        .await
+        .expect("the limit stops only the explanation");
+        json!({ "moved": summary.moved })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_one_limit_counts_for_each_environment() {
+    let project = held_down_project().await;
+    let limit_text = "can hold its version down (solve error: the limit of solves of this explanation is reached)";
+    let held = "numcodecs = '*'\nnumpy = '<2'";
+    let alone = json!([requirement("numcodecs", "*", "project")]);
+    let both = json!([
+        requirement("numcodecs", "*", "project"),
+        requirement("numpy", "<2", "project")
+    ]);
+    for limit in [0, 1] {
+        let doc = project
+            .moved_with_limit(&format!("[dependencies]\n{held}"), limit)
+            .await;
+        let numcodecs = entry(&doc, "moved", "numcodecs");
+        assert_eq!(numcodecs["needed_by"], alone);
+        assert!(
+            text(&numcodecs["reason"]).ends_with(limit_text),
+            "{numcodecs}"
+        );
+    }
+
+    // `numcodecs` needs four solves, thus the second environment has one left.
+    let manifest = format!("[dependencies]\n{held}\n[envs.other.dependencies]\n{held}");
+    let doc = project.moved_with_limit(&manifest, 5).await;
+    let of = |environment: &str| {
+        let mut entries = doc["moved"].as_array().expect("moved").iter();
+        entries
+            .find(|of| of["name"] == "numcodecs" && of["environment"] == environment)
+            .expect("numcodecs")
+    };
+    assert_eq!(of("default")["needed_by"], both);
+    assert_eq!(of("other")["needed_by"], alone);
+    assert!(text(&of("other")["reason"]).ends_with(limit_text));
+
+    // The search of one of them finished before the limit, thus its text does not name the limit.
+    let doc = project
+        .moved_with_limit(
+            "[dependencies]\ncodecs = '*'\nfilters = '*'\nreader = '*'",
+            1,
+        )
+        .await;
+    let stopped = ["codecs", "filters"].map(|name| {
+        let reason = text(&entry(&doc, "moved", name)["reason"]);
+        assert!(reason.contains("can hold its version down"), "{reason}");
+        reason.ends_with(limit_text)
+    });
+    assert_eq!(stopped.iter().filter(|stopped| **stopped).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_way_goes_through_other_new_packages() {
+    let project = held_down_project().await;
+    // `user` permits the version of `middle` in the base, thus it is no cause of `leaf`.
+    let run = project.solve("[dependencies]\nchain = '*'\nuser = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let leaf = entry(&run.doc, "moved", "leaf");
+    assert_eq!(
+        leaf["needed_by"],
+        json!([requirement("chain", "*", "project")])
+    );
+    assert_eq!(
+        leaf["reason"],
+        "conda gives `leaf` 1.0 in place of the package of the base\n`chain` 1.0 requires `middle >=1,<2`\n`middle` 1.0 requires `leaf >=1,<2`"
+    );
+}
+
+/// The changes of the base that have no direct request.
+async fn rebuilt_project() -> LocalProject {
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("python", "3.13.2", "h0_0", vec![]),
+        ("numlib", "2.0", "h0_0", vec![]),
+        ("numlib", "1.0", "h0_0", vec![]),
+        ("keep", "1.0", "py312_0", vec!["python 3.12.*"]),
+        (
+            "keep",
+            "1.0",
+            "py313_0",
+            vec!["python 3.13.*", "codecs >=3"],
+        ),
+        ("tool", "1.0", "h0_0", vec!["keep"]),
+        ("codecs", "3.0", "h0_0", vec!["python"]),
+        ("store", "1.0", "h2_0", vec!["numlib >=2"]),
+        ("store", "1.0", "h1_0", vec!["numlib <2", "tables >=2"]),
+        ("tables", "3.0", "h0_0", vec!["python"]),
+        ("my-duo", "1.0", "py312_0", vec!["python 3.12.*"]),
+        (
+            "my-duo",
+            "1.0",
+            "py313_0",
+            vec!["python 3.13.*", "my_duo >=2"],
+        ),
+        ("my_duo", "2.0", "h0_0", vec!["python"]),
+        ("flowio", "1.4.0", "h0_0", vec!["python", "numlib >=2"]),
+        ("two-names", "1.0", "h0_0", vec!["python", "numlib >=2"]),
+        ("two_names", "1.5", "h0_0", vec!["python"]),
+        ("weird", "1.0_r5x", "h0_0", vec!["python"]),
+        ("silent", "1.0", "h1_0", vec![]),
+        ("silent", "1.0", "h2_0", vec!["extra >=2"]),
+        ("strict", "1.0", "h0_0", vec!["silent 1.0 h2_0"]),
+        ("extra", "3.0", "h0_0", vec!["python"]),
+    ];
+    let wheels: [WheelRow; 11] = [
+        ("codecs", "2.5", &[]),
+        ("extra", "2.5", &[]),
+        ("flowduo", "1.0", &["two-names<1.5"]),
+        ("flowduo", "0.5", &[]),
+        ("tables", "2.5", &[]),
+        ("weird", "1.0", &[]),
+        ("limited", "1.0", &[]),
+        ("limited", "2.0", &[]),
+        ("newer", "1.0", &["limited>=2; python_version>='3.13'"]),
+        ("flowkit", "1.0", &["flowio>=1"]),
+        ("flowkit", "0.5", &[]),
+    ];
+    LocalProject::new(
+        &channel,
+        &[&wheels[..], &[("flowio", "0.9.13", &[])]].concat(),
+        &[
+            ("python", "3.12.16", "h0_0"),
+            ("numlib", "2.0", "h0_0"),
+            ("keep", "1.0", "py312_0"),
+            ("store", "1.0", "h2_0"),
+            ("my-duo", "1.0", "py312_0"),
+            ("flowio", "1.4.0", "h0_0"),
+            ("two-names", "1.0", "h0_0"),
+            ("two_names", "1.5", "h0_0"),
+            ("silent", "1.0", "h1_0"),
+        ],
+        &[
+            ("codecs", "2.5"),
+            ("extra", "2.5"),
+            ("flowduo", "1.0"),
+            ("tables", "2.5"),
+            ("weird", "1.0"),
+            ("limited", "1.0"),
+            ("newer", "1.0"),
+            ("flowkit", "1.0"),
+        ],
+        |repodata| {
+            repodata["packages.conda"]["my-duo-1.0-py313_0.conda"]["purls"] = json!([]);
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_only_the_new_python_is_the_cause() {
+    let project = rebuilt_project().await;
+    let run = project.solve("[dependencies]\npython = '3.13.*'\ntool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let python = json!([requirement("python", "3.13.*", "project")]);
+    // `tool` needs `keep`, but only the new build of `keep` needs `codecs`.
+    let codecs = entry(&run.doc, "moved", "codecs");
+    assert_eq!(codecs["needed_by"], python, "{codecs}");
+    // The build of `my-duo` for the new Python gives no Python package, and `my_duo` does.
+    let duo = entry(&run.doc, "moved", "my-duo");
+    assert_eq!(
+        (&duo["to_package"], &duo["to"]),
+        (&json!("my_duo"), &json!("2.0"))
+    );
+    assert_eq!(duo["needed_by"], python, "{duo}");
+    // `newer` of the base excludes `limited` 1.0 only for the new Python.
+    assert_eq!(
+        entry(&run.doc, "moved", "limited")["needed_by"],
+        json!([
+            requirement("newer", "==1.0", "base.lock"),
+            requirement("python", "3.13.*", "project")
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_dropped_conda_package_changes_a_wheel() {
+    let project = rebuilt_project().await;
+    let run = project.solve("[dependencies]\nnumlib = '<2'\ntool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "dropped"), ["flowio", "two-names"]);
+    let numlib = json!([requirement("numlib", "<2", "project")]);
+    assert_eq!(entry(&run.doc, "moved", "flowkit")["needed_by"], numlib);
+    // Another package of the base already gives the name, in another version.
+    let two = entry(&run.doc, "moved", "two-names");
+    assert_eq!(
+        (&two["to_package"], &two["to"]),
+        (&json!("two_names"), &json!("1.5"))
+    );
+    assert_eq!(two["needed_by"], numlib);
+    // The build of `store` in the base needs `numlib >=2`.
+    assert_eq!(entry(&run.doc, "moved", "tables")["needed_by"], numlib);
+    // `flowduo` needs `two_names`, which gives the name of the dropped `two-names`.
+    assert_eq!(entry(&run.doc, "moved", "flowduo")["needed_by"], numlib);
+
+    // Python does not change `store`, and `numlib` does not change `keep`.
+    let run = project.solve("[dependencies]\npython = '3.13.*'\nnumlib = '<2'\ntool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tables = entry(&run.doc, "moved", "tables");
+    assert_eq!(tables["needed_by"], numlib, "{tables}");
+    assert_eq!(
+        entry(&run.doc, "moved", "codecs")["needed_by"],
+        json!([requirement("python", "3.13.*", "project")])
+    );
+}
+
+/// The build of `silent` in the base is not in the channel, and its record does not tell why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_each_request_is_named_when_no_dependency_tells_the_cause() {
+    let project = rebuilt_project().await;
+    let run = project.solve("[dependencies]\nstrict = '*'\ntool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let extra = entry(&run.doc, "moved", "extra");
+    assert_eq!(
+        extra["needed_by"],
+        json!([
+            requirement("strict", "*", "project"),
+            requirement("tool", "*", "project")
+        ])
+    );
+    assert!(
+        text(&extra["reason"])
+            .contains("`silent` has another build than in the base, and any request can cause it"),
+        "{extra}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_version_that_pypi_does_not_know_replaces_no_wheel() {
+    let project = rebuilt_project().await;
+    let run = project.solve("[dependencies]\nweird = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let wheels = pypi_versions_in_lock(&project.lock(), "default");
+    assert_eq!(wheels.get("weird").map(String::as_str), Some("1.0"));
+    assert_eq!(run.doc["moved"], json!([]));
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().expect("a text")
 }

@@ -455,7 +455,7 @@ fn settled(
                 .map(|found| Move {
                     package: found.moved,
                     needed_by: found.explanation.set,
-                    reason: found.explanation.derivation,
+                    reason: found.explanation.derivation.text,
                     pin: found.pin,
                 })
                 .collect(),
@@ -506,7 +506,7 @@ fn check(seed: u64, reached: &mut Reached) -> (usize, usize) {
         if is_impossible {
             let explanation = now(facts.explain(&[], &project, &[]));
             assert_eq!(
-                (explanation.set, explanation.derivation),
+                (explanation.set, explanation.derivation.text),
                 reference.explain(&[], &project),
                 "{seed}"
             );
@@ -531,7 +531,7 @@ fn check(seed: u64, reached: &mut Reached) -> (usize, usize) {
                 let fixed = [RootItem::Base(*dropped)];
                 let explanation = now(facts.explain(&fixed, &facts.with_project(&kept), &forcing));
                 assert_eq!(
-                    (explanation.set, explanation.derivation),
+                    (explanation.set, explanation.derivation.text),
                     reference.explain(&fixed, &facts.with_project(&kept)),
                     "{seed}"
                 );
