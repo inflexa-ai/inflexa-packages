@@ -486,7 +486,8 @@ impl RootSolver<PackageName> for PypiRoot<'_> {
     }
 
     fn derivation(failure: &Self::Failure) -> String {
-        failure.to_string()
+        // uv writes the color codes of a terminal into its text.
+        anstream::adapter::strip_str(&failure.to_string()).to_string()
     }
 
     fn named_in(failure: &Self::Failure) -> BTreeSet<PackageName> {

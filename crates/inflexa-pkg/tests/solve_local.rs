@@ -644,6 +644,10 @@ fn python_packages(
 /// Compares the Python packages of the base and of each lock with `moved` and `dropped`, with a
 /// reader of its own (M1, M2, M3).
 fn assert_reports_each_change(base_lock: &Path, output: &Path, doc: &Value) {
+    assert!(
+        !doc.to_string().contains("\\u001b"),
+        "a color code of the terminal: {doc}"
+    );
     let text = |value: &Value| value.as_str().expect("a string").to_string();
     let platforms = doc["platforms"].as_array().expect("platforms");
     let named = doc["envs"].as_object().expect("envs");
