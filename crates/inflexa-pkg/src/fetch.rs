@@ -327,13 +327,9 @@ pub(crate) fn pypi_file_name(package: &PypiPackageData) -> Option<String> {
     archive_file_name(package.name().as_ref(), &url).ok()
 }
 
-fn archives_to_fetch(
-    lock: &LockFile,
-    base: &LockFile,
-    environment: &str,
-    platform: Subdir,
-) -> Result<Vec<LockedArchive>> {
-    let mut in_base: HashSet<Sha256Hash> = HashSet::new();
+/// The digest of each archive that the base image has.
+pub(crate) fn base_digests(base: &LockFile, platform: Subdir) -> Result<HashSet<Sha256Hash>> {
+    let mut in_base = HashSet::new();
     for name in BASE_ENVIRONMENTS {
         let (conda, pypi) = extract_env_records(base, name, platform)?;
         in_base.extend(
@@ -343,7 +339,16 @@ fn archives_to_fetch(
         );
         in_base.extend(pypi.iter().filter_map(pypi_sha256));
     }
+    Ok(in_base)
+}
 
+fn archives_to_fetch(
+    lock: &LockFile,
+    base: &LockFile,
+    environment: &str,
+    platform: Subdir,
+) -> Result<Vec<LockedArchive>> {
+    let in_base = base_digests(base, platform)?;
     let records = require_env_records(lock, environment, platform)?;
     // The key is in lower case: on a filesystem that ignores case, two names that differ only in
     // case are one file.

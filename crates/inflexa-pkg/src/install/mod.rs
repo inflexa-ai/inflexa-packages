@@ -9,10 +9,11 @@ pub(crate) mod cli;
 mod layer;
 mod lock;
 mod plan;
+mod removed;
 mod sources;
 mod table;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,9 +27,11 @@ pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check
 pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
 pub use lock::{LockRequest, LockSummary, lock};
 pub use plan::{PlanRequest, PlanSummary, Requests, plan};
+pub use removed::{ChangedPackage, LeftPackage, LockedPackage, RemovedRequest};
 
 use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
 use crate::extract::sha256_hex;
+use crate::project::{RequestPlace, Section};
 use crate::solve::{MAX_SOLVES_FOR_HOLDERS, SolveRequest};
 
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
@@ -68,6 +71,11 @@ impl InstallDir {
         self.root().join("gen")
     }
 
+    /// The lockfiles of the project after the removals of this install, and before its new requests.
+    fn removals(&self) -> PathBuf {
+        self.root().join("removals")
+    }
+
     fn plan_file(&self) -> PathBuf {
         self.root().join("plan.json")
     }
@@ -95,6 +103,8 @@ pub(crate) struct Plan {
     /// the recipe: no solution of its `host` has the version of the lock.
     pub(crate) moved: BTreeMap<String, Vec<MovedForBuild>>,
     pub(crate) roots: Vec<Root>,
+    /// The requests of the active generation that leave.
+    pub(crate) removed: BTreeSet<RequestPlace>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +159,12 @@ impl Plan {
 
     fn read(dir: &InstallDir) -> Result<Self> {
         read_json(&dir.plan_file())
+    }
+
+    fn removes(&self, environment: &str, section: Section, name: &str) -> bool {
+        self.removed
+            .iter()
+            .any(|of| of.environment == environment && of.section == section && of.name == name)
     }
 }
 

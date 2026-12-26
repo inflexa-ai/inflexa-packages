@@ -22,6 +22,7 @@ readonly without_layer="inflexa-project-install:without-layer"
 readonly seedmatchr="tacazares/SeedMatchR@2fc0c4fba31e7306377488ac8b4c81d6445df5e2"
 # It has no vendored crates and no `Cargo.lock`, thus Cargo downloads the crates.
 readonly hellorust="r-rust/hellorust@3cca22810a58c6bc92179085e98210fb147cf9e5"
+readonly testthat="r-lib/testthat@8c88dba2a89883c29509278c277057cdad2a50c8"
 readonly praise="rladies/praise@094469afaf033af00aeb46527970f1db22f4d49d"
 
 pkg_bin=""
@@ -48,7 +49,7 @@ else
   [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
   readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
 fi
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust geospatial strangers rebuild channel ready)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel ready)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -238,6 +239,16 @@ same_environment() {
   rm -rf -- "${dirs}"
 }
 
+# host_archive <generation> <package> <need>: the archive of <need> that the build of <package> got.
+host_archive() {
+  docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges \
+    --network none --read-only --tmpfs /tmp -e HOME=/tmp \
+    -v "${tmp}/$1/custom-pkgs/default:/packages:ro" "${provisioner}" bash -euo pipefail -c '
+      rattler-build package extract --no-config --dest /tmp/package "/packages/$1"-[0-9]*.conda >&2
+      grep -oE "/$2-[0-9][^/ ]*[.]conda" /tmp/package/info/recipe/rendered_recipe.yaml | sort -u | tr -d /
+    ' bash "$2" "$3"
+}
+
 fingerprint() {
   (cd "${tmp}/$1" && find . -type f -print0 | sort -z | xargs -0 "${sha256[@]}")
 }
@@ -322,6 +333,49 @@ assert pandas.__version__ == "1.5.3" and pandas.DataFrame({"a": [1, 2]}).a.sum()
   [[ "$(fingerprint project/gen-1)" == "${first}" ]] || fail "a later install changed gen-1"
   [[ "$(fingerprint other)" == "${other}" ]] || fail "an install changed another project"
   [[ -n "${given_base}" || "$(fingerprint base)" == "${base_files}" ]] || fail "an install changed the base"
+}
+
+case_remove() {
+  local first message rc=0 of_base numpy got
+  install remove-first remove --build --cran dbscan --conda polars --conda 'numpy >=2.5'
+  first="$(fingerprint remove/gen-1)"
+
+  install remove-nothing remove --remove Rcpp || rc=$?
+  message="$(jq -r .error.message "${tmp}/result.json")"
+  [[ "${rc}" -eq 2 && "${message}" == *"--conda 'numpy >=2.5'"* && "$(generations remove)" == "./gen-1 " ]] ||
+    fail "a name that is no request exits ${rc}: ${message}"
+
+  install remove-replace remove --remove r-dbscan --remove polars --pypi polars
+  [[ -z "$(find "${tmp}/remove/gen-2/custom-pkgs/default" -name 'r-dbscan-*' -o -name 'polars-*.conda')" ]] ||
+    fail "an archive stays: $(ls "${tmp}/remove/gen-2/custom-pkgs/default")"
+  jq -e '[.removed[] | [.name, .package.section]] == [["polars", "pypi"], ["r-dbscan", null]]' "${tmp}/result.json" >/dev/null ||
+    fail "the result: $(cat "${tmp}/result.json")"
+  use remove/gen-2 default python -c 'import polars; assert polars.Series([1, 2, 3]).sum() == 6'
+  [[ "$(fingerprint remove/gen-1)" == "${first}" ]] || fail "a removal changed gen-1"
+
+  of_base="$(jq -r .version "${base}"/pkg-cache/numpy-[0-9]*/info/index.json)"
+  install remove-numpy remove --remove numpy
+  numpy="$(use remove/gen-3 default python -c 'import numpy; print(numpy.__version__)')"
+  [[ -n "${of_base}" && "${numpy}" == "${of_base}" ]] || fail "numpy of the base does not come back: ${numpy}"
+
+  # `outliertree` has `Rcereal` only in `LinkingTo`, and conda-forge does not have it.
+  install remove-headers remove --cran Rcereal
+  install remove-host remove --remove r-rcereal --cran outliertree
+  [[ -z "$(find "${tmp}/remove/gen-5/custom-pkgs/default" -name 'r-rcereal-*')" ]] || fail "r-rcereal stays"
+  use remove/gen-5 default Rscript --vanilla -e '
+    library(outliertree)
+    set.seed(1)
+    data <- data.frame(size = c(rnorm(200), 90), kind = "a")
+    model <- outlier.tree(data, outliers_print = FALSE, save_outliers = TRUE, nthreads = 1)
+    found <- vapply(model$outliers_data, function(row) !is.na(row$outlier_score), logical(1))
+    stopifnot(identical(unname(which(found)), 201L))'
+
+  # `ANN2` has `testthat` only in `LinkingTo`, and conda-forge has `r-testthat`. Its build must not
+  # get the fork that the same install removes.
+  install remove-fork fork --github "${testthat}"
+  install remove-fork-host fork --remove r-testthat --cran ANN2
+  got="$(host_archive fork/gen-2 r-ann2 r-testthat)"
+  [[ -n "${got}" && ! -e "${tmp}/fork/gen-1/custom-pkgs/default/${got}" ]] || fail "the build of r-ann2 got '${got}'"
 }
 
 # `clarabel` has its crates in `vendor.tar.xz`, and Cargo links it with BLAS and LAPACK of `host`.

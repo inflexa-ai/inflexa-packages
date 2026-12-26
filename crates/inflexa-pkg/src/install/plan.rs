@@ -26,7 +26,7 @@ use crate::lockfile::{
     extract_env_records, read_lockfile, require_env_records, strip_url_credentials,
 };
 use crate::output::Report;
-use crate::project::ProjectFile;
+use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::solve::{HostSolveInput, HostSolver, SolveConflict, SolveRequest, solve_project};
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
@@ -41,6 +41,8 @@ pub struct Requests {
     pub cran: Vec<String>,
     pub bioc: Vec<String>,
     pub github: Vec<String>,
+    /// The names of the requests that leave the project.
+    pub remove: Vec<String>,
     /// Take no R package of `cran` and `bioc` from a channel.
     pub build: bool,
 }
@@ -51,15 +53,16 @@ impl Requests {
     }
 
     fn check(&self) -> Result<()> {
-        if self.conda.is_empty() && self.pypi.is_empty() && self.tools.is_empty() && !self.has_r() {
+        let lists = [&self.conda, &self.pypi, &self.tools, &self.remove];
+        if lists.iter().all(|list| list.is_empty()) && !self.has_r() {
             return Err(PkgError::Usage(
-                "no request: use `--conda`, `--pypi`, `--tool`, `--cran`, `--bioc`, or `--github`"
+                "no request: use `--conda`, `--pypi`, `--tool`, `--cran`, `--bioc`, `--github`, or `--remove`"
                     .to_string(),
             ));
         }
         if self.environment.is_some() && (!self.tools.is_empty() || self.has_r()) {
             return Err(PkgError::Usage(
-                "`--env` goes with `--conda` and `--pypi` only".to_string(),
+                "`--env` goes with `--conda`, `--pypi`, and `--remove` only".to_string(),
             ));
         }
         Ok(())
@@ -117,6 +120,13 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     let dir = &request.dir;
     let active = active_generation(&dir.project)?;
     let r2_channel = request.config.default.r2_channel.as_ref();
+    let requests = &request.requests;
+    let environment = requests.environment.as_deref();
+    let mut project = if active > 0 {
+        ProjectFile::read(&dir.project.join(generation_name(active)).join(PROJECT_FILE))?
+    } else {
+        ProjectFile::default()
+    };
     let mut plan = Plan {
         generation: active + 1,
         platform: request.platform,
@@ -124,14 +134,9 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         builds: Vec::new(),
         moved: BTreeMap::new(),
         roots: Vec::new(),
+        removed: project.remove(environment, &requests.remove)?,
     };
-    let mut project = if active > 0 {
-        ProjectFile::read(&dir.project.join(generation_name(active)).join(PROJECT_FILE))?
-    } else {
-        ProjectFile::default()
-    };
-    let requests = &request.requests;
-    let environment = requests.environment.as_deref();
+    let removals = (plan.clone(), project.clone());
     let mut conda = BTreeSet::new();
     for spec in &requests.conda {
         let name = project.request_conda(environment, spec)?;
@@ -151,7 +156,6 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     for spec in &requests.tools {
         add_once(&mut tools, project.request_tool(spec)?)?;
     }
-    let installed = Installed::read(dir, &plan)?;
     let base_lock = read_lockfile(&request.base_lock)?;
     let (base, _) = extract_env_records(&base_lock, "default", plan.platform)?;
     let of_base: BTreeMap<String, Version> = versions_of(&base).collect();
@@ -164,6 +168,23 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         Vec::new()
     };
     write_atomic(&dir.generation().join(PROJECT_FILE), &project.to_toml()?)?;
+    let of_env = environment.unwrap_or("default");
+    let requested: BTreeSet<RequestPlace> = [
+        (of_env, Section::Conda, &conda),
+        (of_env, Section::Pypi, &pypi),
+        ("tools", Section::Tool, &tools),
+    ]
+    .into_iter()
+    .flat_map(|(environment, section, names)| {
+        names.iter().map(move |name| RequestPlace {
+            environment: environment.to_string(),
+            section,
+            name: name.clone(),
+        })
+    })
+    .collect();
+    let refused = solve_removals(request, &base_lock, removals, &requested).await?;
+    let installed = Installed::read(dir, &plan, &base_lock)?;
 
     let default = &request.config.default;
     let channels = default.r2_channel.iter().chain(&default.conda_channels);
@@ -193,7 +214,20 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         project,
         conda,
     };
-    let (attempt, hosts) = match inputs.decide(&requests).await {
+    let decided = inputs.decide(&requests).await;
+    if let Some(Refused { err, hint }) = refused {
+        // A hint is never false, thus the whole install must solve with it.
+        return Err(if decided.is_err() {
+            err
+        } else if let PkgError::Conflict(conflict) = err {
+            PkgError::Conflict(Box::new(conflict.with_hint(Some(hint))))
+        } else if let PkgError::Project(detail) = err {
+            PkgError::Project(format!("{detail}; {hint}"))
+        } else {
+            err
+        });
+    }
+    let (attempt, hosts) = match decided {
         Err(PkgError::Conflict(conflict)) => {
             let hint = inputs.hint(&conflict, requests).await;
             let hint = hint.or_else(|| conflict.hint.clone());
@@ -274,6 +308,78 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         generation: plan.generation,
         builds: plan.builds,
     })
+}
+
+/// The removals do not solve alone, and they do when each request that this install replaces leaves too.
+struct Refused {
+    err: PkgError,
+    hint: String,
+}
+
+/// Solve the project after all removals of this install, before its new requests. Thus an install
+/// with the two gives the same as an install with the removals and then one with the new requests.
+async fn solve_removals(
+    request: &PlanRequest,
+    base_lock: &LockFile,
+    (mut plan, mut project): (Plan, ProjectFile),
+    requested: &BTreeSet<RequestPlace>,
+) -> Result<Option<Refused>> {
+    if plan.removed.is_empty() {
+        return Ok(None);
+    }
+    let err = match solve_what_stays(request, base_lock, &plan, &project).await {
+        // A new release can refuse an old request before the solve.
+        Err(err @ (PkgError::Conflict(_) | PkgError::Project(_))) => err,
+        solved => return solved.map(|()| None),
+    };
+    let old = project.requests().into_iter().map(|(place, _)| place);
+    let replaced: Vec<RequestPlace> = old.filter(|of| requested.contains(of)).collect();
+    if replaced.is_empty() {
+        return Err(err);
+    }
+    let environment = request.requests.environment.as_deref();
+    let names: Vec<String> = replaced.iter().map(ToString::to_string).collect();
+    plan.removed.extend(project.remove(environment, &names)?);
+    if solve_what_stays(request, base_lock, &plan, &project)
+        .await
+        .is_err()
+    {
+        return Err(err);
+    }
+    let arguments: Vec<String> = names.iter().map(|of| format!("--remove {of}")).collect();
+    Ok(Some(Refused {
+        err,
+        hint: format!(
+            "an install solves its removals first, and the project still has the old request that this install replaces: add `{}` to the install",
+            arguments.join(" ")
+        ),
+    }))
+}
+
+async fn solve_what_stays(
+    request: &PlanRequest,
+    base_lock: &LockFile,
+    plan: &Plan,
+    project: &ProjectFile,
+) -> Result<()> {
+    let dir = &request.dir;
+    let mut installed = Installed::of_active(dir, plan, base_lock)?;
+    installed.select(plan, BTreeMap::new());
+    let solve = solve_request(
+        &dir.removals(),
+        &request.base_lock,
+        project.manifest()?,
+        request.config.clone(),
+        &request.cache_dir,
+        plan.platform,
+        installed.for_solver(&dir.root().join("private"), plan.platform)?,
+    );
+    solve_project(SolveRequest {
+        solves_for_holders: 0,
+        ..solve
+    })
+    .await
+    .map(drop)
 }
 
 /// What an install asks for.

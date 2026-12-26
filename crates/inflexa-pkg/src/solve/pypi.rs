@@ -887,7 +887,7 @@ impl ResolverProvider for NoBuildResolverProvider<'_> {
     }
 }
 
-fn build_target_environment(
+pub(crate) fn build_target_environment(
     subdir: Subdir,
     python_version_str: &str,
     virtual_packages: &[GenericVirtualPackage],

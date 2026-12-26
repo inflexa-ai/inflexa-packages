@@ -170,7 +170,7 @@ pub struct SolveConflict {
 
 // `schemars` drops `null` from a required `Option`, but a field of this schema is always present
 // and can be null.
-fn nullable<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
+pub(crate) fn nullable<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
     let schema = generator.subschema_for::<T>();
     json_schema!({ "anyOf": [schema, { "type": "null" }] })
 }

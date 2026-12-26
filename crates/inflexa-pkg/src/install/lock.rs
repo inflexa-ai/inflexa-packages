@@ -96,7 +96,8 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
 
     let generation = dir.generation();
     let project = ProjectFile::read(&generation.join(PROJECT_FILE))?;
-    let mut installed = Installed::read(dir, &plan)?;
+    let base = read_lockfile(&request.base_lock)?;
+    let mut installed = Installed::read(dir, &plan, &base)?;
     installed.select(&plan, built_packages(dir, &plan, &built)?);
     let solved = solve_project(solve_request(
         &generation,
@@ -113,7 +114,6 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let primary = generation.join(PROJECT_LOCK);
     let lock = read_lockfile(&primary)?;
     let records = require_env_records(&lock, "default", plan.platform)?.conda;
-    let base = read_lockfile(&request.base_lock)?;
     let (base, _) = extract_env_records(&base, "default", plan.platform)?;
     refuse_other_source(&plan, &archives, &records, &base)?;
     refuse_other_version(&plan, &archives, &records)?;
@@ -379,6 +379,8 @@ fn lowered(old: &[InstalledEnv], new: &[InstalledEnv]) -> Vec<Lowered> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test code")]
 mod tests {
+    use std::collections::BTreeSet;
+
     use rattler_conda_types::package::DistArchiveIdentifier;
     use rattler_conda_types::{PackageName, PackageRecord, Version};
     use url::Url;
@@ -436,6 +438,7 @@ mod tests {
                     name: "r-demo".to_string(),
                     source,
                 }],
+                removed: BTreeSet::new(),
             };
             let archive = BuiltArchive {
                 sha256: Some(Sha256Hash::from([9; 32])),
