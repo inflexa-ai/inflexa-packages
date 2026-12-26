@@ -12,6 +12,7 @@ bzip2.workspace = true
 clap.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+goblin.workspace = true
 hex.workspace = true
 inflexa-pkg = { path = "../inflexa-pkg" }
 lzma-rust2.workspace = true

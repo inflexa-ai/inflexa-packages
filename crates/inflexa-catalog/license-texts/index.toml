@@ -1,0 +1,163 @@
+# The license texts of the crates whose archive on crates.io has none, for
+# `inflexa-catalog license-texts`. An entry is for each crate with this
+# `repository` and this `license` in its Cargo.toml. `source` tells where the
+# texts are from. A crate with a choice of licenses has the text of one.
+
+[[repository]]
+url = "https://github.com/Canop/lazy-regex"
+license = "MIT"
+texts = ["canop-lazy-regex.txt"]
+source = "https://github.com/Canop/lazy-regex/tree/3263b3380ef7ca68f134340a44da87b34311edb8"
+
+[[repository]]
+url = "https://github.com/CycloneDX/cyclonedx-rust-cargo"
+license = "Apache-2.0"
+texts = ["cyclonedx-cyclonedx-rust-cargo.txt", "cyclonedx-cyclonedx-rust-cargo-2.txt"]
+source = "https://github.com/CycloneDX/cyclonedx-rust-cargo/tree/e428f26ff89c38233a82c7c7aee066ba5145a1fc"
+
+[[repository]]
+url = "https://github.com/DimaKudosh/difflib"
+license = "MIT"
+texts = ["dimakudosh-difflib.txt"]
+source = "https://github.com/DimaKudosh/difflib/tree/f035fb8e656f27119e23eca9d5b996df14f3885e"
+
+[[repository]]
+url = "https://github.com/Nugine/simd"
+license = "MIT"
+texts = ["nugine-simd.txt"]
+source = "https://github.com/Nugine/simd/tree/dff9585c080896a9ebdb8d6dcabce17bd69a0874"
+
+[[repository]]
+url = "https://github.com/RustCrypto/formats"
+license = "Apache-2.0 OR MIT"
+texts = ["rustcrypto-formats.txt"]
+source = "https://github.com/RustCrypto/formats/tree/5c1cd0e4565d18f5dec08143a086a9011a97f390"
+
+[[repository]]
+url = "https://github.com/astral-sh/astral-codec"
+license = "MIT OR Apache-2.0"
+texts = ["astral-sh-astral-codec.txt"]
+source = "https://github.com/astral-sh/astral-codec/tree/caeba78dbad76593704627c3cb792a3d00206b89"
+
+[[repository]]
+url = "https://github.com/astral-sh/astral-mail-headers"
+license = "MIT OR Apache-2.0"
+texts = ["astral-sh-astral-codec.txt"]
+source = "https://github.com/astral-sh/astral-mail-headers/tree/422ac8340f15d9d79b9ac89c6766aecdf83afeca"
+
+[[repository]]
+url = "https://github.com/astral-sh/uv"
+license = "MIT OR Apache-2.0"
+texts = ["astral-sh-astral-codec.txt"]
+source = "https://github.com/astral-sh/uv/tree/26bb5c78b06c26b55bf29f766eeb5ab703ad0f1d"
+
+[[repository]]
+url = "https://github.com/conda/rattler"
+license = "BSD-3-Clause"
+texts = ["conda-rattler.txt"]
+source = "https://github.com/conda/rattler/tree/7cfe5d9dc4ae6f19808e8490f5f1c6a7caf929f9"
+
+[[repository]]
+url = "https://github.com/gankra/backtrace-ext"
+license = "MIT OR Apache-2.0"
+texts = ["gankra-backtrace-ext.txt"]
+source = "https://github.com/Gankra/backtrace-ext/tree/fddf332db86efec661464ca5c2c8854679e1adb2"
+
+[[repository]]
+url = "https://github.com/jelmer/deb822-lossless"
+license = "Apache-2.0"
+texts = ["Apache-2.0.txt"]
+source = "https://github.com/jelmer/debian-parsers/tree/ddfe91e106ad32020220d0137d2155905f517c66"
+
+[[repository]]
+url = "https://github.com/jelmer/debian-parsers"
+license = "Apache-2.0"
+texts = ["Apache-2.0.txt"]
+source = "https://github.com/jelmer/debian-parsers/tree/ddfe91e106ad32020220d0137d2155905f517c66"
+
+[[repository]]
+url = "https://github.com/kinnison/marked-yaml"
+license = "MIT"
+texts = ["kinnison-marked-yaml.txt"]
+source = "https://github.com/kinnison/marked-data/tree/ace1cc4f8af7c38b7c07ec5ed35678955fbb2759"
+
+[[repository]]
+url = "https://github.com/knurling-rs/defmt"
+license = "MIT OR Apache-2.0"
+texts = ["knurling-rs-defmt.txt"]
+source = "https://github.com/knurling-rs/defmt/tree/bb68a8d45f17c354b538e2aef3d18b164984709e"
+
+[[repository]]
+url = "https://github.com/nichmor/arwen"
+license = "MIT"
+texts = ["nichmor-arwen.txt", "nichmor-arwen-2.txt"]
+source = "https://github.com/nichtmacho/arwen/tree/696351a8c208315b0dfd4a1e5c37288a689ccd2e"
+
+[[repository]]
+url = "https://github.com/phylum-dev/purl"
+license = "MIT"
+texts = ["phylum-dev-purl.txt"]
+source = "https://github.com/phylum-dev/purl/tree/7d1642c33262feafc278fcff7ae61a6d368814b2"
+
+[[repository]]
+url = "https://github.com/prefix-dev/archspec-rs"
+license = "MIT OR Apache-2.0"
+texts = ["prefix-dev-archspec-rs.txt"]
+source = "https://github.com/archspec/archspec-rs/tree/8593f3c2c6acb75ce2d1fc0b7e5c4e440cbec422"
+
+[[repository]]
+url = "https://github.com/ramosbugs/oauth2-rs"
+license = "MIT"
+texts = ["ramosbugs-oauth2-rs.txt"]
+source = "https://github.com/ramosbugs/oauth2-rs/tree/72ce74401c26eb4dc85dcbfde587bbcfc149e3ae"
+
+[[repository]]
+url = "https://github.com/rust-bakery/nom"
+license = "MIT"
+texts = ["rust-bakery-nom.txt"]
+source = "https://github.com/rust-bakery/nom/tree/51c3c4e44fa78a8a09b413419372b97b2cc2a787"
+
+[[repository]]
+url = "https://github.com/rusticata/asn1-rs"
+license = "MIT/Apache-2.0"
+texts = ["rusticata-asn1-rs.txt"]
+source = "https://github.com/rusticata/asn1-rs/tree/6c5e39d04263ddd7efe1e8c31d4f79d4dd5af636"
+
+[[repository]]
+url = "https://github.com/sigstore/sigstore-rust"
+license = "Apache-2.0"
+texts = ["Apache-2.0.txt"]
+source = "https://github.com/sigstore/sigstore-rust/tree/cc575d81995b8c656079c6225c147bac7b2bd199"
+
+[[repository]]
+url = "https://gitlab.redox-os.org/redox-os/seahash"
+license = "MIT"
+texts = ["redox-os-seahash.txt"]
+source = "https://gitlab.redox-os.org/redox-os/seahash/-/raw/74c02182146d1edd7c91a9e6eddefc7390682a70"
+
+# These repositories have no license file. The text is the standard one of the
+# license that Cargo.toml names.
+
+[[repository]]
+url = "https://github.com/connerebbinghaus/rust-cache-control"
+license = "MIT"
+texts = ["connerebbinghaus-rust-cache-control.txt"]
+source = "https://github.com/connerebbinghaus/rust-cache-control/tree/36d04cd3db0d66eb62528e93367c42cbb1324636"
+
+[[repository]]
+url = "https://github.com/garro95/priority-queue"
+license = "LGPL-3.0-or-later OR MPL-2.0"
+texts = ["MPL-2.0.txt"]
+source = "https://github.com/garro95/priority-queue/tree/95499ebb38f221be34ad343acc49f10c2807f9bc"
+
+[[repository]]
+url = "https://github.com/jelmer/r-description-rs"
+license = "Apache-2.0"
+texts = ["Apache-2.0.txt"]
+source = "https://github.com/jelmer/r-description-rs/tree/12311017379a3b744d178f66aa575138f5b19fda"
+
+[[repository]]
+url = "https://gitlab.com/kornelski/http-serde"
+license = "Apache-2.0 OR MIT"
+texts = ["Apache-2.0.txt"]
+source = "https://gitlab.com/kornelski/http-serde/-/tree/c2403fb3d64bc0db31a05ca5d340ff82686163b1"
