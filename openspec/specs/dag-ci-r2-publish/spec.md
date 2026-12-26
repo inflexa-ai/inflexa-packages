@@ -346,7 +346,7 @@ The object `<subdir>/<stem>.source.tar.gz` SHALL hold the source of the package 
 - `fetch-sources` SHALL accept only `https://` URLs, and SHALL obey a redirect only to `https://`. `git` SHALL use no other protocol, and SHALL ignore each `GIT_*` variable of the environment. `git` SHALL examine each object of the commit (`fetch.fsckObjects`), thus a path with `..` or `.git`, and a link and a folder with one name, SHALL stop the command. A git transfer below 1000 bytes a second for 60 seconds SHALL stop the command.
 - `publish.sh` SHALL connect a source to a package by the name and the version.
 - The job `sources` SHALL run it on a GitHub-hosted runner without secrets, after `plan` and beside the builds. No build job SHALL need it. `publish` SHALL need it.
-- No `.conda` archive SHALL start its upload before each source of the run is in the bucket. `channel-index.yml` can index each object of the bucket at any time, thus a package is never visible without its source.
+- No `.conda` archive SHALL start its upload before each source of the run is in the bucket. An index run publishes each package of the bucket, also one of a publication that stopped, thus a package is never visible without its source.
 - `README.txt` at the root of the channel, or of the test prefix, SHALL tell where the source, the recipe, and the license texts of a package are. Each publication SHALL write it.
 
 #### Scenario: A package of CRAN has the archive of the lock
@@ -540,7 +540,7 @@ Each download of an archive by its SHA-256 in `inflexa-catalog` SHALL make three
 `publish.sh` SHALL upload each source and each `.conda` archive in one way: one `PUT` with `If-None-Match: *` and with the signed sha256 of the bytes from the verified manifest. The digest SHALL come from `inflexa-catalog verify-manifest`, which compared it with the bytes. Only `README.txt` and the index SHALL be written again.
 
 - An upload that gets no answer or a transient HTTP status, for example 503, SHALL start again after 10 seconds, or after the time that `Retry-After` of the store gives. An object SHALL get three attempts at most, and a failure more than 30 minutes after the start of the first attempt SHALL be the last one.
-- When the object exists, `publish.sh` SHALL compare the sha256 of the stored bytes. Equal bytes are correct. With other bytes, `publish.sh` SHALL name the key of the object in the bucket, start no other upload, and exit non-zero. Thus a new build adds as few objects as possible to the ones of a stopped run.
+- When the object exists, `publish.sh` SHALL compare the sha256 of the stored bytes. Only a complete download with HTTP 200 gives the stored bytes. Each other answer, also a redirect, SHALL be a failed download. Equal bytes are correct. With other bytes, `publish.sh` SHALL name the key of the object in the bucket, start no other upload, wait for the uploads that run, and exit non-zero. Thus a new build adds as few objects as possible to the ones of a stopped run.
 - A failed upload SHALL NOT stop the upload of the other objects of its list. After the list, `publish.sh` SHALL exit non-zero and name each failed object with the error code of the store.
 - A run that stops after its first write SHALL tell how to continue, unless an object has other bytes, because then the same publication fails again.
 - No index SHALL start before each source and each archive of the run is in the bucket. An index holds each archive of the bucket, also one of a stopped run.
@@ -551,8 +551,12 @@ Each download of an archive by its SHA-256 in `inflexa-catalog` SHALL make three
 
 #### Scenario: A stored archive with other bytes
 - **WHEN** the bucket has an archive of the run with other bytes
-- **THEN** `publish.sh` exits non-zero, names the object, does not change the stored bytes, starts no other upload, does not advise to run the same publication again, and sends no `PUT` of repodata
+- **THEN** `publish.sh` exits non-zero, names the object, does not change the stored bytes, starts no other upload, ends after each upload that it started, does not advise to run the same publication again, and sends no `PUT` of repodata
 
 #### Scenario: An index that stopped before its shards
 - **WHEN** the index of a subdir wrote a new archive into `repodata.json` and stopped before `repodata_shards.msgpack.zst`, which is there without the archive, and the same publication runs again
 - **THEN** the second run uploads no archive, and the new index of the shards has it
+
+#### Scenario: A redirect for a stored object is no comparison
+- **WHEN** the bucket has an object of the run, and the store answers its download with HTTP 302
+- **THEN** `publish.sh` exits non-zero, reports a failed download with the status and not other bytes, and names "Re-run failed jobs"

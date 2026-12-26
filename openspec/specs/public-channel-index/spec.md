@@ -7,7 +7,7 @@ Defines Cloudflare R2 channel indexing for `https://packages.inflexa.dev` with S
 ## Requirements
 
 ### Requirement: Main workflow indexes R2 repodata with ETag preconditions enabled
-The channel indexing workflow SHALL run R2 writes only on `main` (`push` on channel-index paths or `workflow_dispatch`) inside the `r2-publish` environment, with `permissions: contents: read`, pinned action SHAs, `persist-credentials: false`, `timeout-minutes`, and non-canceling concurrency on `main`. It MUST install SHA-256-locked `rattler-index` (`pixi install --locked`) in a credential-free step before invoking `rattler-index s3` for `noarch`, `linux-64`, and `linux-aarch64` with path-style addressing, region `auto`, and ETag precondition checks enabled, never passing `--disable-precondition-checks`.
+The channel indexing workflow SHALL run R2 writes only on `main` (`push` on channel-index paths or `workflow_dispatch`) inside the `r2-publish` environment, with `permissions: contents: read`, pinned action SHAs, `persist-credentials: false`, `timeout-minutes`, and non-canceling concurrency on `main`. It MUST install SHA-256-locked `rattler-index` (`pixi install --locked`) in a credential-free step before invoking `rattler-index s3` for `noarch`, `linux-64`, and `linux-aarch64` with path-style addressing, region `auto`, and ETag precondition checks enabled, never passing `--disable-precondition-checks`. The job that writes to R2 and the job `publish` of `packages.yml` SHALL share one concurrency group, which runs one job at a time and keeps the jobs that wait (`queue: max`).
 
 #### Scenario: Empty R2 channel is initialized across target subdirs
 - **WHEN** the indexing workflow runs on `main` against an empty R2 bucket
@@ -20,6 +20,10 @@ The channel indexing workflow SHALL run R2 writes only on `main` (`push` on chan
 #### Scenario: Pull requests and non-main dispatches cannot reach R2 credentials
 - **WHEN** the workflow runs for a `pull_request` event or a `workflow_dispatch` on a non-`main` ref
 - **THEN** the R2 write job is skipped and no `r2-publish` environment or credential is accessed
+
+#### Scenario: An index run starts during a publication
+- **WHEN** the job `publish` of `packages.yml` runs or waits, and the indexing workflow starts on `main`
+- **THEN** the index job waits until the publication ends, and the publication is not canceled
 
 ### Requirement: R2 configuration and credentials are secret-backed and strictly validated
 The indexing workflow MUST read `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`, and `R2_ACCOUNT_ID` exclusively from `secrets.*` in environment `r2-publish` (never `vars.*`) so GitHub Actions masks all four values before step headers render. In `s3` mode, the indexing script MUST require an absolute executable `RATTLER_INDEX_BIN`, reject ambient `S3_ENDPOINT_URL`, derive `https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com` from a validated 32-char lowercase hex `R2_ACCOUNT_ID`, validate `R2_BUCKET`, `S3_REGION`, and whitespace-free credentials under `LC_ALL=C`, and unset all ambient `AWS_*`, `R2_*`, and `S3_SESSION_TOKEN` variables before invoking `rattler-index s3`.
