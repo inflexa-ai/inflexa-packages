@@ -47,6 +47,8 @@ Keep these contracts identical across repositories.
 - `HOME=/home/sandbox` (mode `1777`, uid `1000`)
 - `RGL_USE_NULL=TRUE`
 - `NUMBA_CPU_NAME=generic`: Numba keys each cache entry on the CPU, thus the caches of the catalog load on each machine only with one value.
+- `NUMBA_THREADING_LAYER_PRIORITY=omp tbb workqueue`: `tbb` is in the base for `r-rcppparallel`, and Numba takes it first by default. With TBB and a CPU limit of 1, a process can hang at its end (numba issue 10556).
+- The image does not set `NUMBA_NUM_THREADS`, because Numba counts the CPUs that the process can use and does not read the CPU limit of a container. The caller that sets the CPU limit of a container sets `NUMBA_NUM_THREADS` to that limit, rounded up and at least 1, only if the user gave no value.
 - The image runs no activation script of conda. Thus a package that a user adds, for example `openjdk`, does not get the variables that its script sets. `inflexa-pkg materialize` links the data of PROJ into `lib/R/share/proj`, because `sf` and `terra` depend on such a script.
 - Omit `PYTHONPATH`. `/opt/env/bin/python` is the conda Python interpreter, thus `/opt/env/lib/python3.12/site-packages` is its native `site-packages` and `.pth` files execute automatically.
 

@@ -276,6 +276,23 @@ images/check-provisioner.sh inflexa-provisioner:dev inflexa-runtime:dev
 
 `.github/workflows/images.yml` builds and checks both images on `linux/amd64` and `linux/arm64` for each pull request. A push to `main` publishes the checked images with a CycloneDX SBOM and a provenance attestation. Pin the digest of the manifest list `:<commit sha>` that the job summary gives. The tag `:latest` is for persons only.
 
+### Parallel loops of Numba in the images
+
+Numba uses OpenMP first in the two images. With OpenMP, **a `multiprocessing.Pool` that uses `fork` hangs** when the parent compiled or ran a parallel function and then a worker runs one. A decorator with a signature compiles at import, thus the import of a module can be sufficient. `fork` is the default of Python 3.12 on Linux. OpenMP stops the worker, `Pool` starts a new one, and the parent waits with no end. For each worker, stderr has this text:
+
+```text
+Terminating: fork() called from a process already using GNU OpenMP, this is unsafe.
+```
+
+Each of these is a way out:
+
+- Use `multiprocessing.get_context("spawn")` or `multiprocessing.get_context("forkserver")`. The program must be a file, and it must start the `Pool` below `if __name__ == "__main__":`. Without this, the `Pool` also waits with no end.
+- Set `NUMBA_THREADING_LAYER=tbb` for this one script, before it imports Numba. With a CPU limit of 1, a process with TBB can hang at its end, thus use the other way there.
+
+With `fork`, a `concurrent.futures.ProcessPoolExecutor` stops with `BrokenProcessPool` and does not hang. When a worker makes a process of its own with `fork`, that process can hang with no text.
+
+With OpenMP and the same number of threads, a parallel sum of floats gave equal digits in each call. Another number of threads can change the last digits. The number of threads is the count of the CPUs, or `NUMBA_NUM_THREADS` if it is set.
+
 ### Source code of an image
 
 Each published digest has a source bundle in the same registry package. Replace `@sha256:<hex>` with `:sha256-<hex>-source`:

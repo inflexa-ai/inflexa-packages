@@ -55,7 +55,8 @@ ENV PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
     R_LIBS_SITE=/opt/env/lib/R/library \
     HOME=/home/sandbox \
     RGL_USE_NULL=TRUE \
-    NUMBA_CPU_NAME=generic
+    NUMBA_CPU_NAME=generic \
+    NUMBA_THREADING_LAYER_PRIORITY="omp tbb workqueue"
 WORKDIR /home/sandbox
 USER 1000:1000
 LABEL org.opencontainers.image.source=https://github.com/inflexa-ai/inflexa-packages \

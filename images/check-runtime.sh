@@ -175,6 +175,7 @@ check_environment() {
       echo "HOME=/home/sandbox"
       echo "RGL_USE_NULL=TRUE"
       echo "NUMBA_CPU_NAME=generic"
+      echo "NUMBA_THREADING_LAYER_PRIORITY=omp tbb workqueue"
     } | sort
   )"
   if [[ "${actual}" == "${expected}" ]]; then
