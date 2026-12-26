@@ -65,7 +65,7 @@ jobs:
       - name: Build the runtime and builder images
         run: |
           set -euo pipefail
-          docker build --quiet --file images/Dockerfile --target runtime \
+          docker build --quiet --file images/Dockerfile --target runtime-base \
             --tag inflexa-runtime:base-catalog "${GITHUB_WORKSPACE}"
           docker build --quiet --file images/Dockerfile --target base-catalog \
             --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
@@ -148,7 +148,7 @@ jobs:
       - name: Build the runtime and builder images
         run: |
           set -euo pipefail
-          docker build --quiet --file images/Dockerfile --target runtime \
+          docker build --quiet --file images/Dockerfile --target runtime-base \
             --tag inflexa-runtime:base-catalog "${GITHUB_WORKSPACE}"
           docker build --quiet --file images/Dockerfile --target base-catalog \
             --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"

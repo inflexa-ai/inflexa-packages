@@ -22,7 +22,7 @@ ADD --checksum=sha256:65cd4fd19239ca084d44cf00fbc2c9e49e84ef17dacd2276340bac2207
 
 FROM fetch-${TARGETARCH} AS fetch
 
-FROM base AS runtime
+FROM base AS runtime-base
 # Plain http: the base image has no CA bundle yet, and apt checks the signature
 # of each Release file with the keyring of the base image.
 ARG APT_SNAPSHOT=20261123T000000Z
@@ -48,7 +48,7 @@ RUN set -eux; \
     groupadd --gid 1000 sandbox; \
     useradd --uid 1000 --gid 1000 --home-dir /home/sandbox --no-create-home --shell /bin/bash sandbox; \
     install -d -m 1777 -o 1000 -g 1000 /home/sandbox; \
-    install -d -m 0755 /opt/env /opt/tools /usr/local/share/inflexa
+    install -d -m 0755 /opt/env /opt/tools /usr/local/share/inflexa /usr/local/share/licenses
 COPY --from=fetch --chmod=0755 /fetch/inflexa-pkg /usr/local/bin/inflexa-pkg
 COPY --chmod=0644 check-exceptions.toml images/SOURCES.txt /usr/local/share/inflexa/
 ENV PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin \
@@ -61,7 +61,30 @@ USER 1000:1000
 LABEL org.opencontainers.image.source=https://github.com/inflexa-ai/inflexa-packages \
       org.opencontainers.image.description="Barebone Inflexa runtime: /opt/env contract and inflexa-pkg, no compilers"
 
-FROM runtime AS toolchain
+FROM rust:slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS r-recipes
+WORKDIR /src
+COPY Cargo.toml Cargo.lock LICENSE NOTICE ./
+COPY crates crates
+RUN cargo build --locked --release -p inflexa-r-recipes -p inflexa-catalog
+
+# The source of the pinned release: Cargo.lock of the repository can have other crates.
+FROM r-recipes AS inflexa-pkg-licenses
+ADD --checksum=sha256:45ad575bc405ad46ec79e5d551521b90ce15311650c01498454180e2dcec04a4 \
+    https://github.com/inflexa-ai/inflexa-packages/archive/refs/tags/inflexa-pkg-v0.4.0.tar.gz /release.tar.gz
+RUN set -eux; \
+    mkdir /release /licenses; \
+    tar -xzf /release.tar.gz -C /release --strip-components=1; \
+    target/release/inflexa-catalog license-texts --source /release --package inflexa-pkg \
+      --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl \
+      --target aarch64-apple-darwin --target x86_64-apple-darwin \
+      --out /licenses/inflexa-pkg-licenses.txt
+
+# A stage of a build tool starts from `runtime-base`, thus the gate of the packages does not wait for
+# the license texts, which need a compiler and crates.io.
+FROM runtime-base AS runtime
+COPY --from=inflexa-pkg-licenses /licenses/ /usr/local/share/licenses/
+
+FROM runtime-base AS toolchain
 USER 0:0
 COPY --from=fetch --chmod=0755 /fetch/pixi /usr/local/bin/pixi
 COPY pixi.toml pixi.lock /src/
@@ -80,17 +103,11 @@ RUN /src/conda-info.sh /opt/build /tmp/pixi-cache/pkgs /opt/conda-info
 FROM scratch AS conda-recipes
 COPY --from=toolchain /opt/conda-info/recipes /
 
-FROM rust:slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS r-recipes
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY crates crates
-RUN cargo build --locked --release -p inflexa-r-recipes
-
 # Builder of the SquashFS base catalog image (scripts/base-catalog/build.sh):
-# the runtime image, the pinned `pixi`, and the tools that fill `pkg-cache/`
+# the runtime image without its license texts, the pinned `pixi`, and the tools that fill `pkg-cache/`
 # and pack the image. The apt source of the runtime image is one snapshot of
 # snapshot.debian.org, thus these tools are pinned too.
-FROM runtime AS base-catalog
+FROM runtime-base AS base-catalog
 USER 0:0
 COPY --from=fetch --chmod=0755 /fetch/pixi /usr/local/bin/pixi
 RUN set -eux; \
@@ -99,9 +116,30 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends squashfs-tools curl unzip python3 python3-yaml; \
     rm -rf /var/lib/apt/lists/*
 
+# conda-forge builds `uv` and `rattler-build` with `cargo auditable`, thus each one has the list of its
+# crates in it. The recipe in the package names the source.
+FROM r-recipes AS provisioner-licenses
+COPY --from=toolchain /opt/build/bin/uv /opt/build/bin/rattler-build /programs/
+COPY --from=toolchain /opt/conda-info/recipes /recipes
+RUN set -eux; \
+    mkdir /licenses; \
+    target/release/inflexa-catalog license-texts --source . --package inflexa-r-recipes \
+      --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
+      --out /licenses/inflexa-r-recipes-licenses.txt; \
+    for program in uv rattler-build; do \
+      mkdir -p "/work/${program}/recipes" "/work/${program}/source"; \
+      mv /recipes/"${program}"-[0-9]* "/work/${program}/recipes/"; \
+      target/release/inflexa-catalog fetch-recipe-sources --recipes-dir "/work/${program}/recipes" \
+        --pins /dev/null --out-dir "/work/${program}/archives"; \
+      tar -xzf "/work/${program}"/archives/*.tar.gz -C "/work/${program}/source" --strip-components=1; \
+      target/release/inflexa-catalog license-texts --source "/work/${program}/source" \
+        --binary "/programs/${program}" --out "/licenses/${program}-licenses.txt"; \
+    done
+
 FROM runtime AS provisioner
 COPY --from=toolchain /opt/build /opt/build
 COPY --from=toolchain /opt/conda-info/licenses /usr/local/share/licenses/conda
+COPY --from=provisioner-licenses /licenses/ /usr/local/share/licenses/
 COPY --from=r-recipes /src/target/release/inflexa-r-recipes /usr/local/bin/inflexa-r-recipes
 COPY --chmod=0644 r-lock.json /usr/local/share/inflexa/r-lock.json
 ENV PATH=/opt/env/bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin
