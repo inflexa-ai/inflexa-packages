@@ -57,6 +57,12 @@ jobs:
     environment: r2-publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The jobs that write the channel run one at a time. Without `queue: max`, a job that starts to wait
+    # cancels the one that waits, for example a publication.
+    concurrency:
+      group: packages-r2-publish
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

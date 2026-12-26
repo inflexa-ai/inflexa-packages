@@ -1689,6 +1689,25 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
             .any(|l| l == "    environment: r2-publish"),
         "index job must bind environment: r2-publish"
     );
+    let publish_queue = "    concurrency:\n      group: packages-r2-publish\n      cancel-in-progress: false\n      queue: max\n";
+    let mut writers = Vec::new();
+    for entry in fs::read_dir(root.join(".github/workflows")).expect("workflows") {
+        let text = fs::read_to_string(entry.expect("workflow").path()).expect("read workflow");
+        for (name, body) in parse_workflow_jobs(&strip_yaml_comments(&text)) {
+            // Only this environment has the credentials of the channel.
+            if body.contains("    environment: r2-publish\n")
+                || body.contains("      name: r2-publish\n")
+            {
+                assert!(
+                    body.contains(publish_queue),
+                    "job `{name}` must wait for each other writer of the channel, and must not cancel a job that waits"
+                );
+                writers.push(name);
+            }
+        }
+    }
+    writers.sort();
+    assert_eq!(writers, ["index", "publish"]);
     let index_steps = parse_job_steps(index_job);
     let install_step_idx = index_steps
         .iter()
@@ -2676,10 +2695,6 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             .lines()
             .any(|l| l == "    environment: r2-publish"),
         "publish must bind environment: r2-publish"
-    );
-    assert!(
-        publish_job.contains("cancel-in-progress: false"),
-        "publish concurrency must be non-canceling"
     );
     let pub_steps = parse_job_steps(publish_job);
     let tools_idx = pub_steps
