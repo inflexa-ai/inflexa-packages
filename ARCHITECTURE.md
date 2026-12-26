@@ -75,7 +75,7 @@ Each project environment directory holds immutable generations:
 - `gen-<N>/project.toml`: packages requested for that project.
 - `gen-<N>/project.lock`: full SAT-solved lockfile for that project.
 - `gen-<N>/envs/<name>.lock`: optional named per-project environments (Tier 3).
-- `gen-<N>/custom-pkgs/<env>/`: private `.conda`, `.tar.bz2`, or wheel archives built or fetched for that project only, in one directory for each environment.
+- `gen-<N>/custom-pkgs/<env>/`: private `.conda`, `.tar.bz2`, or wheel archives built or fetched for that project only, in one directory for each environment. It has each archive that the base does not give to this environment, also one that the base has for another environment. It is the only record of what an environment has beside its base, thus a later install reads here which versions it must keep.
 - The active generation is the `gen-<N>` with the highest number. There is no pointer. One atomic rename makes the directory `gen-<N>`, and the content of a generation never changes after it. The rename also refuses the second of two installs from the same generation.
 - A caller reads the highest number one time for each start of a sandbox. Active sandboxes on `gen-<N-1>` do not see an install.
 - To go back to an older generation, a caller makes a new generation from it.

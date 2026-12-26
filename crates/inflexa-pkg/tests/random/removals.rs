@@ -12,12 +12,18 @@ use serde_json::json;
 use super::super::as_two_installs;
 use super::{Pkg, R_BASE, Random, World, pkg};
 
-/// Cases that differ when the new requests start from a package whose archive the base has for
-/// another environment.
-const ARCHIVES_OF_THE_BASE: [u64; 12] = [3, 5, 19, 22, 32, 66, 72, 92, 112, 124, 135, 136];
+/// Cases that differ when the new requests start from a package that the base gives.
+const GIVEN_BY_THE_BASE: [u64; 8] = [3, 5, 19, 22, 32, 66, 92, 136];
 /// Cases that differ when one solve has the removals and the new requests.
-const ONE_SOLVE: [u64; 11] = [6, 14, 46, 61, 70, 97, 98, 104, 106, 131, 133];
-const OTHERS: [u64; 14] = [0, 10, 13, 15, 24, 27, 29, 37, 40, 62, 67, 87, 101, 121];
+const ONE_SOLVE: [u64; 8] = [6, 14, 46, 61, 70, 98, 124, 133];
+const OTHERS: [u64; 8] = [0, 10, 13, 15, 27, 37, 67, 87];
+/// From this seed on, the channels get newer versions after the first install, and the base is the one
+/// of a new release.
+const NEW_RELEASE: u64 = 1 << 32;
+/// Cases of `NEW_RELEASE` where a removal moves a package, when `fetch` leaves out the archives that
+/// the base has for another environment.
+const OF_ANOTHER_ENVIRONMENT: [u64; 5] = [0, 33, 129, 139, 258];
+const OTHER_RELEASES: [u64; 8] = [2, 17, 37, 44, 57, 72, 74, 88];
 const VERSIONS: [&str; 3] = ["1.0", "2.0", "3.0"];
 /// A package needs only packages before it. `World` has `base-tool` 1.0 in `tools` of the base.
 const LIBS: [&str; 5] = ["base-tool", "lib-a", "lib-b", "lib-c", "lib-d"];
@@ -113,6 +119,38 @@ fn publish_release(random: &mut Random, world: &World) {
     world.set_report("r-z", "requirements", json!({ "host": host, "run": run }));
 }
 
+fn publish_new_release(random: &mut Random, world: &World, channels: &[&str], packages: &[Pkg]) {
+    for name in LIBS {
+        if random.percent(50) {
+            for channel in channels {
+                world.publish(channel, &pkg(name, "4.0"));
+            }
+        }
+    }
+    let is_default = random.percent(50);
+    let mut some = |start: Vec<Pkg>, percent: usize| {
+        let mut base = start;
+        for name in LIBS.into_iter().chain(["r-x"]) {
+            // They need nothing, thus each set of them is a base.
+            let versions = packages.iter().filter(|of| of.name == name);
+            let versions: Vec<&Pkg> = versions.filter(|of| of.depends.is_empty()).collect();
+            if !versions.is_empty() && random.percent(percent) {
+                // An install takes the newest version most of the time.
+                let newest = versions[versions.len() - 1];
+                let other = *random.pick(&versions);
+                base.push(if random.percent(60) { newest } else { other }.clone());
+            }
+        }
+        base
+    };
+    // One environment of the base often has a package that the other one does not have.
+    let (of_default, of_tools) = if is_default { (80, 15) } else { (15, 80) };
+    let default = some(vec![pkg("r-base", R_BASE)], of_default);
+    let mut tools = some(Vec::new(), of_tools);
+    tools.retain(|of| !of.name.starts_with("r-"));
+    world.set_base(&default, &tools);
+}
+
 /// `false` when `plan` refuses an install, or when the case has no such installs.
 fn is_compared(seed: u64) -> bool {
     let mut random = Random(seed);
@@ -121,9 +159,14 @@ fn is_compared(seed: u64) -> bool {
     let world = World::new(&base, &packages);
     let is_named = random.percent(20);
     let has_tools = !is_named && random.percent(50);
-    if has_tools {
+    let channels = if has_tools {
+        &["forge", "tools"][..]
+    } else {
+        &["forge"]
+    };
+    for channel in &channels[1..] {
         for package in &packages {
-            world.publish("tools", package);
+            world.publish(channel, package);
         }
     }
     let section = |random: &mut Random, name: &str| {
@@ -181,6 +224,9 @@ fn is_compared(seed: u64) -> bool {
     if !run("one", &[&old]) {
         return false;
     }
+    if seed >= NEW_RELEASE {
+        publish_new_release(&mut random, &world, channels, &packages);
+    }
     if has_release {
         publish_release(&mut random, &world);
     }
@@ -191,7 +237,17 @@ fn is_compared(seed: u64) -> bool {
 fn random_removals_with_new_requests_are_as_two_installs() {
     let range = std::env::var("REMOVAL_CASES").ok();
     let cases: Vec<u64> = range.as_ref().map_or_else(
-        || [&ARCHIVES_OF_THE_BASE[..], &ONE_SOLVE, &OTHERS].concat(),
+        || {
+            let releases = OF_ANOTHER_ENVIRONMENT.into_iter().chain(OTHER_RELEASES);
+            let releases = releases.map(|of| NEW_RELEASE + of).collect();
+            [
+                GIVEN_BY_THE_BASE.to_vec(),
+                ONE_SOLVE.to_vec(),
+                OTHERS.to_vec(),
+                releases,
+            ]
+            .concat()
+        },
         |range| {
             let (first, last) = range.split_once("..").expect("<first>..<last>");
             (first.parse().expect("first case")..last.parse().expect("last case")).collect()

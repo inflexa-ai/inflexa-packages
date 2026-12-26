@@ -1,5 +1,5 @@
 //! `inflexa-pkg fetch`: the archives that one environment of a lockfile has and the base catalog
-//! does not have, for `materialize --custom-pkgs`.
+//! does not give it, for `materialize --custom-pkgs`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -31,10 +31,6 @@ use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const COPY_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
-
-/// The environments whose packages are in `pkg-cache/` of the base image. `base.lock` also has
-/// `build`, whose packages are not there.
-const BASE_ENVIRONMENTS: [&str; 2] = ["default", "tools"];
 
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
@@ -327,19 +323,29 @@ pub(crate) fn pypi_file_name(package: &PypiPackageData) -> Option<String> {
     archive_file_name(package.name().as_ref(), &url).ok()
 }
 
-/// The digest of each archive that the base image has.
-pub(crate) fn base_digests(base: &LockFile, platform: Subdir) -> Result<HashSet<Sha256Hash>> {
-    let mut in_base = HashSet::new();
-    for name in BASE_ENVIRONMENTS {
-        let (conda, pypi) = extract_env_records(base, name, platform)?;
-        in_base.extend(
-            conda
-                .iter()
-                .filter_map(|record| record.package_record.sha256),
-        );
-        in_base.extend(pypi.iter().filter_map(pypi_sha256));
+/// The environment of the base image that `environment` of a project starts from.
+pub(crate) fn environment_of_base(environment: &str) -> &'static str {
+    if environment == "tools" {
+        "tools"
+    } else {
+        "default"
     }
-    Ok(in_base)
+}
+
+/// The digest of each archive that the base image gives to `environment`. An archive that the base
+/// has only for another environment does not count: `custom-pkgs/` is the only record of what an
+/// environment has beside its base, and a later install keeps the versions of these packages.
+pub(crate) fn base_digests(
+    base: &LockFile,
+    environment: &str,
+    platform: Subdir,
+) -> Result<HashSet<Sha256Hash>> {
+    let of_base = environment_of_base(environment);
+    let (conda, pypi) = extract_env_records(base, of_base, platform)?;
+    let conda = conda
+        .iter()
+        .filter_map(|record| record.package_record.sha256);
+    Ok(conda.chain(pypi.iter().filter_map(pypi_sha256)).collect())
 }
 
 fn archives_to_fetch(
@@ -348,7 +354,7 @@ fn archives_to_fetch(
     environment: &str,
     platform: Subdir,
 ) -> Result<Vec<LockedArchive>> {
-    let in_base = base_digests(base, platform)?;
+    let in_base = base_digests(base, environment, platform)?;
     let records = require_env_records(lock, environment, platform)?;
     // The key is in lower case: on a filesystem that ignores case, two names that differ only in
     // case are one file.

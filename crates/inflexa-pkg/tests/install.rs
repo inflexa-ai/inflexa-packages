@@ -257,7 +257,7 @@ impl World {
                 world.write_index(channel, subdir, serde_json::Map::new());
             }
         }
-        world.set_base(base);
+        world.set_base(base, &[pkg("base-tool", "1.0")]);
         for package in forge {
             world.publish("forge", package);
         }
@@ -296,16 +296,16 @@ done
     }
 
     /// Make the base of a release, without its ready environments.
-    fn set_base(&self, base: &[Pkg]) {
+    fn set_base(&self, default: &[Pkg], tools: &[Pkg]) {
         if self.path("base").exists() {
             fs::remove_dir_all(self.path("base")).expect("delete the old base");
         }
-        let base: Vec<(String, Value)> = base
-            .iter()
-            .map(|package| self.publish("forge", package))
-            .collect();
-        let tool = self.publish("tools", &pkg("base-tool", "1.0"));
-        for (url, _) in base.iter().chain([&tool]) {
+        let publish = |channel: &str, packages: &[Pkg]| -> Vec<(String, Value)> {
+            let packages = packages.iter();
+            packages.map(|of| self.publish(channel, of)).collect()
+        };
+        let (default, tools) = (publish("forge", default), publish("tools", tools));
+        for (url, _) in default.iter().chain(&tools) {
             let archive = PathBuf::from(url.strip_prefix("file://").expect("file URL"));
             let stem = archive.file_stem().expect("stem");
             rattler_package_streaming::fs::extract(
@@ -316,7 +316,7 @@ done
         }
         write_file(
             &self.path("base/base.lock"),
-            lock_text(&[("default", &base), ("tools", &[tool])]),
+            lock_text(&[("default", &default), ("tools", &tools)]),
         );
     }
 
@@ -382,22 +382,37 @@ done
         write_file(&path, index.to_string());
     }
 
-    /// Add a package to a channel. The result is its URL and its record.
-    fn publish(&self, channel: &str, package: &Pkg) -> (String, Value) {
-        let (archive, record) = package.write(&self.path(channel));
-        let index = self
-            .path(channel)
-            .join(package.subdir)
-            .join("repodata.json");
+    fn change_index(
+        &self,
+        channel: &str,
+        subdir: &str,
+        change: impl FnOnce(&mut serde_json::Map<String, Value>),
+    ) {
+        let index = self.path(channel).join(subdir).join("repodata.json");
         let index: Value =
             serde_json::from_slice(&fs::read(index).expect("read index")).expect("parse index");
         let mut records = index["packages.conda"]
             .as_object()
             .expect("records")
             .clone();
-        records.insert(package.file_name(), record.clone());
-        self.write_index(channel, package.subdir, records);
+        change(&mut records);
+        self.write_index(channel, subdir, records);
+    }
+
+    /// Add a package to a channel. The result is its URL and its record.
+    fn publish(&self, channel: &str, package: &Pkg) -> (String, Value) {
+        let (archive, record) = package.write(&self.path(channel));
+        self.change_index(channel, package.subdir, |records| {
+            records.insert(package.file_name(), record.clone());
+        });
         (format!("file://{}", archive.display()), record)
+    }
+
+    /// Take a package out of the index of a channel. Its archive stays.
+    fn withdraw(&self, channel: &str, package: &Pkg) {
+        self.change_index(channel, package.subdir, |records| {
+            assert!(records.remove(&package.file_name()).is_some());
+        });
     }
 
     /// What the two fakes give: the report of `generate`, and the archives of the build.
@@ -1970,7 +1985,7 @@ fn scenario_a_named_environment_needs_the_prefix() {
     world.install("one", &["--conda", "extra"]);
     let mut packages = base();
     packages.push(pkg("more", "1.0"));
-    world.set_base(&packages);
+    world.set_base(&packages, &[pkg("base-tool", "1.0")]);
     let requests = ["--env", "x", "--conda", "extra"];
     let complete = passed(check_with_complete(&world, "two", &requests));
     let checked = complete.doc["environments"].as_array().map(Vec::len);
@@ -5163,34 +5178,56 @@ fn requests_in(world: &World, generation: &str, section: &[&str]) -> Vec<String>
     section.keys().cloned().collect()
 }
 
-/// The same archives in the lock of `plan` and in the one of `lock`, by their file names.
-fn assert_same_locks(world: &World, id: &str) {
-    let archives = |path: &Path| -> Vec<String> {
-        let lock = rattler_lock::LockFile::from_path(path).expect("read lockfile");
-        let environment = lock.environment("default").expect("environment");
-        let platform = environment.platforms().next().expect("platform");
-        let packages = environment.packages(platform).expect("packages");
-        let mut names: Vec<String> = packages
-            .map(|package| {
-                let location = package.location().to_string();
-                location.rsplit('/').next().expect("name").to_string()
-            })
-            .collect();
-        names.sort();
-        names
-    };
+/// The file names of the archives in each environment of the lockfiles of `folder`.
+fn locked_archives(folder: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut locks = vec![folder.join("project.lock")];
+    let named = folder.join("envs");
+    if named.is_dir() {
+        locks.extend(names(&named).into_iter().map(|name| named.join(name)));
+    }
+    let mut archives = BTreeMap::new();
+    for path in locks {
+        let lock = rattler_lock::LockFile::from_path(&path).expect("read lockfile");
+        for (name, environment) in lock.environments() {
+            let platform = environment.platforms().next().expect("platform");
+            let packages = environment.packages(platform).expect("packages");
+            let mut names: Vec<String> = packages
+                .map(|package| {
+                    let location = package.location().to_string();
+                    location.rsplit('/').next().expect("name").to_string()
+                })
+                .collect();
+            names.sort();
+            archives.insert(name.to_string(), names);
+        }
+    }
+    archives
+}
+
+/// The same archives in the locks of `plan` and in the ones of `lock`. Without a new request, they are
+/// the ones of the solve of the removals.
+fn assert_same_locks(world: &World, id: &str, requests: &[&str]) {
     let install = world.install_dir(id);
-    let planned = archives(&install.join("planned/project.lock"));
+    let planned = locked_archives(&install.join("planned"));
+    let locked = locked_archives(&install.join("gen"));
     // The archive of a build has no build string before the build.
     let is_same = |(planned, built): (&String, &String)| {
         let stem = planned.strip_suffix("-planned.conda");
         stem.map_or(planned == built, |stem| built.starts_with(stem))
     };
-    let locked = archives(&install.join("gen/project.lock"));
-    assert!(
-        planned.len() == locked.len() && planned.iter().zip(&locked).all(is_same),
-        "{planned:?}\n{locked:?}"
-    );
+    for (environment, locked) in &locked {
+        let planned = &planned[environment];
+        assert!(
+            planned.len() == locked.len() && planned.iter().zip(locked).all(is_same),
+            "{environment}: {planned:?}\n{locked:?}"
+        );
+    }
+    if requests
+        .chunks(2)
+        .all(|of| ["--remove", "--env"].contains(&of[0]))
+    {
+        assert_eq!(locked_archives(&install.join("removals")), locked);
+    }
 }
 
 type Files = BTreeMap<PathBuf, String>;
@@ -5221,7 +5258,7 @@ fn installed(world: &World, id: &str, requests: &[&str]) -> Result<(JsonRun, [Fi
     passed(world.build(id));
     passed(world.lock(id));
     passed(world.check(id));
-    assert_same_locks(world, id);
+    assert_same_locks(world, id, requests);
     let build_in = world.install_dir(id).join("build/in");
     let plan: Value = serde_json::from_slice(
         &fs::read(world.install_dir(id).join("plan.json")).expect("read plan.json"),
@@ -6184,53 +6221,123 @@ fn a_package_that_the_base_lost_before_a_removal_explains_no_build() {
     activated(&world, "two", &requests);
 }
 
-/// The project has a package whose archive only the other environment of the base has.
-#[test]
-fn an_archive_of_the_other_environment_of_the_base_is_as_after_two_installs() {
-    let forge = [
-        pkg("base-tool", "1.0"),
-        pkg("base-tool", "2.0"),
-        pkg("uses", "1.0").depends(&["base-tool <2"]),
-        pkg("uses", "2.0").depends(&["base-tool"]),
-        pkg("extra", "1.0"),
-    ];
-    for environment in [&[][..], &["--env", "legacy"]] {
-        let world = World::new(&base(), &forge);
-        let request = |requests: &[&'static str]| [environment, requests].concat();
-        let old = request(&["--conda", "uses ==1.0", "--conda", "extra"]);
-        world.install("one", &old);
-        let new = request(&["--remove", "extra", "--conda", "uses ==2.0"]);
-        activated(&world, "two", &new);
-    }
-
-    let mut packages = base();
-    packages.push(pkg("libz", "1.0"));
-    let world = World::new(&packages, &[]);
-    for package in [
-        pkg("libz", "1.0"),
-        pkg("libz", "2.0"),
-        pkg("aligner", "1.0").depends(&["libz <2"]),
-        pkg("aligner", "2.0").depends(&["libz"]),
-        pkg("extra", "1.0"),
-    ] {
-        world.publish("tools", &package);
-    }
-    world.install("one", &["--tool", "aligner ==1.0", "--tool", "extra"]);
-    let requests = ["--remove", "extra", "--tool", "aligner ==2.0"];
-    activated(&world, "two", &requests);
+/// A project with `uses`, which needs `shared`, in one environment.
+struct SharedArchive {
+    world: World,
+    environment: &'static str,
 }
 
-/// A world whose base has only `old`, and the `base.lock` of the next release, which has `new`.
-fn world_before_a_release(old: &Pkg, new: &[Pkg], forge: &[Pkg]) -> (World, String) {
-    let world = World::new(new, forge);
-    let next = world.text("base/base.lock");
-    let (archive, record) = old.write(&world.path("forge"));
-    let unpacked = world.path("base/pkg-cache").join(old.stem());
-    rattler_package_streaming::fs::extract(&archive, &unpacked).expect("unpack into pkg-cache");
-    let url = format!("file://{}", archive.display());
-    let lock = lock_text(&[("default", &[(url, record)])]);
-    write_file(&world.path("base/base.lock"), lock);
-    (world, next)
+impl SharedArchive {
+    fn in_each_environment() -> [Self; 3] {
+        ["default", "legacy", "tools"].map(|environment| {
+            let shared = Self {
+                world: World::new(&base(), &[]),
+                environment,
+            };
+            shared.publish(&pkg("shared", "1.0"));
+            shared.publish(&pkg("uses", "1.0").depends(&["shared"]));
+            shared.publish(&pkg("extra", "1.0"));
+            shared
+        })
+    }
+
+    fn publish(&self, package: &Pkg) {
+        let is_tool = self.environment == "tools";
+        self.world
+            .publish(if is_tool { "tools" } else { "forge" }, package);
+    }
+
+    /// Only the environment of the base that the project does not use has `shared` 1.0.
+    fn give_to_the_other_environment(&self) {
+        let shared = pkg("shared", "1.0");
+        if self.environment == "tools" {
+            self.world.set_base(&[base(), vec![shared]].concat(), &[]);
+        } else {
+            self.world.set_base(&base(), &[shared]);
+        }
+    }
+
+    fn requests(&self, removals: &[&'static str], new: &[&'static str]) -> Vec<&'static str> {
+        let flag = if self.environment == "tools" {
+            "--tool"
+        } else {
+            "--conda"
+        };
+        let removals = removals.iter().flat_map(|name| ["--remove", name]);
+        let mut requests: Vec<&str> = removals
+            .chain(new.iter().flat_map(|spec| [flag, spec]))
+            .collect();
+        if self.environment == "legacy" {
+            requests.extend(["--env", "legacy"]);
+        }
+        requests
+    }
+
+    fn assert_keeps_the_version(&self, generation: &str) {
+        let lock = if self.environment == "legacy" {
+            "envs/legacy.lock"
+        } else {
+            "project.lock"
+        };
+        let locked = self
+            .world
+            .locked(&format!("{generation}/{lock}"), self.environment);
+        assert!(locked.contains(&"shared 1.0".to_string()), "{locked:?}");
+    }
+}
+
+#[test]
+fn a_later_install_keeps_a_package_that_the_base_has_for_another_environment() {
+    for project in SharedArchive::in_each_environment() {
+        project.give_to_the_other_environment();
+        project
+            .world
+            .install("one", &project.requests(&[], &["uses"]));
+        project.publish(&pkg("shared", "2.0"));
+        project.publish(&pkg("more", "1.0"));
+        activated(&project.world, "two", &project.requests(&[], &["extra"]));
+        project.assert_keeps_the_version("gen-2");
+        activated(&project.world, "three", &project.requests(&[], &["more"]));
+        project.assert_keeps_the_version("gen-3");
+    }
+}
+
+#[test]
+fn a_removal_keeps_a_package_that_a_new_base_has_for_another_environment() {
+    for project in SharedArchive::in_each_environment() {
+        let requests = project.requests(&[], &["uses", "extra"]);
+        project.world.install("one", &requests);
+        project.publish(&pkg("shared", "2.0"));
+        project.give_to_the_other_environment();
+        activated(&project.world, "two", &project.requests(&["extra"], &[]));
+        project.assert_keeps_the_version("gen-2");
+    }
+}
+
+#[test]
+fn a_removed_request_leaves_its_version_to_the_package_that_needs_it() {
+    for project in SharedArchive::in_each_environment() {
+        project.give_to_the_other_environment();
+        project.publish(&pkg("shared", "2.0"));
+        let requests = project.requests(&[], &["uses", "shared ==1.0"]);
+        project.world.install("one", &requests);
+        activated(&project.world, "two", &project.requests(&["shared"], &[]));
+        project.assert_keeps_the_version("gen-2");
+    }
+}
+
+#[test]
+fn an_archive_of_the_other_environment_of_the_base_is_as_after_two_installs() {
+    for project in SharedArchive::in_each_environment() {
+        project.give_to_the_other_environment();
+        let requests = project.requests(&[], &["uses ==1.0", "extra"]);
+        project.world.install("one", &requests);
+        project.publish(&pkg("shared", "2.0"));
+        project.publish(&pkg("uses", "2.0").depends(&["shared"]));
+        let requests = project.requests(&["extra"], &["uses ==2.0"]);
+        activated(&project.world, "two", &requests);
+        project.assert_keeps_the_version("gen-2");
+    }
 }
 
 /// The base of a new release that refuses the requests `old-a` and `old-b` of `gen-1`.
@@ -6242,13 +6349,14 @@ fn world_with_two_refused_requests() -> World {
         pkg("tiny", "1.0"),
         pkg("other", "1.0"),
     ];
-    let new = [pkg("lib", "2.0"), pkg("core", "1.0").depends(&["lib >=2"])];
-    let (world, new_base) = world_before_a_release(&pkg("lib", "1.0"), &new, &forge);
+    let world = World::new(&[pkg("lib", "1.0")], &forge);
     let requests = [
         "--conda", "old-a", "--conda", "old-b <2", "--conda", "other",
     ];
     world.install("one", &requests);
-    write_file(&world.path("base/base.lock"), new_base);
+    let new = [pkg("lib", "2.0"), pkg("core", "1.0").depends(&["lib >=2"])];
+    world.set_base(&new, &[]);
+    world.withdraw("forge", &pkg("lib", "1.0"));
     world
 }
 
@@ -6306,17 +6414,46 @@ fn a_refused_request_that_a_new_one_replaces_must_leave_too() {
     assert!(!hint.contains("--remove"), "{hint}");
 }
 
+#[test]
+fn the_hint_names_the_old_request_in_each_place() {
+    for (flag, environment, place) in [
+        ("--tool", &[][..], "tool:old"),
+        ("--pypi", &[], "pypi:old"),
+        ("--conda", &["--env", "legacy"], "conda:old"),
+        ("--pypi", &["--env", "legacy"], "pypi:old"),
+    ] {
+        let (world, routes) = world_with_index(&[python()], &[]);
+        publish_wheels(&routes, "old", &["1.0"], &[]);
+        publish_wheels(&routes, "extra", &["1.0"], &[]);
+        for package in [pkg("old", "1.0"), pkg("extra", "1.0")] {
+            world.publish("forge", &package);
+            world.publish("tools", &package);
+        }
+        let old = [&[flag, "old <2", flag, "extra"][..], environment].concat();
+        world.install("one", &old);
+        let project = world.text("project/gen-1/project.toml");
+        let refused_now = project.replace("\"<2\"", "\"one or two\"");
+        assert_ne!(refused_now, project);
+        write_file(&world.path("project/gen-1/project.toml"), refused_now);
+        let requests = [&["--remove", "extra", flag, "old"][..], environment].concat();
+        let run = world.plan("no", &requests);
+        let hint = format!("add `--remove {place}` to the install");
+        let message = refused(&run, 2);
+        assert!(message.contains(&hint), "{message}");
+    }
+}
+
 /// The project built `r-one` and `r-two`, and a new release has another minor version of R.
 #[test]
 fn a_request_with_the_same_text_as_the_old_one_must_leave_too() {
     let built_for = |name: &str, r: &str| pkg(name, "1.0").depends(&[r]);
-    let (world, new_base) =
-        world_before_a_release(&pkg("r-base", "4.6.2"), &[pkg("r-base", "4.7.1")], &[]);
+    let world = World::new(&[pkg("r-base", "4.6.2")], &[]);
     let report = ["r-one", "r-two"].map(|name| (name, "1.0", "noarch", json!("cran")));
     let archives = ["r-one", "r-two"].map(|name| built_for(name, "r-base >=4.6,<4.7"));
     world.builds(&report, &archives);
     world.install("one", &["--cran", "one", "--cran", "two"]);
-    write_file(&world.path("base/base.lock"), new_base);
+    world.set_base(&[pkg("r-base", "4.7.1")], &[]);
+    world.withdraw("forge", &pkg("r-base", "4.6.2"));
     world.builds(&report[1..], &[built_for("r-two", "r-base >=4.7,<4.8")]);
     let requests = ["--remove", "r-one", "--cran", "two"];
     let run = world.plan("no", &requests);
@@ -6595,10 +6732,10 @@ fn a_removal_is_the_way_out_when_a_new_base_refuses_an_old_request() {
         pkg("tiny", "1.0"),
     ];
     let openblas = openblas.build("pthreads_0");
-    let (world, new_base) = world_before_a_release(&lib, &[lib.clone(), openblas], &forge);
+    let world = World::new(std::slice::from_ref(&lib), &forge);
     world.install("one", &["--conda", "torch"]);
 
-    write_file(&world.path("base/base.lock"), new_base);
+    world.set_base(&[lib, openblas], &[]);
     let run = world.plan("no", &["--conda", "tiny"]);
     assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
     assert_eq!(run.doc["conflict"]["chain"][0]["name"], "torch");
