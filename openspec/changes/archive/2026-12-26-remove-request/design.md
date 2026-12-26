@@ -72,6 +72,9 @@ The cost is more archives in a project. For `--tool 'streamlit ==1.52.2' --tool 
 - `needed_by` does not count a requirement of an extra, because the lock does not say which extras are active. When only an extra needs the package, the list is empty, and the text says that the package stays for the other packages.
 - The solver, not the removal, decides between a wheel and a conda package. When a conda package that stays needs the conda `X`, it also gives the PyPI request `X`, as today. The result names it.
 
+- A generation of an older release does not have the archives of decision 8. The first install on it can still move such a package. The result names it.
+- After the removal of a fork, the solve of a removal alone can take another solution than the solve in `removals/`. In the first solve, the fork still hides the older versions of the channel. The packages obey all requests, and the result names each move. One of 840 random cases shows it.
+
 ## Responsibility map
 
 The paths are in `crates/inflexa-pkg/src/`. The tests go into `crates/inflexa-pkg/tests/install.rs`, if the table names no other place.
