@@ -114,10 +114,10 @@ EOF
   recipe channel/mid mid 1.0 "" "" "zdep, r-base"
   recipe channel/zdep zdep 1.1 "" "" base
   cat >"${tmp}/context/Dockerfile" <<EOF
-FROM ${DEFAULT_RUNTIME_IMAGE} AS runtime
+FROM ${PROJECT_RUNTIME_IMAGE} AS runtime
 COPY --chmod=0755 inflexa-pkg /usr/local/bin/
 COPY check-exceptions.toml /usr/local/share/inflexa/
-FROM ${DEFAULT_PROVISIONER_IMAGE} AS provisioner
+FROM ${PROJECT_PROVISIONER_IMAGE} AS provisioner
 COPY --chmod=0755 inflexa-pkg inflexa-r-recipes /usr/local/bin/
 COPY r-lock.json /usr/local/share/inflexa/
 FROM provisioner AS channel
