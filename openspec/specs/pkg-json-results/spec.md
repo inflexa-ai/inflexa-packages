@@ -98,7 +98,7 @@ The text report of a solved result SHALL give one line for each move, with the e
 - **THEN** `moved` holds the entry with each field, the document validates against the schema that `--json-schema` prints, and the text report on stderr gives one line for the move
 
 ### Requirement: `materialize` and `sbom` results
-The `materialize` result SHALL hold `environment`, `platform`, `prefix`, `conda_packages`, `custom_conda_packages`, `pypi_packages`, `mode` (`reflink/hardlink`, `hardlink`, `symlink`, `unpack`, or `none`), `copied_executable_bytes`, and `prefix_bytes`. `copied_executable_bytes` and `prefix_bytes` are additive unsigned integer fields, and the `schema` number (`1`) SHALL not change. The `sbom` result SHALL hold `output` (the path of the SBOM), `components`, `conda`, and `pypi` (the counts).
+The `materialize` result SHALL hold `environment`, `platform`, `prefix`, `conda_packages`, `custom_conda_packages`, `pypi_packages`, `mode` (`reflink/hardlink`, `hardlink`, `symlink`, `copy`, `unpack`, or `none`), `copied_executable_bytes`, `prefix_bytes`, and `layer`, a boolean that is true when the prefix has only the files that the ready environment of `--base` does not have. The counts of a layer SHALL be the ones of its new packages. `copied_executable_bytes` and `prefix_bytes` are additive unsigned integer fields, and the `schema` number (`1`) SHALL not change. The `sbom` result SHALL hold `output` (the path of the SBOM), `components`, `conda`, and `pypi` (the counts).
 
 #### Scenario: Materialize result gives the counts and the mode
 - **WHEN** `materialize --json` assembles a prefix
@@ -150,3 +150,10 @@ The JSON Schema of the `solve` result SHALL describe `moved[].pin`: the forcing 
 #### Scenario: The schema describes `pin`
 - **WHEN** a user runs `inflexa-pkg solve --json-schema`
 - **THEN** the description of `pin` says that the search skips post-releases and local versions
+
+### Requirement: The results of an install name the ready base
+`layered` of `install layer` SHALL have `environments`, one entry for each environment that `check` loads, with `environment` and `complete_because`, which SHALL be null when the environment has a layer, and else the reason in one line. Each entry of `environments` of `passed` SHALL have `ready`, a boolean that is true when `check` used `--ready` for it.
+
+#### Scenario: A layer and its check
+- **WHEN** `install layer --json` and `install check --ready default --json` run for an install that adds a package
+- **THEN** the two documents validate against the schema of `install`, `complete_because` is null, and `ready` is true
