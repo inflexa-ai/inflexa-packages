@@ -179,9 +179,38 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  license-texts:
+    name: Make the license texts
+    needs: gate
+    if: needs.gate.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Make the license texts of each target
+        run: |
+          set -euo pipefail
+          cargo run --locked -p inflexa-catalog -- license-texts --source . --package inflexa-pkg \
+            --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin \
+            --out inflexa-pkg-licenses.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inflexa-pkg-licenses
+          path: inflexa-pkg-licenses.txt
+          if-no-files-found: error
+
   publish:
     name: Create tag and GitHub release
-    needs: [gate, build]
+    needs: [gate, build, license-texts]
     if: needs.gate.outputs.release == 'true'
     runs-on: ubuntu-24.04
     environment: release
@@ -242,7 +271,7 @@ jobs:
             sleep 30
           done
 
-      - name: Download built release binaries
+      - name: Download the binaries and the license texts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: inflexa-pkg-*
@@ -262,6 +291,7 @@ jobs:
           sha256sum \
             inflexa-pkg-darwin-arm64 \
             inflexa-pkg-darwin-x64 \
+            inflexa-pkg-licenses.txt \
             inflexa-pkg-linux-amd64 \
             inflexa-pkg-linux-arm64 > SHA256SUMS
           sha256sum -c SHA256SUMS
@@ -301,6 +331,7 @@ jobs:
             --generate-notes \
             dist/inflexa-pkg-darwin-arm64 \
             dist/inflexa-pkg-darwin-x64 \
+            dist/inflexa-pkg-licenses.txt \
             dist/inflexa-pkg-linux-amd64 \
             dist/inflexa-pkg-linux-arm64 \
             dist/SHA256SUMS
