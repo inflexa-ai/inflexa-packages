@@ -32,6 +32,8 @@ hdf5 = "*"
 jags = "*"
 coin-or-cbc = "*"
 openblas = "*"
+# One file of the conda package of `numba` links `libtbb.so.12`, and `numba` does not require `tbb`.
+tbb = "*"
 glpk = "*"
 gsl = "*"
 fftw = "*"
@@ -302,3 +304,9 @@ uv = "*"
 default = { solve-group = "default" }
 build = { features = ["build"], no-default-feature = true, solve-group = "default" }
 tools = { features = ["tools"], no-default-feature = true }
+
+# These libraries have no Python metadata, but the wheels of these names install the same files.
+# Without the names, a project that needs the wheel `tbb` solves, and its install stops.
+[workspace.conda-pypi-map.conda-forge]
+mapping-mode = "overlay"
+mapping = { tbb = "tbb", tcm = "tcmlib" }

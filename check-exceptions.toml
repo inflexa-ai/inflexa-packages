@@ -47,24 +47,6 @@ reason = "The `RUNPATH` names a directory of the build machine, but `_lzo.abi3.s
 
 [[exception]]
 check = "elf-audit"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "numba"
-file = "lib/python3.12/site-packages/numba/np/ufunc/tbbpool.cpython-312-aarch64-linux-gnu.so"
-failure = "unresolved DT_NEEDED `libtbb.so.12` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The TBB backend for threads is optional. Without it, `numba` runs a parallel loop with a different backend."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "numba"
-file = "lib/python3.12/site-packages/numba/np/ufunc/tbbpool.cpython-312-x86_64-linux-gnu.so"
-failure = "unresolved DT_NEEDED `libtbb.so.12` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The TBB backend for threads is optional. Without it, `numba` runs a parallel loop with a different backend."
-
-[[exception]]
-check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
 package = "torch"

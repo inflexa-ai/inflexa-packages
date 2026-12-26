@@ -32,6 +32,8 @@ requirements:
     - python 3.12.*
     - scikit-learn >=1.1.2
     - scipy
+    # One file of the conda package of numba links libtbb.so.12, and numba does not require tbb.
+    - tbb
   run_constraints:
     - bioframe >=0.4.1
     - cooler >=0.9.1
