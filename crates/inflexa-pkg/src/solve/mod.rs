@@ -38,8 +38,8 @@ pub use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, Moved, Requirement, RequirementSource, SolveConflict,
     SolveResult, SolveSummary, Solver, Suggestion,
 };
-pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct SolveRequest {

@@ -5,16 +5,32 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use inflexa_catalog::dag_common::sha256_bytes;
 use inflexa_catalog::image_sources::fetch_recipe_sources;
 use tempfile::TempDir;
 
+#[derive(Clone, Copy)]
+enum Fault {
+    LostConnection,
+    LostInTheBody,
+    Status(&'static str),
+}
+
 /// A server that gives the path of each request as the body, and 404 below `/absent/`.
 fn serve() -> String {
+    serve_after(Vec::new()).0
+}
+
+/// `serve` after one connection for each of `faults`, and the number of the connections.
+fn serve_after(faults: Vec<Fault>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
     thread::spawn(move || {
         for socket in listener.incoming() {
             let mut socket = socket.expect("accept");
@@ -22,19 +38,20 @@ fn serve() -> String {
             let read = socket.read(&mut request).unwrap_or(0);
             let text = String::from_utf8_lossy(&request[..read]).into_owned();
             let path = text.split_whitespace().nth(1).unwrap_or("/");
-            let status = if path.starts_with("/absent/") {
-                "404 Not Found"
-            } else {
-                "200 OK"
+            let (status, length) = match faults.get(seen.fetch_add(1, Ordering::SeqCst)) {
+                Some(Fault::LostConnection) => continue,
+                Some(Fault::LostInTheBody) => ("200 OK", path.len() + 1),
+                Some(Fault::Status(status)) => (*status, path.len()),
+                None if path.starts_with("/absent/") => ("404 Not Found", path.len()),
+                None => ("200 OK", path.len()),
             };
             let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}",
-                path.len()
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{path}"
             );
             drop(socket.write_all(answer.as_bytes()));
         }
     });
-    format!("http://127.0.0.1:{port}")
+    (format!("http://127.0.0.1:{port}"), count)
 }
 
 struct Fixture(TempDir);
@@ -177,6 +194,73 @@ async fn a_pin_adds_a_source_or_takes_the_place_of_a_binary_rpm() {
     let expected = ["/gcc-16.tar.gz", "/gmp-6.tar.bz2", "/libc-2-1.el8.src.rpm"]
         .map(|path| (format!("{}-{}", sha(path), &path[1..]), path.to_string()));
     assert_eq!(fixture.files(), BTreeMap::from(expected));
+}
+
+/// Scenarios: A server closes the first connection. A server that never answers. An archive with a
+/// wrong SHA-256.
+#[tokio::test]
+async fn a_download_tries_again_after_a_network_error_or_an_http_error_status_only() {
+    use Fault::{LostConnection, LostInTheBody, Status};
+    const MISMATCH: &str = "sha256 mismatch";
+    let good = sha256_bytes(b"/a.tgz");
+    let other = "a".repeat(64);
+    let fetch = async |faults: &[Fault], paths: &[&str], sha256: &str| {
+        let (base, count) = serve_after(faults.to_vec());
+        let fixture = Fixture::new("");
+        let urls: Vec<_> = paths.iter().map(|path| format!("{base}{path}")).collect();
+        let recipe = format!(
+            "source:\n  url: [{}]\n  sha256: {sha256}\n",
+            urls.join(", ")
+        );
+        fixture.add("a-1.0-0", "meta.yaml", &recipe);
+        let result = fixture.fetch().await.map_err(|err| err.to_string());
+        (result, count.load(Ordering::SeqCst))
+    };
+    let (lost, status, body, always, wrong, lost_wrong, mixed) = tokio::join!(
+        fetch(&[LostConnection], &["/a.tgz"], &good),
+        fetch(&[Status("403 Forbidden")], &["/a.tgz"], &good),
+        fetch(&[LostInTheBody], &["/a.tgz"], &good),
+        fetch(&[LostConnection; 3], &["/a.tgz"], &good),
+        fetch(&[], &["/a.tgz"], &other),
+        fetch(&[LostConnection], &["/a.tgz"], &other),
+        fetch(&[], &["/a.tgz", "/absent/a.tgz"], &other),
+    );
+
+    for recovered in [lost, status, body] {
+        assert_eq!(recovered, (Ok(1), 2));
+    }
+    for ((result, connections), causes, expected) in [
+        (always, &["network error for http://127.0.0.1"][..], 3),
+        (wrong, &[MISMATCH], 1),
+        (lost_wrong, &[MISMATCH], 2),
+        (mixed, &[MISMATCH, "404 Not Found"], 6),
+    ] {
+        let err = result.expect_err("no archive with the SHA-256");
+        for cause in causes {
+            assert!(err.contains(cause), "{cause}: {err}");
+        }
+        assert_eq!(connections, expected, "{err}");
+    }
+}
+
+/// Scenario: A server that takes the connection and is silent.
+///
+/// The clock of tokio is paused: it goes to the next timer when nothing else can run.
+#[tokio::test(start_paused = true)]
+async fn a_silent_server_does_not_take_the_time_of_the_job() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let fixture = Fixture::new("");
+    let sha256 = "a".repeat(64);
+    let recipe = format!("source:\n  url: http://127.0.0.1:{port}/a.tgz\n  sha256: {sha256}\n");
+    fixture.add("a-1.0-0", "meta.yaml", &recipe);
+
+    let start = tokio::time::Instant::now();
+    let err = fixture.fetch().await.expect_err("no answer").to_string();
+
+    assert!(err.contains("network error for http://127.0.0.1"), "{err}");
+    let elapsed = start.elapsed().as_secs();
+    assert!(elapsed <= 3 * (15 + 60) + 3 + 6 + 1, "{elapsed} s");
 }
 
 /// Scenario: A source that cannot be complete stops the job.

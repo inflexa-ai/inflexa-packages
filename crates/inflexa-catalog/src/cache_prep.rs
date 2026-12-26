@@ -4,8 +4,9 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use inflexa_pkg::error::create_dir_all_with_mode;
+use inflexa_pkg::error::{PkgError, create_dir_all_with_mode};
 use inflexa_pkg::fetch::{ArchiveSource, copy_verified};
 use inflexa_pkg::lockfile::normalize_lexical_path;
 use inflexa_pkg::materialize::conda::{
@@ -159,7 +160,13 @@ fn resolve_local_archive(
     Ok(Some(resolved))
 }
 
+const FETCH_ATTEMPTS: u32 = 3;
+const FETCH_PAUSE: Duration = Duration::from_secs(3);
+
 /// Ensure `<store_dir>/<expected_sha256><ext>` exists with exact `expected_sha256` (atomic rename).
+///
+/// Each attempt asks all of `urls`. Only a network error or an HTTP error status leads to another
+/// attempt. The error names the cause of each URL in the last attempt.
 pub async fn fetch_verified_archive(
     client: &reqwest::Client,
     urls: &[String],
@@ -194,31 +201,46 @@ pub async fn fetch_verified_archive(
         }
     }
 
-    let mut last_error = "no source URLs provided".to_string();
-    for url in urls {
-        let local;
-        let source = match resolve_local_archive(url, lock_dir, local_channel_maps) {
-            Ok(None) => ArchiveSource::Http { client, url },
-            Ok(Some(path)) => {
-                local = path;
-                ArchiveSource::File(&local)
+    let mut errors = Vec::new();
+    for attempt in 1..=FETCH_ATTEMPTS {
+        errors.clear();
+        let mut is_network_error = false;
+        for url in urls {
+            let local;
+            let source = match resolve_local_archive(url, lock_dir, local_channel_maps) {
+                Ok(None) => ArchiveSource::Http { client, url },
+                Ok(Some(path)) => {
+                    local = path;
+                    ArchiveSource::File(&local)
+                }
+                Err(err) => {
+                    errors.push(err.to_string());
+                    continue;
+                }
+            };
+            match copy_verified(source, &redact_channel_url(url), &expected, store_dir).await {
+                Ok(tmp) => {
+                    persist_atomic(tmp, &dest)?;
+                    return Ok(dest);
+                }
+                Err(err) => {
+                    is_network_error |= matches!(err, PkgError::Network { .. });
+                    errors.push(err.to_string());
+                }
             }
-            Err(err) => {
-                last_error = err.to_string();
-                continue;
-            }
-        };
-        match copy_verified(source, &redact_channel_url(url), &expected, store_dir).await {
-            Ok(tmp) => {
-                persist_atomic(tmp, &dest)?;
-                return Ok(dest);
-            }
-            Err(err) => last_error = err.to_string(),
         }
+        if !is_network_error || attempt == FETCH_ATTEMPTS {
+            break;
+        }
+        tokio::time::sleep(FETCH_PAUSE * attempt).await;
     }
 
+    if errors.is_empty() {
+        errors.push("no source URLs provided".to_string());
+    }
     Err(CatalogError::Dag(format!(
-        "failed fetching verified archive {expected_sha256}{ext}: {last_error}"
+        "failed fetching verified archive {expected_sha256}{ext}: {}",
+        errors.join("; ")
     )))
 }
 

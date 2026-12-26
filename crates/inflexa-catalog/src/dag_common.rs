@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use inflexa_pkg::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 use rattler_conda_types::{PackageName, Version};
 use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
 use regex::Regex;
@@ -756,6 +757,8 @@ pub(crate) fn build_http_client_for(
     });
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .user_agent("inflexa-dag-ci/1")
         .redirect(policy)
         .build()
