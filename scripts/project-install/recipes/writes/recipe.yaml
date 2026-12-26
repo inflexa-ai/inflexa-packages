@@ -1,0 +1,17 @@
+# The program stops with a signal when it can write into its prefix. The package also has an empty folder.
+package:
+  name: r-writes
+  version: "1.0"
+build:
+  number: 0
+  noarch: generic
+  script:
+    content: |
+      mkdir -p "$PREFIX/bin" "$PREFIX/share/writes/empty"
+      printf '#!/bin/sh\nif (echo forged > "$(dirname "$0")/forged") 2>/dev/null; then kill -9 $$; fi\n' > "$PREFIX/bin/writes"
+      chmod 755 "$PREFIX/bin/writes"
+requirements:
+  host: [_r-mutex]
+about:
+  license: Apache-2.0
+  summary: A package that writes into its prefix while it loads

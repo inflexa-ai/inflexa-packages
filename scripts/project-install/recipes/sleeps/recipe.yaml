@@ -1,0 +1,16 @@
+package:
+  name: r-sleeps
+  version: "1.0"
+build:
+  number: 0
+  noarch: generic
+  script:
+    content: |
+      mkdir -p "$PREFIX/bin"
+      printf '#!/bin/sh\nexec sleep 600\n' > "$PREFIX/bin/sleeps"
+      chmod 755 "$PREFIX/bin/sleeps"
+requirements:
+  host: [_r-mutex]
+about:
+  license: Apache-2.0
+  summary: A package whose load takes long

@@ -26,7 +26,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 
 ## Install a package into a project
 
-`scripts/project-install.sh` installs packages that the catalog does not have into one project. It needs Docker, a directory for the project, and the mounted base catalog image (`base.lock` and `pkg-cache/`):
+`scripts/project-install.sh` installs packages that the catalog does not have into one project. It needs Docker, a directory for the project, and the mounted base catalog image (`base.lock`, `pkg-cache/`, `base-env/`, and `base-tools/`):
 
 ```bash
 scripts/project-install.sh --project my-project --base /mnt/base --cache ~/.cache/inflexa \
@@ -44,6 +44,8 @@ Each request can repeat. A successful install makes the directory `gen-<N>` in t
 If `conda-forge` has the version of CRAN or Bioconductor for the R of the base, the script takes that package. Else it builds the package from source. The same rule applies to each package that a build needs. If a package comes from `conda-forge`, the packages that it needs come from there too. A package of `--github` is always built. With `--build`, the script builds each new R package.
 
 The script asks no question. With `--json`, stdout holds the JSON result of the last step. Set `GITHUB_TOKEN` to prevent the rate limit of the GitHub API. Only the step that writes the recipes gets the token. A build script has the network and the proxy variables, thus a proxy address must not hold a password. The last check loads the new packages with no network. It finds a broken package, but it does not show that a package is safe. When a requested package, a package that the install built, a package of the Inflexa channel, or a package of the base does not load, the install stops and the project does not change. This is also true when such a package shares the module or the program with a dependency. When only a dependency does not load, the install continues and prints a warning of one line with the package and the cause.
+
+If an install only adds packages, the last check makes only the new packages. Docker shows them on top of `base-env/` of the base image as one `/opt/env`. If the install changes or removes a package of the base, or if Docker cannot make this mount, the script prints one line with the reason, and makes the complete environment. The two ways give the same result, but the complete environment takes longer.
 
 A `hint:` of a conflict names a section of `project.toml`. The requests of the script go into these sections:
 
@@ -122,6 +124,8 @@ cargo run --locked -p inflexa-pkg -- materialize \
 ```
 
 Use `--env default` (default prefix `/opt/env`) or `--env tools` (default prefix `/opt/tools`), or pass `--prefix` for another path. On one filesystem, `materialize` makes reflinks or hardlinks from `pkg-cache/`. Across filesystems or from a read-only mount, `materialize` makes symlinks to `pkg-cache/` with no `EXDEV` error. In this symlink mode, `materialize` copies each program and each script, because `ld.so` gives a program the `$ORIGIN` of its real path. A program is an ELF file with `PT_INTERP` or of the type `ET_EXEC`. A script starts with `#!` and has an execute bit. In a prefix with R and PROJ, `materialize` also makes the link `lib/R/share/proj` to `share/proj`, because R packages such as `sf` look for the data of PROJ there. `materialize` never downloads packages and never sets `PYTHONPATH` or `LD_LIBRARY_PATH`. An archive in `custom-pkgs/` that the lockfile names comes before a package of `pkg-cache/`. An unpacked package has no SHA-256 of its archive. Thus, if the lockfile has another SHA-256 than the base catalog for the same name, version, and build, `materialize` cannot see the difference. Always give the directory that `fetch` made. If a locked package is absent from `pkg-cache/` and `custom-pkgs/`, `materialize` fails and names the package. `materialize` only makes a new prefix. If `--prefix` exists and is not an empty directory, `materialize` exits with code `2` and writes nothing.
+
+With `--base <dir>` (the mounted base catalog image), `materialize` writes only the files that the ready environment of the base does not have. The result has `"layer": true`. `ARCHITECTURE.md` gives the mount of the layer. If the project changes or removes a package of the base, or if the two together are not exactly the complete environment, `materialize` makes the complete environment and prints the reason.
 
 ## Run `inflexa-pkg sbom`
 

@@ -74,9 +74,4 @@ mv -- "${out}/work/pixi.lock" "${out}/base.lock"
 rm -r -- "${out}/work"
 [[ "${lock_only}" == false ]] || exit 0
 
-mkdir -- "${out}/base-env" "${out}/base-tools"
 "${root}/scripts/project-install/unpack-base.sh" "${PROJECT_RUNTIME_IMAGE}" "${platform}" "${out}"
-"${locked[@]}" --network none -v "${out}:/base" -v "${out}/base-env:/opt/env" -v "${out}/base-tools:/opt/tools" \
-  "${PROJECT_RUNTIME_IMAGE}" bash -euo pipefail -c '
-    inflexa-pkg materialize --lock /base/base.lock --env default --prefix /opt/env --pkg-cache /base/pkg-cache
-    inflexa-pkg materialize --lock /base/base.lock --env tools --prefix /opt/tools --pkg-cache /base/pkg-cache'

@@ -18,6 +18,7 @@ source "${root}/scripts/dag-ci/common.sh"
 source "${here}/images.sh"
 
 readonly hostile="inflexa-project-install:hostile"
+readonly without_layer="inflexa-project-install:without-layer"
 readonly seedmatchr="tacazares/SeedMatchR@2fc0c4fba31e7306377488ac8b4c81d6445df5e2"
 # It has no vendored crates and no `Cargo.lock`, thus Cargo downloads the crates.
 readonly hellorust="r-rust/hellorust@3cca22810a58c6bc92179085e98210fb147cf9e5"
@@ -47,7 +48,7 @@ else
   [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
   readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
 fi
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust geospatial strangers rebuild channel)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust geospatial strangers rebuild channel ready)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -91,6 +92,13 @@ build_images() {
   cp -- "${pkg_bin}" "${tmp}/context/inflexa-pkg"
   cp -- "${recipes_bin}" "${tmp}/context/inflexa-r-recipes"
   cp -R -- "${root}/r-lock.json" "${root}/check-exceptions.toml" "${here}/recipes" "${here}/fake-generate.sh" "${tmp}/context/"
+  # The message of a release that does not have the step.
+  cat >"${tmp}/context/without-layer.sh" <<'EOF'
+#!/bin/sh
+[ "$2" = layer ] || exec real "$@"
+printf "error: unrecognized subcommand 'layer'\n\nUsage: inflexa-pkg install <COMMAND>\n" >&2
+exit 2
+EOF
   recipe recipes/zdep-old zdep 1.0
   recipe recipes/zdep-new zdep 1.1
   recipe recipes/x x 1.0 zdep
@@ -119,13 +127,17 @@ FROM provisioner AS hostile
 COPY recipes /recipes
 COPY --from=channel /tmp/out /channel
 COPY --chmod=0755 fake-generate.sh /usr/local/bin/inflexa-r-recipes
+FROM runtime AS without-layer
+COPY --chmod=0755 inflexa-pkg /usr/local/bin/real
+COPY --chmod=0755 without-layer.sh /usr/local/bin/inflexa-pkg
 EOF
   docker build --quiet --target runtime --tag "${runtime}" "${tmp}/context"
   docker build --quiet --target provisioner --tag "${provisioner}" "${tmp}/context"
   docker build --quiet --target hostile --tag "${hostile}" "${tmp}/context"
+  docker build --quiet --target without-layer --tag "${without_layer}" "${tmp}/context"
 }
 
-# The layout of the base image: `base.lock` and `pkg-cache/`.
+# The layout of the base image.
 build_base() {
   mkdir "${base}"
   cp -- "${here}/base/pixi.lock" "${base}/base.lock"
@@ -137,16 +149,18 @@ record() {
   printf '%s\t%s\t%s\n' "$1" "$((SECONDS - $2))" "$3" | tee -a "${times}" >&2
 }
 
-# install <name> <project> <request>...: `result.json` has the result, and `times.tsv` the seconds.
+# install <name> <project> <request>...: `result.json` has the result, `install.log` the messages, and
+# `times.tsv` the seconds.
 install() {
   local name="$1" project="$2" start rc=0 images=()
   shift 2
-  [[ -n "${given_base}" ]] || images=(--provisioner-image "${image:-${provisioner}}" --runtime-image "${runtime}")
+  [[ -n "${given_base}" ]] || images=(--provisioner-image "${image:-${provisioner}}" --runtime-image "${runtime_image:-${runtime}}")
   start="${SECONDS}"
   mkdir -p "${tmp}/${project}"
   "${root}/scripts/project-install.sh" --json --project "${tmp}/${project}" --base "${base}" \
     --cache "${tmp}/cache" ${images[@]+"${images[@]}"} \
-    ${channel_config[@]+"${channel_config[@]}"} "$@" >"${tmp}/result.json" || rc=$?
+    ${channel_config[@]+"${channel_config[@]}"} "$@" 2>&1 >"${tmp}/result.json" |
+    tee "${tmp}/install.log" >&2 || rc=$?
   record "${name}" "${start}" "${rc}"
   return "${rc}"
 }
@@ -185,6 +199,43 @@ use() {
     ' bash "${lock}" "${env}" "${prefix}" "$@" || rc=$?
   rm -rf -- "${tmp}/prefix"
   return "${rc}"
+}
+
+# decided_by <text>: the check that decided the last install. An empty text is the one on the ready base,
+# and else it is a part of the one line that gives the reason for the complete environment.
+decided_by() {
+  local lines
+  # The pinned images of an acceptance run can be from a release without `layer`.
+  [[ -z "${given_base}" ]] || return 0
+  lines="$(grep "makes the complete environment" "${tmp}/install.log" || :)"
+  if [[ -z "$1" ]]; then
+    ! grep -qx "project-install: check" "${tmp}/install.log" || fail "the check is not on the ready base: ${lines}"
+  else
+    [[ "$(wc -l <<<"${lines}")" -eq 1 && "${lines}" == *"$1"* ]] || fail "not one line with '$1': ${lines}"
+  fi
+}
+
+# same_environment <generation> <env> <folder of /opt>: the layer on the ready environment has the files
+# of the complete environment.
+same_environment() {
+  local dirs="${tmp}/same" at="/opt/$3" with run base_flag
+  mkdir "${dirs}" "${dirs}/complete" "${dirs}/layer"
+  run=(docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges
+    --network none --read-only --tmpfs /tmp -e HOME=/tmp -v "${base}:/base:ro" -v "${tmp}/$1:/gen:ro")
+  for with in complete layer; do
+    base_flag=()
+    [[ "${with}" == complete ]] || base_flag=(--base /base)
+    "${run[@]}" -v "${dirs}/${with}:${at}" "${runtime}" inflexa-pkg materialize --json --lock /gen/project.lock \
+      --env "$2" --prefix "${at}" --pkg-cache /base/pkg-cache --custom-pkgs "/gen/custom-pkgs/$2" \
+      ${base_flag[@]+"${base_flag[@]}"} >"${dirs}/${with}.json"
+  done
+  [[ "$(jq -c .layer "${dirs}/complete.json" "${dirs}/layer.json" | tr '\n' ' ')" == "false true " ]] ||
+    fail "no layer: $(cat "${dirs}/layer.json")"
+  # `diff` reads the target of a link. The records name the way of the link, thus they differ.
+  "${run[@]}" -v "${dirs}/complete:/complete:ro" --mount "type=volume,target=${at},volume-driver=local,volume-opt=type=overlay,volume-opt=device=overlay,volume-opt=o=lowerdir=${dirs}/layer:${base}/base-$3" \
+    "${runtime}" diff -r --brief --exclude=conda-meta /complete "${at}" || fail "the two environments differ: $1 $2"
+  chmod -R u+rwX "${dirs}"
+  rm -rf -- "${dirs}"
 }
 
 fingerprint() {
@@ -241,8 +292,11 @@ assert polars.Series([1, 2, 3]).to_numpy().sum() == 6'
   other="$(fingerprint other)"
   # The full catalog is too large for this, and each step has it read-only.
   [[ -n "${given_base}" ]] || base_files="$(fingerprint base)"
+  # `tools` has a layer in the first install, and the check makes `default` beside it.
+  decided_by ""
   # conda-forge has it, but not always in the version of CRAN of today. Thus no check of its source.
   install second project --cran jsonvalidate
+  decided_by "\`numpy\` of the base"
   use project/gen-2 default Rscript --vanilla -e '
     v <- jsonvalidate::json_validator("{\"type\":\"object\",\"required\":[\"a\"]}", engine = "ajv")
     stopifnot(v("{\"a\":1}"), !v("{\"b\":1}"), requireNamespace("dbscan"))'
@@ -363,6 +417,8 @@ case_strangers() {
   GITHUB_TOKEN=canary install crash strangers --cran crash || rc=$?
   [[ "${rc}" -eq 1 && "$(jq -r .outcome "${tmp}/result.json")" == failed ]] || fail "crash exits ${rc}: $(cat "${tmp}/result.json")"
   jq -e '.failures | any(.target | contains("r-crash"))' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
+  decided_by "exits 1"
+  [[ "$(grep -cF "[cli] bin/crash" "${tmp}/install.log")" -eq 1 ]] || fail "not one failure: $(cat "${tmp}/install.log")"
   [[ "$(generations strangers)" == "./gen-1 " ]] || fail "a failed check left: $(generations strangers)"
 
   rc=0
@@ -394,6 +450,51 @@ EOF
   GITHUB_TOKEN=canary install channel-second channel --config "${tmp}/channels.toml" --cran demo
   saw="$(use channel/gen-2 default bash -c 'cd /opt/env/share && cat zdep/version demo/saw' | tr '\n' ' ')"
   [[ "${saw}" == "1.0 1.0 " ]] || fail "the versions of zdep, and of zdep in demo: ${saw}"
+}
+
+case_ready() {
+  local image="${hostile}" files
+  files="$(fingerprint base)"
+  # `writes` passes only when it cannot write into its prefix.
+  GITHUB_TOKEN=canary install ready ready --cran writes --conda r-praise --pypi polars --tool seqkit
+  decided_by ""
+  same_environment ready/gen-1 default env
+  same_environment ready/gen-1 tools tools
+  [[ "$(fingerprint base)" == "${files}" ]] || fail "an install changed the base"
+
+  install ready-nothing nothing --conda bottleneck
+  grep -qx "project-install: check" "${tmp}/install.log" || fail "the base does not have bottleneck"
+  ! grep "makes the complete environment" "${tmp}/install.log" || fail "a reason for a check of nothing"
+
+  runtime_image="${without_layer}" install ready-image image --conda r-praise
+  decided_by "\`layer\` exits 2"
+  ! grep "unrecognized subcommand" "${tmp}/install.log" || fail "the user sees the message of a step that is absent"
+
+  # `-v` takes a path with a comma, and `--mount` does not.
+  local first="${base}" log="${tmp}/stopped.log" stopped rc=0
+  mkdir "${tmp}/a,b"
+  mv -- "${first}" "${tmp}/a,b/base"
+  base="${tmp}/a,b/base" install ready-refused refused --conda r-praise
+  decided_by "\`check\` on the ready base exits 125"
+  grep -q "lowerdir=" "${tmp}/install.log" || fail "no message of Docker: $(cat "${tmp}/install.log")"
+  mv -- "${tmp}/a,b/base" "${first}"
+
+  mkdir "${tmp}/stopped"
+  # Job control gives the script a process group of its own, as a terminal does.
+  set -m
+  GITHUB_TOKEN=canary "${root}/scripts/project-install.sh" --project "${tmp}/stopped" --base "${base}" \
+    --cache "${tmp}/cache" --provisioner-image "${hostile}" --runtime-image "${runtime}" --cran sleeps >"${log}" 2>&1 &
+  stopped="$!"
+  set +m
+  until docker ps --no-trunc --filter "volume=${tmp}/stopped" --format '{{.Command}}' | grep -q "install check"; do
+    kill -0 "${stopped}" || fail "no check: $(cat "${log}")"
+    sleep 1
+  done
+  kill -INT -- "-${stopped}"
+  wait "${stopped}" || rc=$?
+  [[ "${rc}" -eq 130 ]] || fail "Ctrl-C exits ${rc}: $(cat "${log}")"
+  ! grep "complete environment" "${log}" || fail "the install goes on after Ctrl-C"
+  [[ -z "$(ls -A "${tmp}/stopped")" ]] || fail "Ctrl-C left: $(ls -A "${tmp}/stopped")"
 }
 
 case "$(docker version --format '{{.Server.Arch}}')" in
