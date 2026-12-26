@@ -457,3 +457,10 @@ After `lock`, `scripts/project-install.sh` SHALL run `layer` in the runtime imag
 #### Scenario: A package writes into its prefix while it loads
 - **WHEN** the load code of a package tries to write into `/opt/env` in the check of a ready environment
 - **THEN** the try fails, and the layer and the base are as before
+
+### Requirement: An install names each package of the base that changes its version
+The text report of `install lock` SHALL give one line for each move of `solve`, with the text of the line of `solve`: the two versions, the two sources when they differ, and the requests of `needed_by`. `install lock` SHALL write the warning of each move to stderr.
+
+#### Scenario: An install replaces a wheel of the base
+- **WHEN** an install requests a conda package that brings a lower major version of a package that the base has as a wheel
+- **THEN** `install lock` exits `0`, the report has a line with the two versions, the source `conda`, and the request, stderr has the warning, and the entry of `moved` in the JSON result has it too

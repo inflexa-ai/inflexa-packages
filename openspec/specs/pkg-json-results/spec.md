@@ -65,7 +65,7 @@ With the outcome `solved`, the `solve` result SHALL hold:
 - `platforms`: the solved platforms
 - `envs`: an object from each Tier 3 environment name to the path of its written lock
 - `dropped`: one entry for each dropped catalog package (see the requirement of Tier 2 in `pkg-solve`), with the fields `name`, `version`, `ecosystem` (`conda` or `pypi`), `environment`, `platform`, `reason`, and `needed_by`, in the order of the solve
-- `moved`: one entry for each base package that changed its version (see the requirement of Tier 1 in `pkg-solve`), with the fields `name`, `from`, `to`, `ecosystem` (`conda` or `pypi`), `environment`, `platform`, `reason`, `needed_by`, `suggestion` (`pin-base` or null), and `pin` (a requirement, or null when `suggestion` is null), in the order of the solve
+- `moved`: one entry for each base package that changed its version (see the requirement of Tier 1 in `pkg-solve`), with the fields `name`, `from`, `to`, `ecosystem` (the source of `from`: `conda` or `pypi`), `to_ecosystem` (the source of `to`), `to_package` (the name of the package in that source), `environment`, `platform`, `reason`, `needed_by`, `suggestion` (`pin-base` or null), `pin` (a requirement, or null when `suggestion` is null), and `warning` (a sentence or null), in the order of the solve
 
 With the outcome `conflict`, the result SHALL hold `conflict` and, when a file exists at the `--output` path, `stale_lock` with that path. `conflict` SHALL have the fields:
 - `root`: the `environment`, `platform`, and `ecosystem` of the solve that failed, and `requested`, the project requirements of that environment and ecosystem
@@ -77,9 +77,9 @@ With the outcome `conflict`, the result SHALL hold `conflict` and, when a file e
 
 A requirement SHALL have the fields `name`, `specifier`, and `source`. `specifier` SHALL be the requirement as the solver saw it without the name, or `*` when it has no constraint. `source` SHALL be `project` for a requirement of `project.toml` and `base.lock` for a catalog package of the base lockfile.
 
-`moved` and `hint` are additive fields, and the `schema` number of the `solve` result SHALL not change for them.
+`moved` and `hint`, and `to_ecosystem`, `to_package`, and `warning` of `moved`, are additive fields, and the `schema` number of the `solve` result SHALL not change for them.
 
-The text report of a solved result SHALL give one line for each move, with the ecosystem, the environment, the platform, the name, `from`, `to`, the requirements of `needed_by`, and `pin` when it is not null. The line SHALL say that `pin` keeps the moved package at its base version, not the whole base. When `needed_by` is empty, the line SHALL say that the base version does not solve alone.
+The text report of a solved result SHALL give one line for each move, with the ecosystem, the environment, the platform, the name, `from`, `to`, the requirements of `needed_by`, and `pin` when it is not null. When the source changes, the line SHALL name the new source and the package there. The line SHALL say that `pin` keeps the moved package at its base version, not the whole base. When `needed_by` is empty, the line SHALL say that the base version does not solve alone.
 
 #### Scenario: Solved result names the written files
 - **WHEN** `solve --json` succeeds for a project with the Tier 3 environment `legacy`
@@ -96,6 +96,10 @@ The text report of a solved result SHALL give one line for each move, with the e
 #### Scenario: Solved result gives each move
 - **WHEN** `solve --json` succeeds with a move of a base package
 - **THEN** `moved` holds the entry with each field, the document validates against the schema that `--json-schema` prints, and the text report on stderr gives one line for the move
+
+#### Scenario: Solved result gives the two sources of a move
+- **WHEN** `solve --json` succeeds and a conda package replaces a wheel of the base in another version
+- **THEN** the entry has the `ecosystem` `pypi`, the `to_ecosystem` `conda`, and the name of the conda package in `to_package`, the document validates against the schema, and the line on stderr names conda
 
 ### Requirement: `materialize` and `sbom` results
 The `materialize` result SHALL hold `environment`, `platform`, `prefix`, `conda_packages`, `custom_conda_packages`, `pypi_packages`, `mode` (`reflink/hardlink`, `hardlink`, `symlink`, `copy`, `unpack`, or `none`), `copied_executable_bytes`, `prefix_bytes`, and `layer`, a boolean that is true when the prefix has only the files that the ready environment of `--base` does not have. The counts of a layer SHALL be the ones of its new packages. `copied_executable_bytes` and `prefix_bytes` are additive unsigned integer fields, and the `schema` number (`1`) SHALL not change. The `sbom` result SHALL hold `output` (the path of the SBOM), `components`, `conda`, and `pypi` (the counts).
