@@ -21,7 +21,7 @@ The correct names alone open a second hole. `pytorch`, `timm`, `lightning`, and 
 
 - The repository gets a list of the conda packages whose Python packages have another name, with the date of its source. `solve`, the hint of a conflict, and the check of an install read it when a conda record has no PyPI names of its own.
 - `inflexa-catalog conda-names` writes the list from the name data of `prefix-dev/parselmouth`. A test compares it with the PyPI names of the base packages in `pixi.lock`.
-- `solve` stops with a conflict when a request changes `libopenblas` of the base from the pthreads build to the OpenMP build. The reason names the request, the package that wants the build, and the PyPI packages to request in its place.
+- `solve` stops with a conflict when a request changes `libopenblas` of the base from the pthreads build to the OpenMP build. The reason names the request, the package that wants the build, and the PyPI package that can replace a conda package on its path.
 
 ## Capabilities
 
