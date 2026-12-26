@@ -279,7 +279,10 @@ cat "$root/report.json"
             "rattler-build",
             r#"printf '%s\n' "$@" > "$root/build.args"
 echo 'a line of the log'
+# One job has no flag.
+echo "$(grep -A1 -x -e --parallel-builds "$root/build.args" | tail -n 1) $CPU_COUNT" >> "$root/build.jobs"
 if [ -e "$root/build.fails" ]; then exit 1; fi
+if [ -e "$root/build.fails-in-parallel" ] && [ "$CPU_COUNT" != 1 ]; then exit 1; fi
 while [ "$1" != --output-dir ]; do shift; done
 out=$2
 while [ "$1" != --recipe ]; do shift; done
@@ -494,12 +497,19 @@ done
     }
 
     fn step(&self, step: &str, args: &[OsString]) -> JsonRun {
+        self.step_in(step, args, &[])
+    }
+
+    fn step_in(&self, step: &str, args: &[OsString], variables: &[(&str, &str)]) -> JsonRun {
         let path = std::env::join_paths(std::iter::once(self.path("bin")).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .expect("PATH");
         run_json_in(&format!("install {step}"), args, |command| {
             command.env("PATH", path).env("TMPDIR", self.path("tmp"));
+            command
+                .env_remove("CPU_COUNT")
+                .envs(variables.iter().copied());
         })
     }
 
@@ -534,16 +544,34 @@ done
     }
 
     fn build(&self, id: &str) -> JsonRun {
+        self.step("build", &self.build_args(id))
+    }
+
+    fn build_args(&self, id: &str) -> [OsString; 4] {
         let build = self.install_dir(id).join("build");
-        self.step(
+        [
+            "--in".into(),
+            build.join("in").into(),
+            "--out".into(),
+            build.join("out").into(),
+        ]
+    }
+
+    /// Run `build` with this `CPU_COUNT`. The result also has the jobs of each run of the builder:
+    /// the ones of its flag, and the ones that it gives to a script.
+    fn build_with_jobs(&self, id: &str, asked: Option<&str>) -> (JsonRun, Vec<String>) {
+        let log = self.path("build.jobs");
+        write_file(&log, "");
+        let run = self.step_in(
             "build",
-            &[
-                "--in".into(),
-                build.join("in").into(),
-                "--out".into(),
-                build.join("out").into(),
-            ],
-        )
+            &self.build_args(id),
+            &asked
+                .map(|asked| ("CPU_COUNT", asked))
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
+        let jobs = self.text("build.jobs");
+        (run, jobs.lines().map(str::to_string).collect())
     }
 
     fn lock(&self, id: &str) -> JsonRun {
@@ -1172,6 +1200,77 @@ fn a_failure_of_a_tool_ends_the_step_with_its_error() {
     let run = world.build("two");
     assert!(refused(&run, 1).contains("`rattler-build` failed for `r-demo`"));
     assert!(names(&world.install_dir("two").join("build/out")).is_empty());
+}
+
+fn planned_build() -> World {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "0.1", "noarch", json!("cran"))],
+        &[pkg("r-demo", "0.1")],
+    );
+    passed(world.plan("one", &["--cran", "demo"]));
+    world
+}
+
+#[test]
+fn scenario_a_value_of_the_user() {
+    let world = planned_build();
+    let (run, jobs) = world.build_with_jobs("one", Some("3"));
+    passed(run);
+    assert_eq!(jobs, ["1:3 3"]);
+
+    // An empty value is no value, and a script must not see it: `make -j` has no limit.
+    let (run, jobs) = world.build_with_jobs("one", Some(""));
+    passed(run);
+    let (run, of_machine) = world.build_with_jobs("one", None);
+    passed(run);
+    assert_eq!(jobs, of_machine);
+    assert!(!jobs[0].ends_with(' '), "{jobs:?}");
+
+    for wrong in ["0", "-1", "all", "2.5"] {
+        let (run, jobs) = world.build_with_jobs("one", Some(wrong));
+        let message = refused(&run, 2);
+        assert!(message.contains("`CPU_COUNT`"), "{message}");
+        assert!(message.contains(wrong), "{message}");
+        assert!(jobs.is_empty(), "{wrong}: {jobs:?}");
+    }
+}
+
+#[test]
+fn scenario_a_build_fails_only_with_parallel_jobs() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!("cran")),
+            ("r-next", "0.1", "noarch", json!("cran")),
+        ],
+        &[pkg("r-demo", "0.1"), pkg("r-next", "0.1")],
+    );
+    passed(world.plan("one", &["--cran", "demo", "--cran", "next"]));
+    write_file(&world.path("build.fails-in-parallel"), "");
+    let (run, jobs) = world.build_with_jobs("one", Some("3"));
+    assert!(
+        run.stderr
+            .contains("the build of `r-demo` failed with 3 jobs"),
+        "{}",
+        run.stderr
+    );
+    passed(run);
+    assert_eq!(jobs, ["1:3 3", " 1", "1:3 3", " 1"]);
+    let out = world.install_dir("one").join("build/out");
+    assert_eq!(names(&out), ["r-demo-0.1-0.conda", "r-next-0.1-0.conda"]);
+}
+
+#[test]
+fn scenario_a_build_fails_with_one_job() {
+    let world = planned_build();
+    write_file(&world.path("build.fails"), "");
+    for (asked, expected) in [("3", &["1:3 3", " 1"][..]), ("1", &[" 1"])] {
+        let (run, jobs) = world.build_with_jobs("one", Some(asked));
+        assert!(refused(&run, 1).contains("`rattler-build` failed for `r-demo`"));
+        assert_eq!(jobs, expected);
+    }
+    assert!(names(&world.install_dir("one").join("build/out")).is_empty());
 }
 
 #[test]

@@ -6,6 +6,7 @@ mod build;
 mod channels;
 mod check;
 pub(crate) mod cli;
+mod jobs;
 mod layer;
 mod lock;
 mod plan;
