@@ -291,6 +291,7 @@ async fn execute_materialize(args: MaterializeArgs) -> Result<MaterializeSummary
         environment: args.env,
         prefix: args.prefix,
         platform,
+        base: args.base,
     };
 
     materialize::materialize_prefix(request).await

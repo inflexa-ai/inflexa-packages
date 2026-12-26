@@ -27,6 +27,7 @@ use tempfile::{Builder, NamedTempFile};
 use url::Url;
 use uv_install_wheel::reserved_script_name;
 
+use super::LinkMode;
 use crate::archive::OpenArchive;
 use crate::elf_audit::{ElfHeadError, read_at_most, read_elf_head};
 use crate::error::{
@@ -387,7 +388,7 @@ pub(crate) fn preflight_custom_conda_archive(
 /// `noarch: python` entry point (`write_unix_python_entry_point`).
 pub(crate) fn conda_destinations(
     source: &CondaPackageSource,
-    python_info: &PythonInfo,
+    python_info: Option<&PythonInfo>,
 ) -> Vec<(PathBuf, PathType)> {
     let (paths, is_noarch_python, commands): (Vec<(&Path, PathType)>, bool, Vec<&str>) =
         match source {
@@ -421,19 +422,20 @@ pub(crate) fn conda_destinations(
             ),
         };
     let mut destinations = Vec::with_capacity(paths.len() + commands.len());
+    // An environment with a `noarch: python` package has a Python, thus the filter is no fallback.
+    let python_info = python_info.filter(|_| is_noarch_python);
     for (path, path_type) in paths {
-        let target = if is_noarch_python {
-            python_info.get_python_noarch_target_path(path)
-        } else {
-            std::borrow::Cow::Borrowed(path)
+        let target = match python_info {
+            Some(python_info) => python_info.get_python_noarch_target_path(path),
+            None => std::borrow::Cow::Borrowed(path),
         };
         destinations.push((normalize_lexical_path(&target), path_type));
     }
-    for command in commands {
-        destinations.push((
-            normalize_lexical_path(&python_info.bin_dir.join(command)),
-            PathType::HardLink,
-        ));
+    if let Some(python_info) = python_info {
+        destinations.extend(commands.into_iter().map(|command| {
+            let script = python_info.bin_dir.join(command);
+            (normalize_lexical_path(&script), PathType::HardLink)
+        }));
     }
     destinations
 }
@@ -870,82 +872,90 @@ pub(crate) async fn link_cached_conda_package(
     driver: &InstallDriver,
     target_platform: Subdir,
     python_info: Option<&PythonInfo>,
-) -> Result<(LinkStrategy, u64)> {
+    needs_no_other_mount: bool,
+) -> Result<(LinkMode, u64)> {
     let sample_file = preflight.package_dir.join(IndexJson::package_path());
     let strategy = probe_link_strategy(&sample_file, target_prefix.path())?;
+    let mode = if needs_no_other_mount && strategy == LinkStrategy::Symlink {
+        LinkMode::Copy
+    } else {
+        strategy.into()
+    };
     let package_dir = preflight.package_dir.clone();
     let mut copied_executable_bytes = 0u64;
 
-    match strategy {
-        LinkStrategy::SameFilesystem { prefer_reflink } => {
-            let link_json = preflight.link_json;
-            let is_noarch_python = preflight.index_json.noarch.is_python();
-            let options = InstallOptions {
-                paths_json: Some(preflight.paths_json),
-                index_json: Some(preflight.index_json),
-                link_json: empty_python_link_json_override(is_noarch_python),
-                allow_symbolic_links: Some(true),
-                allow_hard_links: Some(true),
-                allow_ref_links: Some(prefer_reflink),
-                platform: Some(target_platform),
-                python_info: python_info.cloned(),
-                external_symlink_policy: ExternalSymlinkPolicy::Deny,
-                ..InstallOptions::default()
-            };
+    if mode == LinkMode::Symlink {
+        let (paths, copied) = link_conda_cross_fs(
+            record,
+            preflight,
+            target_prefix,
+            driver,
+            target_platform,
+            python_info,
+        )?;
+        copied_executable_bytes = copied;
 
-            let mut paths = link_package(&package_dir, target_prefix, driver, options)
-                .await
-                .map_err(|err| {
-                    PkgError::Materialize(format!(
-                        "failed to link `{}`: {}",
-                        record.identifier,
-                        format_error_chain(&err)
-                    ))
-                })?;
+        write_prefix_record(
+            target_prefix,
+            record,
+            paths,
+            Some(package_dir.clone()),
+            Link {
+                source: package_dir,
+                link_type: Some(LinkType::SoftLink),
+            },
+        )?;
+    } else {
+        let link_json = preflight.link_json;
+        let is_noarch_python = preflight.index_json.noarch.is_python();
+        let options = InstallOptions {
+            paths_json: Some(preflight.paths_json),
+            index_json: Some(preflight.index_json),
+            link_json: empty_python_link_json_override(is_noarch_python),
+            allow_symbolic_links: Some(true),
+            allow_hard_links: Some(mode != LinkMode::Copy),
+            allow_ref_links: Some(mode == LinkMode::ReflinkHardlink),
+            platform: Some(target_platform),
+            python_info: python_info.cloned(),
+            external_symlink_policy: ExternalSymlinkPolicy::Deny,
+            ..InstallOptions::default()
+        };
 
-            if is_noarch_python
-                && let Some(link_json) = link_json
-                && let Some(py_info) = python_info
-            {
-                append_atomic_python_entry_points(target_prefix, &link_json, py_info, &mut paths)?;
-            }
+        let mut paths = link_package(&package_dir, target_prefix, driver, options)
+            .await
+            .map_err(|err| {
+                PkgError::Materialize(format!(
+                    "failed to link `{}`: {}",
+                    record.identifier,
+                    format_error_chain(&err)
+                ))
+            })?;
 
-            write_prefix_record(
-                target_prefix,
-                record,
-                paths,
-                Some(package_dir.clone()),
-                Link {
-                    source: package_dir,
-                    link_type: Some(LinkType::HardLink),
-                },
-            )?;
+        if is_noarch_python
+            && let Some(link_json) = link_json
+            && let Some(py_info) = python_info
+        {
+            append_atomic_python_entry_points(target_prefix, &link_json, py_info, &mut paths)?;
         }
-        LinkStrategy::Symlink => {
-            let (paths, copied) = link_conda_cross_fs(
-                record,
-                preflight,
-                target_prefix,
-                driver,
-                target_platform,
-                python_info,
-            )?;
-            copied_executable_bytes = copied;
 
-            write_prefix_record(
-                target_prefix,
-                record,
-                paths,
-                Some(package_dir.clone()),
-                Link {
-                    source: package_dir,
-                    link_type: Some(LinkType::SoftLink),
-                },
-            )?;
-        }
+        let link_type = if mode == LinkMode::Copy {
+            LinkType::Copy
+        } else {
+            LinkType::HardLink
+        };
+        write_prefix_record(
+            target_prefix,
+            record,
+            paths,
+            Some(package_dir.clone()),
+            Link {
+                source: package_dir,
+                link_type: Some(link_type),
+            },
+        )?;
     }
 
-    Ok((strategy, copied_executable_bytes))
+    Ok((mode, copied_executable_bytes))
 }
 
 pub(crate) async fn unpack_and_link_custom_conda(

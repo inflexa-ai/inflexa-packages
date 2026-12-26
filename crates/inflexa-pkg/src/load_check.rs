@@ -8,8 +8,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rattler_conda_types::PrefixRecord;
 use rattler_conda_types::prefix_record::PathType;
+use rattler_conda_types::{PrefixRecord, RepoDataRecord};
+use rattler_digest::Sha256Hash;
+use rattler_lock::PypiPackageData;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tempfile::TempDir;
@@ -25,6 +27,7 @@ use crate::exceptions::{
     Check, Exception, LoadTarget, PrefixExceptions, accepted_note, failure_text, load_target,
 };
 use crate::lockfile::normalize_lexical_path;
+use crate::materialize::wheel_identity::is_same_release;
 use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted, variant_name};
 
 pub const DEFAULT_R_BATCH_SIZE: usize = 48;
@@ -507,15 +510,18 @@ pub(crate) struct Targets {
     pub(crate) programs: BTreeMap<PathBuf, String>,
 }
 
-pub(crate) fn discover_targets(roots: Roots<'_>) -> (Targets, Vec<CheckFailure>) {
+/// The targets of a prefix with the conda packages `conda`.
+pub(crate) fn discover_targets(
+    roots: Roots<'_>,
+    conda: &[PrefixRecord],
+) -> (Targets, Vec<CheckFailure>) {
     let (modules, mut failures) = discover_python_modules(roots);
     let (namespaces, of_r) = discover_r_namespaces(roots);
-    let (programs, of_cli) = discover_cli_binaries(roots);
-    failures.extend(of_r.into_iter().chain(of_cli));
+    failures.extend(of_r);
     let targets = Targets {
         modules,
         namespaces,
-        programs,
+        programs: cli_binaries(conda),
     };
     (targets, failures)
 }
@@ -544,7 +550,17 @@ async fn check_single_prefix(
     let prefix = roots.prefix;
     let (targets, failures) = match &request.targets {
         Some(targets) => (targets.clone(), Vec::new()),
-        None => discover_targets(roots),
+        None => {
+            let reader = PrefixReader {
+                roots,
+                category: CheckCategory::Cli,
+            };
+            let mut of_conda = Vec::new();
+            let conda = reader.conda_records(&mut of_conda);
+            let (targets, mut failures) = discover_targets(roots, &conda);
+            failures.extend(of_conda);
+            (targets, failures)
+        }
     };
     let mut failures = BTreeSet::from_iter(failures);
     check_python_modules(
@@ -843,6 +859,87 @@ impl PrefixReader<'_> {
             .map(|other| display_rel(other, self.roots.prefix))
             .collect()
     }
+}
+
+/// The packages that have a record in a prefix.
+pub(crate) struct InstalledPackages {
+    pub(crate) conda: Vec<PrefixRecord>,
+    /// The `.dist-info` folder of each wheel, without the ones of a conda package.
+    pub(crate) wheels: Vec<PathBuf>,
+}
+
+impl InstalledPackages {
+    /// The packages of a prefix with the conda packages `conda`.
+    pub(crate) fn read(
+        reader: &PrefixReader<'_>,
+        conda: Vec<PrefixRecord>,
+        failures: &mut Vec<CheckFailure>,
+    ) -> Self {
+        let of_conda: HashSet<PathBuf> = conda
+            .iter()
+            .flat_map(|record| conda_dist_infos(reader.roots.prefix, record))
+            .collect();
+        let mut wheels = reader.dist_infos(failures);
+        wheels.retain(|dist_info| !of_conda.contains(dist_info));
+        Self { conda, wheels }
+    }
+
+    /// The first package that only the prefix or only the lockfile has.
+    pub(crate) fn difference(
+        &self,
+        locked_conda: &[RepoDataRecord],
+        locked_pypi: &[PypiPackageData],
+    ) -> Option<String> {
+        let mut conda: BTreeMap<Option<Sha256Hash>, &str> = BTreeMap::new();
+        for record in &self.conda {
+            let package = &record.repodata_record.package_record;
+            let name = package.name.as_normalized();
+            if conda.insert(package.sha256, name).is_some() {
+                return Some(format!("`{name}` has two records"));
+            }
+        }
+        for record in locked_conda {
+            let package = &record.package_record;
+            if package.sha256.is_none() || conda.remove(&package.sha256).is_none() {
+                let name = package.name.as_normalized();
+                return Some(format!("the archive of `{name}` is not there"));
+            }
+        }
+        let mut wheels: BTreeMap<uv_normalize::PackageName, uv_pep440::Version> = BTreeMap::new();
+        for dist_info in &self.wheels {
+            let name = dist_info.file_name().unwrap_or_default().to_string_lossy();
+            let is_new = wheel_name_and_version(&name)
+                .is_some_and(|(name, version)| wheels.insert(name, version).is_none());
+            if !is_new {
+                return Some(format!("`{name}` is no wheel of the lockfile"));
+            }
+        }
+        for package in locked_pypi {
+            let name = package.name().to_string();
+            let version = package.version_string();
+            let found = uv_normalize::PackageName::from_str(&name)
+                .ok()
+                .and_then(|name| wheels.remove(&name));
+            let locked = uv_pep440::Version::from_str(&version).ok();
+            let is_same = found
+                .zip(locked)
+                .is_some_and(|(found, locked)| is_same_release(&found, &locked));
+            if !is_same {
+                return Some(format!("the wheel `{name} {version}` is not there"));
+            }
+        }
+        let more = conda.into_values().map(ToString::to_string);
+        let more = more.chain(wheels.into_keys().map(|name| name.to_string()));
+        more.map(|name| format!("`{name}` is no package of the lockfile"))
+            .next()
+    }
+}
+
+fn wheel_name_and_version(
+    dist_info: &str,
+) -> Option<(uv_normalize::PackageName, uv_pep440::Version)> {
+    let (name, version) = dist_info.strip_suffix(".dist-info")?.split_once('-')?;
+    Some((name.parse().ok()?, version.parse().ok()?))
 }
 
 /// The files of a conda package, relative to the prefix, without its directories.
@@ -1516,21 +1613,16 @@ fn parse_r_fail_line(line: &str) -> Option<(String, String)> {
     Some((pkg.to_string(), msg.trim().to_string()))
 }
 
-fn discover_cli_binaries(roots: Roots<'_>) -> (BTreeMap<PathBuf, String>, Vec<CheckFailure>) {
-    let reader = PrefixReader {
-        roots,
-        category: CheckCategory::Cli,
-    };
-    let mut failures = Vec::new();
+fn cli_binaries(conda: &[PrefixRecord]) -> BTreeMap<PathBuf, String> {
     let mut binaries: BTreeMap<PathBuf, String> = BTreeMap::new();
-    for record in reader.conda_records(&mut failures) {
-        for rel in conda_files(&record).filter(|rel| is_direct_bin_path(rel)) {
+    for record in conda {
+        for rel in conda_files(record).filter(|rel| is_direct_bin_path(rel)) {
             binaries
                 .entry(rel.to_path_buf())
                 .or_insert_with(|| record.name().as_normalized().to_string());
         }
     }
-    (binaries, failures)
+    binaries
 }
 
 // The kernel starts an ELF file and a file with an interpreter line. conda also gives the execute

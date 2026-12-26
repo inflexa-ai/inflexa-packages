@@ -6,6 +6,7 @@ mod build;
 mod channels;
 mod check;
 pub(crate) mod cli;
+mod layer;
 mod lock;
 mod plan;
 mod sources;
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 pub use activate::{ActivateSummary, activate};
 pub use build::{BuildSummary, build};
 pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
+pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
 pub use lock::{LockRequest, LockSummary, lock};
 pub use plan::{PlanRequest, PlanSummary, Requests, plan};
 

@@ -4,8 +4,9 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::{
-    ActivateSummary, BuildSummary, CheckRequest, CheckSummary, InstallDir, LockRequest,
-    LockSummary, PlanRequest, PlanSummary, Requests, activate, build, check, lock, plan,
+    ActivateSummary, BuildSummary, CheckRequest, CheckSummary, InstallDir, LayerRequest,
+    LayerSummary, LockRequest, LockSummary, PlanRequest, PlanSummary, Requests, activate, build,
+    check, layer, lock, plan,
 };
 use crate::cli::{InstallDirArgs, InstallPlanArgs, InstallStep};
 use crate::config::ChannelConfig;
@@ -23,6 +24,7 @@ pub enum InstallResult {
     Planned(PlanSummary),
     Built(BuildSummary),
     Locked(LockSummary),
+    Layered(LayerSummary),
     Passed(CheckSummary),
     Activated(ActivateSummary),
     Conflict { conflict: SolveConflict },
@@ -52,6 +54,7 @@ pub(crate) async fn run(step: InstallStep) -> CliOutput {
         InstallStep::Plan(args) => args.output_args,
         InstallStep::Build(args) => args.output_args,
         InstallStep::Lock(args) => args.output_args,
+        InstallStep::Layer(args) => args.output_args,
         InstallStep::Check(args) => args.output_args,
         InstallStep::Activate(args) => args.output_args,
     };
@@ -86,6 +89,18 @@ pub(crate) async fn run(step: InstallStep) -> CliOutput {
             };
             finish(json, run.await, InstallResult::Locked)
         }
+        InstallStep::Layer(args) => {
+            let run = async {
+                layer(LayerRequest {
+                    dir: install_dir(args.dir)?,
+                    base: args.base,
+                    env_prefix: args.env_prefix,
+                    tools_prefix: args.tools_prefix,
+                })
+                .await
+            };
+            finish(json, run.await, InstallResult::Layered)
+        }
         InstallStep::Check(args) => {
             let run = async {
                 check(CheckRequest {
@@ -93,6 +108,7 @@ pub(crate) async fn run(step: InstallStep) -> CliOutput {
                     base_lock: args.base_lock,
                     pkg_cache: args.pkg_cache,
                     exceptions: args.exceptions,
+                    ready: args.ready,
                     env_prefix: args.env_prefix,
                     tools_prefix: args.tools_prefix,
                 })
