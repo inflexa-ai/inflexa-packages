@@ -160,6 +160,7 @@ fn build_conda_archive(out_dir: &Path, spec: &CondaFixtureSpec) -> (PathBuf, Rep
                     sha256: None,
                     size_in_bytes: None,
                 });
+                archive_files.push(full);
             }
         }
     }
@@ -8835,6 +8836,52 @@ fn scenario_a_new_wheel_of_pkg_cache_gives_the_complete_environment() {
     fs::remove_file(archive).expect("delete the archive");
     let pypi = [base.pypi.clone(), vec![wheel]].concat();
     base.assert_complete(base.with(Vec::new()), pypi, "is in `pkg-cache`");
+}
+
+/// `rattler-build` has an entry for each empty folder of a package. Two packages can have the same one.
+#[test]
+fn scenario_a_package_with_an_empty_folder() {
+    let mut base = OnBase::new();
+    let with_folders = |name: &str| {
+        let folders = ["share/empty".to_string(), format!("share/{name}/empty")];
+        let folders = folders.map(|rel_path| FixtureFileSpec::Directory {
+            rel_path,
+            no_link: false,
+        });
+        base.arch(name, "1.0", folders.into())
+    };
+    let cached = ["b-one", "c-two"].map(|name| base.cached(&with_folders(name)));
+    let new = base.new_conda(&with_folders("new"));
+    let pure = base.new_conda(&conda_spec(
+        "pure",
+        "1.0",
+        "0",
+        "noarch",
+        NoArchType::python(),
+        vec![FixtureFileSpec::Directory {
+            rel_path: "site-packages/pure/empty".to_string(),
+            no_link: false,
+        }],
+        Vec::new(),
+    ));
+    base.conda.extend(cached);
+    let conda = base.with(vec![new, pure]);
+    let complete = base.run("default", conda, base.pypi.clone(), None);
+    assert!(
+        complete.out.status.success(),
+        "{}",
+        stderr_of(&complete.out)
+    );
+    let paths = complete.tree.keys();
+    let folders: Vec<_> = paths.filter(|of| of.ends_with("empty")).collect();
+    let wanted = [
+        "lib/python3.12/site-packages/pure/empty",
+        "share/b-one/empty",
+        "share/c-two/empty",
+        "share/empty",
+        "share/new/empty",
+    ];
+    assert_eq!(folders, wanted.map(Path::new));
 }
 
 /// `materialize` writes the link of PROJ there, and does not write it through a link of a package.
