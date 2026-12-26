@@ -66,6 +66,9 @@ uv-workspace.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true
+
 [dev-dependencies]
 jsonschema.workspace = true
 tokio = { workspace = true, features = ["net"] }

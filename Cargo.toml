@@ -28,6 +28,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
+mimalloc = { version = "0.1.52", default-features = false }
 minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "fuel", "serde"] }
 jsonschema = { version = "=0.63.2", default-features = false }
 pep440_rs = "0.7"
