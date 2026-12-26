@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: One file has the license texts of each part of a program
-`inflexa-catalog license-texts` SHALL write one text file for one program. The file SHALL have the name, the version, the license, and the URL of the source of each crate of the program, and each license text and notice file of the crate. The list of the crates SHALL come from the section `.dep-v0` of the binary, or from `cargo tree --locked` for each given target. A crate that is not from crates.io and not in the source of the program SHALL stop the command.
+`inflexa-catalog license-texts` SHALL write one text file for one program. The file SHALL have the name, the version, the license, and the URL of the source of each crate of the program that is from crates.io, and each license text and notice file of the crate. The list of the crates SHALL come from the section `.dep-v0` of the binary, or from `cargo tree --locked` for each given target. A crate that is not from crates.io and not in the source of the program SHALL stop the command.
 
 #### Scenario: The crates of our program are in the file for each target
 - **WHEN** the command runs for a package with two targets, and one crate is only for one of them
