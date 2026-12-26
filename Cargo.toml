@@ -62,7 +62,7 @@ walkdir = "2.5"
 yaml_serde = "0.10"
 # Exact-pinned internal uv resolver crates: upgrade all uv-* crates together in one PR.
 uv-cache = "=0.0.107"
-uv-client = "=0.0.107"
+uv-client = "=0.0.110"
 uv-configuration = "=0.0.107"
 uv-distribution = "=0.0.107"
 uv-distribution-filename = "=0.0.107"
