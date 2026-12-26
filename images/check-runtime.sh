@@ -125,11 +125,14 @@ check_licenses() {
   local name="runtime has each license text and no license label" label missing
   label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "${image}")"
   missing="$(docker run --rm --network none "${image}" sh -c '
+    texts=/usr/local/share/licenses/inflexa-pkg-licenses.txt
+    [ "$(head -n 1 "$texts")" = "License texts of inflexa-pkg $1" ] || echo "inflexa-pkg $1"
+    grep -q "\] crates/inflexa-pkg/src/solve/conda_names/LICENSE$" "$texts" || echo parselmouth
     dpkg-query -W -f "\${Package}\n" | while read -r p; do
       [ -s "/usr/share/doc/$p/copyright" ] || echo "$p"
     done
     grep -q "sha256-<hex>-source" /usr/local/share/inflexa/SOURCES.txt || echo SOURCES.txt
-  ' 2>&1)"
+  ' sh "${pinned_version}" 2>&1)"
   if [[ -z "${label}" && -z "${missing}" ]]; then
     pass "${name}"
   else

@@ -5,7 +5,7 @@
 #     --builder <image> --runtime <image> --arch amd64|arm64 --version <version> --lock <pixi.lock>
 # Needs root on Linux, because the check mounts the image read-only with a loop
 # device, and needs docker. `--builder` is the `base-catalog` stage and
-# `--runtime` the `runtime` stage of images/Dockerfile. The image has its
+# `--runtime` the `runtime-base` stage of images/Dockerfile. The image has its
 # contract name, and its SHA-256 file `<image>.sha256` sits beside it
 # (`sha256-file.sh` reads it).
 #
