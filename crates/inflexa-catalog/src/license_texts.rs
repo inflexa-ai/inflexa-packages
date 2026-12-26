@@ -136,6 +136,8 @@ struct RepositoryTexts {
     url: String,
     license: String,
     texts: Vec<String>,
+    #[serde(default)]
+    notices: Vec<String>,
     source: String,
 }
 
@@ -283,6 +285,15 @@ fn text_of(bytes: Vec<u8>) -> String {
         .to_string()
 }
 
+/// The text of a file that the command does not get from a crate. An empty file is a lost text.
+fn read_text(path: &Path) -> Result<String> {
+    let text = text_of(read_bytes_bounded(path, MAX_TEXT_BYTES)?);
+    if text.is_empty() {
+        return Err(invalid(format!("{} is empty", path.display())));
+    }
+    Ok(text)
+}
+
 static LICENSE_NAME: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"licen[cs]e|copying|copyright|notice|third.?party"));
 static NOTICE_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"copyright|notice|third.?party"));
@@ -319,12 +330,12 @@ fn is_license_folder(folders: &[&str]) -> bool {
 }
 
 /// Whether the file `path` has the license of the crate itself. A file in another folder is only for
-/// the code of somebody else in this folder.
+/// the code of somebody else in this folder. `.licenses` can have only the texts of earlier owners.
 fn is_own_license(path: &str, text: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let folders: Vec<&str> = path.split('/').collect();
     folders.split_last().is_some_and(|(name, folders)| {
-        (folders.is_empty() || is_license_folder(folders))
+        (folders.is_empty() || folders[0] == "licenses")
             && !NOTICE_NAME.is_match(name)
             && text.len() > MIN_LICENSE_BYTES
     })
@@ -403,7 +414,7 @@ fn source_texts(source: &Path, names: &BTreeSet<String>) -> Result<Vec<NamedText
                 .unwrap_or(&path)
                 .display()
                 .to_string(),
-            text: text_of(read_bytes_bounded(&path, MAX_TEXT_BYTES)?),
+            text: read_text(&path)?,
         });
     }
     if !has_license(&texts) {
@@ -556,9 +567,14 @@ fn add_missing_texts(crates: &mut [CrateTexts], folder: &Path) -> Result<()> {
         };
         let mut has_license = false;
         for name in &entry.texts {
-            let text = text_of(read_bytes_bounded(&folder.join(name), MAX_TEXT_BYTES)?);
+            let text = read_text(&folder.join(name))?;
             has_license |= is_own_license(name, &text);
             let file = format!("from {}", entry.source);
+            found.texts.push(NamedText { file, text });
+        }
+        for name in &entry.notices {
+            let text = read_text(&folder.join(name))?;
+            let file = format!("notice from {}", entry.source);
             found.texts.push(NamedText { file, text });
         }
         if !has_license {
@@ -612,7 +628,7 @@ fn rust_texts(rust: &RustToolchain) -> Result<Vec<NamedText>> {
         let path = entry.map_err(io_error(&folder))?.path();
         let license = path.file_stem().unwrap_or_default().to_string_lossy();
         if notices.contains(&*license) {
-            let text = text_of(read_bytes_bounded(&path, MAX_TEXT_BYTES)?);
+            let text = read_text(&path)?;
             licenses.insert(format!("{license}.txt"), text);
         }
     }
@@ -681,10 +697,7 @@ pub async fn license_texts(input: &LicenseTextsInput<'_>) -> Result<String> {
     );
     own += &texts.list(rust_texts(input.rust)?);
     if has_musl {
-        let text = text_of(read_bytes_bounded(
-            &input.texts.join("musl.txt"),
-            MAX_TEXT_BYTES,
-        )?);
+        let text = read_text(&input.texts.join("musl.txt"))?;
         own += "\nmusl, in the programs for Linux\n";
         own += &texts.list(vec![NamedText {
             file: "COPYRIGHT".to_string(),

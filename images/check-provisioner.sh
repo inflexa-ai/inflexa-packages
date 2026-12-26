@@ -133,7 +133,8 @@ check_licenses() {
       [ "$title" = "License texts of $program ${version:?}" ] || echo "$program $version has the file: $title"
     done
     for data in inflexa-pkg/src/solve/conda_names inflexa-r-recipes/src/sysreqs; do
-      grep -q "\] crates/$data/LICENSE$" /usr/local/share/licenses/inflexa-r-recipes-licenses.txt || echo "no license of $data"
+      sed "/^Crates$/q" /usr/local/share/licenses/inflexa-r-recipes-licenses.txt |
+        grep -q "\] crates/$data/LICENSE$" || echo "no license of $data"
     done
   ' 2>&1)"
   if [[ -z "${label}" && -z "${wrong}" ]]; then

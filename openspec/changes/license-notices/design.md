@@ -4,7 +4,7 @@ Read on the real artifacts, 2026-12-26:
 
 | Program | Where it is | Crates | Without a text in their own archive |
 | --- | --- | --- | --- |
-| `inflexa-pkg` 0.4.0 | GitHub release, `runtime`, `provisioner` | 564 (musl), 542 (macOS) | 77 with `inflexa-r-recipes`, for example each `uv-*` and `rattler*` |
+| `inflexa-pkg` 0.4.0 | GitHub release, `runtime`, `provisioner` | 564 (musl), 542 (macOS) | for example each `uv-*` and `rattler*` |
 | `inflexa-r-recipes` | `provisioner` | 583 | (see above) |
 | `uv` 0.13.15 (conda-forge) | `provisioner` | 553 | 9 |
 | `rattler-build` 0.81.0 (conda-forge) | `provisioner` | 654 | 61 |
@@ -28,9 +28,9 @@ Facts that decide the design:
 
 **2. The list comes from the nearest source to the binary.** For a program with `.dep-v0`, the list in the binary. For our programs, `cargo tree --locked -e normal` for each target: the crates that the build links, and the procedural macros, which write code into the program. Crates that only a build script uses are not in the program. For a binary with `.dep-v0`, the file has each crate of the list, also these.
 
-**3. Texts come from the archive on crates.io.** One path for all programs: the checksum from the index, then the archive (`fetch_verified_archive`). A file is a license text or a notice when its name says so, also in a folder of vendored code (`zstd/LICENSE`, `src/vendor/LICENSE`) and each file of a folder `LICENSES` or `.licenses` at the root, but not in the tests or examples of a crate. A license text has more than 200 bytes, as in `images/conda-info.sh`: a shorter one only points to another file. Only a text at the root of the crate is its own license. A text in another folder is for the vendored code there, and never replaces the own one.
+**3. Texts come from the archive on crates.io.** One path for all programs: the checksum from the index, then the archive (`fetch_verified_archive`). A file is a license text or a notice when its name says so, also in a folder of vendored code (`zstd/LICENSE`, `src/vendor/LICENSE`) and each file of a folder `LICENSES` or `.licenses` at the root, but not in the tests or examples of a crate. A license text has more than 200 bytes, as in `images/conda-info.sh`: a shorter one only points to another file. Only a text at the root of the crate, or in `LICENSES` there, is its own license. A text in another folder is for the vendored code there or from an earlier owner, and never replaces the own one.
 
-**4. `crates/inflexa-catalog/license-texts/` has the texts that an archive does not have,** with the commit that each is from. The key is the `repository` and the `license` of `Cargo.toml`, thus a new version needs no change, and a new license stops the command. When upstream has no license file, the text is the standard one, and no notice is made up.
+**4. `crates/inflexa-catalog/license-texts/` has the texts that an archive does not have,** with the commit that each is from. The key is the `repository` and the `license` of `Cargo.toml`, thus a new version needs no change, and a new license stops the command. `notices` of an entry goes into the file and never counts as a license. When upstream has no license file, the text is the standard one, and no notice is made up.
 
 A text under an `AND` expression can have only one of the licenses, and the command does not see that. Read for the four programs on 2026-12-26: the texts of each crate satisfy its complete expression.
 
@@ -48,6 +48,7 @@ A text under an `AND` expression can have only one of the licenses, and the comm
 
 - A notice that is only in the header of a source file is not in the file, for example the one of virtualenv in the scripts of `uv`. That one is in the binary, because the scripts are.
 - An entry of `index.toml` is for each crate of a repository with the same license. A later crate with another owner gets the same text.
+- The license of the root is for each local crate, and the file does not name the local crates one by one. Today this is true: no local crate of the four programs has other terms or MPL-2.0. A local crate that somebody adds later with its own terms passes under the license of the root. The person who adds such a crate adds its text to the folder of the crate.
 - GitHub makes the archive of a tag when it is asked for. If its bytes change, the image build stops at the checksum.
 - The texts of the Rust standard library come from the toolchain that makes the file. The image 0.4.0 comes from Rust 1.101.0 and conda's `uv` from 1.98.1. The crates of the library are the same in these versions, their versions differ. The file names the toolchain of its texts. The release makes the file with the toolchain channel of the build.
 - A pull request that adds a crate without a text to `inflexa-pkg` stops the images on the same pull request, because `inflexa-r-recipes` contains all crates of `inflexa-pkg`. Only a crate that macOS alone uses stops the release and not the pull request. The release then publishes nothing.
@@ -61,10 +62,10 @@ A text under an `AND` expression can have only one of the licenses, and the comm
 | --- | --- | --- | --- | --- |
 | 1 | Each crate of the binary is in the file, for each target | `L` `package_crates`, `binary_crates` | `T` `the_file_has_the_crates_of_each_target`, `the_file_has_the_crates_of_a_binary` | |
 | 2 | A crate from another place than crates.io or the source tree stops the command | `L` `package_crates`, `binary_crates`, `source_texts` | `T` `a_crate_from_another_place_stops_the_command` | K-10 |
-| 3 | Only an own text of a crate proves that it has a license | `L` `is_own_license` | `T` `a_vendored_license_does_not_replace_the_license_of_the_crate`, `a_crate_without_a_license_text_stops_the_command` | K-01, 127-01 |
-| 4 | An entry of `index.toml` obeys rule 3 | `L` `add_missing_texts` | `T` `a_crate_without_a_license_text_stops_the_command` | K-06, 127-02 |
-| 5 | Each vendored license and each notice is in the file | `L` `is_license_file` | `T` `the_file_has_notices_and_vendored_licenses` | K-07, K-08 |
-| 6 | The data in our programs has its license | `L` `source_texts` | `images/check-runtime.sh`, `images/check-provisioner.sh` `check_licenses` | K-04, 127-03 |
+| 3 | Only an own text of a crate proves that it has a license | `L` `is_own_license` | `T` `a_vendored_license_does_not_replace_the_license_of_the_crate`, `a_crate_without_a_license_text_stops_the_command` | K-01, 127-01, K-17 |
+| 4 | An entry of `index.toml` obeys rule 3 | `L` `add_missing_texts` | `T` `a_crate_without_a_license_text_stops_the_command` | K-06, 127-02, K-15 |
+| 5 | Each vendored license and each notice is in the file | `L` `is_license_file` | `T` `the_file_has_notices_and_vendored_licenses` | K-07, K-08, K-16 |
+| 6 | The data in our programs has its license, and no text is empty | `L` `source_texts`, `read_text` | `T` `an_empty_text_stops_the_command`, `images/check-runtime.sh`, `images/check-provisioner.sh` `check_licenses` | K-04, 127-03, 127-07, T-10 |
 | 7 | The Rust library and musl have their notices | `L` `rust_texts`, `license_texts` | `T` `the_file_has_the_data_the_rust_library_and_musl` | |
 | 8 | An error leaves no file, thus no release and no image | `main.rs` `license-texts`, `release.yml` `publish.needs` | `T` `a_failed_command_writes_no_file` | K-10 |
 | 9 | The file in an image is for the version of the program in it | `images/Dockerfile` `inflexa-pkg-licenses`, `provisioner-licenses` | `check_licenses` of the two images, the complete title | K-05, 127-04, S2 |

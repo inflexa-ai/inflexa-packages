@@ -127,7 +127,7 @@ check_licenses() {
   missing="$(docker run --rm --network none "${image}" sh -c '
     texts=/usr/local/share/licenses/inflexa-pkg-licenses.txt
     [ "$(head -n 1 "$texts")" = "License texts of inflexa-pkg $1" ] || echo "inflexa-pkg $1"
-    grep -q "\] crates/inflexa-pkg/src/solve/conda_names/LICENSE$" "$texts" || echo parselmouth
+    sed "/^Crates$/q" "$texts" | grep -q "\] crates/inflexa-pkg/src/solve/conda_names/LICENSE$" || echo parselmouth
     dpkg-query -W -f "\${Package}\n" | while read -r p; do
       [ -s "/usr/share/doc/$p/copyright" ] || echo "$p"
     done

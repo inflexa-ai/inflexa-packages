@@ -1,7 +1,8 @@
 # The license texts of the crates whose archive on crates.io has none, for
 # `inflexa-catalog license-texts`. An entry is for each crate with this
 # `repository` and this `license` in its Cargo.toml. `source` tells where the
-# texts are from. A crate with a choice of licenses has the text of one.
+# texts are from. A crate with a choice of licenses has the text of one. `notices`
+# has the notices of the repository, which never count as the license of a crate.
 
 [[repository]]
 url = "https://github.com/Canop/lazy-regex"
@@ -12,7 +13,8 @@ source = "https://github.com/Canop/lazy-regex/tree/3263b3380ef7ca68f134340a44da8
 [[repository]]
 url = "https://github.com/CycloneDX/cyclonedx-rust-cargo"
 license = "Apache-2.0"
-texts = ["cyclonedx-cyclonedx-rust-cargo.txt", "cyclonedx-cyclonedx-rust-cargo-2.txt"]
+texts = ["cyclonedx-cyclonedx-rust-cargo.txt"]
+notices = ["cyclonedx-cyclonedx-rust-cargo-attribution.txt"]
 source = "https://github.com/CycloneDX/cyclonedx-rust-cargo/tree/e428f26ff89c38233a82c7c7aee066ba5145a1fc"
 
 [[repository]]
@@ -90,7 +92,8 @@ source = "https://github.com/knurling-rs/defmt/tree/bb68a8d45f17c354b538e2aef3d1
 [[repository]]
 url = "https://github.com/nichmor/arwen"
 license = "MIT"
-texts = ["nichmor-arwen.txt", "nichmor-arwen-2.txt"]
+texts = ["nichmor-arwen.txt"]
+notices = ["nichmor-arwen-attribution.txt"]
 source = "https://github.com/nichtmacho/arwen/tree/696351a8c208315b0dfd4a1e5c37288a689ccd2e"
 
 [[repository]]

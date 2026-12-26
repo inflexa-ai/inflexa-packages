@@ -26,8 +26,12 @@ The file SHALL have the license files of the root of the source and of the folde
 - **WHEN** the command runs for `inflexa-pkg`
 - **THEN** the file has the text of `crates/inflexa-pkg/src/solve/conda_names/LICENSE`
 
+#### Scenario: The license of the data is empty
+- **WHEN** a license file of the source, of the Rust standard library, or of musl is empty
+- **THEN** the command exits non-zero and names the file
+
 ### Requirement: A crate without a license text stops the command
-When the archive of a crate has no license text of more than 200 bytes at its root (or in `LICENSES` or `.licenses` there), the command SHALL use the text in `crates/inflexa-catalog/license-texts/` for the `repository` and the `license` of the crate. A license in another folder is for vendored code, and does not count. If there is no text, or the entry gives no such text, the command SHALL name each such crate, exit non-zero, and write no file.
+When the archive of a crate has no license text of more than 200 bytes at its root (or in `LICENSES` there), the command SHALL use the text in `crates/inflexa-catalog/license-texts/` for the `repository` and the `license` of the crate. A license in another folder is for vendored code or for an earlier owner, and does not count. A notice does not count. If there is no text, or the entry gives no such text, the command SHALL name each such crate, exit non-zero, and write no file.
 
 #### Scenario: Two crates have no text
 - **WHEN** two crates have no license text, and `index.toml` has no entry for them

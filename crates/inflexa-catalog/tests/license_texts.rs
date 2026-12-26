@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::thread;
 
 use flate2::Compression;
@@ -162,6 +162,7 @@ impl Fixture {
         let output = Command::new("cargo")
             .arg("generate-lockfile")
             .args(flags)
+            .env("CARGO_HOME", self.path("cargo-home"))
             .current_dir(self.path("app"))
             .output()
             .expect("cargo");
@@ -170,6 +171,18 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Run the command itself, with a `CARGO_HOME` that goes away with the fixture.
+    fn run_command(&self, out: &Path) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"))
+            .args(["license-texts", "--package", "app", "--target", LINUX])
+            .args([Path::new("--source"), &self.path("app")])
+            .args([Path::new("--texts"), &self.path("texts")])
+            .args([Path::new("--out"), out])
+            .env("CARGO_HOME", self.path("cargo-home"))
+            .output()
+            .expect("inflexa-catalog")
     }
 
     async fn run(&self, program: Program) -> inflexa_catalog::Result<String> {
@@ -329,6 +342,7 @@ async fn the_file_has_notices_and_vendored_licenses() {
             ("LICENSE", &license("native")),
             ("NOTICE", "This product has software of somebody."),
             ("zlib/COPYING", "the text of zlib"),
+            ("src/data/zlib-license.txt", "the text of the data"),
             (".licenses/first-owner", "the text of the first owner"),
             ("tests/data/LICENSE", "the text of a test"),
             ("src/license.rs", "// code"),
@@ -340,6 +354,7 @@ async fn the_file_has_notices_and_vendored_licenses() {
         "This product has software of somebody.",
         "the text of zlib",
         "the text of the first owner",
+        "the text of the data",
         "] zlib/COPYING\n",
     ] {
         assert!(text.contains(part), "no {part:?}:\n{text}");
@@ -431,9 +446,27 @@ async fn a_crate_without_a_license_text_stops_the_command() {
         "{error}"
     );
 
-    fixture.write("texts/index.toml", &entry("MIT"));
+    let notice = "texts = []\nnotices = [\"n.txt\"]";
+    fixture.write("texts/n.txt", &license("the notice of b"));
+    fixture.write(
+        "texts/index.toml",
+        &entry("MIT").replace("texts = [\"b.txt\"]", notice),
+    );
+    let error = fixture.run_app(&[LINUX]).await;
+    let error = error.expect_err("only a notice").to_string();
+    assert!(
+        error.contains("silent 1.0.0 has no license text"),
+        "{error}"
+    );
+
+    let texts = "texts = [\"b.txt\"]\nnotices = [\"n.txt\"]";
+    fixture.write(
+        "texts/index.toml",
+        &entry("MIT").replace("texts = [\"b.txt\"]", texts),
+    );
     let text = fixture.run_app(&[LINUX]).await.expect("license texts");
     assert!(text.contains("Copyright (c) the owner of b"), "{text}");
+    assert!(text.contains("Copyright (c) the notice of b"), "{text}");
     let source = "] from https://example.org/a/b/tree/1\n";
     assert_eq!(text.matches(source).count(), 2, "{text}");
 }
@@ -452,15 +485,35 @@ async fn the_index_can_fail_one_time() {
 #[tokio::test]
 async fn a_vendored_license_does_not_replace_the_license_of_the_crate() {
     let mut fixture = Fixture::new();
-    let vendored = license("the vendor");
-    fixture.add_crate("holder", "1.0.0", MIT, &[("src/vendor/LICENSE", &vendored)]);
-    fixture.lock("holder = \"1\"\n");
+    let text = license("somebody");
+    fixture.add_crate("holder", "1.0.0", MIT, &[("src/vendor/LICENSE", &text)]);
+    fixture.add_crate("heir", "1.0.0", MIT, &[(".licenses/first-owner", &text)]);
+    fixture.add_crate("reuse", "1.0.0", MIT, &[("LICENSES/MIT.txt", &text)]);
+    fixture.lock("holder = \"1\"\nheir = \"1\"\nreuse = \"1\"\n");
     let error = fixture.run_app(&[LINUX]).await;
     let error = error.expect_err("no own license").to_string();
-    assert!(
-        error.contains("holder 1.0.0 has no license text"),
-        "{error}"
-    );
+    for name in ["holder", "heir"] {
+        let message = format!("{name} 1.0.0 has no license text");
+        assert!(error.contains(&message), "{error}");
+    }
+    assert!(!error.contains("reuse"), "{error}");
+}
+
+/// Scenario: The license of the data is empty.
+#[tokio::test]
+async fn an_empty_text_stops_the_command() {
+    for path in [
+        "app/data/src/names/LICENSE",
+        "texts/musl.txt",
+        "rust/licenses/MIT.txt",
+    ] {
+        let fixture = Fixture::new();
+        fixture.lock("");
+        fixture.write(path, " \n");
+        let error = fixture.run_app(&[LINUX]).await;
+        let error = error.expect_err(path).to_string();
+        assert!(error.contains(&format!("{path} is empty")), "{error}");
+    }
 }
 
 /// Scenario: Two crates have no text (there is no file).
@@ -472,13 +525,7 @@ fn a_failed_command_writes_no_file() {
         "[package]\nname = \"other\"\nversion = \"1.0.0\"\n",
     );
     let out = fixture.path("licenses.txt");
-    let output = Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"))
-        .args(["license-texts", "--package", "app", "--target", LINUX])
-        .args([Path::new("--source"), &fixture.path("app")])
-        .args([Path::new("--texts"), &fixture.path("texts")])
-        .args([Path::new("--out"), &out])
-        .output()
-        .expect("inflexa-catalog");
+    let output = fixture.run_command(&out);
     let error = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{error}");
     assert!(
@@ -505,6 +552,8 @@ async fn a_crate_from_another_place_stops_the_command() {
             "user.name=t",
             "-c",
             "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "-qm",
             "t",
@@ -519,8 +568,9 @@ async fn a_crate_from_another_place_stops_the_command() {
     let url = format!("file://{}", fixture.path("forked").display());
     // `cargo --offline` refuses the first clone of a repository.
     fixture.lock_with(&format!("forked = {{ git = \"{url}\" }}\n"), &[]);
-    let error = fixture.run_app(&[LINUX]).await;
-    let error = error.expect_err("a crate from git").to_string();
+    let output = fixture.run_command(&fixture.path("licenses.txt"));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
     assert!(error.contains("is not from crates.io"), "{error}");
 
     let binary = fixture.path("binary");
