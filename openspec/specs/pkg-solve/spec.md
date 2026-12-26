@@ -65,7 +65,7 @@ The conflict SHALL give:
 
 A hint is never false, because `solve` ran it. The chain and the reason help a person, and they carry no such promise. Each hint SHALL come only from a complete solve with the request in the section that the hint names, for each platform. That solve SHALL have the same input as a solve of a `project.toml` with the request in that section, also the order of the requests. When that solve fails for any reason, the hint SHALL be null, and the conflict and its exit code SHALL stay.
   1. When the chain of a conda conflict has one request of the project, and `tools` solves with that request beside its other requests, the hint SHALL name `[tools.dependencies]`. A package that depends on `python` or `python_abi` SHALL not get this hint.
-  2. When the chain of a PyPI conflict has one request of the project, the base has that package from conda, and the environment solves with the request in its conda section, the hint SHALL name `[dependencies]` (`[envs.<name>.dependencies]` in a named environment, with quotation marks around a name that has a dot). Conda SHALL give the same Python package in that solve.
+  2. When the chain of a PyPI conflict has one request of the project, and the environment solves with the request in its conda section, the hint SHALL name `[dependencies]` (`[envs.<name>.dependencies]` in a named environment, with quotation marks around a name that has a dot). The conda request SHALL name the conda package of the base that gives the Python package, or, when the base of no platform has one, the conda package with the name of the PyPI package. Conda SHALL give the same Python package in that solve. The requirement `A Python package comes from conda or from PyPI, and never from the two` states which Python packages a conda package gives. When the base has no such package, that solve SHALL drop no package of the base, and the hint SHALL not say that conda gives the requested project. A PyPI request with extras SHALL get no such hint.
   3. When the chain has two or more requests of the project, and an environment with only one of them solves, the hint SHALL name that request and `[envs.<name>.dependencies]` or `[envs.<name>.pypi-dependencies]`. An exact pin SHALL come before another request, then the order of the chain SHALL decide. `solve` SHALL try at most four requests. A conflict of `tools` SHALL not get this hint.
 
 When the query for the other versions of the requested packages fails, `chain` SHALL list each request of the project, and `reason` SHALL say that the chain is not minimal.
@@ -143,6 +143,22 @@ When the `tools` environment resolves an R package, the conflict SHALL name the 
 #### Scenario: A PyPI request against a conda package gets a hint
 - **WHEN** conda gives `numpy` in version `2.1.0`, a channel of `default` has `numpy 2.4.0`, and `[pypi-dependencies]` requests `numpy >=2.3`
 - **THEN** `solve --json` exits `3`, and `hint` names `numpy >=2.3` and `[dependencies]`
+
+#### Scenario: A PyPI package with no wheel gets the hint of its conda package
+- **WHEN** the package index has no usable wheel of `no-wheel`, the base has no conda package that gives it, a channel of `default` has the Python package `no-wheel`, and `[pypi-dependencies]` requests `no-wheel`
+- **THEN** `solve --json` exits `3`, and `hint` names `no-wheel` and `[dependencies]`
+
+#### Scenario: A conda package that needs a drop gives no hint
+- **WHEN** the package index has no usable wheel of `needs-drop`, and the conda package `needs-drop` solves only when `solve` drops a package of the base
+- **THEN** `solve --json` exits `3`, and `hint` is null
+
+#### Scenario: The conda package of the base has priority over the same name
+- **WHEN** the base has `lib 1.0.0` from the conda package `conda-lib`, a channel of `default` has `conda-lib 2.0.0` and another conda package `lib 2.0.0`, and `[pypi-dependencies]` requests `lib >=2`
+- **THEN** `hint` names `conda-lib >=2` and `[dependencies]`
+
+#### Scenario: A conda package of the same name that is no Python package gives no hint
+- **WHEN** the package index has no usable wheel of `no-python`, and the conda package `no-python` of a channel does not depend on Python
+- **THEN** `solve --json` exits `3`, and `hint` is null
 
 #### Scenario: A request that solves alone gets the hint of a named environment
 - **WHEN** the chain has the pin `legacy-pkg ==1.0.0` and `numpy >=2.3`, and each one solves alone
