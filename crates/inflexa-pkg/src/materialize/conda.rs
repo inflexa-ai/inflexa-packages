@@ -874,6 +874,13 @@ pub(crate) async fn link_cached_conda_package(
     python_info: Option<&PythonInfo>,
     needs_no_other_mount: bool,
 ) -> Result<(LinkMode, u64)> {
+    let mut preflight = preflight;
+    let folders = make_empty_folders(
+        target_prefix,
+        &preflight.index_json,
+        &mut preflight.paths_json,
+        python_info,
+    )?;
     let sample_file = preflight.package_dir.join(IndexJson::package_path());
     let strategy = probe_link_strategy(&sample_file, target_prefix.path())?;
     let mode = if needs_no_other_mount && strategy == LinkStrategy::Symlink {
@@ -885,7 +892,7 @@ pub(crate) async fn link_cached_conda_package(
     let mut copied_executable_bytes = 0u64;
 
     if mode == LinkMode::Symlink {
-        let (paths, copied) = link_conda_cross_fs(
+        let (mut paths, copied) = link_conda_cross_fs(
             record,
             preflight,
             target_prefix,
@@ -894,6 +901,7 @@ pub(crate) async fn link_cached_conda_package(
             python_info,
         )?;
         copied_executable_bytes = copied;
+        paths.extend(folders);
 
         write_prefix_record(
             target_prefix,
@@ -937,6 +945,8 @@ pub(crate) async fn link_cached_conda_package(
         {
             append_atomic_python_entry_points(target_prefix, &link_json, py_info, &mut paths)?;
         }
+
+        paths.extend(folders);
 
         let link_type = if mode == LinkMode::Copy {
             LinkType::Copy
@@ -1017,9 +1027,16 @@ pub(crate) async fn unpack_and_link_custom_conda(
     )?;
     let link_json = validated.link_json;
     let is_noarch_python = validated.index_json.noarch.is_python();
+    let mut paths_json = validated.paths_json;
+    let folders = make_empty_folders(
+        target_prefix,
+        &validated.index_json,
+        &mut paths_json,
+        python_info,
+    )?;
 
     let options = InstallOptions {
-        paths_json: Some(validated.paths_json),
+        paths_json: Some(paths_json),
         index_json: Some(validated.index_json),
         link_json: empty_python_link_json_override(is_noarch_python),
         allow_symbolic_links: Some(true),
@@ -1047,6 +1064,7 @@ pub(crate) async fn unpack_and_link_custom_conda(
     {
         append_atomic_python_entry_points(target_prefix, &link_json, py_info, &mut paths)?;
     }
+    paths.extend(folders);
 
     let canonical_archive =
         fs::canonicalize(&custom.archive_path).unwrap_or_else(|_| custom.archive_path.clone());
@@ -1062,6 +1080,45 @@ pub(crate) async fn unpack_and_link_custom_conda(
     )?;
 
     Ok(())
+}
+
+/// Make the empty folders of a package, and take their entries out of `paths_json`: `link_package` of
+/// `rattler` copies each entry that is no link as a file, which fails for a folder.
+fn make_empty_folders(
+    target_prefix: &Prefix,
+    index_json: &IndexJson,
+    paths_json: &mut PathsJson,
+    python_info: Option<&PythonInfo>,
+) -> Result<Vec<prefix_record::PathsEntry>> {
+    let python_info = python_info.filter(|_| index_json.noarch.is_python());
+    let is_folder = |entry: &mut PathsEntry| entry.path_type == PathType::Directory;
+    let folders = paths_json.paths.extract_if(.., is_folder);
+    folders
+        .map(|entry| {
+            let relative_path = match python_info {
+                Some(python_info) => python_info
+                    .get_python_noarch_target_path(&entry.relative_path)
+                    .into_owned(),
+                None => entry.relative_path,
+            };
+            let folder = target_prefix.path().join(&relative_path);
+            fs::create_dir_all(&folder).map_err(|source| PkgError::Io {
+                path: folder.display().to_string(),
+                source,
+            })?;
+            Ok(prefix_record::PathsEntry {
+                relative_path,
+                original_path: None,
+                path_type: prefix_record::PathType::Directory,
+                no_link: entry.no_link,
+                sha256: entry.sha256,
+                sha256_in_prefix: None,
+                size_in_bytes: entry.size_in_bytes,
+                file_mode: None,
+                prefix_placeholder: None,
+            })
+        })
+        .collect()
 }
 
 fn link_conda_cross_fs(
@@ -1140,26 +1197,10 @@ fn link_conda_cross_fs(
 
         match entry.path_type {
             PathType::Directory => {
-                let full_dir = target_prefix.path().join(&dest_rel);
-                fs::create_dir_all(&full_dir).map_err(|source| PkgError::Io {
-                    path: full_dir.display().to_string(),
-                    source,
-                })?;
-                installed_paths.push(prefix_record::PathsEntry {
-                    relative_path: dest_rel,
-                    original_path: if is_clobber {
-                        Some(computed_path)
-                    } else {
-                        None
-                    },
-                    path_type: prefix_record::PathType::Directory,
-                    no_link: entry.no_link,
-                    sha256: entry.sha256,
-                    sha256_in_prefix: None,
-                    size_in_bytes: entry.size_in_bytes,
-                    file_mode: None,
-                    prefix_placeholder: None,
-                });
+                return Err(PkgError::Materialize(format!(
+                    "`make_empty_folders` left the folder `{}`",
+                    entry.relative_path.display()
+                )));
             }
             PathType::SoftLink => {
                 if let Some(installed) = link_entry_via_rattler(
