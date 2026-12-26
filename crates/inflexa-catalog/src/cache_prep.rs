@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -32,8 +31,8 @@ use crate::build_channels::BuildChannels;
 use crate::dag_common::{
     VALID_SUBDIRS, build_http_client, is_safe_filename, is_valid_platform, is_valid_subdir,
     normalize_channel_url, parse_conda_archive_filename, parse_conda_version, parse_recipe_header,
-    redact_channel_url, set_mode_0600, set_mode_0644, sha256_file, substitute_recipe_context,
-    url_filename, yaml_scalar_to_string,
+    redact_channel_url, set_mode_0644, sha256_file, substitute_recipe_context, url_filename,
+    yaml_scalar_to_string,
 };
 use crate::dag_plan::{BUILD_ORDER_FILE, MAX_RECIPE_BYTES, read_build_order};
 use crate::lock::MAX_LOCK_BYTES;
@@ -2896,56 +2895,4 @@ pub fn check_gate_json(kind: &str, json_path: &Path, enforce_share: bool) -> Res
             "unknown --kind {other:?} (expected extract, materialize, elf-audit, or load-check)"
         ))),
     }
-}
-
-/// Write `0600` `RATTLER_AUTH_FILE` JSON from `AUTH_BUCKET`/`AUTH_KEY`/`AUTH_SECRET` env vars.
-pub fn write_s3_auth_from_env(out_path: &Path) -> Result<()> {
-    let bucket = std::env::var("AUTH_BUCKET")
-        .map_err(|_| CatalogError::Dag("AUTH_BUCKET env var must be set".to_string()))?;
-    let key = std::env::var("AUTH_KEY")
-        .map_err(|_| CatalogError::Dag("AUTH_KEY env var must be set".to_string()))?;
-    let secret = std::env::var("AUTH_SECRET")
-        .map_err(|_| CatalogError::Dag("AUTH_SECRET env var must be set".to_string()))?;
-
-    let doc = serde_json::json!({
-        bucket: {
-            "S3Credentials": {
-                "access_key_id": key,
-                "secret_access_key": secret,
-            }
-        }
-    });
-    let body = serde_json::to_string(&doc)
-        .map_err(|err| CatalogError::Dag(format!("failed serializing auth.json: {err}")))?;
-    // KF49 / TF19 / KF55 / CF57 / TF20: create only missing parent dirs with mode 0700 (never
-    // mutating an existing directory's permissions) and write secrets only to a mode-0600 tempfile
-    // before atomic persist so no world-readable window ever exists.
-    let parent = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    create_dir_all_with_mode(parent, 0o700)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".rattler-auth-")
-        .tempfile_in(parent)
-        .map_err(|source| CatalogError::Io {
-            path: parent.display().to_string(),
-            source,
-        })?;
-    set_mode_0600(tmp.path())?;
-    tmp.as_file_mut()
-        .write_all(format!("{body}\n").as_bytes())
-        .map_err(|source| CatalogError::Io {
-            path: tmp.path().display().to_string(),
-            source,
-        })?;
-    tmp.as_file_mut()
-        .flush()
-        .map_err(|source| CatalogError::Io {
-            path: tmp.path().display().to_string(),
-            source,
-        })?;
-    persist_atomic(tmp, out_path)?;
-    set_mode_0600(out_path)?;
-    Ok(())
 }

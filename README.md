@@ -339,7 +339,7 @@ scripts/dag-ci/test.sh \
 - `scripts/dag-ci/build.sh` compiles absent recipes in topological waves inside one ephemeral `provisioner` container per recipe with a read-only archive cache. It validates outputs through `inflexa-pkg extract` and reports a reproducibility finding without overwrite when an archive already exists with a different `sha256`. `linux-aarch64` does a SHA-256 check of each `noarch` handoff archive before it builds.
 - `scripts/dag-ci/gate.sh` builds PyPI sdists fresh in throwaway `provisioner` containers and unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `load-check`, and `compare-ldd.py` inside offline `runtime`. The two checks accept only the rows of `--exceptions`, and one run shows the failures of all checks. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.
 - `inflexa-catalog check-build-paths` is a check of `gate.sh packages`. It reads the compiled R objects of each built package, and fails when an object holds a path of the build machine. It does not run in a user install (`inflexa-pkg install`).
-- `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes, and stops when a package has no source. Then it writes the source of each package and `README.txt`, and after them it runs write-once `rattler-build publish` and ETag-locked `rattler-index s3`. With `--publish-mode dry-run` it needs no credentials, and prints each object that a publication writes.
+- `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes, and stops when a package has no source. Then it writes the source of each package and `README.txt`, after them the packages, and at the end the index with ETag-locked `rattler-index s3`. It writes each source and each package one time and makes three attempts. If a run stops, start the same run again with "Re-run failed jobs" in one day. It continues after the objects that are there. With `--publish-mode dry-run` it needs no credentials, and prints each object that a publication writes.
 - `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of sharded repodata and anonymous write rejection, and runs anonymous `pixi install` for the exact new build.
 
 `.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `sources`, `precheck`, `build-amd64`, `build-arm64` or `build-arm64-now`, `passed-gates`, `catalog-gate-amd64`, `catalog-gate-arm64`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), `smoke-live`, and `acceptance`. A `dry-run` dispatch runs `publish-dry-run` in place of `publish`. When the plan has a new `noarch` package, `build-arm64` waits for `build-amd64`. When it has none, `build-arm64-now` builds `linux-aarch64` at the same time as `build-amd64`. A catalog gate does not do its checks again when a dispatch passed the full gate with the same inputs in the last 30 days, and its summary names that run. `r-sources.toml`, `r-lock.json`, and the documents are not inputs of the gate. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary. A failed package gate also does not stop a `dry-run` dispatch: the job uploads its packages and then fails, and the later jobs run.
@@ -362,13 +362,22 @@ The channel gives the source of each package next to the package. In the URL, re
 
 `inflexa-catalog fetch-sources` gets the sources. For an R package of CRAN or Bioconductor, the source is the archive of `r-lock.json`, byte for byte. For a package of a git repository, it is an archive with each file of the pinned commit. The recipe and its patches are in `info/recipe/` of the package.
 
-### The channel has another source
+### The channel has other bytes
 
-`publish.sh` never writes over a source. If the channel has the object already with other bytes, the run stops before the first package and names the object. This can occur only after a run stopped between the sources and the packages: then the pinned commit of the package changed but its version did not, or an update of the `tar` or `zlib-rs` crate changed the archive of a git source. The message gives the key of the source in the bucket, `<key>.source.tar.gz`. In a test publication, the key starts with the test prefix. Do these steps:
+`publish.sh` never writes over a source or a package. If the channel has the object already with other bytes, the run starts no other upload, stops before the index, and names the key of the object in the bucket. In a test publication, the key starts with the test prefix.
+
+This can occur only after a run that stopped before the end of its index, when a new run builds the packages again. A new build has other bytes. "Re-run failed jobs" of the stopped run has the same bytes, thus use it when its artifacts are there (1 day).
+
+If the object is a package, `<key>.conda`, its source is in the channel too:
+
+- For production, dispatch `.github/workflows/channel-index.yml`. Then each package of the bucket is in the index, from each run that stopped. Dispatch the publication again. It builds only the packages that are absent.
+- For a test publication, use a new test prefix.
+
+If the object is a source, `<key>.source.tar.gz`, then the pinned commit of the package changed but its version did not, or an update of the `tar` or `zlib-rs` crate changed the archive of a git source. Do these steps:
 
 1. Make sure that no run of `packages.yml` publishes. Start no publication before the last step.
 2. Look for the object `<key>.conda` in the bucket itself. Use the complete key, with the test prefix.
-3. If the package is there, do not change its source. The package is not in the index. For production, dispatch `.github/workflows/channel-index.yml`, and then dispatch the publication again. For a test publication, use a new test prefix.
+3. If the package is there, do not change its source. Do the steps for a package.
 4. If the package is not there, no person can have it. Delete `<key>.source.tar.gz` in the bucket. Then dispatch the publication again.
 
 ## Contribute

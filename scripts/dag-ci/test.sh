@@ -158,7 +158,7 @@ r_bool = run_assert({**base, "copied_executable_bytes": True, "prefix_bytes": 10
 assert r_bool.returncode != 0 and "invalid integer" in r_bool.stderr, r_bool.stderr
 PY
 
-# Ensure SHA-256-locked rattler-build and rattler-index are available (zero chmod 0777, TF9/TF11).
+# Ensure SHA-256-locked rattler-index is available (zero chmod 0777, TF9/TF11).
 if [[ -z "${publish_tools_dir}" ]]; then
   publish_tools_dir="${tmp_root}/publish-tools"
   mkdir -p -- "${publish_tools_dir}"
@@ -183,7 +183,6 @@ if [[ -z "${publish_tools_dir}" ]]; then
       '
   fi
 fi
-rattler_build_bin="${publish_tools_dir}/.pixi/envs/default/bin/rattler-build"
 rattler_index_bin="${publish_tools_dir}/.pixi/envs/default/bin/rattler-index"
 
 gate_bin_args=(--inflexa-catalog-bin "${inflexa_catalog_bin}")
@@ -2110,7 +2109,7 @@ write_sources "${pub_sources}" dag-base-1.0.0 dag-mid-1.0.0 dag-top-1.0.0 dag-in
 pub_source_args=(--sources-dir "${pub_sources}" --sources-manifest "$(sha256_of "${pub_sources}.sha256"):${pub_sources}.sha256")
 
 # Helper to run publish.sh against MinIO + strict_s3_proxy on Linux natively or inside Linux container on macOS.
-# The last value of a flag wins, thus a case can give other sources or another --rattler-build.
+# The last value of a flag wins, thus a case can give other sources.
 publish_secret_key="${TEST_SECRET_KEY}"
 proxy_log="${tmp_root}/proxy.jsonl"
 proxy_faults="${tmp_root}/proxy-faults"
@@ -2138,7 +2137,6 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       bash "${SCRIPT_DIR}/publish.sh" s3-local \
         "${pub_source_args[@]}" \
         --inflexa-catalog "${inflexa_catalog_linux_bin}" \
-        --rattler-build "${rattler_build_bin}" \
         --rattler-index "${rattler_index_bin}" \
         "$@"
   }
@@ -2175,7 +2173,6 @@ else
       bash /dag-ci/publish.sh s3-local \
         "${pub_source_args[@]}" \
         --inflexa-catalog /usr/local/bin/inflexa-catalog \
-        --rattler-build "${rattler_build_bin}" \
         --rattler-index "${rattler_index_bin}" \
         "$@"
   }
@@ -2327,6 +2324,19 @@ if [[ -s "${proxy_log}" ]]; then
   exit 1
 fi
 
+# assert_index_only <prefix>: the run wrote the note and the index of each subdir, and no package and no source.
+assert_index_only() {
+  python3 -I - "${proxy_log}" "/${TEST_BUCKET}/$1/" <<'PY'
+import json, sys
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+puts = {e["path"].removeprefix(sys.argv[2]) for e in entries if e["method"] == "PUT"}
+index = {f"{s}/{f}" for s in ("noarch", "linux-64", "linux-aarch64") for f in ("repodata.json", "repodata.json.zst", "repodata_shards.msgpack.zst")}
+# rattler-index also writes an empty object for each folder.
+assert {p for p in puts if "/shards/" not in p and not p.endswith("/")} == {"README.txt", *index}, puts
+PY
+}
+
 # A dry run needs no credentials, and prints each object that a publication writes.
 env -u R2_BUCKET -u R2_ACCOUNT_ID -u S3_ACCESS_KEY_ID -u S3_SECRET_ACCESS_KEY -u S3_ENDPOINT_URL \
   bash "${SCRIPT_DIR}/publish.sh" r2 --publish-mode dry-run --prefix ci-smoke/run1 \
@@ -2343,7 +2353,7 @@ assert sorted(printed[:3]) == sorted(sources) and printed[3] == "ci-smoke/run1/R
 assert sorted(printed[4:]) == archives, printed
 PY
 
-# KF19: Empty manifest exits 0 with zero S3 writes.
+# KF19: An empty manifest writes no package and no source. It writes the note and the index.
 empty_pub_dir="${tmp_root}/pub-empty-pkgs"
 mkdir -p "${empty_pub_dir}"
 empty_pub_manifest="${tmp_root}/pub-empty.sha256"
@@ -2357,11 +2367,7 @@ run_publish_s3_local \
   --prefix ci-smoke/empty \
   --packages-dir "${empty_pub_dir}" \
   --manifest "${empty_pub_sha}:${empty_pub_manifest}"
-if [[ -s "${proxy_log}" ]]; then
-  echo "error: empty-manifest publish leaked S3 requests:" >&2
-  cat "${proxy_log}" >&2
-  exit 1
-fi
+assert_index_only ci-smoke/empty
 
 # KF19: Positive `--publish-mode production` (bucket root, no --prefix) against local MinIO + strict proxy.
 prod_pkgs="${tmp_root}/pub-prod-pkgs"
@@ -2410,6 +2416,7 @@ if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/source-403.log" 2>&1; t
 fi
 publish_secret_key="${TEST_SECRET_KEY}"
 grep -q "the upload of ci-smoke/crash/noarch/dag-mid-.*\.source\.tar\.gz failed (HTTP 403)" "${tmp_root}/source-403.log"
+grep -q "the store refused ci-smoke/crash/noarch/dag-mid-.*\.source\.tar\.gz: SignatureDoesNotMatch$" "${tmp_root}/source-403.log"
 assert_no_package_put "a package went up after a refused source"
 
 # A note that the store refuses also stops it. One source loses its answer, and one gets HTTP 503: a second request is
@@ -2435,10 +2442,19 @@ assert_no_package_put "a package went up after a source without a comparison"
 
 # A run that stops between the sources and the packages leaves only sources. The next run takes them.
 : > "${proxy_log}"
-if run_publish_s3_local "${crash_args[@]}" --rattler-build /bin/false >"${tmp_root}/crash.log" 2>&1; then
+echo "PUT .conda 403 99" > "${proxy_faults}"
+if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/crash.log" 2>&1; then
   echo "error: the stopped publication must fail" >&2; exit 1
 fi
-assert_no_package_put "the stopped publication wrote a package"
+rm -f -- "${proxy_faults}"
+grep -q "the upload of ci-smoke/crash/noarch/dag-mid-.*\.conda failed (HTTP 403)" "${tmp_root}/crash.log"
+python3 -I - "${proxy_log}" <<'PY'
+import json, sys
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+packages = [e["status"] for e in entries if e["path"].endswith(".conda")]
+assert packages == [403] * 3 and not [e for e in entries if "repodata" in e["path"] or "/shards/" in e["path"]], entries
+PY
 
 # A stored source with other bytes stops the run, which names the object.
 write_sources "${tmp_root}/new-sources" dag-mid-1.0.0 dag-top-1.0.0
@@ -2454,8 +2470,122 @@ fi
 grep -q "error: ci-smoke/crash/${native_platform}/dag-base-.*\.source\.tar\.gz is in the channel already with other bytes" "${tmp_root}/other-bytes.log"
 assert_no_package_put "a package went up after a stored source with other bytes"
 
+# One package gets HTTP 503 at each attempt, and one loses its answer. The run sends each other package, does not touch
+# the index, and tells how to continue.
+: > "${proxy_log}"
+printf '%s\n' "PUT $(awk '/\/dag-mid-/ { print $2 }' "${pub1_manifest}") 503 3" \
+  "PUT $(awk '/\/dag-top-/ { print $2 }' "${pub1_manifest}") reset 1" > "${proxy_faults}"
+if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/package-503.log" 2>&1; then
+  echo "error: an absent package must stop the publication" >&2; exit 1
+fi
+rm -f -- "${proxy_faults}"
+[[ "$(grep -c "\.source\.tar\.gz is in the channel already$" "${tmp_root}/package-503.log")" -eq 3 ]]
+[[ "$(grep -c "\.conda is in the channel already$" "${tmp_root}/package-503.log")" -eq 1 ]]
+[[ "$(grep "^error: the upload" "${tmp_root}/package-503.log")" == "error: the upload of ci-smoke/crash/noarch/dag-mid-"*".conda failed (HTTP 503)" ]]
+grep -q '"Re-run failed jobs" of the workflow run' "${tmp_root}/package-503.log"
+python3 -I - "${proxy_log}" <<'PY'
+import json, sys
+from collections import Counter
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+puts = Counter((e["path"].rsplit("/", 1)[1].rsplit("-", 2)[0], e["status"]) for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda"))
+assert puts == {("dag-base", 200): 1, ("dag-mid", 503): 3, ("dag-top", 200): 1, ("dag-top", 412): 1}, puts
+assert not [e for e in entries if "repodata" in e["path"] or "/shards/" in e["path"]], entries
+PY
+
+# The same publication again takes the packages that are there, and finishes.
+: > "${proxy_log}"
 run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/after-crash.log"
-[[ "$(grep -c "\.source\.tar\.gz is in the channel already$" "${tmp_root}/after-crash.log")" -eq 3 ]]
+[[ "$(grep -c "\.conda is in the channel already$" "${tmp_root}/after-crash.log")" -eq 2 ]]
+python3 -I - "${proxy_log}" "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/crash" "${pub1_manifest}" <<'PY'
+import hashlib, json, sys, urllib.request
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+stored = [e["path"].rsplit("/", 1)[1] for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda") and e["status"] == 200]
+assert len(stored) == 1 and stored[0].startswith("dag-mid-"), stored
+get = lambda key: urllib.request.urlopen(f"{sys.argv[2]}/{key}", timeout=15).read()
+manifest = {rel: digest for digest, rel in (l.split("  ") for l in Path(sys.argv[3]).read_text(encoding="utf-8").splitlines())}
+indexed = {f"{s}/{f}": r["sha256"] for s in ("noarch", "linux-64", "linux-aarch64") for f, r in json.loads(get(f"{s}/repodata.json"))["packages.conda"].items()}
+assert indexed == manifest and all(hashlib.sha256(get(rel)).hexdigest() == d for rel, d in manifest.items()), (indexed, manifest)
+PY
+
+# An index that stops before the shards leaves the old shards beside a new repodata.json. The next run has nothing to
+# upload, and it repairs the shards.
+native_only() {
+  local dir="${tmp_root}/$1" archive
+  mkdir -p "${dir}/${native_platform}"
+  for archive in "${@:2}"; do
+    cp -- "${pub1_pkgs}/${native_platform}/${archive}"-*.conda "${dir}/${native_platform}/"
+    grep "/${archive}-" "${pub1_manifest}"
+  done > "${dir}.sha256"
+}
+native_only shards-old dag-base
+native_only shards-new dag-base dag-top
+publish_shards() {
+  run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/shards --packages-dir "${tmp_root}/$1" \
+    --manifest "$(sha256_of "${tmp_root}/$1.sha256"):${tmp_root}/$1.sha256" \
+    --channel "http://127.0.0.1:$([[ "$(uname -s)" == "Linux" ]] && echo "${minio_port}" || echo 9000)/${TEST_BUCKET}/ci-smoke/shards"
+}
+shards_size() {
+  curl -sS --fail "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/shards/${native_platform}/repodata_shards.msgpack.zst" | wc -c
+}
+publish_shards shards-old >"${tmp_root}/first-shards.log" 2>&1
+old_shards="$(shards_size)"
+echo "PUT ${native_platform}/repodata_shards.msgpack.zst 403 99" > "${proxy_faults}"
+if publish_shards shards-new >"${tmp_root}/old-shards.log" 2>&1; then
+  echo "error: an index without its shards must stop the publication" >&2; exit 1
+fi
+rm -f -- "${proxy_faults}"
+grep -q '"Re-run failed jobs" of the workflow run' "${tmp_root}/old-shards.log"
+[[ "$(shards_size)" -eq "${old_shards}" ]]
+publish_shards shards-new >"${tmp_root}/new-shards.log" 2>&1
+grep -q "uploading 0 verified .conda archive" "${tmp_root}/new-shards.log"
+# The index of the shards has a SHA-256 for each package, which no compression makes smaller.
+[[ "$(shards_size)" -ge "$((old_shards + 32))" ]]
+
+# A new build after a stopped run meets a package with other bytes. It stops before it sends each of its other packages,
+# and it does not advise to run it again. The files with the credentials are private.
+cat > "${tmp_root}/fake-index" <<'SH'
+#!/usr/bin/env bash
+stat -c '%a %n' "${PUBLISH_TMP_DIR}" "${PUBLISH_CURL_CONFIG}"
+SH
+chmod 0755 "${tmp_root}/fake-index"
+for build in stopped new; do
+  mkdir -p "${tmp_root}/conflict-${build}/noarch"
+  for n in $(seq 100 199); do
+    echo "package ${n}, the ${build} build" > "${tmp_root}/conflict-${build}/noarch/conflict${n}-1.0.0-0.conda"
+    [[ "${build}" == "new" ]] || break
+  done
+  (cd "${tmp_root}/conflict-${build}" && for rel in noarch/*.conda; do printf '%s  %s\n' "$(sha256_of "${rel}")" "${rel}"; done) \
+    > "${tmp_root}/conflict-${build}.sha256"
+done
+# shellcheck disable=SC2046 # One word for each package.
+write_sources "${tmp_root}/conflict-sources" $(seq -f 'conflict%g-1.0.0' 100 199)
+publish_conflict() {
+  run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/conflict --packages-dir "${tmp_root}/conflict-$1" \
+    --manifest "$(sha256_of "${tmp_root}/conflict-$1.sha256"):${tmp_root}/conflict-$1.sha256" --rattler-index "${tmp_root}/fake-index" \
+    --sources-dir "${tmp_root}/conflict-sources" \
+    --sources-manifest "$(sha256_of "${tmp_root}/conflict-sources.sha256"):${tmp_root}/conflict-sources.sha256"
+}
+publish_conflict stopped >"${tmp_root}/conflict-stopped.log" 2>&1
+private_dir="$(sed -n 's/^700 //p' "${tmp_root}/conflict-stopped.log" | head -n 1)"
+[[ -n "${private_dir}" && ! -e "${private_dir}" ]]
+grep -q "^600 ${private_dir}/curl.conf$" "${tmp_root}/conflict-stopped.log"
+: > "${proxy_log}"
+if publish_conflict new >"${tmp_root}/conflict-new.log" 2>&1; then
+  echo "error: a stored package with other bytes must stop the publication" >&2; exit 1
+fi
+grep -q "^error: ci-smoke/conflict/noarch/conflict100-1.0.0-0.conda is in the channel already with other bytes" "${tmp_root}/conflict-new.log"
+if grep -q "Re-run failed jobs" "${tmp_root}/conflict-new.log"; then
+  echo "error: the same publication cannot continue after other bytes" >&2; exit 1
+fi
+python3 -I - "${proxy_log}" <<'PY'
+import json, sys
+from pathlib import Path
+entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
+packages = [e for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda")]
+assert 0 < len(packages) < 60, f"{len(packages)} of 100 packages went up after the conflict"
+PY
 : > "${proxy_log}"
 
 # Phase 2 positive publish #1 into `test-prefix` (`ci-smoke/run1`) with matching `--plan` (CF12).
@@ -2513,21 +2643,30 @@ for subdir in ("noarch", "linux-64", "linux-aarch64"):
 assert sorted(indexed) == sorted(archives), indexed
 PY
 
-# Write-once duplicate check: re-publishing identical archives without --force MUST fail with HTTP 412!
+# A package with other bytes than the stored one stops the run, which names it. The stored bytes and the index stay.
+other_pkgs="${tmp_root}/other-pkgs"
+cp -R "${pub1_pkgs}" "${other_pkgs}"
+other_rel="$(awk '/\/dag-mid-/ { print $2 }' "${pub1_manifest}")"
+printf 'other bytes' >> "${other_pkgs}/${other_rel}"
+awk -v rel="${other_rel}" -v sha256="$(sha256_of "${other_pkgs}/${other_rel}")" '$2 == rel { $1 = sha256 } { print $1 "  " $2 }' \
+  "${pub1_manifest}" > "${tmp_root}/other-pkgs.sha256"
 : > "${proxy_log}"
 if run_publish_s3_local \
   --publish-mode test-prefix \
   --prefix ci-smoke/run1 \
-  --packages-dir "${pub1_pkgs}" \
-  --manifest "${pub1_manifest_sha}:${pub1_manifest}" >"${tmp_root}/dup.log" 2>&1; then
-  echo "error: duplicate write-once publish unexpectedly succeeded" >&2
+  --packages-dir "${other_pkgs}" \
+  --manifest "$(sha256_of "${tmp_root}/other-pkgs.sha256"):${tmp_root}/other-pkgs.sha256" >"${tmp_root}/dup.log" 2>&1; then
+  echo "error: a stored package with other bytes must stop the publication" >&2
   exit 1
 fi
-python3 -I - "${proxy_log}" <<'PY'
-import json, sys
+[[ "$(grep "^error: ci-smoke" "${tmp_root}/dup.log")" == "error: ci-smoke/run1/${other_rel} is in the channel already with other bytes"* ]]
+python3 -I - "${proxy_log}" "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/run1/${other_rel}" "${pub1_pkgs}/${other_rel}" <<'PY'
+import json, sys, urllib.request
 from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
-assert any(e["method"] == "PUT" and e["path"].endswith(".conda") and e["status"] == 412 for e in entries), entries
+puts = [(e["path"], e["status"]) for e in entries if e["method"] == "PUT" and not e["path"].endswith((".source.tar.gz", "README.txt"))]
+assert len(puts) == 3 and all(p.endswith(".conda") and status == 412 for p, status in puts), puts
+assert urllib.request.urlopen(sys.argv[2], timeout=15).read() == Path(sys.argv[3]).read_bytes()
 PY
 
 # Incremental second publish: add a 4th package `dag-inc.pkg` (dotted name matching R packages like
@@ -2814,7 +2953,7 @@ PY
 
 # CF55 end-to-end unlocked all-reconciled publish + smoke-install test:
 # Empty new-build manifest + `manifest-reconciled.sha256` from `build.sh` (NO `--plan`) ->
-# `publish.sh` confirms reconciled digest against live MinIO, sends ZERO PUTs, writes
+# `publish.sh` confirms reconciled digest against live MinIO, sends no PUT of a package, writes
 # `cf55-effective.sha256`, and `smoke-install.sh` installs the reconciled package anonymously!
 cf55_empty_pkgs="${tmp_root}/cf55-empty-pkgs"
 mkdir -p "${cf55_empty_pkgs}"
@@ -2829,7 +2968,7 @@ run_publish_s3_local \
   --packages-dir "${cf55_empty_pkgs}" \
   --manifest "${empty_pub_sha}:${empty_pub_manifest}" \
   --reconciled-manifest "${cf55_rec_sha}:${repro_build_out}/manifest-reconciled.sha256"
-test ! -s "${proxy_log}"
+assert_index_only ci-smoke/run1
 grep -q "^${orig_base_sha}  ${orig_base_rel}$" "${cf55_effective}"
 
 echo "=== [7/7] Anonymous pixi install smoke tests: HTTP, C295 effective manifest (KF45/CF49/CF55), --expect-archive, file://, empty fallback, PUT 200 fail, timeout fail, wrong-arch fail (D9, W3, KF15, CF07) ==="

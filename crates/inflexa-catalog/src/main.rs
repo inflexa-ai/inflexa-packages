@@ -11,7 +11,6 @@ use inflexa_catalog::cache_prep::{
     check_build_complete, check_built_environments, check_gate_json, check_local_lock,
     check_smoke_lock, collect_wave, fetch_locked_archives, find_built_conda,
     prepare_recipes_with_r_source_cache, skipped_recipes, verify_built_conda, verify_built_wheel,
-    write_s3_auth_from_env,
 };
 use inflexa_catalog::conda_names::{PARSELMOUTH, write_conda_names};
 use inflexa_catalog::dag_common::{
@@ -340,7 +339,7 @@ struct VerifyManifestArgs {
     #[arg(long)]
     effective_manifest_out: Option<PathBuf>,
     #[arg(long)]
-    write_paths: Option<PathBuf>,
+    write_archives: Option<PathBuf>,
     #[arg(long)]
     write_specs: Option<PathBuf>,
     #[arg(long)]
@@ -514,12 +513,6 @@ struct CondaNamesArgs {
         long,
         default_value = "crates/inflexa-pkg/src/solve/conda_names/names.txt"
     )]
-    out: PathBuf,
-}
-
-#[derive(Parser)]
-struct WriteS3AuthArgs {
-    #[arg(long)]
     out: PathBuf,
 }
 
@@ -929,18 +922,19 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                     })?;
                     set_mode_0644(&eff_out)?;
                 }
-                if let Some(paths_out) = a.write_paths {
+                if let Some(archives_out) = a.write_archives {
                     let resolved_dir =
                         fs::canonicalize(&a.packages_dir).map_err(|source| CatalogError::Io {
                             path: a.packages_dir.display().to_string(),
                             source,
                         })?;
                     let mut body = String::new();
-                    for rel in verified.to_upload.keys() {
-                        body.push_str(&format!("{}\n", resolved_dir.join(rel).display()));
+                    for (rel, sha) in &verified.to_upload {
+                        let path = resolved_dir.join(rel);
+                        body.push_str(&format!("{sha}\t{}\t{rel}\n", path.display()));
                     }
-                    fs::write(&paths_out, body).map_err(|source| CatalogError::Io {
-                        path: paths_out.display().to_string(),
+                    fs::write(&archives_out, body).map_err(|source| CatalogError::Io {
+                        path: archives_out.display().to_string(),
                         source,
                     })?;
                 }
@@ -1102,12 +1096,6 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             }
             Ok(())
         }
-        "write-s3-auth" => {
-            let Some(a) = parse_sub_args::<WriteS3AuthArgs>(&cmd, args.collect())? else {
-                return Ok(());
-            };
-            write_s3_auth_from_env(&a.out)
-        }
         "--help" | "-h" => {
             println!("{}", usage());
             Ok(())
@@ -1167,7 +1155,7 @@ Usage:
   inflexa-catalog collect-wave --plan <path> --wave <n> --results-dir <dir> --output-dir <dir> --intra-channel <dir> --reproducibility-out <path>
   inflexa-catalog skipped-recipes --plan <path> --wave <n> --results-dir <dir> [--upstream-failures <path>]
   inflexa-catalog check-build-complete --plan <path> --results-dir <dir> [--reconciled-manifest-out <path>] [--upstream-failures <path>] [--failures-out <path>]
-  inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-paths <path>] [--write-specs <path> --platform <plat>] [--sources-dir <dir> --sources-manifest <sha256:path> --write-sources <path>]
+  inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-archives <path>] [--write-specs <path> --platform <plat>] [--sources-dir <dir> --sources-manifest <sha256:path> --write-sources <path>]
   inflexa-catalog fetch-sources --recipes-dir <dir>... --out-dir <new-dir> --manifest-out <path>
   inflexa-catalog fetch-recipe-sources --recipes-dir <dir>... --pins <path> --out-dir <new-dir>
   inflexa-catalog write-manifest --packages-dir <dir> --out <path> --subdir <sd>...
@@ -1179,7 +1167,6 @@ Usage:
   inflexa-catalog check-repodata (--subdir <sd> --path <path> [--label <l>] | --dir <dir> --expected <path>)
   inflexa-catalog check-gate-json --kind <extract|materialize|elf-audit|load-check> --path <path> [--enforce-share]
   inflexa-catalog check-build-paths --pkg-cache <dir> --specs <path>
-  inflexa-catalog conda-names [--out <path>]
-  inflexa-catalog write-s3-auth --out <path>"
+  inflexa-catalog conda-names [--out <path>]"
         .to_string()
 }

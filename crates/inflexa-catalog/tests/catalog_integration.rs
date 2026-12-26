@@ -2180,7 +2180,7 @@ fn scenario_tools_environment_supplies_libx11_for_tk() {
 fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditions() {
     let root = repo_root();
 
-    // 1. Validate SHA-256-locked `scripts/dag-ci/tools/pixi.lock` (`rattler-build` + `rattler-index`).
+    // 1. Validate SHA-256-locked `scripts/dag-ci/tools/pixi.lock` (`rattler-index`).
     let tools_lock_path = root.join("scripts/dag-ci/tools/pixi.lock");
     let tools_lock = rattler_lock::LockFile::from_path(&tools_lock_path)
         .expect("parse scripts/dag-ci/tools/pixi.lock");
@@ -2195,7 +2195,6 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             platform.name()
         );
     }
-    let mut saw_rb = Vec::new();
     let mut saw_ri = Vec::new();
     for (platform, conda_pkgs) in default_env.conda_packages_by_platform() {
         for pkg in conda_pkgs {
@@ -2220,25 +2219,16 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
                 "locked tool package URL must be under conda-forge: {}",
                 url.as_str()
             );
-            match bin.package_record.name.as_normalized() {
-                "rattler-build" => {
-                    assert_eq!(bin.package_record.version.to_string(), "0.81.0");
-                    saw_rb.push(platform.name().to_string());
-                }
-                "rattler-index" => {
-                    assert_eq!(bin.package_record.version.to_string(), "0.34.12");
-                    saw_ri.push(platform.name().to_string());
-                }
-                _ => {}
+            if bin.package_record.name.as_normalized() == "rattler-index" {
+                assert_eq!(bin.package_record.version.to_string(), "0.34.12");
+                saw_ri.push(platform.name().to_string());
             }
         }
     }
-    saw_rb.sort();
     saw_ri.sort();
-    assert_eq!(saw_rb, vec!["linux-64", "linux-aarch64"]);
     assert_eq!(saw_ri, vec!["linux-64", "linux-aarch64"]);
 
-    // 2. Forbid --disable-precondition-checks, pixi exec, and rattler-build --force across scripts & workflow.
+    // 2. Forbid --disable-precondition-checks, pixi exec, and --force across scripts & workflow.
     for rel in [
         ".github/workflows/packages.yml",
         "scripts/dag-ci/install-publish-tools.sh",
@@ -2267,8 +2257,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             "{rel} must not invoke unpinned pixi exec"
         );
         assert!(
-            !stripped.contains("publish --force") && !stripped.contains("--force"),
-            "{rel} must not pass --force to rattler-build publish or rattler-index"
+            !stripped.contains("--force"),
+            "{rel} must not pass --force to rattler-index"
         );
     }
 
@@ -2835,10 +2825,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
                 &manifest_arg,
                 "--inflexa-catalog",
                 catalog_bin,
-                "--rattler-build",
+                "--rattler-index",
             ])
-            .arg(&fake_bin)
-            .args(["--rattler-index"])
             .arg(&fake_bin)
             .env_clear()
             .env("PATH", &path_env);
@@ -2852,7 +2840,7 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         assert!(!out.status.success(), "case `{label}` must fail");
         assert!(
             !inv_log.exists(),
-            "case `{label}` must not invoke rattler-build or rattler-index"
+            "case `{label}` must not invoke rattler-index"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(

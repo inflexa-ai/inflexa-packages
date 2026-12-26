@@ -137,7 +137,7 @@ jobs:
           run-install: false
           cache: false
 
-      - name: Install SHA-256-locked rattler-build and rattler-index
+      - name: Install SHA-256-locked rattler-index
         run: bash scripts/dag-ci/install-publish-tools.sh "${RUNNER_TEMP}/publish-tools"
 
       - name: Run end-to-end fixture DAG CI and strict S3 publish suite
@@ -1161,7 +1161,7 @@ jobs:
           run-install: false
           cache: false
 
-      - name: Install SHA-256-locked rattler-build and rattler-index without credentials
+      - name: Install SHA-256-locked rattler-index without credentials
         run: bash scripts/dag-ci/install-publish-tools.sh "${RUNNER_TEMP}/publish-tools"
 
       - &publish_binaries
@@ -1265,7 +1265,6 @@ jobs:
             --sources-dir "${sources_dir}" \
             --sources-manifest "${SOURCES_MANIFEST_SHA256}:${RUNNER_TEMP}/stage/sources-art/manifest-sources.sha256" \
             --inflexa-catalog "${RUNNER_TEMP}/bin/inflexa-catalog" \
-            --rattler-build "${RUNNER_TEMP}/publish-tools/.pixi/envs/default/bin/rattler-build" \
             --rattler-index "${RUNNER_TEMP}/publish-tools/.pixi/envs/default/bin/rattler-index"
 
           eff_manifest_sha="$(sha256sum "${eff_manifest}" | awk '{print $1}')"
