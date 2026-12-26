@@ -140,6 +140,7 @@ fn plan_request(args: InstallPlanArgs) -> Result<PlanRequest> {
             cran: args.cran,
             bioc: args.bioc,
             github: args.github,
+            remove: args.remove,
             build: args.build,
         },
     })

@@ -38,8 +38,17 @@ scripts/project-install.sh --project my-project --base /mnt/base --cache ~/.cach
 | `--conda <spec>`, `--pypi <requirement>` | A package for `/opt/env`. With `--env <name>`, it goes into the named environment |
 | `--tool <spec>` | A command-line tool of `conda-forge` or `bioconda` for `/opt/tools` |
 | `--cran <name>`, `--bioc <name>`, `--github owner/repo[/subdir][@ref]` | An R package of CRAN, Bioconductor, or GitHub |
+| `--remove <name>` | No package: an earlier request leaves the project. With `--env <name>`, it leaves the named environment |
 
 Each request can repeat. A successful install makes the directory `gen-<N>` in the project, with `project.toml`, `project.lock`, and each new archive. The generation with the highest number is the active one, and an older generation does not change. A later install keeps the earlier packages and their versions, unless a request needs a different version. If an install fails, the active generation stays the same. If a request is impossible, the script exits with code `3` and gives the conflict before it builds a package. The limits below name the exceptions. If two installs start from the same generation, the second one fails with a message, and you can run it again.
+
+`--remove` can go alone, or together with new requests. This command replaces the source of a package:
+
+```bash
+scripts/project-install.sh --project my-project --base /mnt/base --remove polars --pypi polars
+```
+
+Give the name that `project.toml` has: an R package is `r-<name>`, for example `--remove r-dbscan`. If more than one section has the name, give the section too: `conda:<name>`, `pypi:<name>`, or `tool:<name>`. If the project has no such request, the script stops and lists the requests. A package that no request needs any more leaves the project, with its archive. A package that another request needs stays. In the environment of the removal, a package of the base comes back in the version of the base. The script names each package that leaves, and each package that changes its version, its build, or its source. For each removed request, it names the requests that still need the package.
 
 If `conda-forge` has the version of CRAN or Bioconductor for the R of the base, the script takes that package. Else it builds the package from source. The same rule applies to each package that a build needs. If a package comes from `conda-forge`, the packages that it needs come from there too. A package of `--github` is always built. With `--build`, the script builds each new R package.
 
@@ -51,19 +60,20 @@ A `hint:` of a conflict names a section of `project.toml`. The requests of the s
 
 | Section | Request |
 | --- | --- |
-| `[dependencies]` | `--conda` |
+| `[dependencies]` | `--conda`, `--cran`, `--bioc`, `--github` |
 | `[pypi-dependencies]` | `--pypi` |
 | `[tools.dependencies]` | `--tool` |
 | `[envs.<name>.dependencies]` | `--env <name> --conda` |
 | `[envs.<name>.pypi-dependencies]` | `--env <name> --pypi` |
 
-The two images and the base catalog must be from the same release, and `inflexa-pkg` of that release must have the subcommand `install`. The default images are the ones that `scripts/project-install/images.sh` pins. Give other images with `--provisioner-image` and `--runtime-image`.
+The two images and the base catalog must be from the same release, and `inflexa-pkg` of that release must have the subcommand `install`. The default images are the ones that `scripts/project-install/images.sh` pins. Give other images with `--provisioner-image` and `--runtime-image`. The default images are from a release, thus they can refuse a flag of this README that is newer, for example `--remove`.
 
 Limits, with the way out of each one:
 
+- An old request can conflict with a new one, or a new release can refuse it. The message names the request or its package. Take the old request out of the project with `--remove <name>`, in the same install as the new request.
 - A request takes the package from its source, also when the project has a higher version from another source. Thus `--cran` replaces a fork of GitHub. If the solver cannot take that source, the install fails and names the two sources. In a named environment, a package that the project built comes before the one of a channel.
 - `--conda` does not find a package that only the project built. Request it again with `--cran`, `--bioc`, or `--github`.
-- If a `--conda` request changes `libopenblas` of the base from the pthreads build to the OpenMP build, the install stops before the download. With the OpenMP build, a forked R process (`parallel::mclapply`) crashes after a BLAS call. The message names the package that needs this build, and the package of PyPI that can replace a conda package on its way. For example, use `--pypi torch` in place of `--conda pytorch`.
+- If a `--conda` request changes `libopenblas` of the base from the pthreads build to the OpenMP build, the install stops before the download. With the OpenMP build, a forked R process (`parallel::mclapply`) crashes after a BLAS call. The message names the package that needs this build, and the package of PyPI that can replace a conda package on its way. For example, use `--pypi torch` in place of `--conda pytorch`. If an earlier install has the request, each new install stops too. Then use `--remove pytorch --pypi torch`.
 - If the channel has only an older version than CRAN, the script builds the package. To take the older version with no build, request it from the channel, for example `--conda r-sf`.
 - If a compiled package has a system requirement with no known package in `conda-forge`, for example `libclang`, the script stops before the build. The message names the package and the requirement. If a channel has the package in a different version, request it with `--conda`. If a package without compiled code has such a requirement, the script gives a note, and the last check decides.
 - A package of GitHub with Rust code usually has no copy of its crates. Cargo then downloads them during the build. If the package has no `Cargo.lock`, Cargo takes the newest versions that the package permits, thus two installs can have different crates.

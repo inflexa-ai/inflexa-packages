@@ -6,14 +6,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rattler_conda_types::{Channel, PackageName, RepoDataRecord, Subdir, Version};
+use rattler_digest::Sha256Hash;
+use rattler_lock::LockFile;
 use url::Url;
 
 use super::sources::Recipe;
-use super::{CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_LOCK, Plan, generation_name};
+use super::{
+    CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, generation_name,
+};
 use crate::error::{PkgError, Result};
-use crate::fetch::{link_or_copy, pypi_file_name};
-use crate::lockfile::{EnvPlatformRecords, read_lockfile, require_env_records};
+use crate::fetch::{base_digests, link_or_copy, pypi_file_name};
+use crate::lockfile::{
+    EnvPlatformRecords, extract_env_records, pypi_sha256, read_lockfile, require_env_records,
+};
 use crate::materialize::conda::index_custom_conda_archives;
+use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::repodata::{RepodataRecords, write_repodata};
 use crate::solve::{InstalledEnv, InstalledProject};
 
@@ -30,9 +37,9 @@ pub(super) struct PrivatePackage {
 pub(super) struct Installed {
     /// The packages of `default` that the project built, by their file name.
     pub(super) private: BTreeMap<String, PrivatePackage>,
-    /// The packages that the active generation has and the base does not have.
+    /// The packages of the project from before this install, which the solver prefers.
     environments: Vec<InstalledEnv>,
-    /// The names in `default` of the active generation, also those that the base gives.
+    /// The names in `default` from before this install, also those that the base gives.
     names: Option<BTreeSet<String>>,
     /// The packages of `default` that the project built before and that this install keeps, when the
     /// solver does not need another version.
@@ -42,34 +49,61 @@ pub(super) struct Installed {
 }
 
 impl Installed {
-    pub(super) fn read(dir: &InstallDir, plan: &Plan) -> Result<Self> {
-        let custom_pkgs = custom_pkgs_of(dir, plan);
-        let mut private = BTreeMap::new();
-        let mut environments = Vec::new();
-        let mut names = None;
-        if let Some(active) = plan.active(dir) {
-            environments = read_environments(&active, plan.platform)?;
-            names = environments
-                .iter()
-                .find(|env| env.environment == "default")
-                .map(|env| env.conda.iter().map(name_of).collect());
-            for env in &mut environments {
-                let archives = active.join(CUSTOM_PKGS_DIR).join(&env.environment);
-                let own = place_own_packages(env, plan, &custom_pkgs)?;
-                if env.environment == "default" && !own.is_empty() {
-                    let place = custom_pkgs.join("default");
-                    add_packages(&mut private, &archives, &place, |name| own.contains(name))?;
-                }
-                keep_archives_of(env, &archives)?;
-            }
+    /// What the new requests of this install start from: the active generation, or the project after
+    /// the removals.
+    pub(super) fn read(dir: &InstallDir, plan: &Plan, base: &LockFile) -> Result<Self> {
+        if plan.removed.is_empty() {
+            return Self::of_active(dir, plan, base);
         }
-        Ok(Self {
-            private,
+        let mut environments = read_environments(&dir.removals(), plan.platform)?;
+        let names = names_of_default(&environments);
+        forget_archives_of_base(&mut environments, base, plan.platform)?;
+        Self::new(dir, plan, environments, names)
+    }
+
+    /// What the active generation has, without the archives that a removal of this install lets go of.
+    pub(super) fn of_active(dir: &InstallDir, plan: &Plan, base: &LockFile) -> Result<Self> {
+        let Some(active) = plan.active(dir) else {
+            return Self::new(dir, plan, Vec::new(), None);
+        };
+        let mut environments = read_environments(&active, plan.platform)?;
+        let names = names_of_default(&environments);
+        let requests = ProjectFile::read(&active.join(PROJECT_FILE))?.requests();
+        let custom_pkgs = custom_pkgs_of(dir, plan);
+        for env in &mut environments {
+            forget_archives_of_base_versions(env, plan, base, &requests)?;
+            place_own_packages(env, plan, &custom_pkgs)?;
+            keep_archives_of(env, &active.join(CUSTOM_PKGS_DIR).join(&env.environment))?;
+        }
+        Self::new(dir, plan, environments, names)
+    }
+
+    fn new(
+        dir: &InstallDir,
+        plan: &Plan,
+        environments: Vec<InstalledEnv>,
+        names: Option<BTreeSet<String>>,
+    ) -> Result<Self> {
+        let mut installed = Self {
+            private: BTreeMap::new(),
             environments,
             names,
             kept: BTreeMap::new(),
             are_replaceable: false,
-        })
+        };
+        let own: BTreeSet<String> = installed
+            .default_records()
+            .filter(|record| is_own(&record.url, plan.generation, "default"))
+            .map(|record| record.identifier.to_file_name())
+            .collect();
+        if let Some(active) = plan.active(dir).filter(|_| !own.is_empty()) {
+            let archives = active.join(CUSTOM_PKGS_DIR).join("default");
+            let place = custom_pkgs_of(dir, plan).join("default");
+            add_packages(&mut installed.private, &archives, &place, |name| {
+                own.contains(name)
+            })?;
+        }
+        Ok(installed)
     }
 
     /// Give each request of this install its source: `new` has the packages that this install
@@ -172,6 +206,12 @@ pub(super) fn versions_of<'a>(
     })
 }
 
+fn names_of_default(environments: &[InstalledEnv]) -> Option<BTreeSet<String>> {
+    let mut environments = environments.iter();
+    let default = environments.find(|env| env.environment == "default")?;
+    Some(default.conda.iter().map(name_of).collect())
+}
+
 fn name_of(record: &RepoDataRecord) -> String {
     record.package_record.name.as_normalized().to_string()
 }
@@ -229,22 +269,101 @@ pub(super) fn is_own(url: &Url, generation: u64, environment: &str) -> bool {
     url.scheme() == "file" && path[..=path.rfind('/').unwrap_or(0)].ends_with(&place)
 }
 
-/// Give each package of `env` that the project built its place in the new generation. The result
-/// has the names of their archives.
-fn place_own_packages(
-    env: &mut InstalledEnv,
-    plan: &Plan,
-    custom_pkgs: &Path,
-) -> Result<BTreeSet<String>> {
-    let mut own = BTreeSet::new();
+/// Give each package of `env` that the project built its place in the new generation.
+fn place_own_packages(env: &mut InstalledEnv, plan: &Plan, custom_pkgs: &Path) -> Result<()> {
     for record in &mut env.conda {
         if is_own(&record.url, plan.generation - 1, &env.environment) {
             let name = record.identifier.to_file_name();
             record.url = file_url(&custom_pkgs.join(&env.environment).join(&name))?;
-            own.insert(name);
         }
     }
-    Ok(own)
+    Ok(())
+}
+
+/// The packages of `env` that the project built and that a removal lets go of: the ones that it names,
+/// and the ones that no request that stays needs. Nothing when no removal names the environment.
+fn released(
+    env: &InstalledEnv,
+    plan: &Plan,
+    requests: &[(RequestPlace, String)],
+) -> Option<BTreeSet<String>> {
+    let has_place = |of: &RequestPlace| of.environment == env.environment;
+    if !plan.removed.iter().any(has_place) {
+        return None;
+    }
+    let records: BTreeMap<String, &RepoDataRecord> =
+        env.conda.iter().map(|of| (name_of(of), of)).collect();
+    let stays = requests.iter().map(|(place, _)| place);
+    let stays = stays.filter(|of| has_place(of) && !plan.removed.contains(of));
+    let mut next: Vec<String> = stays
+        .filter(|of| of.section != Section::Pypi)
+        .map(|of| of.name.clone())
+        .collect();
+    let mut needed = BTreeSet::new();
+    while let Some(name) = next.pop() {
+        let depends = records.get(&name).map(|of| &of.package_record.depends);
+        if needed.insert(name) {
+            let depends = depends.into_iter().flatten();
+            next.extend(depends.map(|spec| {
+                let name = PackageName::from_matchspec_str_unchecked(spec);
+                name.as_normalized().to_string()
+            }));
+        }
+    }
+    let section = Section::of_conda(&env.environment);
+    let own = records
+        .into_iter()
+        .filter(|(_, of)| is_own(&of.url, plan.generation - 1, &env.environment))
+        .map(|(name, _)| name);
+    let released =
+        own.filter(|name| !needed.contains(name) || plan.removes(&env.environment, section, name));
+    Some(released.collect())
+}
+
+/// The solver pins the version of a package of the base, not its archive. Thus another archive of this
+/// version, such as the OpenMP build of `libopenblas` or a fork, would stay after its request left.
+/// The solver takes it again when a request that stays permits no other one. A package that the project
+/// built has no other place, thus it leaves only when the removal lets go of it.
+fn forget_archives_of_base_versions(
+    env: &mut InstalledEnv,
+    plan: &Plan,
+    base: &LockFile,
+    requests: &[(RequestPlace, String)],
+) -> Result<()> {
+    let Some(released) = released(env, plan, requests) else {
+        return Ok(());
+    };
+    let of_base = if env.environment == "tools" {
+        "tools"
+    } else {
+        "default"
+    };
+    let (base, _) = extract_env_records(base, of_base, plan.platform)?;
+    let base: BTreeMap<String, Version> = versions_of(&base).collect();
+    env.conda.retain(|record| {
+        let name = record.package_record.name.as_normalized();
+        base.get(name) != Some(record.package_record.version.version())
+            || (is_own(&record.url, plan.generation - 1, &env.environment)
+                && !released.contains(name))
+    });
+    Ok(())
+}
+
+/// Remove each package that `custom-pkgs/` of a generation would not have. `fetch` leaves out an
+/// archive that any environment of the base has, thus `tools` can lose a package of `default`.
+fn forget_archives_of_base(
+    environments: &mut [InstalledEnv],
+    base: &LockFile,
+    platform: Subdir,
+) -> Result<()> {
+    let in_base = base_digests(base, platform)?;
+    let is_new = |sha256: Option<Sha256Hash>| sha256.is_none_or(|of| !in_base.contains(&of));
+    for env in environments {
+        env.conda
+            .retain(|record| is_new(record.package_record.sha256));
+        env.pypi.retain(|package| is_new(pypi_sha256(package)));
+    }
+    Ok(())
 }
 
 /// Remove each package that has no archive in `archives`. It came from the base, thus the base of

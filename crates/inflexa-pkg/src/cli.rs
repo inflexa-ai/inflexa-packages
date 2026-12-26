@@ -94,7 +94,7 @@ pub struct InstallPlanArgs {
     #[arg(long)]
     pub platform: Option<String>,
 
-    /// The named environment of `--conda` and `--pypi` (defaults to `/opt/env`)
+    /// The named environment of `--conda`, `--pypi`, and `--remove` (defaults to `/opt/env`)
     #[arg(long)]
     pub env: Option<String>,
 
@@ -121,6 +121,11 @@ pub struct InstallPlanArgs {
     /// An R package of GitHub, `owner/repo[/subdir][@ref]` (repeatable)
     #[arg(long)]
     pub github: Vec<String>,
+
+    /// Take the request for a package out of the project, by its name, or by `conda:<name>`,
+    /// `pypi:<name>`, or `tool:<name>` (repeatable)
+    #[arg(long)]
+    pub remove: Vec<String>,
 
     /// Build each new R package, also when a channel has it
     #[arg(long)]

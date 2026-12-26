@@ -38,11 +38,12 @@ use crate::solve::conda::{CondaSolveInput, conda_root, holders, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver};
 use crate::solve::openblas::check_openblas;
-pub(crate) use crate::solve::pypi::pypi_names;
 use crate::solve::pypi::{
     PypiSolveInput, PypiSolveOutput, conda_changes_require_pypi_resolve, solve_pypi,
 };
+pub(crate) use crate::solve::pypi::{build_target_environment, pypi_names};
 use crate::solve::replaced::CondaChanges;
+pub(crate) use crate::solve::result::nullable;
 pub use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, Moved, Requirement, RequirementSource, SolveConflict,
     SolveResult, SolveSummary, Solver, Suggestion,
