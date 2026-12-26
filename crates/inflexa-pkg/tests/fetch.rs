@@ -211,6 +211,7 @@ fn scenario_only_the_new_archives_are_downloaded() {
         ("/old-1.0-0.tar.bz2", b"old"),
         ("/wheel-1.0%2Blocal-py3-none-any.whl", b"wheel"),
         ("/compiler-1.0-0.conda", b"compiler"),
+        ("/tool-1.0-0.conda", b"tool"),
     ]);
     let at = |path: &str| format!("{}/{path}", server.origin);
     let local = TempDir::new().expect("local tempdir");
@@ -258,8 +259,8 @@ fn scenario_only_the_new_archives_are_downloaded() {
     let run = project.fetch("default");
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(run.doc["outcome"], "fetched");
-    assert_eq!(run.doc["archives"], 5);
-    assert_eq!(run.doc["bytes"], 3 + 3 + 5 + 8 + 5);
+    assert_eq!(run.doc["archives"], 6);
+    assert_eq!(run.doc["bytes"], 3 + 3 + 5 + 8 + 5 + 4);
     assert_eq!(
         project.names("custom-pkgs"),
         [
@@ -267,6 +268,7 @@ fn scenario_only_the_new_archives_are_downloaded() {
             "local-1.0-0.conda",
             "new-1.0-0.conda",
             "old-1.0-0.tar.bz2",
+            "tool-1.0-0.conda",
             "wheel-1.0+local-py3-none-any.whl",
         ]
     );
@@ -276,6 +278,7 @@ fn scenario_only_the_new_archives_are_downloaded() {
             "/compiler-1.0-0.conda",
             "/new-1.0-0.conda",
             "/old-1.0-0.tar.bz2",
+            "/tool-1.0-0.conda",
             "/wheel-1.0%2Blocal-py3-none-any.whl",
         ]
     );
