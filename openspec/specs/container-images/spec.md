@@ -66,7 +66,7 @@ The `provisioner` image SHALL reach package sources only through the standard `H
 
 #### Scenario: provisioner works under HTTP_PROXY with all capabilities dropped
 - **WHEN** CI runs the `provisioner` image with `--cap-drop ALL` on a Docker network without egress, where only a forward proxy reaches the internet, with `HTTP_PROXY` and `HTTPS_PROXY` set to the proxy
-- **THEN** the effective capability set is empty, and `inflexa-pkg solve`, `inflexa-r-recipes generate --cran`, `uv pip compile`, `git ls-remote`, and `rattler-build generate-recipe pypi` succeed
+- **THEN** the effective capability set is empty, and `inflexa-pkg solve`, `inflexa-r-recipes generate --cran`, `uv pip compile`, `git ls-remote`, and `rattler-build build` of a recipe with a `conda-forge` package in `host` succeed
 
 #### Scenario: provisioner without the proxy has no egress
 - **WHEN** CI runs `inflexa-pkg solve` in the same `provisioner` container setup without `HTTP_PROXY` and `HTTPS_PROXY`

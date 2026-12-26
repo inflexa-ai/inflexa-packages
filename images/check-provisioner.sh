@@ -244,8 +244,11 @@ check_proxy() {
     test -f /work/recipes/r-jsonlite/recipe.yaml
     uv pip compile --no-cache --quiet - <<<"six" | grep "^six=="
     git ls-remote https://github.com/inflexa-ai/inflexa-packages HEAD
-    rattler-build generate-recipe pypi six > six.yaml
-    grep -q "six" six.yaml
+    printf "%s\n" "package: {name: proxy-check, version: 1.0.0}" "requirements: {host: [tzdata]}" \
+      "build: {noarch: generic, script: test -d \$PREFIX/share/zoneinfo && touch \$PREFIX/proxy-check}" > recipe.yaml
+    rattler-build build --no-config --log-style plain --color never --channel conda-forge \
+      --recipe recipe.yaml --output-dir /work/built
+    test -f /work/built/noarch/proxy-check-1.0.0-*.conda
   ' bash "${platform}" 2>&1)" || rc=$?
   echo "${out}"
   local proxied=0
