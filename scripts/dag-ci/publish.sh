@@ -35,8 +35,9 @@ put_object() {
 }
 
 # Internal worker that `xargs -P` starts for one write-once object, `<sha256>\t<path>\t<key>`.
-# With the exit code 255, xargs starts no other upload.
+# After an object with other bytes, the file `other-bytes` exists, and no worker starts an upload.
 if [[ "${1:-}" == "_upload" ]]; then
+  [[ ! -e "${PUBLISH_TMP_DIR}/other-bytes" ]] || exit 1
   IFS=$'\t' read -r sha256 path key <<<"$2"
   status="$(put_object "${path}" "${sha256}" "${key}" --header "If-None-Match: *")"
   if [[ "${status}" == "200" ]]; then
@@ -46,15 +47,19 @@ if [[ "${1:-}" == "_upload" ]]; then
     exit 1
   fi
   stored="$(mktemp "${PUBLISH_TMP_DIR}/stored.XXXXXXXXXX")"
-  if ! curl --config "${PUBLISH_CURL_CONFIG}" --fail --output "${stored}" "${PUBLISH_BUCKET_URL}/${key}"; then
-    echo "error: ${key} is in the channel already, and the download for the comparison failed" >&2
+  status="$(curl --config "${PUBLISH_CURL_CONFIG}" --output "${stored}" --write-out '%{http_code}' \
+    "${PUBLISH_BUCKET_URL}/${key}")" || status="000"
+  if [[ "${status}" != "200" ]]; then
+    rm -f -- "${stored}"
+    echo "error: ${key} is in the channel already, and the download for the comparison failed (HTTP ${status})" >&2
     exit 1
   fi
   stored_sha256="$(sha256_of "${stored}")"
   rm -f -- "${stored}"
   if [[ "${stored_sha256}" != "${sha256}" ]]; then
+    : > "${PUBLISH_TMP_DIR}/other-bytes"
     echo "error: ${key} is in the channel already with other bytes (stored ${stored_sha256}, this run ${sha256}); see 'The channel has other bytes' in README.md" >&2
-    exit 255
+    exit 1
   fi
   echo "publish.sh: ${key} is in the channel already"
   exit 0
@@ -338,17 +343,18 @@ takes the same packages, and continues after the objects that are there. A new r
 
 # upload_all <list>: upload each object of the list, also after a failed upload. Then stop if one failed.
 upload_all() {
-  local code=0
-  tr '\n' '\0' < "$1" | xargs -r -0 -P "${UPLOADS}" -n 1 bash "${SCRIPT_DIR}/publish.sh" _upload || code=$?
-  if [[ "${code}" -eq 124 ]]; then
-    # An object has other bytes, thus the same publication fails again.
+  if tr '\n' '\0' < "$1" | xargs -r -0 -P "${UPLOADS}" -n 1 bash "${SCRIPT_DIR}/publish.sh" _upload; then
+    return
+  fi
+  if [[ -e "${tmp_dir}/other-bytes" ]]; then
+    # The same publication fails again.
     advice=""
   fi
-  [[ "${code}" -eq 0 ]] || exit 1
+  exit 1
 }
 
-# A package can become visible at any time after its upload, because `channel-index.yml` indexes each
-# object of the bucket. Thus each source is up before the first package.
+# An index run publishes each package of the bucket, also one of a publication that stopped. Thus each
+# source is up before the first package.
 echo "publish.sh: uploading the source of each archive"
 upload_all "${source_uploads}"
 readme_status="$(put_object "${CHANNEL_README}" "$(sha256_of "${CHANNEL_README}")" "${key_root}README.txt" \
