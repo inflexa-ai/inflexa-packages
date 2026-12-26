@@ -29,6 +29,8 @@ use tempfile::TempDir;
 const PLATFORM: &str = "linux-64";
 const STARTS: &str = "#!/bin/sh\nexit 0\n";
 const CRASHES: &str = "#!/bin/sh\nkill -9 $$\n";
+/// `materialize` puts the path of the prefix in its place.
+const PLACEHOLDER: &str = "/placeholder_of_the_prefix";
 
 /// A conda package. Its build string is `0`, unless `build` changes it.
 #[derive(Clone)]
@@ -52,7 +54,13 @@ fn pkg(name: &str, version: &str) -> Pkg {
         subdir: "noarch",
         depends: Vec::new(),
         purls: Vec::new(),
-        files: vec![(format!("share/{name}/version"), version.to_string())],
+        files: vec![
+            (format!("share/{name}/version"), version.to_string()),
+            (
+                format!("share/{name}/prefix"),
+                format!("{PLACEHOLDER}/bin\n"),
+            ),
+        ],
         host: Some(vec![used("host-tool", "1.0")]),
     }
 }
@@ -123,12 +131,17 @@ impl Pkg {
             if file.starts_with("bin/") && !file.ends_with(".sh") {
                 set_mode(&path, 0o755);
             }
-            entries.push(json!({
+            let mut entry = json!({
                 "_path": file,
                 "path_type": if link.is_some() { "softlink" } else { "hardlink" },
                 "sha256": if link.is_some() { hex(&[0; 32]) } else { hex_of_file(&path) },
                 "size_in_bytes": content.len(),
-            }));
+            });
+            if content.contains(PLACEHOLDER) {
+                entry["file_mode"] = "text".into();
+                entry["prefix_placeholder"] = PLACEHOLDER.into();
+            }
+            entries.push(entry);
             paths.push(path);
         }
         let mut index = json!({
@@ -244,24 +257,7 @@ impl World {
                 world.write_index(channel, subdir, serde_json::Map::new());
             }
         }
-        let base: Vec<(String, Value)> = base
-            .iter()
-            .map(|package| world.publish("forge", package))
-            .collect();
-        let tool = world.publish("tools", &pkg("base-tool", "1.0"));
-        for (url, _) in base.iter().chain([&tool]) {
-            let archive = PathBuf::from(url.strip_prefix("file://").expect("file URL"));
-            let stem = archive.file_stem().expect("stem");
-            rattler_package_streaming::fs::extract(
-                &archive,
-                &world.path("base/pkg-cache").join(stem),
-            )
-            .expect("unpack into pkg-cache");
-        }
-        write_file(
-            &world.path("base/base.lock"),
-            lock_text(&[("default", &base), ("tools", &[tool])]),
-        );
+        world.set_base(base);
         for package in forge {
             world.publish("forge", package);
         }
@@ -297,6 +293,31 @@ done
 "#,
         );
         world
+    }
+
+    /// Make the base of a release, without its ready environments.
+    fn set_base(&self, base: &[Pkg]) {
+        if self.path("base").exists() {
+            fs::remove_dir_all(self.path("base")).expect("delete the old base");
+        }
+        let base: Vec<(String, Value)> = base
+            .iter()
+            .map(|package| self.publish("forge", package))
+            .collect();
+        let tool = self.publish("tools", &pkg("base-tool", "1.0"));
+        for (url, _) in base.iter().chain([&tool]) {
+            let archive = PathBuf::from(url.strip_prefix("file://").expect("file URL"));
+            let stem = archive.file_stem().expect("stem");
+            rattler_package_streaming::fs::extract(
+                &archive,
+                &self.path("base/pkg-cache").join(stem),
+            )
+            .expect("unpack into pkg-cache");
+        }
+        write_file(
+            &self.path("base/base.lock"),
+            lock_text(&[("default", &base), ("tools", &[tool])]),
+        );
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -516,6 +537,11 @@ done
 
     /// Run `check`, and write its result to `check-<id>.json`.
     fn check(&self, id: &str) -> JsonRun {
+        self.check_with(id, &[])
+    }
+
+    /// `ready` are the environments whose prefix is complete.
+    fn check_with(&self, id: &str, ready: &[&str]) -> JsonRun {
         let mut args = self.dir_args(id);
         args.extend([
             "--base-lock".into(),
@@ -524,14 +550,105 @@ done
             self.path("base/pkg-cache").into(),
             "--exceptions".into(),
             self.path("rows.toml").into(),
+        ]);
+        args.extend(self.prefix_args());
+        for environment in ready {
+            args.extend(["--ready".into(), environment.into()]);
+        }
+        let run = self.step("check", &args);
+        write_file(&self.check_file(id), run.doc.to_string());
+        run
+    }
+
+    fn prefix_args(&self) -> [OsString; 4] {
+        [
             "--env-prefix".into(),
             self.path("env").into(),
             "--tools-prefix".into(),
             self.path("env-tools").into(),
-        ]);
-        let run = self.step("check", &args);
-        write_file(&self.check_file(id), run.doc.to_string());
-        run
+        ]
+    }
+
+    /// Make `base-env/` and `base-tools/`, as the build of the base image does.
+    fn make_ready(&self) {
+        for (environment, prefix, ready) in [
+            ("default", "env", "base/base-env"),
+            ("tools", "env-tools", "base/base-tools"),
+        ] {
+            let args = self.materialize_args(environment, "base/base.lock", prefix);
+            passed(run_json_in("materialize", args, |_| {}));
+            fs::rename(self.path(prefix), self.path(ready)).expect("move the environment");
+        }
+    }
+
+    fn materialize_args(&self, environment: &str, lock: &str, prefix: &str) -> Vec<OsString> {
+        vec![
+            "--lock".into(),
+            self.path(lock).into(),
+            "--pkg-cache".into(),
+            self.path("base/pkg-cache").into(),
+            "--platform".into(),
+            PLATFORM.into(),
+            "--env".into(),
+            environment.into(),
+            "--prefix".into(),
+            self.path(prefix).into(),
+        ]
+    }
+
+    fn layer(&self, id: &str) -> JsonRun {
+        let mut args = self.dir_args(id);
+        args.extend(["--base".into(), self.path("base").into()]);
+        args.extend(self.prefix_args());
+        self.step("layer", &args)
+    }
+
+    /// Put `base-env/` and `base-tools/` below the layers of `environments`, as the mount does.
+    fn merge(&self, environments: &[String]) {
+        for environment in environments {
+            let (prefix, ready) = match environment.as_str() {
+                "tools" => ("env-tools", "base/base-tools"),
+                _ => ("env", "base/base-env"),
+            };
+            let layer = self.path(&format!("{prefix}.layer"));
+            fs::rename(self.path(prefix), &layer).expect("move the layer");
+            for from in [self.path(ready), layer.clone()] {
+                copy_into(&from, &self.path(prefix));
+            }
+            fs::remove_dir_all(layer).expect("delete the layer");
+        }
+    }
+
+    /// Check the install again on the layers of `layer`: the answer is the one of `complete`, and each
+    /// file of the prefixes stays. The result has the environments with a layer.
+    fn check_on_ready(&self, id: &str, complete: &JsonRun) -> Vec<String> {
+        if !self.path("base/base-env").exists() {
+            self.make_ready();
+        }
+        let layer = passed(self.layer(id));
+        let environments = layered(&layer);
+        if environments.is_empty() {
+            return environments;
+        }
+        self.merge(&environments);
+        let state = || {
+            ["env", "env-tools"].map(|prefix| {
+                let prefix = self.path(prefix);
+                prefix.exists().then(|| snapshot(&prefix))
+            })
+        };
+        let before = state();
+        let ready: Vec<&str> = environments.iter().map(String::as_str).collect();
+        let run = self.check_with(id, &ready);
+        assert!(state() == before, "the check changed a prefix: {}", run.doc);
+        assert_eq!(run.code, complete.code, "{}\n{}", run.doc, run.stderr);
+        assert_eq!(without_ready(&run.doc), without_ready(&complete.doc));
+        for prefix in ["env", "env-tools"].map(|prefix| self.path(prefix)) {
+            if prefix.exists() {
+                fs::remove_dir_all(prefix).expect("delete the prefix");
+            }
+        }
+        environments
     }
 
     fn check_file(&self, id: &str) -> PathBuf {
@@ -606,6 +723,44 @@ done
 fn passed(run: JsonRun) -> JsonRun {
     assert_eq!(run.code, 0, "{}\n{}", run.doc, run.stderr);
     run
+}
+
+/// The environments that got a layer.
+fn layered(layer: &JsonRun) -> Vec<String> {
+    let environments = layer.doc["environments"].as_array().expect("environments");
+    let layered = environments
+        .iter()
+        .filter(|of| of["complete_because"].is_null());
+    layered
+        .map(|of| of["environment"].as_str().expect("name").to_string())
+        .collect()
+}
+
+/// A result of `check` without the field that names the way of the check.
+fn without_ready(doc: &Value) -> Value {
+    let mut doc = doc.clone();
+    for environment in doc["environments"].as_array_mut().into_iter().flatten() {
+        environment
+            .as_object_mut()
+            .expect("an environment")
+            .remove("ready");
+    }
+    doc
+}
+
+/// Copy a tree over another one, with its modes and its links.
+fn copy_into(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from) {
+        let entry = entry.expect("walk");
+        let to = to.join(entry.path().strip_prefix(from).expect("below"));
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&to).expect("create folder");
+        } else if entry.file_type().is_symlink() {
+            symlink(fs::read_link(entry.path()).expect("read link"), &to).expect("link");
+        } else {
+            fs::copy(entry.path(), &to).expect("copy");
+        }
+    }
 }
 
 /// The message of a run that must end with `code` and the outcome `error`.
@@ -1235,8 +1390,24 @@ fn scenario_a_moved_package_breaks_a_package_of_the_base() {
     assert_eq!(failed_targets(&run), ["bin/app (package `app`)"]);
 }
 
-/// The result of `check` for `requests`, which can fail.
+/// The result of `check` for `requests`, which can fail. The check on the ready base gives the same.
 fn check_of(world: &World, id: &str, requests: &[&str]) -> JsonRun {
+    let check = check_with_complete(world, id, requests);
+    let layered = world.check_on_ready(id, &check);
+    assert!(!layered.is_empty(), "no environment has a layer");
+    check
+}
+
+/// `check_of` for an install that can have no layer.
+fn check_without_layer(world: &World, id: &str, requests: &[&str]) -> JsonRun {
+    let check = check_with_complete(world, id, requests);
+    assert_eq!(world.check_on_ready(id, &check), Vec::<String>::new());
+    check
+}
+
+/// `check` without the one on the ready base, for a case that has no such one: it breaks the machine or
+/// the base, it changes the prefix, or the check stops before it loads a package.
+fn check_with_complete(world: &World, id: &str, requests: &[&str]) -> JsonRun {
     passed(world.plan(id, requests));
     passed(world.build(id));
     passed(world.lock(id));
@@ -1258,7 +1429,11 @@ fn scenario_a_dependency_that_nobody_asked_for_does_not_load() {
         ("two", &["--env", "x", "--conda", "flow"], "x"),
         ("three", &["--tool", "flow"], "tools"),
     ] {
-        let check = passed(check_of(&world, id, request));
+        let check = match environment {
+            "x" => check_without_layer(&world, id, request),
+            _ => check_of(&world, id, request),
+        };
+        let check = passed(check);
         let warnings = json!([{
             "environment": environment,
             "packages": ["helper"],
@@ -1385,7 +1560,7 @@ fn an_error_before_the_check_of_the_dependencies_stops_the_install() {
             pkg("helper", "1.0").program(CRASHES),
         ],
     );
-    let run = check_of(&world, "one", &["--conda", "flow"]);
+    let run = check_with_complete(&world, "one", &["--conda", "flow"]);
     let message = refused(&run, 1);
     assert!(message.contains("is not a folder any more"), "{message}");
     assert!(!run.stderr.contains("does not load"), "{}", run.stderr);
@@ -1479,7 +1654,7 @@ fn a_dependency_that_replaces_a_program_of_the_base_must_load() {
         .push(("bin/app".to_string(), CRASHES.to_string()));
     let flow = pkg("flow", "1.0").depends(&["helper"]).program(STARTS);
     let world = World::new(&base(), &[flow, helper]);
-    let run = check_of(&world, "one", &["--conda", "flow"]);
+    let run = check_without_layer(&world, "one", &["--conda", "flow"]);
     assert_eq!(failed_targets(&run), ["bin/app (package `helper`)"]);
 }
 
@@ -1494,7 +1669,7 @@ fn a_wheel_that_replaces_a_module_of_the_base_must_load() {
     publish_wheels(&routes, "demo-headless", &["1.0"], &[]);
     publish_wheels(&routes, "flow", &["1.0"], &["demo-headless"]);
     world.add_base_wheel(&address, "demo", &[]);
-    let run = check_of(&world, "one", &["--pypi", "flow"]);
+    let run = check_without_layer(&world, "one", &["--pypi", "flow"]);
     assert_eq!(failed_targets(&run), ["demo"]);
 }
 
@@ -1581,7 +1756,7 @@ fn scenario_an_interpreter_does_not_start() {
             &[interpreter, mid, pkg("low", "1.0")],
             &[pkg("low", "2.0"), flow, dependency],
         );
-        let run = check_of(&world, "one", &["--conda", "flow"]);
+        let run = check_without_layer(&world, "one", &["--conda", "flow"]);
         assert_eq!(failed_targets(&run), [target]);
     }
 }
@@ -1620,7 +1795,7 @@ fn a_row_of_the_base_accepts_a_target_that_a_dependency_also_has() {
                 "[[exception]]\ncheck = \"load-check\"\nplatform = \"{PLATFORM}\"\nprefix = \"/opt/env\"\npackage = \"old\"\nfile = \"{file}\"\nfailure = \"a text\"\nreason = \"a test\"\n"
             ),
         );
-        let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+        let run = passed(check_without_layer(&world, "one", &["--conda", "flow"]));
         let accepted = &run.doc["environments"][0]["report"]["accepted"];
         assert_eq!(accepted[0]["target"], target, "{}", run.doc);
         assert_eq!(run.doc["warnings"], json!([]));
@@ -1651,7 +1826,7 @@ fn scenario_a_package_that_the_check_does_not_find() {
     let address = serve(&routes);
     world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
     publish_wheels(&routes, "dash-demo", &["1.0"], &[]);
-    let run = check_of(&world, "one", &["--pypi", "dash-demo"]);
+    let run = check_with_complete(&world, "one", &["--pypi", "dash-demo"]);
     let message = refused(&run, 1);
     assert!(message.contains("`dash-demo`"), "{message}");
     assert!(refused(&world.activate("one"), 1).contains("not a passed check"));
@@ -1672,7 +1847,7 @@ fn a_file_of_the_base_that_nobody_can_read_leaves_an_empty_prefix() {
     }
     write_file(&paths, doc.to_string());
     set_mode(&package.join("bin/bystander"), 0o000);
-    let run = check_of(&world, "one", &["--conda", "extra"]);
+    let run = check_with_complete(&world, "one", &["--conda", "extra"]);
     let message = refused(&run, 1);
     assert!(message.contains("bystander"), "{message}");
     assert_eq!(names(&world.path("env")), [] as [&str; 0]);
@@ -1694,9 +1869,290 @@ fn a_check_that_has_no_place_to_work_stops_the_install() {
     packages.push(python);
     let flow = pkg("flow", "1.0").depends(&["helper"]).program(STARTS);
     let world = World::new(&packages, &[flow, helper]);
-    let run = check_of(&world, "one", &["--conda", "flow"]);
+    let run = check_with_complete(&world, "one", &["--conda", "flow"]);
     set_mode(&world.path("tmp"), 0o755);
     assert_eq!(failed_targets(&run), ["<worker>", "<worker>"]);
+}
+
+/// Each path of a layer, with the content of each file.
+fn paths_of(prefix: &Path) -> BTreeMap<PathBuf, String> {
+    let entries = walkdir::WalkDir::new(prefix).min_depth(1).into_iter();
+    entries
+        .map(|entry| {
+            let entry = entry.expect("walk");
+            let is_file = entry.file_type().is_file();
+            let content = is_file.then(|| hex_of_file(entry.path()));
+            let path = entry.path().strip_prefix(prefix).expect("below");
+            (path.to_path_buf(), content.unwrap_or_default())
+        })
+        .collect()
+}
+
+/// The steps before `check` for `requests`, on a base with its ready environments.
+fn locked_on_ready(base: &[Pkg], forge: &[Pkg], requests: &[&str]) -> World {
+    let world = World::new(base, forge);
+    world.make_ready();
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    passed(world.plan("one", requests));
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    world
+}
+
+#[test]
+fn scenario_an_install_on_the_ready_base_adds_a_package() {
+    let forge = [pkg("extra", "1.0").program(STARTS)];
+    let world = locked_on_ready(&base(), &forge, &["--conda", "extra"]);
+    let complete = passed(world.check("one"));
+    assert_eq!(complete.doc["environments"][0]["ready"], false);
+    let before = snapshot(&world.path("project"));
+
+    let layer = passed(world.layer("one"));
+    assert_eq!(
+        layer.doc["environments"],
+        json!([{ "environment": "default", "complete_because": null }])
+    );
+    assert!(!world.path("env-tools").exists());
+    let paths = paths_of(&world.path("env"));
+    let files = [
+        "bin/extra",
+        "share/extra/prefix",
+        "share/extra/version",
+        "conda-meta/extra-1.0-0.json",
+    ];
+    let of_each = ["CACHEDIR.TAG", "conda-meta/history"];
+    let folders = ["bin", "share", "share/extra", "conda-meta"];
+    let mut wanted = [&files[..], &of_each, &folders].concat();
+    wanted.sort_by_key(|path| PathBuf::from(path));
+    let found: Vec<_> = paths
+        .keys()
+        .map(|path| path.to_str().expect("UTF-8"))
+        .collect();
+    assert_eq!(found, wanted);
+
+    world.merge(&["default".to_string()]);
+    let ready = passed(world.check_with("one", &["default"]));
+    assert_eq!(ready.doc["environments"][0]["ready"], true);
+    assert_eq!(without_ready(&ready.doc), without_ready(&complete.doc));
+    assert_eq!(snapshot(&world.path("project")), before);
+
+    // Before `activate`, because the record of a package names the path of its archive.
+    fs::remove_dir_all(world.path("env")).expect("delete the prefix");
+    let generation = "project/.install-one/gen";
+    let lock = format!("{generation}/project.lock");
+    let mut args = world.materialize_args("default", &lock, "env");
+    let custom = world.path(generation).join("custom-pkgs/default");
+    args.extend(["--custom-pkgs".into(), custom.into()]);
+    args.extend(["--base".into(), world.path("base").into()]);
+    let analysis = passed(run_json_in("materialize", args, |_| {}));
+    assert_eq!(analysis.doc["layer"], true, "{}", analysis.stderr);
+    assert_eq!(paths_of(&world.path("env")), paths);
+    passed(world.activate("one"));
+}
+
+#[test]
+fn scenario_an_install_on_the_ready_base_moves_a_package() {
+    let world = locked_on_ready(&base(), &[pkg("lib", "2.0")], &["--conda", "lib >=2"]);
+    let layer = passed(world.layer("one"));
+    let environment = &layer.doc["environments"][0];
+    assert_eq!(environment["environment"], "default");
+    let reason = environment["complete_because"].as_str().expect("a reason");
+    assert!(reason.contains("`lib` of the base"), "{reason}");
+    for prefix in ["env", "env-tools"] {
+        assert!(!world.path(prefix).exists(), "{prefix}");
+    }
+}
+
+/// A new base changes `default` in an install for another environment.
+#[test]
+fn scenario_a_named_environment_needs_the_prefix() {
+    let world = World::new(&base(), &[pkg("extra", "1.0").program(STARTS)]);
+    world.install("one", &["--conda", "extra"]);
+    let mut packages = base();
+    packages.push(pkg("more", "1.0"));
+    world.set_base(&packages);
+    let requests = ["--env", "x", "--conda", "extra"];
+    let complete = passed(check_with_complete(&world, "two", &requests));
+    let checked = complete.doc["environments"].as_array().map(Vec::len);
+    assert_eq!(checked, Some(2), "{}", complete.doc);
+
+    world.make_ready();
+    let layer = passed(world.layer("two"));
+    let environments = layer.doc["environments"].as_array().expect("environments");
+    let reason = |at: usize| environments[at]["complete_because"].as_str();
+    let of_default = reason(0).expect("a reason for `default`");
+    assert!(of_default.contains("a named environment"), "{of_default}");
+    assert!(reason(1).is_some(), "{}", layer.doc);
+    assert!(!world.path("env").exists());
+
+    copy_into(&world.path("base/base-env"), &world.path("env"));
+    let run = world.check_with("two", &["default"]);
+    assert!(refused(&run, 2).contains("no empty prefix"), "{}", run.doc);
+}
+
+#[test]
+fn an_install_can_have_a_layer_in_the_two_prefixes() {
+    let forge = [pkg("extra", "1.0").program(STARTS)];
+    let world = World::new(&base(), &forge);
+    world.publish("tools", &pkg("seqkit", "2.8").program(CRASHES));
+    let requests = ["--conda", "extra", "--tool", "seqkit"];
+    let complete = check_with_complete(&world, "one", &requests);
+    assert_eq!(failed_targets(&complete), ["bin/seqkit (package `seqkit`)"]);
+    let layered = world.check_on_ready("one", &complete);
+    assert_eq!(layered, ["default", "tools"]);
+}
+
+/// Each case changes the prefix of a correct mount.
+#[test]
+fn scenario_the_prefix_has_not_the_packages_of_the_lockfile() {
+    const SITE: &str = "env/lib/python3.12/site-packages";
+    let record = |world: &World, from: &str, to: &str, change: &dyn Fn(&mut Value)| {
+        let text = world.text(&format!("env/conda-meta/{from}-1.0-0.json"));
+        let mut record: Value = serde_json::from_str(&text).expect("parse the record");
+        change(&mut record);
+        let to = world.path(&format!("env/conda-meta/{to}.json"));
+        write_file(&to, record.to_string());
+    };
+    type Change<'a> = &'a dyn Fn(&World);
+    let cases: [(&str, Change<'_>); 6] = [
+        ("`extra` has two records", &|world| {
+            record(world, "extra", "extra-copy", &|_| {});
+        }),
+        ("`stranger` is no package of the lockfile", &|world| {
+            record(world, "extra", "stranger-1.0-0", &|record| {
+                record["name"] = "stranger".into();
+                record["sha256"] = "0".repeat(64).into();
+            });
+        }),
+        ("the archive of `extra` is not there", &|world| {
+            record(world, "extra", "extra-1.0-0", &|record| {
+                record["sha256"] = "0".repeat(64).into();
+            });
+        }),
+        ("`stranger` is no package of the lockfile", &|world| {
+            let folder = world.path(SITE).join("stranger-1.0.dist-info");
+            fs::create_dir_all(folder).expect("a wheel more");
+        }),
+        ("the wheel `demo 1.0` is not there", &|world| {
+            let site = world.path(SITE);
+            fs::rename(
+                site.join("demo-1.0.dist-info"),
+                site.join("demo-1.1.dist-info"),
+            )
+            .expect("another version");
+        }),
+        ("the wheel `demo 1.0` is not there", &|world| {
+            fs::remove_dir_all(world.path(SITE).join("demo-1.0.dist-info")).expect("delete");
+        }),
+    ];
+    let mut packages = base();
+    packages.push(python());
+    let world = World::new(&packages, &[pkg("extra", "1.0").program(STARTS)]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "demo", &["1.0"], &[]);
+    let complete = check_of(&world, "one", &["--conda", "extra", "--pypi", "demo"]);
+    passed(complete);
+    for (reason, change) in cases {
+        passed(world.layer("one"));
+        world.merge(&["default".to_string()]);
+        change(&world);
+        let run = world.check_with("one", &["default"]);
+        let message = refused(&run, 2);
+        assert!(message.contains(reason), "{reason}: {message}");
+        fs::remove_dir_all(world.path("env")).expect("delete the prefix");
+    }
+}
+
+/// `check` without `--ready` permits the links of `materialize` into `pkg-cache/`.
+#[test]
+fn a_link_out_of_a_ready_prefix_is_a_failure() {
+    let forge = [pkg("extra", "1.0").program(STARTS)];
+    let world = locked_on_ready(&base(), &forge, &["--conda", "extra"]);
+    passed(world.layer("one"));
+    world.merge(&["default".to_string()]);
+    let program = world.path("env/bin/extra");
+    let outside = world.path("base/pkg-cache/extra");
+    fs::rename(&program, &outside).expect("move the program");
+    symlink(&outside, &program).expect("link");
+    let run = world.check_with("one", &["default"]);
+    assert_eq!(failed_targets(&run), ["bin/extra (package `extra`)"]);
+}
+
+/// The program would stop the install, thus a pass shows that nothing was loaded.
+#[test]
+fn scenario_a_ready_prefix_is_a_link() {
+    let forge = [pkg("extra", "1.0").program(CRASHES)];
+    let world = locked_on_ready(&base(), &forge, &["--conda", "extra"]);
+    passed(world.layer("one"));
+    world.merge(&["default".to_string()]);
+    let run = world.check_with("one", &["default"]);
+    assert_eq!(failed_targets(&run), ["bin/extra (package `extra`)"]);
+    fs::rename(world.path("env"), world.path("real")).expect("move the prefix");
+    symlink(world.path("real"), world.path("env")).expect("link");
+    let run = world.check_with("one", &["default"]);
+    assert!(refused(&run, 2).contains("is not a folder"), "{}", run.doc);
+}
+
+#[test]
+fn the_code_of_a_package_replaces_a_ready_prefix() {
+    let replaces = "#!/bin/sh\nprefix=$(cd \"$(dirname \"$0\")/..\" && pwd)\nmv \"$prefix\" \"$prefix.old\"; ln -s \"$prefix.old\" \"$prefix\"\n";
+    let forge = [
+        pkg("flow", "1.0").depends(&["helper"]).program(replaces),
+        pkg("helper", "1.0").program(CRASHES),
+    ];
+    let world = locked_on_ready(&base(), &forge, &["--conda", "flow"]);
+    passed(world.layer("one"));
+    world.merge(&["default".to_string()]);
+    let run = world.check_with("one", &["default"]);
+    let message = refused(&run, 1);
+    assert!(message.contains("is not a folder any more"), "{message}");
+}
+
+#[test]
+fn scenario_a_ready_environment_has_nothing_to_check() {
+    let world = locked_on_ready(&base(), &[pkg("extra", "1.0")], &["--conda", "extra"]);
+    passed(world.layer("one"));
+    world.merge(&["default".to_string()]);
+    write_file(&world.path("env-tools").join("file"), "");
+    let run = world.check_with("one", &["default", "tools"]);
+    let message = refused(&run, 2);
+    assert!(message.contains("has nothing to check"), "{message}");
+}
+
+#[test]
+fn a_layer_needs_two_empty_prefixes() {
+    let world = locked_on_ready(&base(), &[pkg("extra", "1.0")], &["--conda", "extra"]);
+    for prefix in ["env", "env-tools"] {
+        let file = world.path(prefix).join("file");
+        write_file(&file, "");
+        let run = world.layer("one");
+        assert!(refused(&run, 2).contains(prefix), "{}", run.doc);
+        assert_eq!(names(&world.path(prefix)), ["file"]);
+        fs::remove_dir_all(world.path(prefix)).expect("delete the prefix");
+    }
+}
+
+#[test]
+fn scenario_the_mount_shows_only_one_layer() {
+    let ran = "#!/bin/sh\ntouch \"$(dirname \"$0\")/../../ran\"\n";
+    let forge = [pkg("extra", "1.0").program(ran)];
+    let world = locked_on_ready(&base(), &forge, &["--conda", "extra"]);
+    passed(world.layer("one"));
+    let run = world.check_with("one", &["default"]);
+    let message = refused(&run, 2);
+    assert!(message.contains("the archive of `"), "{message}");
+
+    fs::remove_dir_all(world.path("env")).expect("delete the layer");
+    copy_into(&world.path("base/base-env"), &world.path("env"));
+    let run = world.check_with("one", &["default"]);
+    let message = refused(&run, 2);
+    assert!(
+        message.contains("the archive of `extra` is not there"),
+        "{message}"
+    );
+    assert!(!world.path("ran").exists(), "the check ran the program");
 }
 
 #[test]
@@ -1736,7 +2192,10 @@ fn a_package_that_an_earlier_install_built_must_still_load() {
         ("three", &["--conda", "low >=2"] as &[&str]),
         ("four", &["--env", "x", "--conda", "low >=2"]),
     ] {
-        let run = check_of(&world, id, request);
+        let run = match id {
+            "three" => check_of(&world, id, request),
+            _ => check_without_layer(&world, id, request),
+        };
         assert_eq!(failed_targets(&run), ["bin/r-dep (package `r-dep`)"]);
     }
 }
@@ -1780,7 +2239,7 @@ fn a_moved_package_of_the_base_must_load() {
             pkg("new", "1.0").depends(&["lib >=2"]),
         ],
     );
-    let run = check_of(&world, "one", &["--conda", "new"]);
+    let run = check_without_layer(&world, "one", &["--conda", "new"]);
     assert_eq!(failed_targets(&run), ["bin/lib (package `lib`)"]);
 }
 

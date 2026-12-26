@@ -163,6 +163,11 @@ fn is_version_of(version: &UvVersion, full: &UvVersion) -> bool {
     version == full || *version == full.clone().without_local()
 }
 
+/// Whether two versions of one wheel agree, when each of them can leave out the local part.
+pub(crate) fn is_same_release(left: &UvVersion, right: &UvVersion) -> bool {
+    is_version_of(left, right) || is_version_of(right, left)
+}
+
 pub(crate) fn names_wheel(
     filename: &WheelFilename,
     name: &UvPackageName,
@@ -195,9 +200,7 @@ pub(crate) fn check_wheel_identity(
             // The version of a directory without a filename comes from a lock entry or from
             // `METADATA`, and each of them can leave out the local part.
             WheelName::Directory(name, version) => {
-                let agrees = found.name == *name
-                    && (is_version_of(&found.version, version)
-                        || is_version_of(version, &found.version));
+                let agrees = found.name == *name && is_same_release(&found.version, version);
                 (!agrees).then(|| format!("{name} {version}"))
             }
         };

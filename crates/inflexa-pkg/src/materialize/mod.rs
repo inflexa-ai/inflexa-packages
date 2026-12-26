@@ -1,4 +1,5 @@
 pub mod conda;
+mod layer;
 pub mod pypi;
 pub(crate) mod wheel_identity;
 
@@ -18,13 +19,16 @@ use uv_install_wheel::InstallState;
 use walkdir::WalkDir;
 
 use crate::config::{is_forbidden_tools_r_package, is_supported_platform};
-use crate::error::{PkgError, Result, canonical_dir, format_error_chain};
-use crate::lockfile::{normalize_lexical_path, read_lockfile, require_env_records};
+use crate::error::{PkgError, Result, canonical_dir, format_error_chain, sanitize_single_line};
+use crate::lockfile::{
+    EnvPlatformRecords, normalize_lexical_path, read_lockfile, require_env_records,
+};
 use crate::materialize::conda::{
     CondaIndexExpectation, CondaPackageSource, CustomConda, cache_dir_name, conda_destinations,
     index_custom_conda_archives, link_cached_conda_package, preflight_cached_conda,
     preflight_custom_conda_archive, unpack_and_link_custom_conda, validate_conda_index_json,
 };
+use crate::materialize::layer::{OnReady, OrComplete};
 use crate::materialize::pypi::{
     ResolvedWheel, WheelDestinations, build_python_layout, index_custom_wheels,
     install_resolved_wheel, resolve_pypi_wheels,
@@ -45,6 +49,8 @@ pub struct MaterializeRequest {
     pub environment: String,
     pub prefix: Option<PathBuf>,
     pub platform: Option<Subdir>,
+    /// The base image, for a layer on its ready environment.
+    pub base: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -55,24 +61,24 @@ pub enum LinkMode {
     Hardlink,
     #[serde(rename = "symlink")]
     Symlink,
+    #[serde(rename = "copy")]
+    Copy,
     #[serde(rename = "unpack")]
     Unpack,
     #[serde(rename = "none")]
     None,
 }
 
-impl LinkMode {
-    fn new(strategy: Option<LinkStrategy>, did_unpack_custom: bool) -> Self {
+impl From<LinkStrategy> for LinkMode {
+    fn from(strategy: LinkStrategy) -> Self {
         match strategy {
-            Some(LinkStrategy::SameFilesystem {
+            LinkStrategy::SameFilesystem {
                 prefer_reflink: true,
-            }) => Self::ReflinkHardlink,
-            Some(LinkStrategy::SameFilesystem {
+            } => Self::ReflinkHardlink,
+            LinkStrategy::SameFilesystem {
                 prefer_reflink: false,
-            }) => Self::Hardlink,
-            Some(LinkStrategy::Symlink) => Self::Symlink,
-            None if did_unpack_custom => Self::Unpack,
-            None => Self::None,
+            } => Self::Hardlink,
+            LinkStrategy::Symlink => Self::Symlink,
         }
     }
 }
@@ -91,6 +97,8 @@ pub struct MaterializeSummary {
     pub mode: LinkMode,
     pub copied_executable_bytes: u64,
     pub prefix_bytes: u64,
+    /// The prefix has only what the ready environment of the base does not have.
+    pub layer: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -114,8 +122,9 @@ impl MaterializeResult {
 impl Report for MaterializeSummary {
     fn format_report(&self) -> String {
         let mode = variant_name(&self.mode);
+        let what = if self.layer { "the layer of " } else { "" };
         format!(
-            "materialized `{}` ({}) -> {} ({} conda, {} custom conda, {} pypi, mode: {mode})\n",
+            "materialized {what}`{}` ({}) -> {} ({} conda, {} custom conda, {} pypi, mode: {mode})\n",
             self.environment,
             self.platform,
             self.prefix.display(),
@@ -126,21 +135,103 @@ impl Report for MaterializeSummary {
     }
 }
 
+/// Make the complete environment, or with `base` a layer when the two are the same environment.
 pub async fn materialize_prefix(request: MaterializeRequest) -> Result<MaterializeSummary> {
-    let target_prefix_path = resolve_target_prefix(&request.environment, request.prefix)?;
-    let target_platform = resolve_target_platform(request.platform)?;
-    refuse_existing_prefix(&target_prefix_path)?;
-
-    if !request.pkg_cache_dir.is_dir() {
-        return Err(PkgError::Materialize(format!(
-            "package cache directory `{}` does not exist or is not a directory",
-            request.pkg_cache_dir.display()
-        )));
+    let target = Target::read(&request)?;
+    if let Some(base) = &request.base {
+        match write_layer(&request, &target, base).await? {
+            Ok(summary) => return Ok(summary),
+            Err(reason) => eprintln!(
+                "note: `{}` is a complete environment and no layer: {reason}",
+                request.environment
+            ),
+        }
     }
+    let planned = plan(&request, &target, &target.records)?;
+    place(&request, &target, planned, None).await
+}
 
-    let lock = read_lockfile(&request.lock_path)?;
-    let env_records = require_env_records(&lock, &request.environment, target_platform)?;
+/// Write only the packages that the ready environment of `base` does not have, or nothing: `Err` is
+/// the reason for that.
+pub(crate) async fn materialize_layer(
+    request: &MaterializeRequest,
+    base: &Path,
+) -> Result<OrComplete<MaterializeSummary>> {
+    write_layer(request, &Target::read(request)?, base).await
+}
 
+async fn write_layer(
+    request: &MaterializeRequest,
+    target: &Target,
+    base: &Path,
+) -> Result<OrComplete<MaterializeSummary>> {
+    // A reason can have a path of a package.
+    let complete = |reason: String| Ok(Err(sanitize_single_line(&reason)));
+    let environment = &request.environment;
+    let split = OnReady::split(
+        base,
+        environment,
+        target.platform,
+        &target.prefix,
+        &target.records,
+    );
+    let on_ready = match split {
+        Ok(on_ready) => on_ready,
+        Err(reason) => return complete(reason),
+    };
+    let planned = plan(request, target, &on_ready.new)?;
+    if let Err(reason) = on_ready.has_room_for(&planned) {
+        return complete(reason);
+    }
+    let summary = place(request, target, planned, Some(&on_ready.ready)).await?;
+    Ok(Ok(summary))
+}
+
+struct Target {
+    prefix: PathBuf,
+    platform: Subdir,
+    records: EnvPlatformRecords,
+}
+
+impl Target {
+    fn read(request: &MaterializeRequest) -> Result<Self> {
+        let prefix = resolve_target_prefix(&request.environment, request.prefix.clone())?;
+        let platform = resolve_target_platform(request.platform)?;
+        refuse_existing_prefix(&prefix)?;
+
+        if !request.pkg_cache_dir.is_dir() {
+            return Err(PkgError::Materialize(format!(
+                "package cache directory `{}` does not exist or is not a directory",
+                request.pkg_cache_dir.display()
+            )));
+        }
+
+        let lock = read_lockfile(&request.lock_path)?;
+        let records = require_env_records(&lock, &request.environment, platform)?;
+        Ok(Self {
+            prefix,
+            platform,
+            records,
+        })
+    }
+}
+
+/// The packages to place, each one resolved and validated.
+struct Planned {
+    conda: Vec<RepoDataRecord>,
+    sources: BTreeMap<String, CondaPackageSource>,
+    custom_conda_count: usize,
+    wheels: Vec<ResolvedWheel>,
+    python_info: Option<PythonInfo>,
+}
+
+/// Resolve and validate each package of `records` before a file of the prefix exists. They are the
+/// packages of the target, or for a layer only the new ones.
+fn plan(
+    request: &MaterializeRequest,
+    target: &Target,
+    records: &EnvPlatformRecords,
+) -> Result<Planned> {
     let (custom_conda_map, custom_wheels) = match request.custom_pkgs_dir.as_deref() {
         Some(dir) => {
             if !dir.is_dir() {
@@ -156,40 +247,24 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
 
     if request.environment == "tools" {
         validate_tools_environment(
-            &env_records.conda,
-            &env_records.pypi,
+            &records.conda,
+            &records.pypi,
             &custom_conda_map,
             &custom_wheels,
         )?;
     }
 
-    // Resolve and validate every conda package before creating or mutating the prefix.
-    let (desired_conda, conda_sources, custom_conda_count) = resolve_conda_packages(
-        &env_records.conda,
+    let (conda, sources, custom_conda_count) = resolve_conda_packages(
+        &records.conda,
         &request.pkg_cache_dir,
         &custom_conda_map,
-        target_platform,
+        target.platform,
     )?;
 
-    let transaction = Transaction::from_current_and_desired(
-        std::iter::empty::<&PrefixRecord>(),
-        desired_conda.iter(),
-        None,
-        None,
-        target_platform,
-    )
-    .map_err(|err| {
-        PkgError::Materialize(format!(
-            "failed to build install transaction: {}",
-            format_error_chain(&err)
-        ))
-    })?
-    .to_owned();
-
-    let python_info = transaction.python_info.clone();
-    let needs_python_info = !env_records.pypi.is_empty()
+    let python_info = python_info(conda.iter().chain(&target.records.conda), target.platform)?;
+    let needs_python_info = !records.pypi.is_empty()
         || !custom_wheels.is_empty()
-        || desired_conda
+        || conda
             .iter()
             .any(|record| record.package_record.noarch.is_python());
     if needs_python_info {
@@ -199,21 +274,58 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
                     .to_string(),
             ));
         }
-        validate_prefix_for_python_scripts(&target_prefix_path)?;
+        validate_prefix_for_python_scripts(&target.prefix)?;
     }
 
-    let resolved_wheels = resolve_pypi_wheels(
-        &env_records.pypi,
+    let wheels = resolve_pypi_wheels(
+        &records.pypi,
         &request.pkg_cache_dir,
         &custom_wheels,
-        target_platform,
+        target.platform,
         python_info.as_ref(),
-        &env_records.virtual_packages,
+        &records.virtual_packages,
     )?;
-    refuse_shared_wheel_conda_paths(&resolved_wheels, &conda_sources, python_info.as_ref())?;
+    refuse_shared_wheel_conda_paths(&wheels, &sources, python_info.as_ref())?;
+    Ok(Planned {
+        conda,
+        sources,
+        custom_conda_count,
+        wheels,
+        python_info,
+    })
+}
 
-    let prefix = Prefix::create(&target_prefix_path).map_err(|source| PkgError::Io {
-        path: target_prefix_path.display().to_string(),
+/// Write the planned packages. With `ready`, they are a layer on this ready environment.
+async fn place(
+    request: &MaterializeRequest,
+    target: &Target,
+    planned: Planned,
+    ready: Option<&Path>,
+) -> Result<MaterializeSummary> {
+    let Planned {
+        conda,
+        sources: mut remaining_sources,
+        custom_conda_count,
+        wheels,
+        python_info,
+    } = planned;
+    let transaction = Transaction::from_current_and_desired(
+        std::iter::empty::<&PrefixRecord>(),
+        conda.iter(),
+        None,
+        None,
+        target.platform,
+    )
+    .map_err(|err| {
+        PkgError::Materialize(format!(
+            "failed to build install transaction: {}",
+            format_error_chain(&err)
+        ))
+    })?
+    .to_owned();
+
+    let prefix = Prefix::create(&target.prefix).map_err(|source| PkgError::Io {
+        path: target.prefix.display().to_string(),
         source,
     })?;
 
@@ -222,10 +334,9 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         .with_io_concurrency_limit(INSTALL_IO_CONCURRENCY_LIMIT)
         .finish();
 
-    let mut observed_strategy: Option<LinkStrategy> = None;
+    let mut mode: Option<LinkMode> = None;
     let mut did_unpack_custom = false;
     let mut copied_executable_bytes = 0u64;
-    let mut remaining_sources = conda_sources;
 
     for operation in &transaction.operations {
         let Some(new_record) = operation.record_to_install() else {
@@ -239,16 +350,17 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         })?;
         match source {
             CondaPackageSource::CachedDir(preflight) => {
-                let (strategy, copied) = link_cached_conda_package(
+                let (used, copied) = link_cached_conda_package(
                     new_record,
                     *preflight,
                     &prefix,
                     &driver,
-                    target_platform,
+                    target.platform,
                     python_info.as_ref(),
+                    ready.is_some(),
                 )
                 .await?;
-                observed_strategy = Some(strategy);
+                mode = Some(used);
                 copied_executable_bytes = copied_executable_bytes.saturating_add(copied);
             }
             CondaPackageSource::CustomArchive(custom) => {
@@ -257,7 +369,7 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
                     &custom,
                     &prefix,
                     &driver,
-                    target_platform,
+                    target.platform,
                     python_info.as_ref(),
                 )
                 .await?;
@@ -275,19 +387,17 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
             ))
         })?;
 
-    if !resolved_wheels.is_empty() {
-        // Preflight guarantees `python_info` is `Some` whenever `resolved_wheels` is non-empty.
-        let py_info = python_info.as_ref().expect(
-            "python_info verified present above before mutating prefix when wheels are non-empty",
-        );
+    if !wheels.is_empty() {
+        // `plan` guarantees `python_info` is `Some` whenever `wheels` is non-empty.
+        let py_info = python_info
+            .as_ref()
+            .expect("python_info verified by `plan` when wheels are non-empty");
         let layout = build_python_layout(prefix.path(), py_info)?;
         let install_state = InstallState::default();
-        for wheel in &resolved_wheels {
+        for wheel in &wheels {
             match install_resolved_wheel(wheel, &layout, prefix.path(), &install_state)? {
                 (Some(strategy), copied) => {
-                    if observed_strategy.is_none() {
-                        observed_strategy = Some(strategy);
-                    }
+                    mode = mode.or(Some(strategy.into()));
                     copied_executable_bytes = copied_executable_bytes.saturating_add(copied);
                 }
                 (None, _) => {
@@ -297,20 +407,25 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
         }
     }
 
-    link_proj_data_for_r(prefix.path())?;
+    link_proj_data_for_r(prefix.path(), ready)?;
 
     let prefix_bytes = compute_prefix_bytes(prefix.path())?;
 
     Ok(MaterializeSummary {
-        environment: request.environment,
-        platform: target_platform,
-        prefix: target_prefix_path,
-        conda_packages: desired_conda.len().saturating_sub(custom_conda_count),
+        environment: request.environment.clone(),
+        platform: target.platform,
+        conda_packages: conda.len().saturating_sub(custom_conda_count),
         custom_conda_packages: custom_conda_count,
-        pypi_packages: resolved_wheels.len(),
-        mode: LinkMode::new(observed_strategy, did_unpack_custom),
+        pypi_packages: wheels.len(),
+        mode: mode.unwrap_or(if did_unpack_custom {
+            LinkMode::Unpack
+        } else {
+            LinkMode::None
+        }),
         copied_executable_bytes,
         prefix_bytes,
+        layer: ready.is_some(),
+        prefix: target.prefix.clone(),
     })
 }
 
@@ -318,11 +433,21 @@ pub async fn materialize_prefix(request: MaterializeRequest) -> Result<Materiali
 // there. R loads it as `lib/R/library/<package>/libs/../../../../libproj.so`, thus PROJ looks in
 // `lib/R/share/proj`. Its built-in path does not work: the prefix replacement leaves NUL bytes in it.
 // Without the data, `sf` and `terra` load, and then give a wrong distance with only a warning.
-fn link_proj_data_for_r(prefix: &Path) -> Result<()> {
-    let share = prefix.join("lib/R/share");
-    if !prefix.join("share/proj").is_dir() || !share.is_dir() {
+fn link_proj_data_for_r(prefix: &Path, ready: Option<&Path>) -> Result<()> {
+    let has_folder = |path: &str| {
+        let mut layers = std::iter::once(prefix).chain(ready);
+        layers.any(|layer| layer.join(path).is_dir())
+    };
+    let has_link =
+        ready.is_some_and(|ready| ready.join("lib/R/share/proj").symlink_metadata().is_ok());
+    if !has_folder("share/proj") || !has_folder("lib/R/share") || has_link {
         return Ok(());
     }
+    let share = prefix.join("lib/R/share");
+    fs::create_dir_all(&share).map_err(|source| PkgError::Io {
+        path: share.display().to_string(),
+        source,
+    })?;
     let real = canonical_dir(&share, "lib/R/share")?;
     if real != canonical_dir(prefix, "--prefix")?.join("lib/R/share") {
         return Err(PkgError::Materialize(format!(
@@ -546,9 +671,6 @@ fn refuse_shared_wheel_conda_paths(
     conda_sources: &BTreeMap<String, CondaPackageSource>,
     python_info: Option<&PythonInfo>,
 ) -> Result<()> {
-    let Some(python_info) = python_info else {
-        return Ok(());
-    };
     if wheels.is_empty() {
         return Ok(());
     }
@@ -722,33 +844,34 @@ fn resolve_conda_packages(
         desired.push(record);
     }
 
-    // `python_site_packages_path` becomes the `site-packages` destination for `noarch: python`
-    // entries and wheels. conda-forge sets it to the native path from Python 3.13 on, so accept
-    // that value and refuse any other, because a different value would redirect package files.
-    for record in &desired {
-        if record.package_record.name.as_normalized() != "python" {
-            continue;
-        }
-        let Some(site_packages_path) = record.package_record.python_site_packages_path.as_deref()
-        else {
-            continue;
-        };
-        let native =
-            PythonInfo::from_version(&record.package_record.version, None, target_platform)
-                .map_err(|_| {
-                    PkgError::Lock(format!(
-                        "conda package `python` version `{}` has no numeric major.minor",
-                        record.package_record.version
-                    ))
-                })?
-                .site_packages_path;
-        if Path::new(site_packages_path) != native.as_path() {
-            return Err(PkgError::Lock(format!(
-                "conda package `python` sets `python_site_packages_path` to `{site_packages_path}`, expected `{}`",
-                native.display()
-            )));
-        }
-    }
-
     Ok((desired, sources, custom_conda_count))
+}
+
+/// The Python of an environment. `python_site_packages_path` becomes the `site-packages`
+/// destination for `noarch: python` entries and wheels. conda-forge sets it to the native path from
+/// Python 3.13 on, so accept that value and refuse any other, because a different value would
+/// redirect package files.
+fn python_info<'a>(
+    mut records: impl Iterator<Item = &'a RepoDataRecord>,
+    platform: Subdir,
+) -> Result<Option<PythonInfo>> {
+    let Some(record) = records.find(|of| of.package_record.name.as_normalized() == "python") else {
+        return Ok(None);
+    };
+    let version = &record.package_record.version;
+    let native = PythonInfo::from_version(version, None, platform).map_err(|_| {
+        PkgError::Lock(format!(
+            "conda package `python` version `{version}` has no numeric major.minor"
+        ))
+    })?;
+    let path = record.package_record.python_site_packages_path.as_deref();
+    if let Some(path) = path
+        && Path::new(path) != native.site_packages_path.as_path()
+    {
+        return Err(PkgError::Lock(format!(
+            "conda package `python` sets `python_site_packages_path` to `{path}`, expected `{}`",
+            native.site_packages_path.display()
+        )));
+    }
+    Ok(Some(native))
 }

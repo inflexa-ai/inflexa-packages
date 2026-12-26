@@ -1,17 +1,18 @@
 //! What `check` loads in a prefix, with the packages that own each target.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::elf_audit::{Roots, resolve_pkg_cache};
-use crate::error::{Result, canonical_dir};
+use crate::error::{PkgError, Result, canonical_dir};
 use crate::exceptions::{LoadTarget, load_target};
 use crate::load_check::{
-    CheckCategory, CheckFailure, PrefixReader, RBatches, Targets, conda_dist_infos, conda_files,
+    CheckCategory, CheckFailure, InstalledPackages, PrefixReader, RBatches, Targets, conda_files,
     discover_targets, installed_wheel_file, is_program_file, program_of_target, wheel_name,
 };
+use crate::solve::InstalledEnv;
 
 pub(super) type Packages = BTreeSet<String>;
 
@@ -27,8 +28,7 @@ pub(super) struct Table {
     files: BTreeMap<PathBuf, Packages>,
     /// The packages with a program or a top-level module of each normalized name.
     names: HashMap<String, Packages>,
-    /// The packages with a target that the check loads.
-    loadable: Packages,
+    prefix: PathBuf,
 }
 
 fn normalized(name: &str) -> String {
@@ -62,46 +62,60 @@ fn of_module(modules: &BTreeMap<String, Packages>, module: &str) -> Packages {
 }
 
 impl Table {
-    pub(super) fn read(prefix: &Path, pkg_cache: &Path) -> Result<Self> {
+    /// With `expected`, the prefix must have exactly the packages of this environment.
+    pub(super) fn read(
+        prefix: &Path,
+        pkg_cache: Option<&Path>,
+        expected: Option<&InstalledEnv>,
+    ) -> Result<Self> {
         let prefix = canonical_dir(prefix, "--prefix")?;
-        let pkg_cache = resolve_pkg_cache(Some(pkg_cache), std::slice::from_ref(&prefix))?;
+        let pkg_cache = resolve_pkg_cache(pkg_cache, std::slice::from_ref(&prefix))?;
         let roots = Roots {
             prefix: &prefix,
             pkg_cache: pkg_cache.as_deref(),
         };
-        let (targets, mut unread) = discover_targets(roots);
         let reader = PrefixReader {
             roots,
             category: CheckCategory::Cli,
         };
+        let mut of_conda = Vec::new();
+        let conda = reader.conda_records(&mut of_conda);
+        // The search for the targets reports each failed read of `site-packages`.
+        let installed = InstalledPackages::read(&reader, conda, &mut Vec::new());
+        if let Some(expected) = expected
+            && let Some(difference) = installed.difference(&expected.conda, &expected.pypi)
+        {
+            return Err(PkgError::Usage(format!(
+                "`{}` is not the ready environment `{}` of the lockfile: {difference}",
+                prefix.display(),
+                expected.environment
+            )));
+        }
+        let (targets, mut unread) = discover_targets(roots, &installed.conda);
+        unread.extend(of_conda);
         let mut files: BTreeMap<PathBuf, Packages> = BTreeMap::new();
         let mut add = |file: PathBuf, package: &str| {
             files.entry(file).or_default().insert(package.to_string());
         };
-        // The search for the targets reports each failed read of these two lists.
-        let mut reported = Vec::new();
-        let mut of_conda = HashSet::new();
         let mut names_of_records = Packages::new();
-        for record in reader.conda_records(&mut reported) {
-            of_conda.extend(conda_dist_infos(&prefix, &record));
+        for record in &installed.conda {
             names_of_records.insert(record.name().as_normalized().to_string());
             let paths = &record.paths_data.paths;
             let replaced = paths
                 .iter()
                 .filter_map(|path| path.original_path.as_deref());
-            for file in conda_files(&record).chain(replaced) {
+            for file in conda_files(record).chain(replaced) {
                 add(file.to_path_buf(), record.name().as_normalized());
             }
         }
-        for dist_info in reader.dist_infos(&mut reported) {
-            let Some(name) = wheel_name(&dist_info).filter(|_| !of_conda.contains(&dist_info))
-            else {
+        for dist_info in &installed.wheels {
+            let Some(name) = wheel_name(dist_info) else {
                 continue;
             };
-            match reader.wheel_files(&dist_info) {
+            match reader.wheel_files(dist_info) {
                 Ok(paths) => paths
                     .iter()
-                    .filter_map(|path| installed_wheel_file(&prefix, &dist_info, path))
+                    .filter_map(|path| installed_wheel_file(&prefix, dist_info, path))
                     .for_each(|file| add(file, &name)),
                 Err(failure) => unread.push(failure),
             }
@@ -138,13 +152,8 @@ impl Table {
             let packages = of_path(&files, Path::new(&description));
             owners.insert((CheckCategory::R, namespace.clone()), packages);
         }
-        let mut loadable: Packages = owners.values().flatten().cloned().collect();
         for program in targets.programs.keys() {
-            let packages = of_path(&files, program);
-            if is_started(&prefix.join(program)) {
-                loadable.extend(packages.iter().cloned());
-            }
-            owners.insert(program_key(program), packages);
+            owners.insert(program_key(program), of_path(&files, program));
         }
         Ok(Self {
             targets,
@@ -153,7 +162,7 @@ impl Table {
             owners,
             files,
             names,
-            loadable,
+            prefix,
         })
     }
 
@@ -163,8 +172,13 @@ impl Table {
         packages.cloned().unwrap_or_default()
     }
 
+    /// Whether the package has a target that the check loads. Ask before the code of a package runs.
     pub(super) fn is_loadable(&self, package: &str) -> bool {
-        self.loadable.contains(package)
+        let mut owners = self.owners.iter();
+        owners.any(|((category, target), packages)| {
+            packages.contains(package)
+                && (*category != CheckCategory::Cli || is_started(&self.prefix.join(target)))
+        })
     }
 
     /// The targets with an owner in `packages`: the ones that must load, or the others.

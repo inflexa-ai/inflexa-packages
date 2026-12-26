@@ -34,7 +34,7 @@ pub enum Commands {
     ElfAudit(ElfAuditArgs),
     /// Emit a deterministic CycloneDX 1.6 SBOM from a solved lockfile
     Sbom(SbomArgs),
-    /// Install packages into one project, in five steps that run in containers of their own
+    /// Install packages into one project, in steps that run in containers of their own
     #[command(subcommand)]
     Install(InstallStep),
 }
@@ -47,6 +47,8 @@ pub enum InstallStep {
     Build(InstallBuildArgs),
     /// Solve the project with the built packages, and collect each archive
     Lock(InstallLockArgs),
+    /// Write the new packages as layers on the ready environments of the base, for `check --ready`
+    Layer(InstallLayerArgs),
     /// Load the new packages. It runs code of strangers, and it is no security gate
     Check(InstallCheckArgs),
     /// Make the checked generation the active one
@@ -161,6 +163,27 @@ pub struct InstallLockArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct InstallLayerArgs {
+    #[command(flatten)]
+    pub output_args: OutputArgs,
+
+    #[command(flatten)]
+    pub dir: InstallDirArgs,
+
+    /// The base image, with `base.lock`, `pkg-cache/`, `base-env/`, and `base-tools/`
+    #[arg(long, default_value = "/base")]
+    pub base: PathBuf,
+
+    /// An empty folder that receives the layer of `default`
+    #[arg(long, default_value = DEFAULT_ENV_PREFIX)]
+    pub env_prefix: PathBuf,
+
+    /// An empty folder that receives the layer of `tools`
+    #[arg(long, default_value = TOOLS_ENV_PREFIX)]
+    pub tools_prefix: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct InstallCheckArgs {
     #[command(flatten)]
     pub output_args: OutputArgs,
@@ -179,6 +202,11 @@ pub struct InstallCheckArgs {
     /// The accepted failures of the catalog
     #[arg(long, default_value = "/usr/local/share/inflexa/check-exceptions.toml")]
     pub exceptions: PathBuf,
+
+    /// The prefix of this environment is complete and stays as it is: the layer of `layer` on the
+    /// ready environment of the base. `default` or `tools` (repeatable)
+    #[arg(long, value_parser = ["default", "tools"])]
+    pub ready: Vec<String>,
 
     /// An empty folder that receives `default` and then each named environment
     #[arg(long, default_value = DEFAULT_ENV_PREFIX)]
@@ -319,6 +347,11 @@ pub struct MaterializeArgs {
     /// Environment name in the lockfile to materialize (`default`, `tools`, or a named environment)
     #[arg(long, default_value = "default")]
     pub env: String,
+
+    /// The base image, with `base.lock`, `base-env/`, and `base-tools/`: write only what its ready
+    /// environment does not have, when the two together are the complete environment
+    #[arg(long)]
+    pub base: Option<PathBuf>,
 
     /// Target prefix directory (defaults to `/opt/env` for `default` and `/opt/tools` for `tools`)
     #[arg(long)]

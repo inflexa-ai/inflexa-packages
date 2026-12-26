@@ -16,6 +16,7 @@ use rattler_conda_types::package::{
     BuildString, EntryPoint, FileMode, IndexJson, LinkJson, NoArchLinks, PathType, PathsEntry,
     PathsJson, PrefixPlaceholder, PythonEntryPoints,
 };
+use rattler_conda_types::prefix_record::LinkType;
 use rattler_conda_types::{
     NoArchType, PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir, VersionWithSource,
 };
@@ -8304,4 +8305,755 @@ fn scenario_materialize_takes_the_directory_that_fetch_writes() {
             content
         );
     }
+}
+
+/// Each path of a tree, with its type and mode, and its content or its target.
+type Tree = std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>;
+
+fn tree(root: &Path) -> Tree {
+    walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.expect("walk");
+            let meta = entry.path().symlink_metadata().expect("lstat");
+            let content = if meta.is_symlink() {
+                let target = fs::read_link(entry.path()).expect("read_link");
+                target.into_os_string().into_encoded_bytes()
+            } else if meta.is_file() {
+                fs::read(entry.path()).expect("read")
+            } else {
+                Vec::new()
+            };
+            let path = entry.path().strip_prefix(root).expect("below the root");
+            (path.to_path_buf(), (meta.mode(), content))
+        })
+        .collect()
+}
+
+/// A base image, and the packages of a project on it. Each prefix is made at `env`, as the ones of
+/// the images are made at `/opt/env`.
+struct OnBase {
+    work: TempDir,
+    conda: Vec<RepoDataRecord>,
+    pypi: Vec<PypiPackageData>,
+}
+
+struct Made {
+    out: std::process::Output,
+    json: serde_json::Value,
+    tree: Tree,
+}
+
+impl Made {
+    /// The result without what names the way of the run.
+    fn outcome(&self) -> (Option<i32>, serde_json::Value, &Tree) {
+        let mut json = self.json.clone();
+        if let Some(fields) = json.as_object_mut() {
+            fields.remove("layer");
+        }
+        (self.out.status.code(), json, &self.tree)
+    }
+}
+
+impl OnBase {
+    fn new() -> Self {
+        let mut base = Self {
+            work: TempDir::new().expect("work tempdir"),
+            conda: Vec::new(),
+            pypi: Vec::new(),
+        };
+        let lib = base.arch(
+            "lib",
+            "1.0",
+            vec![
+                regular_file("lib/liba.txt", b"liba"),
+                with_prefix("share/lib/prefix.txt", FileMode::Text, false),
+                FixtureFileSpec::SoftLink {
+                    rel_path: "lib64".to_string(),
+                    target: "lib".to_string(),
+                },
+            ],
+        );
+        let python = base.cached(&python_spec(host_subdir()));
+        let lib = base.cached(&lib);
+        let wheel = base.wheel("base-wheel", "1.0", "base_wheel.py", &["base-script"]);
+        cache_wheel_archive(
+            &wheel.0,
+            &base.path("base/pkg-cache/base_wheel-1.0-py3-none-any"),
+        );
+        fs::remove_file(&wheel.0).expect("no archive in the project");
+        base.conda = vec![python, lib];
+        base.pypi = vec![wheel.1];
+        base.make_ready();
+        base
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.work.path().join(path)
+    }
+
+    fn arch(&self, name: &str, version: &str, files: Vec<FixtureFileSpec>) -> CondaFixtureSpec {
+        let subdir = host_subdir();
+        conda_spec(
+            name,
+            version,
+            "0",
+            subdir.as_str(),
+            NoArchType::none(),
+            files,
+            Vec::new(),
+        )
+    }
+
+    /// A package of `pkg-cache/`.
+    fn cached(&self, spec: &CondaFixtureSpec) -> RepoDataRecord {
+        cached_conda_package(&self.path("archives"), &self.path("base/pkg-cache"), spec)
+    }
+
+    /// A package of `custom-pkgs/`.
+    fn new_conda(&self, spec: &CondaFixtureSpec) -> RepoDataRecord {
+        build_conda_archive(&self.path("custom-pkgs"), spec).1
+    }
+
+    /// A package of `custom-pkgs/` with one file.
+    fn new_file(&self, name: &str, path: &str) -> RepoDataRecord {
+        self.new_conda(&self.arch(name, "1.0", vec![regular_file(path, name.as_bytes())]))
+    }
+
+    /// A wheel of `custom-pkgs/`, and its lock entry with a digest.
+    fn wheel(
+        &self,
+        name: &str,
+        version: &str,
+        file: &str,
+        scripts: &[&str],
+    ) -> (PathBuf, PypiPackageData) {
+        let scripts = scripts
+            .iter()
+            .map(|script| (script.to_string(), "demo:main".to_string()));
+        let files = wheel_files(&[(file, name.as_bytes())]);
+        let spec = wheel_spec(name, version, files, scripts.collect());
+        let (path, file) = build_wheel_archive(&self.path("custom-pkgs"), &spec);
+        let sha256 = compute_file_digest::<Sha256>(&path).expect("sha256");
+        let hash = Some(PackageHashes::Sha256(sha256));
+        (path, pypi_lock_entry_with_hash(name, version, &file, hash))
+    }
+
+    /// Write `base.lock` and `base-env/`.
+    fn make_ready(&self) {
+        let made = self.run("default", self.conda.clone(), self.pypi.clone(), None);
+        assert!(made.out.status.success(), "{}", stderr_of(&made.out));
+        fs::rename(self.path("made"), self.path("base/base-env")).expect("move base-env");
+        fs::rename(self.path("project.lock"), self.path("base/base.lock")).expect("move the lock");
+    }
+
+    /// Materialize at `env`, and move the result to `made`.
+    fn run(
+        &self,
+        environment: &str,
+        conda: Vec<RepoDataRecord>,
+        pypi: Vec<PypiPackageData>,
+        base: Option<&Path>,
+    ) -> Made {
+        let lock = self.path("project.lock");
+        write_lockfile(&lock, host_subdir(), &[(environment, conda, pypi)]);
+        fs::create_dir_all(self.path("custom-pkgs")).expect("create custom-pkgs");
+        let cache = self.path("base/pkg-cache");
+        self.materialize(environment, &cache, &self.path("env"), base)
+    }
+
+    fn materialize(
+        &self,
+        environment: &str,
+        pkg_cache: &Path,
+        prefix: &Path,
+        base: Option<&Path>,
+    ) -> Made {
+        let mut args = vec!["--json", "--env", environment];
+        let (lock, custom) = (self.path("project.lock"), self.path("custom-pkgs"));
+        for (flag, path) in [
+            ("--lock", Some(lock.as_path())),
+            ("--pkg-cache", Some(pkg_cache)),
+            ("--custom-pkgs", Some(custom.as_path())),
+            ("--prefix", Some(prefix)),
+            ("--base", base),
+        ] {
+            if let Some(path) = path {
+                args.extend([flag, path.to_str().expect("UTF-8")]);
+            }
+        }
+        let out = run_materialize_offline(&args, self.work.path());
+        let made = self.path("made");
+        if made.exists() {
+            fs::remove_dir_all(&made).expect("delete the earlier result");
+        }
+        if prefix.exists() {
+            fs::rename(prefix, &made).expect("move the prefix");
+        }
+        let tree = if made.exists() {
+            tree(&made)
+        } else {
+            Tree::new()
+        };
+        let json = serde_json::from_slice(&out.stdout).expect("JSON result");
+        Made { out, json, tree }
+    }
+
+    /// The packages of the base with more ones, without and with `--base`.
+    fn both(&self, conda: Vec<RepoDataRecord>, pypi: Vec<PypiPackageData>) -> (Made, Made) {
+        let complete = self.run("default", conda.clone(), pypi.clone(), None);
+        let base = self.path("base");
+        let with_base = self.run("default", conda, pypi, Some(&base));
+        (complete, with_base)
+    }
+
+    fn with(&self, more: Vec<RepoDataRecord>) -> Vec<RepoDataRecord> {
+        self.conda.iter().cloned().chain(more).collect()
+    }
+
+    /// With `--base`, the run gives what it gives without it, and `reason` in one line.
+    fn assert_complete(
+        &self,
+        conda: Vec<RepoDataRecord>,
+        pypi: Vec<PypiPackageData>,
+        reason: &str,
+    ) {
+        let (complete, with_base) = self.both(conda, pypi);
+        let stderr = stderr_of(&with_base.out);
+        assert!(
+            complete.outcome() == with_base.outcome(),
+            "{reason}: {stderr}"
+        );
+        assert_ne!(with_base.json["layer"], true, "{reason}");
+        let notes: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("note: "))
+            .collect();
+        assert_eq!(notes.len(), 1, "{reason}: {stderr}");
+        assert!(notes[0].contains(reason), "{reason}: {stderr}");
+    }
+
+    /// With `--base`, the run writes only new paths, and with the ready environment they are the
+    /// complete one.
+    fn assert_layer(&self, conda: Vec<RepoDataRecord>, pypi: Vec<PypiPackageData>) -> Made {
+        let (complete, layer) = self.both(conda, pypi);
+        assert!(
+            complete.out.status.success(),
+            "{}",
+            stderr_of(&complete.out)
+        );
+        assert!(layer.out.status.success(), "{}", stderr_of(&layer.out));
+        assert_eq!(complete.json["layer"], false);
+        assert_eq!(layer.json["layer"], true, "{}", stderr_of(&layer.out));
+        let mut merged = tree(&self.path("base/base-env"));
+        for (path, entry) in &layer.tree {
+            let hidden = merged.insert(path.clone(), entry.clone());
+            // `rattler` writes these two into each prefix.
+            let is_of_each = ["CACHEDIR.TAG", "conda-meta/history"].map(Path::new);
+            let is_folder = entry.0 & 0o170_000 == 0o040_000;
+            let can_be_in_both = is_folder || is_of_each.contains(&path.as_path());
+            assert!(
+                hidden.is_none() || can_be_in_both && hidden.as_ref() == Some(entry),
+                "{} is hidden",
+                path.display()
+            );
+        }
+        let differences: Vec<_> = merged
+            .iter()
+            .filter(|(path, entry)| complete.tree.get(*path) != Some(entry))
+            .map(|(path, _)| path)
+            .chain(
+                complete
+                    .tree
+                    .keys()
+                    .filter(|path| !merged.contains_key(*path)),
+            )
+            .collect();
+        assert!(differences.is_empty(), "{differences:?}");
+        layer
+    }
+}
+
+/// A file with the path of the prefix.
+fn with_prefix(path: &str, mode: FileMode, executable: bool) -> FixtureFileSpec {
+    let placeholder = format!("/placeholder{}", "_".repeat(200));
+    let content = match mode {
+        FileMode::Text => format!("prefix={placeholder}/bin\n"),
+        FileMode::Binary => format!("prefix={placeholder}/bin\0end"),
+    };
+    FixtureFileSpec::Regular {
+        rel_path: path.to_string(),
+        content: content.into_bytes(),
+        executable,
+        placeholder: Some((placeholder, mode)),
+    }
+}
+
+#[test]
+fn scenario_an_install_that_only_adds_packages_gets_a_layer() {
+    let base = OnBase::new();
+    let tool = base.new_conda(&base.arch(
+        "tool",
+        "1.0",
+        vec![
+            with_prefix("bin/tool", FileMode::Text, true),
+            with_prefix("lib/libtool.txt", FileMode::Binary, false),
+            regular_file("lib/tool/data/x.txt", b"x"),
+            FixtureFileSpec::SoftLink {
+                rel_path: "lib/libtool-link.txt".to_string(),
+                target: "libtool.txt".to_string(),
+            },
+        ],
+    ));
+    let pure = base.new_conda(&conda_spec(
+        "pure",
+        "1.0",
+        "0",
+        "noarch",
+        NoArchType::python(),
+        vec![regular_file("site-packages/pure/__init__.py", b"pure")],
+        vec!["pure-script = pure:main".to_string()],
+    ));
+    let (_, wheel) = base.wheel("demo", "1.0", "demo.py", &["demo-script"]);
+    let pypi = [base.pypi.clone(), vec![wheel]].concat();
+
+    let layer = base.assert_layer(base.with(vec![tool, pure]), pypi);
+    for path in [
+        "bin/tool",
+        "bin/pure-script",
+        "bin/demo-script",
+        "lib/python3.12/site-packages/pure/__init__.py",
+        "conda-meta/tool-1.0-0.json",
+    ] {
+        assert!(layer.tree.contains_key(Path::new(path)), "{path}");
+    }
+    let env = base.path("env");
+    let (_, script) = &layer.tree[Path::new("bin/tool")];
+    assert_eq!(
+        *script,
+        format!("prefix={}/bin\n", env.display()).into_bytes()
+    );
+    let count = |field: &str| layer.json[field].as_u64();
+    assert_eq!(count("custom_conda_packages"), Some(2));
+    assert_eq!(
+        (count("conda_packages"), count("pypi_packages")),
+        (Some(0), Some(1))
+    );
+}
+
+#[test]
+fn scenario_a_package_of_the_base_that_moves_or_leaves_gives_the_complete_environment() {
+    let base = OnBase::new();
+    let [python, lib] = [&base.conda[0], &base.conda[1]].map(Clone::clone);
+    let wheels = || base.pypi.clone();
+    let one = |version: &str| base.arch("lib", version, vec![regular_file("lib/liba.txt", b"new")]);
+
+    let moved = base.new_conda(&one("1.1"));
+    base.assert_complete(vec![python.clone(), moved], wheels(), "`lib` of the base");
+    base.assert_complete(vec![python.clone()], wheels(), "`lib` of the base");
+    base.assert_complete(
+        vec![python.clone(), lib],
+        Vec::new(),
+        "`base-wheel` of the base",
+    );
+
+    fs::remove_dir_all(base.path("custom-pkgs")).expect("delete the first archive");
+    let same_build = base.new_conda(&one("1.0"));
+    base.assert_complete(vec![python, same_build], wheels(), "`lib` of the base");
+}
+
+#[test]
+fn scenario_a_package_of_the_base_without_a_digest_gives_the_complete_environment() {
+    let base = OnBase::new();
+    let without = pypi_lock_entry("base-wheel", "1.0", "base_wheel-1.0-py3-none-any.whl");
+    write_lockfile(
+        &base.path("base/base.lock"),
+        host_subdir(),
+        &[("default", base.conda.clone(), vec![without.clone()])],
+    );
+    let new = base.new_file("new", "share/new.txt");
+    base.assert_complete(
+        base.with(vec![new]),
+        vec![without],
+        "`base-wheel` of the base",
+    );
+}
+
+#[test]
+fn scenario_a_new_path_that_meets_another_package_gives_the_complete_environment() {
+    for (paths, reason) in [
+        (&["lib/liba.txt"][..], "`lib/liba.txt`"),
+        (&["share/lib"], "`share/lib`"),
+        (&["lib/liba.txt/below.txt"], "`lib/liba.txt/below.txt`"),
+        (&["lib64/new.txt"], "`lib64/new.txt`"),
+        (
+            &["lib/python3.12/site-packages/base_wheel-1.0.dist-info/licenses/new.txt"],
+            "`lib/python3.12/site-packages/base_wheel-1.0.dist-info/licenses/new.txt`",
+        ),
+        (
+            &["lib/python3.12/site-packages/base_wheel-1.0.data/new.txt"],
+            "`lib/python3.12/site-packages/base_wheel-1.0.data/new.txt`",
+        ),
+        (&["lib64/a\nnote: forged"], r"`lib64/a\nnote: forged`"),
+        (&["share/new.txt", "share/new.txt"], "two new packages"),
+        (
+            &["share/new", "share/new/below.txt"],
+            "`share/new/below.txt`",
+        ),
+    ] {
+        let base = OnBase::new();
+        let new = paths.iter().zip(["new-a", "new-b"]);
+        let new = new.map(|(path, name)| base.new_file(name, path)).collect();
+        base.assert_complete(base.with(new), base.pypi.clone(), reason);
+    }
+
+    let base = OnBase::new();
+    let (_, wheel) = base.wheel("other", "1.0", "base_wheel.py", &[]);
+    let pypi = [base.pypi.clone(), vec![wheel]].concat();
+    base.assert_complete(base.with(Vec::new()), pypi, "base_wheel.py`");
+}
+
+#[test]
+fn scenario_a_ready_environment_that_is_not_the_one_of_base_lock_is_not_used() {
+    const SITE: &str = "base/base-env/lib/python3.12/site-packages";
+    let rename = |base: &OnBase, from: &str, to: &str| {
+        fs::rename(base.path(from), base.path(to)).expect("rename");
+    };
+    let edit = |base: &OnBase, to: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let from = base.path("base/base-env/conda-meta/lib-1.0-0.json");
+        let text = fs::read(from).expect("read the record");
+        let mut record = serde_json::from_slice(&text).expect("parse the record");
+        change(&mut record);
+        let to = base.path("base/base-env/conda-meta").join(to);
+        // The record is a hard link in no case, because `materialize` writes it.
+        fs::write(to, record.to_string()).expect("write the record");
+    };
+    let other_bytes = |record: &mut serde_json::Value| record["sha256"] = "0".repeat(64).into();
+    type Change<'a> = &'a dyn Fn(&OnBase);
+    let cases: [(&str, Change<'_>); 12] = [
+        ("`lib` has two records", &|base| {
+            edit(base, "lib-copy.json", &|_| {});
+        }),
+        ("prefix.txt`", &|base| {
+            fs::remove_file(base.path("base/base-env/share/lib/prefix.txt")).expect("delete");
+        }),
+        ("`base.lock`: ", &|base| {
+            fs::write(base.path("base/base.lock"), "version: 99\n").expect("write");
+        }),
+        ("`base-env/conda-meta/more.json`", &|base| {
+            fs::write(base.path("base/base-env/conda-meta/more.json"), "{").expect("write");
+        }),
+        ("`lib` is not there", &|base| {
+            fs::remove_file(base.path("base/base-env/conda-meta/lib-1.0-0.json")).expect("delete");
+        }),
+        ("`more` is no package", &|base| {
+            edit(base, "more-1.0-0.json", &|record| {
+                other_bytes(record);
+                record["name"] = "more".into();
+            });
+        }),
+        ("`lib` is not there", &|base| {
+            edit(base, "lib-1.0-0.json", &other_bytes)
+        }),
+        ("`base-wheel 1.0` is not there", &|base| {
+            rename(base, &format!("{SITE}/base_wheel-1.0.dist-info"), "gone");
+        }),
+        ("`base-wheel 1.0` is not there", &|base| {
+            let to = format!("{SITE}/base_wheel-1.1.dist-info");
+            rename(base, &format!("{SITE}/base_wheel-1.0.dist-info"), &to);
+        }),
+        ("`more` is no package", &|base| {
+            fs::create_dir(base.path(SITE).join("more-1.0.dist-info")).expect("a wheel more");
+        }),
+        ("has no `base.lock` and `base-env`", &|base| {
+            rename(base, "base/base-env", "gone")
+        }),
+        ("has no `base.lock` and `base-env`", &|base| {
+            rename(base, "base/base.lock", "gone")
+        }),
+    ];
+    for (reason, change) in cases {
+        let base = OnBase::new();
+        change(&base);
+        let new = base.new_file("new", "share/new.txt");
+        base.assert_complete(base.with(vec![new]), base.pypi.clone(), reason);
+    }
+}
+
+#[test]
+fn scenario_two_packages_of_one_name_give_the_complete_environment() {
+    let base = OnBase::new();
+    let files = vec![regular_file("share/new.txt", b"new")];
+    let second = base.new_conda(&base.arch("lib", "1.1", files));
+    let conda = base.with(vec![second]);
+    base.assert_complete(conda, base.pypi.clone(), "two packages `lib`");
+
+    let base = OnBase::new();
+    let (_, second) = base.wheel("base-wheel", "2.0", "second.py", &[]);
+    let pypi = [base.pypi.clone(), vec![second]].concat();
+    base.assert_complete(base.with(Vec::new()), pypi, "two packages `base-wheel`");
+}
+
+/// The last wheel wins a path, and the lockfile sorts the wheels by their URL.
+#[test]
+fn scenario_the_wheels_of_the_base_have_another_order() {
+    let mut base = OnBase::new();
+    let wheels = ["w-one", "w-two"].map(|name| {
+        let (archive, wheel) = base.wheel(name, "1.0", "shared.py", &[]);
+        let stem = archive.file_stem().expect("a stem").to_owned();
+        cache_wheel_archive(&archive, &base.path("base/pkg-cache").join(stem));
+        fs::remove_file(archive).expect("no archive in the project");
+        wheel
+    });
+    base.pypi.extend(wheels);
+    fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+    base.make_ready();
+    let new = base.new_file("new", "share/new.txt");
+    let conda = base.with(vec![new]);
+    let layer = base.assert_layer(conda.clone(), base.pypi.clone());
+    let shared = Path::new("lib/python3.12/site-packages/shared.py");
+    let of_base = &tree(&base.path("base/base-env"))[shared];
+    assert!(!layer.tree.contains_key(shared));
+
+    let mut pypi = base.pypi.clone();
+    let PypiPackageData::Distribution(last) = &mut pypi[2] else {
+        panic!("a wheel");
+    };
+    let mirror = "https://a.example/w_two-1.0-py3-none-any.whl";
+    last.location = Verbatim::from(UrlOrPath::Url(Url::parse(mirror).expect("a URL")));
+    base.assert_complete(conda.clone(), pypi.clone(), "in another order");
+    let complete = base.run("default", conda, pypi, None);
+    assert_ne!(&complete.tree[shared], of_base, "the case shows nothing");
+}
+
+#[test]
+fn scenario_a_new_wheel_of_pkg_cache_gives_the_complete_environment() {
+    let base = OnBase::new();
+    let (archive, wheel) = base.wheel("demo", "1.0", "demo.py", &[]);
+    cache_wheel_archive(&archive, &base.path("base/pkg-cache/demo-1.0-py3-none-any"));
+    fs::remove_file(archive).expect("delete the archive");
+    let pypi = [base.pypi.clone(), vec![wheel]].concat();
+    base.assert_complete(base.with(Vec::new()), pypi, "is in `pkg-cache`");
+}
+
+/// `materialize` writes the link of PROJ there, and does not write it through a link of a package.
+#[test]
+fn scenario_a_link_at_the_share_folder_of_r_gives_the_complete_environment() {
+    let mut base = OnBase::new();
+    let link = FixtureFileSpec::SoftLink {
+        rel_path: "lib/R/share".to_string(),
+        target: "../../share/lib".to_string(),
+    };
+    base.conda
+        .push(base.cached(&base.arch("r-base", "1.0", vec![link])));
+    fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+    base.make_ready();
+    let proj = base.new_file("proj", "share/proj/proj.db");
+    let conda = base.with(vec![proj]);
+    base.assert_complete(conda, base.pypi.clone(), "is not a real folder");
+}
+
+#[test]
+fn scenario_an_archive_that_the_lockfile_does_not_name_gives_the_complete_environment() {
+    let base = OnBase::new();
+    let new = base.new_file("new", "share/new.txt");
+    base.new_file("stray", "share/stray.txt");
+    base.assert_complete(base.with(vec![new]), base.pypi.clone(), "`--custom-pkgs`");
+
+    let base = OnBase::new();
+    base.wheel("stray", "1.0", "stray.py", &[]);
+    base.assert_complete(base.with(Vec::new()), base.pypi.clone(), "`--custom-pkgs`");
+}
+
+#[test]
+fn scenario_a_layer_for_another_prefix_gives_the_complete_environment() {
+    let base = OnBase::new();
+    let new = base.new_file("new", "share/new.txt");
+    let conda = base.with(vec![new]);
+    base.assert_layer(conda.clone(), base.pypi.clone());
+
+    let cache = base.path("base/pkg-cache");
+    // The path of the ready environment starts with the second one.
+    for other in ["other", "en"].map(|name| base.path(name)) {
+        let complete = base.materialize("default", &cache, &other, None);
+        let with_base = base.materialize("default", &cache, &other, Some(&base.path("base")));
+        let stderr = stderr_of(&with_base.out);
+        assert!(complete.out.status.success(), "{stderr}");
+        assert!(complete.outcome() == with_base.outcome(), "{stderr}");
+        assert!(stderr.contains("no file shows that"), "{stderr}");
+    }
+}
+
+/// The path of the ready environment ends with the other prefix.
+#[test]
+fn scenario_a_layer_for_the_end_of_the_prefix_gives_the_complete_environment() {
+    let base = OnBase::new();
+    let env = base.path("env");
+    let file = base.path("base/base-env/share/lib/prefix.txt");
+    let text = fs::read_to_string(&file).expect("read the text");
+    let longer = text.replace(
+        env.to_str().expect("UTF-8"),
+        &format!("/mnt{}", env.display()),
+    );
+    fs::write(&file, longer).expect("write the text");
+    let new = base.new_file("new", "share/new.txt");
+    base.assert_complete(
+        base.with(vec![new]),
+        base.pypi.clone(),
+        "no file shows that",
+    );
+}
+
+#[test]
+fn scenario_a_named_environment_is_complete() {
+    let base = OnBase::new();
+    let new = base.new_file("new", "share/new.txt");
+    let made = base.run(
+        "legacy",
+        base.with(vec![new]),
+        base.pypi.clone(),
+        Some(&base.path("base")),
+    );
+    assert!(made.out.status.success(), "{}", stderr_of(&made.out));
+    assert_eq!(made.json["layer"], false);
+    assert!(made.tree.contains_key(Path::new("lib/liba.txt")));
+}
+
+#[test]
+fn scenario_a_new_package_that_changes_which_file_of_the_base_stays() {
+    let mut base = OnBase::new();
+    for name in ["b-one", "c-two"] {
+        let shared = regular_file("share/shared.txt", name.as_bytes());
+        let package = base.cached(&base.arch(name, "1.0", vec![shared]));
+        base.conda.push(package);
+    }
+    fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+    base.make_ready();
+    let shared = Path::new("share/shared.txt");
+    let of_base = tree(&base.path("base/base-env"))[shared].clone();
+
+    let mut last = base.new_file("z-new", "share/z.txt");
+    last.package_record.depends = vec!["lib".to_string()];
+    base.assert_layer(base.with(vec![last]), base.pypi.clone());
+
+    fs::remove_dir_all(base.path("custom-pkgs")).expect("delete the first archive");
+    let mut first = base.new_file("a-new", "share/a.txt");
+    first.package_record.depends = vec!["c-two".to_string()];
+    let conda = base.with(vec![first]);
+    base.assert_complete(conda.clone(), base.pypi.clone(), "changes the order");
+    let complete = base.run("default", conda, base.pypi.clone(), None);
+    assert_ne!(complete.tree[shared], of_base, "the case shows nothing");
+}
+
+#[test]
+fn scenario_a_new_package_that_changes_which_path_of_the_base_stays() {
+    for paths in [["share/x", "share/x/y.txt"], ["share/x/y.txt", "share/x"]] {
+        let mut base = OnBase::new();
+        for (name, path) in ["b-one", "c-two"].into_iter().zip(paths) {
+            let file = regular_file(path, name.as_bytes());
+            let package = base.cached(&base.arch(name, "1.0", vec![file]));
+            base.conda.push(package);
+        }
+        fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+        base.make_ready();
+        let of_base = tree(&base.path("base/base-env"));
+
+        let mut first = base.new_file("a-new", "share/a.txt");
+        first.package_record.depends = vec!["c-two".to_string()];
+        let conda = base.with(vec![first]);
+        base.assert_complete(conda.clone(), base.pypi.clone(), "changes the order");
+        let complete = base.run("default", conda, base.pypi.clone(), None);
+        let below_x = |tree: &Tree| -> Tree {
+            let paths = tree.iter().filter(|(path, _)| path.starts_with("share/x"));
+            paths
+                .map(|(path, entry)| (path.clone(), entry.clone()))
+                .collect()
+        };
+        assert!(
+            below_x(&complete.tree) != below_x(&of_base),
+            "{paths:?} shows nothing"
+        );
+    }
+}
+
+#[test]
+fn scenario_a_layer_has_copies_of_the_packages_of_pkg_cache() {
+    let base = OnBase::new();
+    let subdir = host_subdir();
+    let files = vec![
+        regular_file("bin/a", b"a"),
+        with_prefix("share/a/prefix.txt", FileMode::Text, false),
+    ];
+    let tool = base.cached(&base.arch("base-tool", "1.0", files));
+    let made = base.run("tools", vec![tool.clone()], Vec::new(), None);
+    assert!(made.out.status.success(), "{}", stderr_of(&made.out));
+    fs::rename(base.path("made"), base.path("base/base-tools")).expect("move base-tools");
+    write_lockfile(
+        &base.path("base/base.lock"),
+        subdir,
+        &[
+            ("default", base.conda.clone(), base.pypi.clone()),
+            ("tools", vec![tool.clone()], Vec::new()),
+        ],
+    );
+    let conda = vec![tool, base.conda[1].clone()];
+    write_lockfile(
+        &base.path("project.lock"),
+        subdir,
+        &[("tools", conda, Vec::new())],
+    );
+    let cache =
+        CrossFsReadOnlyCache::from_populated_dir(&base.path("base/pkg-cache"), base.work.path());
+
+    let prefix = base.path("env");
+    let complete = base.materialize("tools", cache.path(), &prefix, None);
+    assert_eq!(
+        complete.json["mode"],
+        "symlink",
+        "{}",
+        stderr_of(&complete.out)
+    );
+    let layer = base.materialize("tools", cache.path(), &prefix, Some(&base.path("base")));
+    assert_eq!(layer.json["layer"], true, "{}", stderr_of(&layer.out));
+    assert_eq!(layer.json["mode"], "copy");
+    let made = base.path("made");
+    let record = fs::read_to_string(made.join("conda-meta/lib-1.0-0.json")).expect("a record");
+    let record = PrefixRecord::from_str(&record).expect("parse the record");
+    let link_type = record.link.and_then(|link| link.link_type);
+    assert_eq!(link_type, Some(LinkType::Copy));
+    assert_eq!(symlinks_outside(&made, &made), Vec::<String>::new());
+    assert_eq!(fs::read(made.join("lib/liba.txt")).expect("read"), b"liba");
+    assert!(
+        made.join("lib/liba.txt")
+            .symlink_metadata()
+            .expect("lstat")
+            .is_file()
+    );
+    assert_eq!(
+        fs::read_link(made.join("lib64")).expect("a link"),
+        Path::new("lib")
+    );
+}
+
+#[test]
+fn scenario_a_layer_has_the_proj_link_that_the_ready_environment_does_not_have() {
+    let mut base = OnBase::new();
+    for (name, file) in [
+        ("r-base", "lib/R/share/licenses/GPL-2"),
+        ("proj", "share/proj/proj.db"),
+    ] {
+        let package = base.cached(&base.arch(name, "1.0", vec![regular_file(file, b"x")]));
+        base.conda.push(package);
+    }
+    fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+    base.make_ready();
+    let link = Path::new("lib/R/share/proj");
+    let conda = base.with(vec![base.new_file("new", "share/new.txt")]);
+    let layer = base.assert_layer(conda.clone(), base.pypi.clone());
+    assert!(!layer.tree.contains_key(link));
+
+    fs::remove_file(base.path("base/base-env").join(link)).expect("delete the link");
+    let layer = base.assert_layer(conda, base.pypi.clone());
+    assert_eq!(layer.tree[link].1, b"../../../share/proj");
 }

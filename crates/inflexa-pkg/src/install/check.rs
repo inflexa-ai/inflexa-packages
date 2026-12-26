@@ -35,10 +35,18 @@ pub struct CheckRequest {
     pub base_lock: PathBuf,
     pub pkg_cache: PathBuf,
     pub exceptions: PathBuf,
-    /// Empty folders that receive the environments. A named environment is at `env_prefix`, as in
+    /// The environments whose prefix is complete. The check changes nothing in it.
+    pub ready: Vec<String>,
+    /// Empty folders that receive the other environments. A named environment is at `env_prefix`, as in
     /// use, after `default`.
     pub env_prefix: PathBuf,
     pub tools_prefix: PathBuf,
+}
+
+impl CheckRequest {
+    fn is_ready(&self, environment: &str) -> bool {
+        self.ready.iter().any(|ready| ready == environment)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -80,6 +88,8 @@ impl std::fmt::Display for LoadWarning {
 pub struct EnvironmentCheck {
     pub environment: String,
     pub packages: Vec<String>,
+    /// The prefix was the ready environment of the base with a layer.
+    pub ready: bool,
     pub report: PrefixLoadReport,
 }
 
@@ -102,8 +112,18 @@ impl Report for CheckSummary {
 /// moved. A dependency that does not load gives a warning. The code of these packages can forge the
 /// result: it finds a broken package, and it is no security gate.
 pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
-    for prefix in [&request.env_prefix, &request.tools_prefix] {
-        refuse_existing_prefix(prefix)?;
+    for (name, prefix) in [
+        ("default", &request.env_prefix),
+        ("tools", &request.tools_prefix),
+    ] {
+        if !request.is_ready(name) {
+            refuse_existing_prefix(prefix)?;
+        } else if !is_folder(prefix) {
+            return Err(PkgError::Usage(format!(
+                "`--ready {name}`: `{}` is not a folder",
+                prefix.display()
+            )));
+        }
     }
     let dir = &request.dir;
     let plan = Plan::read(dir)?;
@@ -138,17 +158,60 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
     })
 }
 
-async fn check_environments(
-    request: &CheckRequest,
+/// An environment of the new generation that the check loads.
+pub(super) struct ToCheck {
+    environment: InstalledEnv,
+    base: InstalledEnv,
+    requests: BTreeSet<String>,
+    packages: Packages,
+}
+
+impl ToCheck {
+    pub(super) fn name(&self) -> &str {
+        &self.environment.environment
+    }
+
+    pub(super) fn is_tools(&self) -> bool {
+        self.name() == "tools"
+    }
+
+    pub(super) fn is_named(&self) -> bool {
+        !self.is_tools() && self.name() != "default"
+    }
+
+    pub(super) fn materialize(
+        &self,
+        dir: &InstallDir,
+        plan: &Plan,
+        pkg_cache: PathBuf,
+        prefix: &Path,
+    ) -> MaterializeRequest {
+        let generation = dir.generation();
+        let name = self.name();
+        MaterializeRequest {
+            lock_path: if self.is_named() {
+                generation.join(ENVS_DIR).join(format!("{name}.lock"))
+            } else {
+                generation.join(PROJECT_LOCK)
+            },
+            pkg_cache_dir: pkg_cache,
+            custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(name)),
+            environment: name.to_string(),
+            prefix: Some(prefix.to_path_buf()),
+            platform: Some(plan.platform),
+            base: None,
+        }
+    }
+}
+
+/// The environments of the new generation that have something to load.
+pub(super) fn environments_to_check(
+    dir: &InstallDir,
     plan: &Plan,
-    environments: &mut Vec<EnvironmentCheck>,
-    warnings: &mut Vec<LoadWarning>,
-    failed: &mut LoadCheckFailure,
-) -> Result<()> {
-    let dir = &request.dir;
+    base_lock: &Path,
+) -> Result<Vec<ToCheck>> {
     let generation = dir.generation();
-    let base = read_lockfile(&request.base_lock)?;
-    let exceptions = read_exceptions(&request.exceptions)?;
+    let base = read_lockfile(base_lock)?;
     let project = ProjectManifest::from_file(&generation.join(PROJECT_FILE))?;
     let active = match plan.active(dir) {
         Some(active) => {
@@ -161,15 +224,10 @@ async fn check_environments(
         }
         None => Vec::new(),
     };
+    let mut to_check = Vec::new();
     for environment in read_environments(&generation, plan.platform)? {
-        let name = environment.environment.clone();
-        let is_tools = name == "tools";
-        let lock = if is_tools || name == "default" {
-            PathBuf::from(PROJECT_LOCK)
-        } else {
-            Path::new(ENVS_DIR).join(format!("{name}.lock"))
-        };
-        let base_name = if is_tools { "tools" } else { "default" };
+        let name = &environment.environment;
+        let base_name = if name == "tools" { "tools" } else { "default" };
         let (conda, pypi) = extract_env_records(&base, base_name, plan.platform)?;
         let base = InstalledEnv {
             environment: base_name.to_string(),
@@ -178,18 +236,51 @@ async fn check_environments(
             pypi,
         };
         let packages = packages_to_check(&environment, &base);
-        let requests = requests_of(&project, &name);
+        let requests = requests_of(&project, name);
         // The active generation passed its check with these packages. A new request can name one
         // that gave only a warning.
         let is_active = active.iter().any(|(active_requests, active)| {
-            active.environment == name
+            active.environment == *name
                 && *active_requests == requests
                 && has_same_archives(active, &environment)
         });
-        if packages.is_empty() || is_active {
-            continue;
+        if !packages.is_empty() && !is_active {
+            to_check.push(ToCheck {
+                environment,
+                base,
+                requests,
+                packages,
+            });
         }
-        let (prefix, use_prefix) = if is_tools {
+    }
+    Ok(to_check)
+}
+
+async fn check_environments(
+    request: &CheckRequest,
+    plan: &Plan,
+    environments: &mut Vec<EnvironmentCheck>,
+    warnings: &mut Vec<LoadWarning>,
+    failed: &mut LoadCheckFailure,
+) -> Result<()> {
+    let exceptions = read_exceptions(&request.exceptions)?;
+    let to_check = environments_to_check(&request.dir, plan, &request.base_lock)?;
+    let has_nothing = |ready: &&String| !to_check.iter().any(|of| of.name() == ready.as_str());
+    if let Some(ready) = request.ready.iter().find(has_nothing) {
+        return Err(PkgError::Usage(format!(
+            "`--ready {ready}`: this install has nothing to check in this environment"
+        )));
+    }
+    if request.is_ready("default") && to_check.iter().any(ToCheck::is_named) {
+        return Err(PkgError::Usage(
+            "`--ready default` leaves no empty prefix for the named environments".to_string(),
+        ));
+    }
+    for of in &to_check {
+        let name = of.name();
+        let packages = &of.packages;
+        let is_ready = request.is_ready(name);
+        let (prefix, use_prefix) = if of.is_tools() {
             (&request.tools_prefix, TOOLS_ENV_PREFIX)
         } else {
             (&request.env_prefix, DEFAULT_ENV_PREFIX)
@@ -202,20 +293,29 @@ async fn check_environments(
                     && row.prefix == Path::new(use_prefix)
             })
             .collect();
-        let materialize = MaterializeRequest {
-            lock_path: generation.join(&lock),
-            pkg_cache_dir: request.pkg_cache.clone(),
-            custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(&name)),
-            environment: name.clone(),
-            prefix: Some(prefix.clone()),
-            platform: Some(plan.platform),
-        };
         let must_load = |table: &Table| {
-            packages_that_must_load(&environment, &base, &requests, &packages, plan, table)
+            packages_that_must_load(
+                &of.environment,
+                &of.base,
+                &of.requests,
+                packages,
+                plan,
+                table,
+            )
         };
-        let loaded = load(materialize, prefix, &packages, must_load, &rows).await;
-        // This run made the content of the prefix, and the next environment can need the place.
-        let cleared = clear(prefix);
+        let (loaded, cleared) = if is_ready {
+            let loaded = load_in(prefix, None, of, must_load, &rows).await;
+            (loaded, is_still_folder(prefix))
+        } else {
+            let pkg_cache = &request.pkg_cache;
+            let materialize = of.materialize(&request.dir, plan, pkg_cache.clone(), prefix);
+            let loaded = match materialize_prefix(materialize).await {
+                Ok(_) => load_in(prefix, Some(pkg_cache), of, must_load, &rows).await,
+                Err(err) => Err(err),
+            };
+            // This run made the content of the prefix, and the next environment can need the place.
+            (loaded, clear(prefix))
+        };
         if let (Err(_), Err(err)) = (&loaded, &cleared) {
             eprintln!("warning: {err}");
         }
@@ -226,8 +326,9 @@ async fn check_environments(
             }
             warnings.extend(loaded.warnings);
             environments.extend(loaded.report.map(|report| EnvironmentCheck {
-                environment: name.clone(),
+                environment: name.to_string(),
                 packages: packages.iter().cloned().collect(),
+                ready: is_ready,
                 report,
             }));
         } else {
@@ -250,19 +351,20 @@ struct Loaded {
     warnings: Vec<LoadWarning>,
 }
 
-/// Load the targets of `packages`: first the ones that must load, then the ones of the dependencies.
-/// A crash of a dependency ends the R process of its batch, and its code can change the prefix.
-async fn load(
-    materialize: MaterializeRequest,
+/// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the ones
+/// of the dependencies. A crash of a dependency ends the R process of its batch, and its code can
+/// change the prefix. A ready prefix has no `pkg_cache`, because none of its links leads out of it.
+async fn load_in(
     prefix: &Path,
-    packages: &Packages,
+    pkg_cache: Option<&PathBuf>,
+    of: &ToCheck,
     must_load: impl FnOnce(&Table) -> Packages,
     rows: &[&Exception],
 ) -> Result<Loaded> {
-    let environment = materialize.environment.clone();
-    let pkg_cache = materialize.pkg_cache_dir.clone();
-    materialize_prefix(materialize).await?;
-    let mut table = Table::read(prefix, &pkg_cache)?;
+    let environment = of.name();
+    let packages = &of.packages;
+    let expected = pkg_cache.is_none().then_some(&of.environment);
+    let mut table = Table::read(prefix, pkg_cache.map(PathBuf::as_path), expected)?;
     let absent: Vec<_> = packages.difference(&table.packages).cloned().collect();
     if !absent.is_empty() {
         return Err(PkgError::Install(format!(
@@ -274,13 +376,13 @@ async fn load(
     let mut loaded = Loaded::default();
     let mut found = std::mem::take(&mut table.unread);
     for is_required in [true, false] {
-        // `clear` gives the error for a prefix that is not a folder any more.
+        // `is_still_folder` gives the error for the other case.
         if !loaded.failures.is_empty() || !is_folder(prefix) {
             break;
         }
         let mut load = LoadCheckRequest::new(
             vec![prefix.to_path_buf()],
-            Some(pkg_cache.clone()),
+            pkg_cache.cloned(),
             DEFAULT_R_BATCH_SIZE,
             None,
         )?;
@@ -321,7 +423,7 @@ async fn load(
                 loaded.failures.push(failure);
             } else {
                 loaded.warnings.push(LoadWarning {
-                    environment: environment.clone(),
+                    environment: environment.to_string(),
                     packages: owners.into_iter().collect(),
                     target: sanitize_single_line(&failure.target),
                     cause: one_line_cause(&failure.detail),
@@ -545,6 +647,16 @@ fn is_folder(prefix: &Path) -> bool {
     fs::symlink_metadata(prefix).is_ok_and(|meta| meta.is_dir())
 }
 
+fn is_still_folder(prefix: &Path) -> Result<()> {
+    if is_folder(prefix) {
+        return Ok(());
+    }
+    Err(PkgError::Install(format!(
+        "`{}` is not a folder any more, thus the check changes nothing there",
+        prefix.display()
+    )))
+}
+
 /// Delete the content of a prefix. The folder is a mount point, thus it stays. The code of a package
 /// ran there: it can shut each folder, also the prefix, and it can put a link in place of the prefix.
 fn clear(prefix: &Path) -> Result<()> {
@@ -552,12 +664,7 @@ fn clear(prefix: &Path) -> Result<()> {
         path: prefix.display().to_string(),
         source,
     };
-    if !fs::symlink_metadata(prefix).map_err(io_error)?.is_dir() {
-        return Err(PkgError::Install(format!(
-            "`{}` is not a folder any more, thus the check deletes nothing there",
-            prefix.display()
-        )));
-    }
+    is_still_folder(prefix)?;
     open_folder(prefix).map_err(io_error)?;
     match remove_content(prefix) {
         // Only this case needs the walk: its paths have a limit, and the ones of the removal do not.
