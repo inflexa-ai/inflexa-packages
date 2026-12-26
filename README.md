@@ -13,7 +13,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
 - `python-recipes/`: one recipe for each Python package that has no Linux wheel and no usable conda-forge package.
-- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), and publish-manifest validation (`verify-manifest`).
+- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `warm/`: one script `<package>.py` for each package whose first calls the base catalog image must prove. The script makes the calls of a first analysis, and the image holds the Numba and Matplotlib caches that they make.
@@ -298,12 +298,26 @@ docker rm sources
 
 CAUTION: Do not delete a version with a tag `sources-<key>` or `sha256-<hex>-source` in the registry. GHCR deletes the version with all its tags, and then each image of these tags has no source. If this occurs, restore the version in 30 days. After 30 days, make the bundle again with `images/source-bundle.sh` at the commit of the image. Then give it the tag of each digest with `docker buildx imagetools create --prefer-index=false`.
 
+### License texts of our programs
+
+Each static binary has one file with the license texts and the notices of its crates, its data, the Rust standard library, and musl. The file also has the URL of the source of each crate:
+
+- `inflexa-pkg-licenses.txt` is an asset of each GitHub release of `inflexa-pkg` after 0.4.0.
+- `/usr/local/share/licenses/<program>-licenses.txt` is in the images: `inflexa-pkg` in both, and `inflexa-r-recipes`, `uv`, and `rattler-build` in `provisioner`.
+
+This command makes the file. If a crate has no license text, the command names the crate and fails. Then add the text of its repository to `crates/inflexa-catalog/license-texts/`:
+
+```bash
+cargo run -p inflexa-catalog -- license-texts --source . --package inflexa-pkg \
+  --target x86_64-unknown-linux-musl --out inflexa-pkg-licenses.txt
+```
+
 ## Build the SquashFS base catalog image
 
 `scripts/base-catalog/build.sh` packs `pixi.lock` into one deterministic read-only SquashFS image, `base-catalog-<version>-<arch>.sqfs`, with the layout of `ARCHITECTURE.md`. The build runs in the `base-catalog` stage of `images/Dockerfile`:
 
 ```bash
-docker build -f images/Dockerfile --target runtime -t inflexa-runtime:base-catalog .
+docker build -f images/Dockerfile --target runtime-base -t inflexa-runtime:base-catalog .
 docker build -f images/Dockerfile --target base-catalog -t inflexa-base-catalog:base-catalog .
 scripts/base-catalog/build.sh --builder inflexa-base-catalog:base-catalog \
   --manifest pixi.toml --lock pixi.lock --arch amd64 --version <version> --out dist

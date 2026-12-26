@@ -115,7 +115,7 @@ check_r_lock() {
 }
 
 check_licenses() {
-  local name="provisioner has the license texts of each conda package and no license label" label wrong
+  local name="provisioner has the license texts of each package and program, and no license label" label wrong
   label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "${image}")"
   wrong="$(docker run --rm --network none "${image}" bash -c '
     texts=/usr/local/share/licenses/conda
@@ -126,6 +126,14 @@ check_licenses() {
     done
     for text in gcc_impl_*/{GPL-3,LGPL-3,copyright,isl-LICENSE} sysroot_*/{LGPL-2.1,GPL-2} git-*/LGPL-2.1 pcre2-*/copyright; do
       [ -s "$texts"/$text ] || echo "no $text"
+    done
+    for program in uv rattler-build inflexa-r-recipes; do
+      version="$("$program" --version | cut -d " " -f 2)"
+      title="$(head -n 1 "/usr/local/share/licenses/$program-licenses.txt")"
+      [ "$title" = "License texts of $program ${version:?}" ] || echo "$program $version has the file: $title"
+    done
+    for data in inflexa-pkg/src/solve/conda_names inflexa-r-recipes/src/sysreqs; do
+      grep -q "\] crates/$data/LICENSE$" /usr/local/share/licenses/inflexa-r-recipes-licenses.txt || echo "no license of $data"
     done
   ' 2>&1)"
   if [[ -z "${label}" && -z "${wrong}" ]]; then

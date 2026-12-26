@@ -3,6 +3,8 @@
 !pixi.lock
 !Cargo.toml
 !Cargo.lock
+!LICENSE
+!NOTICE
 !crates/
 !r-lock.json
 !check-exceptions.toml

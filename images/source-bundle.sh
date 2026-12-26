@@ -85,7 +85,7 @@ make() {
   out="$(cd "${out}" && pwd)"
   mkdir -p "${out}/debian/sources/debian" "${out}/conda/sources/conda"
   sort -u "${inputs}"/*/debian.txt > "${out}/debian.txt"
-  docker build --quiet --file "${root}/images/Dockerfile" --target runtime --iidfile "${out}/tools.id" "${root}" >/dev/null
+  docker build --quiet --file "${root}/images/Dockerfile" --target runtime-base --iidfile "${out}/tools.id" "${root}" >/dev/null
   tools="$(cat "${out}/tools.id")"
 
   docker run --rm --user 0:0 -v "${out}/debian/sources/debian:/out" -v "${out}/debian.txt:/debian.txt:ro" "${tools}" sh -ec '
