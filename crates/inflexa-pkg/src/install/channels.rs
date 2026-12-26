@@ -15,7 +15,7 @@ use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, generation_name,
 };
 use crate::error::{PkgError, Result};
-use crate::fetch::{base_digests, link_or_copy, pypi_file_name};
+use crate::fetch::{base_digests, environment_of_base, link_or_copy, pypi_file_name};
 use crate::lockfile::{
     EnvPlatformRecords, extract_env_records, pypi_sha256, read_lockfile, require_env_records,
 };
@@ -333,11 +333,7 @@ fn forget_archives_of_base_versions(
     let Some(released) = released(env, plan, requests) else {
         return Ok(());
     };
-    let of_base = if env.environment == "tools" {
-        "tools"
-    } else {
-        "default"
-    };
+    let of_base = environment_of_base(&env.environment);
     let (base, _) = extract_env_records(base, of_base, plan.platform)?;
     let base: BTreeMap<String, Version> = versions_of(&base).collect();
     env.conda.retain(|record| {
@@ -349,16 +345,15 @@ fn forget_archives_of_base_versions(
     Ok(())
 }
 
-/// Remove each package that `custom-pkgs/` of a generation would not have. `fetch` leaves out an
-/// archive that any environment of the base has, thus `tools` can lose a package of `default`.
+/// Remove each package that `custom-pkgs/` of a generation does not have, because the base gives it.
 fn forget_archives_of_base(
     environments: &mut [InstalledEnv],
     base: &LockFile,
     platform: Subdir,
 ) -> Result<()> {
-    let in_base = base_digests(base, platform)?;
-    let is_new = |sha256: Option<Sha256Hash>| sha256.is_none_or(|of| !in_base.contains(&of));
     for env in environments {
+        let in_base = base_digests(base, &env.environment, platform)?;
+        let is_new = |sha256: Option<Sha256Hash>| sha256.is_none_or(|of| !in_base.contains(&of));
         env.conda
             .retain(|record| is_new(record.package_record.sha256));
         env.pypi.retain(|package| is_new(pypi_sha256(package)));
