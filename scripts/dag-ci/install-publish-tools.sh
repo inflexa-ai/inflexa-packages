@@ -20,11 +20,9 @@ pixi install \
   --no-progress \
   --manifest-path="${dest_dir}/pixi.toml"
 
-for tool in rattler-build rattler-index; do
-  bin_path="${dest_dir}/.pixi/envs/default/bin/${tool}"
-  if [[ ! -f "${bin_path}" || ! -x "${bin_path}" ]]; then
-    echo "error: locked ${tool} binary not found after install" >&2
-    exit 1
-  fi
-  "${bin_path}" --version
-done
+bin_path="${dest_dir}/.pixi/envs/default/bin/rattler-index"
+if [[ ! -f "${bin_path}" || ! -x "${bin_path}" ]]; then
+  echo "error: locked rattler-index binary not found after install" >&2
+  exit 1
+fi
+"${bin_path}" --version

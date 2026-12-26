@@ -717,10 +717,6 @@ pub fn set_mode_0644(path: &Path) -> Result<()> {
     set_unix_mode(path, 0o644)
 }
 
-pub fn set_mode_0600(path: &Path) -> Result<()> {
-    set_unix_mode(path, 0o600)
-}
-
 #[cfg(unix)]
 fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

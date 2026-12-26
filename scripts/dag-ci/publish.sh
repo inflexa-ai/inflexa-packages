@@ -11,24 +11,34 @@ source "${SCRIPT_DIR}/common.sh"
 
 readonly SUBDIRS=(noarch linux-64 linux-aarch64)
 readonly CHANNEL_README="${SCRIPT_DIR}/channel-readme.txt"
-readonly SOURCE_UPLOADS=8
+readonly UPLOADS=8
 
-# put_object <file> <sha256> <key> [<curl option>...]: write one object, and print the HTTP status.
+# put_object <file> <sha256> <key> [<curl option>...]: write one object, and print the HTTP status, or 000 without an answer.
 # The signature holds the sha256, thus the store refuses other bytes.
 put_object() {
-  local file="$1" sha256="$2" key="$3" answer
+  local file="$1" sha256="$2" key="$3" answer status code
   shift 3
   # curl 8.5.0 truncates the output before a retry, and stops when it is /dev/null.
   answer="$(mktemp "${PUBLISH_TMP_DIR}/answer.XXXXXXXXXX")"
-  curl --config "${PUBLISH_CURL_CONFIG}" --output "${answer}" --write-out '%{http_code}' \
+  status="$(curl --config "${PUBLISH_CURL_CONFIG}" --output "${answer}" --write-out '%{http_code}' \
     --header "x-amz-content-sha256: ${sha256}" "$@" \
-    --upload-file "${file}" "${PUBLISH_BUCKET_URL}/${key}"
+    --upload-file "${file}" "${PUBLISH_BUCKET_URL}/${key}")" || status="000"
+  if [[ "${status}" != "200" && "${status}" != "412" ]]; then
+    # The complete answer can hold the access key ID and the name of the bucket.
+    code="$(sed -n 's:.*<Code>\([A-Za-z0-9]*\)</Code>.*:\1:p' "${answer}")"
+    if [[ -n "${code}" ]]; then
+      echo "publish.sh: the store refused ${key}: ${code}" >&2
+    fi
+  fi
+  rm -f -- "${answer}"
+  printf '%s' "${status}"
 }
 
-# Internal worker that `xargs -P` starts for one source, `<sha256>\t<path>\t<key>`.
-if [[ "${1:-}" == "_upload-source" ]]; then
+# Internal worker that `xargs -P` starts for one write-once object, `<sha256>\t<path>\t<key>`.
+# With the exit code 255, xargs starts no other upload.
+if [[ "${1:-}" == "_upload" ]]; then
   IFS=$'\t' read -r sha256 path key <<<"$2"
-  status="$(put_object "${path}" "${sha256}" "${key}" --header "If-None-Match: *")" || status="000"
+  status="$(put_object "${path}" "${sha256}" "${key}" --header "If-None-Match: *")"
   if [[ "${status}" == "200" ]]; then
     exit 0
   elif [[ "${status}" != "412" ]]; then
@@ -43,8 +53,8 @@ if [[ "${1:-}" == "_upload-source" ]]; then
   stored_sha256="$(sha256_of "${stored}")"
   rm -f -- "${stored}"
   if [[ "${stored_sha256}" != "${sha256}" ]]; then
-    echo "error: ${key} is in the channel already with other bytes (stored ${stored_sha256}, this run ${sha256}); see 'The channel has another source' in README.md" >&2
-    exit 1
+    echo "error: ${key} is in the channel already with other bytes (stored ${stored_sha256}, this run ${sha256}); see 'The channel has other bytes' in README.md" >&2
+    exit 255
   fi
   echo "publish.sh: ${key} is in the channel already"
   exit 0
@@ -59,7 +69,6 @@ usage: publish.sh <r2|s3-local> \
   [--reconciled-manifest <sha256>:<path> ...] \
   --sources-dir <dir> \
   --sources-manifest <sha256>:<path> \
-  --rattler-build <abs-path> \
   --rattler-index <abs-path> \
   [--inflexa-catalog <abs-path>] \
   [--channel <url-or-file://dir>] \
@@ -69,7 +78,7 @@ usage: publish.sh <r2|s3-local> \
   [--prefix <test-prefix>]
 
 `dry-run` does each check and prints each object that a publication writes. It needs no credentials
-and no --rattler-* flag.
+and no --rattler-index.
 EOF
   exit 2
 }
@@ -88,7 +97,6 @@ manifests=()
 reconciled_manifests=()
 sources_dir=""
 sources_manifest=""
-rattler_build_bin=""
 rattler_index_bin=""
 inflexa_catalog_arg=""
 channel_url=""
@@ -105,7 +113,6 @@ while [[ $# -gt 0 ]]; do
     --reconciled-manifest) reconciled_manifests+=("${2:-}"); shift 2 ;;
     --sources-dir) sources_dir="${2:-}"; shift 2 ;;
     --sources-manifest) sources_manifest="${2:-}"; shift 2 ;;
-    --rattler-build) rattler_build_bin="${2:-}"; shift 2 ;;
     --rattler-index) rattler_index_bin="${2:-}"; shift 2 ;;
     --inflexa-catalog) inflexa_catalog_arg="${2:-}"; shift 2 ;;
     --channel) channel_url="${2:-}"; shift 2 ;;
@@ -166,11 +173,6 @@ if [[ -z "${sources_manifest}" ]]; then
 fi
 
 if [[ "${publish_mode}" != "dry-run" ]]; then
-  if [[ -z "${rattler_build_bin}" || "${rattler_build_bin}" != /* || ! -f "${rattler_build_bin}" || ! -x "${rattler_build_bin}" ]]; then
-    echo "error: --rattler-build must be an absolute path to an executable binary" >&2
-    exit 1
-  fi
-
   if [[ -z "${rattler_index_bin}" || "${rattler_index_bin}" != /* || ! -f "${rattler_index_bin}" || ! -x "${rattler_index_bin}" ]]; then
     echo "error: --rattler-index must be an absolute path to an executable binary" >&2
     exit 1
@@ -232,8 +234,12 @@ packages_abs="$(real_dir "${packages_dir}")"
 
 tmp_dir="$(mktemp_dir)"
 chmod 0700 "${tmp_dir}"
+advice=""
 cleanup() {
   rm -rf "${tmp_dir}"
+  if [[ -n "${advice}" ]]; then
+    echo "${advice}" >&2
+  fi
 }
 trap cleanup EXIT
 
@@ -259,33 +265,29 @@ if [[ -n "${effective_manifest_out}" ]]; then
   extra_verify_flags+=(--effective-manifest-out "${effective_manifest_out}")
 fi
 
-verified_list="${tmp_dir}/verified-archives.txt"
+archives_list="${tmp_dir}/archives.tsv"
 sources_list="${tmp_dir}/sources.tsv"
 "${inflexa_catalog_bin}" verify-manifest \
   --packages-dir "${packages_abs}" \
-  --write-paths "${verified_list}" \
+  --write-archives "${archives_list}" \
   --sources-dir "${sources_dir}" \
   --sources-manifest "${sources_manifest}" \
   --write-sources "${sources_list}" \
   ${extra_verify_flags[@]+"${extra_verify_flags[@]}"} \
   "${manifest_flags[@]}"
 
-if [[ ! -s "${verified_list}" ]]; then
-  echo "publish.sh: zero new archives to publish; zero writes performed"
-  exit 0
-fi
-
 # Each key is the key in the bucket.
 key_root="${prefix:+${prefix}/}"
 source_uploads="${tmp_dir}/source-uploads.tsv"
+package_uploads="${tmp_dir}/package-uploads.tsv"
 awk -F'\t' -v OFS='\t' -v root="${key_root}" '{ $3 = root $3; print }' "${sources_list}" > "${source_uploads}"
+awk -F'\t' -v OFS='\t' -v root="${key_root}" '{ $3 = root $3; print }' "${archives_list}" > "${package_uploads}"
 
 if [[ "${publish_mode}" == "dry-run" ]]; then
   echo "publish.sh: dry run, zero writes performed. A publication writes these objects, and then the index:"
-  awk -F'\t' -v root="${key_root}" '
-    { print $3; sub(/\.source\.tar\.gz$/, ".conda", $3); archives = archives $3 "\n" }
-    END { print root "README.txt"; printf "%s", archives }
-  ' "${source_uploads}"
+  cut -f 3 "${source_uploads}"
+  echo "${key_root}README.txt"
+  cut -f 3 "${package_uploads}"
   exit 0
 fi
 
@@ -304,35 +306,12 @@ for pfx in AWS_ R2_ S3_; do
   done < <(compgen -v "${pfx}" || true)
 done
 
-config_file="${tmp_dir}/config.toml"
-auth_file="${tmp_dir}/auth.json"
-install -m 0600 /dev/null "${config_file}"
-install -m 0600 /dev/null "${auth_file}"
-
-cat > "${config_file}" <<EOF
-[s3-options.${bucket}]
-endpoint-url = "${endpoint}"
-region = "${s3_region}"
-addressing-style = "path"
-EOF
-
-# Write auth.json via env without exposing secrets in argv or process list.
-AUTH_BUCKET="${bucket}" AUTH_KEY="${access_key}" AUTH_SECRET="${secret_key}" \
-  "${inflexa_catalog_bin}" write-s3-auth --out "${auth_file}"
-
 if [[ "${publish_mode}" == "test-prefix" ]]; then
   target_s3_uri="s3://${bucket}/${prefix}"
 else
   target_s3_uri="s3://${bucket}"
 fi
 
-verified_archives=()
-while IFS= read -r archive_path; do
-  [[ -z "${archive_path}" ]] && continue
-  verified_archives+=("${archive_path}")
-done < "${verified_list}"
-
-# `rattler-build publish` also indexes the channel, thus each source is up before it starts.
 export PUBLISH_BUCKET_URL="${endpoint}/${bucket}"
 export PUBLISH_TMP_DIR="${tmp_dir}"
 export PUBLISH_CURL_CONFIG="${tmp_dir}/curl.conf"
@@ -342,8 +321,10 @@ curl_user="${curl_user//\\/\\\\}"
 cat > "${PUBLISH_CURL_CONFIG}" <<EOF
 silent
 show-error
-retry = 3
+retry = 2
+retry-delay = 10
 retry-all-errors
+retry-max-time = 1800
 connect-timeout = 30
 speed-limit = 1000
 speed-time = 60
@@ -351,26 +332,39 @@ aws-sigv4 = "aws:amz:${s3_region}:s3"
 user = "${curl_user//\"/\\\"}"
 EOF
 
+advice="error: the publication is not complete. Run the same publication again: \"Re-run failed jobs\" of the workflow run
+takes the same packages, and continues after the objects that are there. A new run builds other bytes. Before it, see
+'The channel has other bytes' in README.md."
+
+# upload_all <list>: upload each object of the list, also after a failed upload. Then stop if one failed.
+upload_all() {
+  local code=0
+  tr '\n' '\0' < "$1" | xargs -r -0 -P "${UPLOADS}" -n 1 bash "${SCRIPT_DIR}/publish.sh" _upload || code=$?
+  if [[ "${code}" -eq 124 ]]; then
+    # An object has other bytes, thus the same publication fails again.
+    advice=""
+  fi
+  [[ "${code}" -eq 0 ]] || exit 1
+}
+
+# A package can become visible at any time after its upload, because `channel-index.yml` indexes each
+# object of the bucket. Thus each source is up before the first package.
 echo "publish.sh: uploading the source of each archive"
-tr '\n' '\0' < "${source_uploads}" \
-  | xargs -0 -P "${SOURCE_UPLOADS}" -n 1 bash "${SCRIPT_DIR}/publish.sh" _upload-source
+upload_all "${source_uploads}"
 readme_status="$(put_object "${CHANNEL_README}" "$(sha256_of "${CHANNEL_README}")" "${key_root}README.txt" \
-  --header "Content-Type: text/plain; charset=utf-8")" || readme_status="000"
+  --header "Content-Type: text/plain; charset=utf-8")"
 if [[ "${readme_status}" != "200" ]]; then
   echo "error: the upload of ${key_root}README.txt failed (HTTP ${readme_status})" >&2
   exit 1
 fi
 
-echo "publish.sh: uploading ${#verified_archives[@]} verified .conda archive(s) (mode=${publish_mode})"
-# Write-once upload: NEVER pass --force; rattler-build sends `If-None-Match: *`.
-RATTLER_AUTH_FILE="${auth_file}" \
-  "${rattler_build_bin}" publish \
-    --config-file "${config_file}" \
-    --to "${target_s3_uri}" \
-    -- "${verified_archives[@]}"
+package_count="$(wc -l < "${package_uploads}" | tr -d ' ')"
+echo "publish.sh: uploading ${package_count} verified .conda archive(s) (mode=${publish_mode})"
+upload_all "${package_uploads}"
 
-# Re-index every subdir with conditional ETag preconditions enabled.
-# NEVER pass --disable-precondition-checks.
+# `rattler-index` writes repodata.json before the shards, thus a run that stops there leaves old shards.
+# Each publication writes the complete index, also without a new package, to repair them.
+# NEVER pass --disable-precondition-checks: each write needs the ETag that the run read.
 for subdir in "${SUBDIRS[@]}"; do
   echo "publish.sh: indexing subdir ${subdir}"
   S3_ENDPOINT_URL="${endpoint}" \
@@ -381,4 +375,5 @@ for subdir in "${SUBDIRS[@]}"; do
     "${rattler_index_bin}" s3 --target-platform "${subdir}" -- "${target_s3_uri}"
 done
 
-echo "publish.sh: publication complete (mode=${publish_mode}, archives=${#verified_archives[@]})"
+advice=""
+echo "publish.sh: publication complete (mode=${publish_mode}, archives=${package_count})"

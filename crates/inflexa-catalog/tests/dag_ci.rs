@@ -1306,33 +1306,7 @@ async fn c301_failing_first_regression_probes() {
         "KF49 single-slash err: {err_single_slash}"
     );
 
-    // 2. KF49(b) / TF19 / KF55: write-s3-auth creates missing parent dirs at 0700 and auth file at 0600.
-    let auth_out = tmp.path().join("new-auth-parent/sub/auth.json");
-    let auth_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"))
-        .args(["write-s3-auth", "--out"])
-        .arg(&auth_out)
-        .env("AUTH_BUCKET", "my-bucket")
-        .env("AUTH_KEY", "my-key")
-        .env("AUTH_SECRET", "my-secret")
-        .output()
-        .expect("run write-s3-auth");
-    assert!(
-        auth_cmd.status.success(),
-        "KF49/TF19: write-s3-auth must create missing parent dirs: {}",
-        String::from_utf8_lossy(&auth_cmd.stderr)
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&auth_out)
-            .expect("stat auth")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "auth.json must be 0600, got {mode:#o}");
-    }
-
-    // 3. CF46: templated version dependency `r-zzz ==${{ version }}` MUST keep its DAG edge.
+    // 2. CF46: templated version dependency `r-zzz ==${{ version }}` MUST keep its DAG edge.
     let cf46_recipes = tmp.path().join("cf46-recipes");
     let empty_chan = tmp.path().join("cf46-chan");
     fs::create_dir_all(&empty_chan).expect("mkdir");
@@ -1360,7 +1334,7 @@ async fn c301_failing_first_regression_probes() {
         "CF46: templated version dep `r-zzz ==${{{{ version }}}}` must order r-zzz before r-aaa"
     );
 
-    // 4. CF45: check_plan_dir MUST reject mutated recipe version, subdir, swapped dir names, and missing target_specs.
+    // 3. CF45: check_plan_dir MUST reject mutated recipe version, subdir, swapped dir names, and missing target_specs.
     let cf45_out = tmp.path().join("cf45-out");
     write_plan_outputs(&cf45_out, &cf46_plan, &cf46_loaded).expect("write cf45 plan");
     assert_eq!(
@@ -1455,7 +1429,7 @@ async fn c301_failing_first_regression_probes() {
         "CF45 no_specs err: {err_no_specs}"
     );
 
-    // 5. KF45 / CF48: verify_manifests --plan accepts C295-reconciled locked archive present in live_channel.
+    // 4. KF45 / CF48: verify_manifests --plan accepts C295-reconciled locked archive present in live_channel.
     let pkgs = tmp.path().join("kf45-pkgs");
     fs::create_dir_all(pkgs.join("linux-64")).expect("mkdir");
     let x64_file = pkgs.join("linux-64/dag-new-1.0.0-h0_0.conda");
@@ -1554,7 +1528,7 @@ async fn c301_failing_first_regression_probes() {
         "CF48 abs err: {err_cf48_abs}"
     );
 
-    // 6. KF44 / TF14: verify_built_conda MUST reject symlinked `info/` and symlinked `info/recipe/`.
+    // 5. KF44 / TF14: verify_built_conda MUST reject symlinked `info/` and symlinked `info/recipe/`.
     #[cfg(unix)]
     {
         let outside = tmp.path().join("outside-meta");
@@ -2270,90 +2244,7 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
 async fn c305_failing_first_regression_probes() {
     let tmp = TempDir::new().expect("tempdir");
 
-    // 1. KF55 / CF57 / TF20: `write-s3-auth` must NEVER weaken an existing 0o700 parent dir,
-    //    must work on an existing system temp dir without chmodding it, and must create missing
-    //    parents for a relative path (`rel-parent/sub/auth.json`) with mode 0o700!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir_700 = tmp.path().join("private-0700");
-        fs::create_dir(&dir_700).expect("mkdir 700");
-        fs::set_permissions(&dir_700, fs::Permissions::from_mode(0o700)).expect("chmod 700");
-        let auth_700 = dir_700.join("auth.json");
-        let out_700 = std::process::Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"))
-            .args(["write-s3-auth", "--out"])
-            .arg(&auth_700)
-            .env("AUTH_BUCKET", "b")
-            .env("AUTH_KEY", "k")
-            .env("AUTH_SECRET", "s")
-            .output()
-            .expect("run write-s3-auth in 0700 dir");
-        assert!(
-            out_700.status.success(),
-            "write-s3-auth failed in 0700 dir: {}",
-            String::from_utf8_lossy(&out_700.stderr)
-        );
-        let dir_mode = fs::metadata(&dir_700)
-            .expect("stat 700 dir")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            dir_mode, 0o700,
-            "KF55/CF57/TF20: existing 0o700 parent dir must stay 0o700, got {dir_mode:#o}"
-        );
-
-        // Relative nested nonexistent path must succeed (stops on empty path component).
-        let rel_work = tmp.path().join("rel-work");
-        fs::create_dir(&rel_work).expect("mkdir rel-work");
-        let out_rel = std::process::Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"))
-            .current_dir(&rel_work)
-            .args(["write-s3-auth", "--out", "rel-parent/sub/auth.json"])
-            .env("AUTH_BUCKET", "b")
-            .env("AUTH_KEY", "k")
-            .env("AUTH_SECRET", "s")
-            .output()
-            .expect("run write-s3-auth relative");
-        assert!(
-            out_rel.status.success(),
-            "KF55: write-s3-auth on nonexistent relative path must succeed: {}",
-            String::from_utf8_lossy(&out_rel.stderr)
-        );
-        let rel_p_mode = fs::metadata(rel_work.join("rel-parent"))
-            .expect("stat rel-parent")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            rel_p_mode, 0o700,
-            "KF55: newly created parent dir for write-s3-auth must be 0o700, got {rel_p_mode:#o}"
-        );
-
-        // System `/tmp` (root-owned) must succeed without EPERM chmod.
-        let sys_tmp_auth =
-            std::env::temp_dir().join(format!("inflexa-kf55-probe-{}.json", std::process::id()));
-        let out_sys = std::process::Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"))
-            .args(["write-s3-auth", "--out"])
-            .arg(&sys_tmp_auth)
-            .env("AUTH_BUCKET", "b")
-            .env("AUTH_KEY", "k")
-            .env("AUTH_SECRET", "s")
-            .output()
-            .expect("run write-s3-auth in temp_dir");
-        let cleanup_err = fs::remove_file(&sys_tmp_auth).err();
-        assert!(
-            out_sys.status.success(),
-            "KF55: write-s3-auth in system temp_dir must not fail with EPERM: {}",
-            String::from_utf8_lossy(&out_sys.stderr)
-        );
-        assert!(
-            cleanup_err.is_none(),
-            "KF55: cleanup temp_dir probe auth failed: {cleanup_err:?}"
-        );
-    }
-
-    // 2. TF21: `fetch_locked_archives` must reject `--run-archives-dir` equal to or inside `--cache-dir`.
+    // 1. TF21: `fetch_locked_archives` must reject `--run-archives-dir` equal to or inside `--cache-dir`.
     let tf21_lock = tmp.path().join("tf21.lock");
     fs::write(
         &tf21_lock,
@@ -2405,7 +2296,7 @@ async fn c305_failing_first_regression_probes() {
         "TF21: overlap rejection must happen before creating cache directories"
     );
 
-    // 3. KF61(a): `verify_manifests --plan` CF48 live fallback must reject `.tar.bz2` archives.
+    // 2. KF61(a): `verify_manifests --plan` CF48 live fallback must reject `.tar.bz2` archives.
     let kf61_pkgs = tmp.path().join("kf61-pkgs");
     fs::create_dir_all(&kf61_pkgs).expect("mkdir");
     let kf61_mf = tmp.path().join("kf61.sha256");
@@ -2456,7 +2347,7 @@ async fn c305_failing_first_regression_probes() {
         "KF61(a) unexpected error: {err_bz2}"
     );
 
-    // 4. KF61(b): empty-plan `check_plan_dir` must reject symlinks in `recipes_dir` AND non-object `target_specs`.
+    // 3. KF61(b): empty-plan `check_plan_dir` must reject symlinks in `recipes_dir` AND non-object `target_specs`.
     let bad_ts_plan = tmp.path().join("bad-ts-plan.json");
     fs::write(
         &bad_ts_plan,
@@ -2492,7 +2383,7 @@ async fn c305_failing_first_regression_probes() {
         );
     }
 
-    // 5. KF56 / CF54: local `file://` PyPI sdist stages ONLY in `run_archives_dir/pypi/` and
+    // 4. KF56 / CF54: local `file://` PyPI sdist stages ONLY in `run_archives_dir/pypi/` and
     //    records `sdist_store == "run-archives"` in both `SdistBuildEntry` and `sdist-rows.tsv`.
     let loc_sdist_dir = tmp.path().join("loc-sdist-src");
     fs::create_dir_all(&loc_sdist_dir).expect("mkdir");
@@ -2550,7 +2441,7 @@ async fn c305_failing_first_regression_probes() {
         "KF56/CF54: sdist-rows.tsv col 5 must report run-archives"
     );
 
-    // 6. CF55: unlocked all-reconciled build hands `manifest-reconciled.sha256` to `verify_manifests`
+    // 5. CF55: unlocked all-reconciled build hands `manifest-reconciled.sha256` to `verify_manifests`
     //    (confirmed against live repodata -> populates `effective`, keeps `to_upload` empty, fails
     //    closed on missing `--channel`, absent live record, or tampered digest).
     let cf55_pkgs = tmp.path().join("cf55-pkgs");
