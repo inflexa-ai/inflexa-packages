@@ -462,7 +462,7 @@ case "$(docker info --format '{{.Architecture}}')" in
 esac
 readonly arch other_arch platform
 
-docker build --quiet --file "${root}/images/Dockerfile" --target runtime --tag "${runtime}" "${root}" >/dev/null
+docker build --quiet --file "${root}/images/Dockerfile" --target runtime-base --tag "${runtime}" "${root}" >/dev/null
 docker build --quiet --file "${root}/images/Dockerfile" --target base-catalog --tag "${builder}" "${root}" >/dev/null
 
 docker tag "${builder}" inflexa-base-catalog:base-catalog

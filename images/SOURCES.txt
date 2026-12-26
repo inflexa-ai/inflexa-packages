@@ -7,6 +7,10 @@ this file does not tell where their source is.
 License texts
   /usr/share/doc/<package>/copyright       each Debian package
   /usr/local/share/licenses/conda/         each conda package of /opt/build (provisioner only)
+  /usr/local/share/licenses/<program>-licenses.txt
+                                           each crate in inflexa-pkg, and in inflexa-r-recipes,
+                                           uv, and rattler-build (provisioner only), with the
+                                           URL of its source
 
 Source code
   The registry has one source bundle for each digest of the two images. Replace
