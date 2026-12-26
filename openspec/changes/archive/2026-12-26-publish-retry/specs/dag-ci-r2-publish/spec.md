@@ -3,7 +3,7 @@
 ### Requirement: The upload of a publication survives a network fault
 `publish.sh` SHALL upload each source and each `.conda` archive in one way: one `PUT` with `If-None-Match: *` and with the signed sha256 of the bytes from the verified manifest. The digest SHALL come from `inflexa-catalog verify-manifest`, which compared it with the bytes. Only `README.txt` and the index SHALL be written again.
 
-- An upload that gets no answer or a transient HTTP status, for example 503, SHALL start again after 10 seconds, or after the time that `Retry-After` of the store gives. An object SHALL get three attempts at most, and no attempt SHALL start more than 30 minutes after the first one.
+- An upload that gets no answer or a transient HTTP status, for example 503, SHALL start again after 10 seconds, or after the time that `Retry-After` of the store gives. An object SHALL get three attempts at most, and a failure more than 30 minutes after the start of the first attempt SHALL be the last one.
 - When the object exists, `publish.sh` SHALL compare the sha256 of the stored bytes. Equal bytes are correct. With other bytes, `publish.sh` SHALL name the key of the object in the bucket, start no other upload, and exit non-zero. Thus a new build adds as few objects as possible to the ones of a stopped run.
 - A failed upload SHALL NOT stop the upload of the other objects of its list. After the list, `publish.sh` SHALL exit non-zero and name each failed object with the error code of the store.
 - A run that stops after its first write SHALL tell how to continue, unless an object has other bytes, because then the same publication fails again.
