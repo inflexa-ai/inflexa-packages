@@ -15,7 +15,7 @@ add() {
   name="$(sed -n 's/^  name: //p' "$file")"
   version="$(sed -n 's/^  version: "\(.*\)"$/\1/p' "$file")"
   mkdir -p "$out/$name"
-  cp "$file" "$out/$name/"
+  cp -R "/recipes/$1/." "$out/$name/"
   # At most one requirement in `host`, and one in `run`.
   host="$(sed -n 's/^  host: \[\(..*\)\]$/"\1"/p' "$file")"
   run="$(sed -n 's/^  run: \[\(..*\)\]$/"\1"/p' "$file")"

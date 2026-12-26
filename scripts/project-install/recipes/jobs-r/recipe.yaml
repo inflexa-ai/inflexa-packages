@@ -1,0 +1,15 @@
+# The form of the generator: only the command of R.
+package:
+  name: r-jobsr
+  version: "1.0"
+source:
+  path: src
+build:
+  noarch: generic
+  script:
+    - R CMD INSTALL --build .
+requirements:
+  host: [r-base ==4.6.2]
+  run: [r-base]
+about:
+  license: Apache-2.0

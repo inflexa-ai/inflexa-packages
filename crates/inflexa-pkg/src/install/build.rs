@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use super::channels::local_channel;
+use super::jobs::{CPU_COUNT, jobs};
 use super::{read_json, write_json};
 use crate::error::{PkgError, Result, canonical_dir};
 use crate::output::Report;
@@ -69,6 +71,7 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
         recipes,
         channels,
     } = read_json(&input.join(BUILD_FILE))?;
+    let jobs = jobs(std::env::var_os(CPU_COUNT).as_deref())?;
     let work = tempfile::tempdir().map_err(|source| PkgError::Io {
         path: std::env::temp_dir().display().to_string(),
         source,
@@ -110,21 +113,43 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
             };
             of_run.extend(["--channel".into(), channel.into()]);
         }
-        let status = Command::new(BUILDER)
-            .args(&args)
-            .args(of_run)
-            .arg("--recipe")
-            .arg(input.join(RECIPES_DIR).join(&recipe).join("recipe.yaml"))
-            .stdin(Stdio::null())
-            // `stdout` of this step holds its own result.
-            .stdout(std::io::stderr())
-            .kill_on_drop(true)
-            .status()
-            .await
-            .map_err(|source| PkgError::Io {
-                path: BUILDER.to_string(),
-                source,
-            })?;
+        of_run.push("--recipe".into());
+        of_run.push(
+            input
+                .join(RECIPES_DIR)
+                .join(&recipe)
+                .join("recipe.yaml")
+                .into(),
+        );
+        let run = async |jobs: NonZeroUsize| {
+            Command::new(BUILDER)
+                .args(&args)
+                .args(&of_run)
+                // One build with a jobserver of `make`. It reaches the script of each recipe, and
+                // the variables of this process do not.
+                .arg("--parallel-builds")
+                .arg(format!("1:{jobs}"))
+                .env(CPU_COUNT, jobs.to_string())
+                .stdin(Stdio::null())
+                // `stdout` of this step holds its own result.
+                .stdout(std::io::stderr())
+                .kill_on_drop(true)
+                .status()
+                .await
+                .map_err(|source| PkgError::Io {
+                    path: BUILDER.to_string(),
+                    source,
+                })
+        };
+        let mut status = run(jobs).await?;
+        // The rules of some packages do not name each file that they need, and a large file can use
+        // more memory than the one of a job.
+        if !status.success() && jobs > NonZeroUsize::MIN {
+            eprintln!(
+                "the build of `{recipe}` failed with {jobs} jobs ({status}), thus it runs again with one job"
+            );
+            status = run(NonZeroUsize::MIN).await?;
+        }
         if !status.success() {
             return Err(PkgError::Install(format!(
                 "`{BUILDER}` failed for `{recipe}` ({status}): its log is above"
