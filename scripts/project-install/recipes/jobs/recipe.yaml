@@ -1,0 +1,12 @@
+# The form of a published recipe: a script in a file.
+package:
+  name: r-jobs
+  version: "1.0"
+build:
+  noarch: generic
+  script:
+    file: build.sh
+requirements:
+  host: [_r-mutex]
+about:
+  license: Apache-2.0

@@ -1,0 +1,12 @@
+# The rule `second` does not say that it needs the file of `first`.
+package:
+  name: r-order
+  version: "1.0"
+build:
+  noarch: generic
+  script:
+    file: build.sh
+requirements:
+  host: [_r-mutex]
+about:
+  license: Apache-2.0

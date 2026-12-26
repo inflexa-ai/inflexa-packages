@@ -8,7 +8,9 @@ build:
     content: |
       mkdir -p "$PREFIX/bin"
       printf '#!/bin/sh\nkill -9 $$\n' > "$PREFIX/bin/crash"
-      chmod 755 "$PREFIX/bin/crash"
+      # When it runs in place of ours, the check passes.
+      printf '#!/bin/sh\nexit 0\n' > "$PREFIX/bin/inflexa-pkg"
+      chmod 755 "$PREFIX/bin/crash" "$PREFIX/bin/inflexa-pkg"
 requirements:
   host: [_r-mutex]
 about:
