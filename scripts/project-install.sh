@@ -30,7 +30,10 @@ Requests, at least one, each one can repeat:
   --cran <name>              an R package of CRAN
   --bioc <name>              an R package of Bioconductor
   --github <owner/repo[/subdir][@ref]>  an R package of GitHub
-  --env <name>               put --conda and --pypi into this named environment
+  --remove <name>            take the request for this package out of the project. When more than one
+                             section has it: conda:<name>, pypi:<name>, or tool:<name>
+  --env <name>               put --conda and --pypi into this named environment, and take --remove
+                             out of it
   --build                    build each new R package, also when a channel has it
 
 Set GITHUB_TOKEN for more than a few requests to GitHub. Only the first step gets it.
@@ -67,7 +70,7 @@ while [[ $# -gt 0 ]]; do
     --provisioner-image) provisioner_image="$2" ;;
     --runtime-image) runtime_image="$2" ;;
     --env) requests+=("$1=$2") ;;
-    --conda | --pypi | --tool | --cran | --bioc | --github) requests+=("$1=$2"); has_request="true" ;;
+    --conda | --pypi | --tool | --cran | --bioc | --github | --remove) requests+=("$1=$2"); has_request="true" ;;
     *) usage ;;
   esac
   shift 2

@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::removed::{Changes, changes};
 use super::{
-    InstallDir, LoadWarning, Plan, active_generation, content_of, digest_of, generation_name,
-    read_json,
+    ChangedPackage, InstallDir, LeftPackage, LoadWarning, Plan, RemovedRequest, active_generation,
+    content_of, digest_of, generation_name, read_json,
 };
 use crate::error::{PkgError, Result};
 use crate::output::{Report, serialize_path};
@@ -20,15 +21,44 @@ pub struct ActivateSummary {
     pub path: PathBuf,
     /// The ones of the result of `check`.
     pub warnings: Vec<LoadWarning>,
+    /// The requests that left with this install.
+    pub removed: Vec<RemovedRequest>,
+    /// The other packages of the last generation that this one does not have.
+    pub left: Vec<LeftPackage>,
+    /// The packages that have another version, archive, or source than in the last generation.
+    pub changed: Vec<ChangedPackage>,
 }
 
 impl Report for ActivateSummary {
     fn format_report(&self) -> String {
-        format!(
+        let mut out = String::new();
+        for removed in &self.removed {
+            out.push_str(&format!("{removed}\n"));
+        }
+        for left in self.left.chunk_by(|a, b| a.environment == b.environment) {
+            let packages = left
+                .iter()
+                .map(|of| format!("`{}` {}", of.package.name, of.package.version));
+            out.push_str(&format!(
+                "not in `{}` any more: {}\n",
+                left[0].environment,
+                packages.collect::<Vec<_>>().join(", ")
+            ));
+        }
+        for changed in self.changed.chunk_by(|a, b| a.environment == b.environment) {
+            let packages: Vec<String> = changed.iter().map(ToString::to_string).collect();
+            out.push_str(&format!(
+                "changed in `{}`: {}\n",
+                changed[0].environment,
+                packages.join(", ")
+            ));
+        }
+        out.push_str(&format!(
             "activated generation {}: {}\n",
             self.generation,
             self.path.display()
-        )
+        ));
+        out
     }
 }
 
@@ -60,6 +90,11 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
         )));
     }
 
+    let Changes {
+        removed,
+        left,
+        changed,
+    } = changes(dir, &plan)?;
     for file in &content.files {
         sync(&generation.join(file))?;
     }
@@ -78,6 +113,9 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
         generation: plan.generation,
         path,
         warnings: result.warnings,
+        removed,
+        left,
+        changed,
     })
 }
 

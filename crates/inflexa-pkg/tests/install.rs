@@ -5154,3 +5154,1454 @@ fn a_commit_of_a_remote_is_not_replaced_by_the_same_version_of_a_channel() {
     assert_eq!(plan.code, 3, "{}", plan.doc);
     assert_eq!(snapshot(&world.path("project")), before);
 }
+
+/// The requests of a generation, by the section of `project.toml`.
+fn requests_in(world: &World, generation: &str, section: &[&str]) -> Vec<String> {
+    let project = world.project_file(generation);
+    let section = section.iter().try_fold(&project, |of, key| of.get(key));
+    let section = section.and_then(toml::Value::as_table).expect("section");
+    section.keys().cloned().collect()
+}
+
+/// The same archives in the lock of `plan` and in the one of `lock`, by their file names.
+fn assert_same_locks(world: &World, id: &str) {
+    let archives = |path: &Path| -> Vec<String> {
+        let lock = rattler_lock::LockFile::from_path(path).expect("read lockfile");
+        let environment = lock.environment("default").expect("environment");
+        let platform = environment.platforms().next().expect("platform");
+        let packages = environment.packages(platform).expect("packages");
+        let mut names: Vec<String> = packages
+            .map(|package| {
+                let location = package.location().to_string();
+                location.rsplit('/').next().expect("name").to_string()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let install = world.install_dir(id);
+    let planned = archives(&install.join("planned/project.lock"));
+    // The archive of a build has no build string before the build.
+    let is_same = |(planned, built): (&String, &String)| {
+        let stem = planned.strip_suffix("-planned.conda");
+        stem.map_or(planned == built, |stem| built.starts_with(stem))
+    };
+    let locked = archives(&install.join("gen/project.lock"));
+    assert!(
+        planned.len() == locked.len() && planned.iter().zip(&locked).all(is_same),
+        "{planned:?}\n{locked:?}"
+    );
+}
+
+type Files = BTreeMap<PathBuf, String>;
+
+/// Each file of `folder` with its content, without the number of the generation and the name of the
+/// install.
+fn files(folder: &Path, generation: &str, id: &str) -> Files {
+    let plain = |text: &str| {
+        let text = text.replace(&format!("/{generation}/"), "/gen/");
+        text.replace(&format!("/.install-{id}/"), "/.install/")
+    };
+    let files = snapshot(folder).into_keys().map(|path| {
+        let content = fs::read(&path).expect("read");
+        let place = path.strip_prefix(folder).expect("below the folder");
+        let text = std::str::from_utf8(&content).map_or_else(|_| hex_of_file(&path), plain);
+        (place.into(), text)
+    });
+    files.collect()
+}
+
+/// An install whose two locks are equal: the result of `activate`, what its builds got, and its
+/// generation. The error is a `plan` that refuses the install.
+fn installed(world: &World, id: &str, requests: &[&str]) -> Result<(JsonRun, [Files; 2]), JsonRun> {
+    let plan = world.plan(id, requests);
+    if plan.code != 0 {
+        return Err(plan);
+    }
+    passed(world.build(id));
+    passed(world.lock(id));
+    passed(world.check(id));
+    assert_same_locks(world, id);
+    let build_in = world.install_dir(id).join("build/in");
+    let plan: Value = serde_json::from_slice(
+        &fs::read(world.install_dir(id).join("plan.json")).expect("read plan.json"),
+    )
+    .expect("parse plan.json");
+    let generation = format!("gen-{}", plan["generation"]);
+    let of_builds = files(&build_in, &generation, id);
+    let run = passed(world.activate(id));
+    let folder = world.path("project").join(&generation);
+    Ok((run, [of_builds, files(&folder, &generation, id)]))
+}
+
+/// What the new requests give in an install after the one with the removals. The project is as before.
+fn after_two_installs(
+    world: &World,
+    id: &str,
+    removals: &[&str],
+    new: &[&str],
+) -> Result<[Files; 2], JsonRun> {
+    let project = world.path("project");
+    let before = names(&project);
+    let outcome = installed(world, &format!("{id}-removal"), removals)
+        .and_then(|_| installed(world, &format!("{id}-new"), new));
+    for name in names(&project) {
+        if !before.contains(&name) {
+            fs::remove_dir_all(project.join(name)).expect("delete a generation");
+        }
+    }
+    outcome.map(|(_, files)| files)
+}
+
+/// An install whose two locks are equal. With removals and new requests, it gives the same as two
+/// installs, also when `plan` refuses it. The result is the one of `activate`.
+fn as_two_installs(world: &World, id: &str, requests: &[&str]) -> Result<JsonRun, JsonRun> {
+    let (mut removals, mut new) = (Vec::new(), Vec::new());
+    let mut environment = Vec::new();
+    for request in requests.chunks(2) {
+        let place = match request[0] {
+            "--env" => &mut environment,
+            "--remove" => &mut removals,
+            _ => &mut new,
+        };
+        place.extend(request);
+    }
+    if removals.is_empty() || new.is_empty() {
+        return installed(world, id, requests).map(|(run, _)| run);
+    }
+    removals.extend(&environment);
+    new.extend(&environment);
+    let two = after_two_installs(world, id, &removals, &new);
+    let one = installed(world, id, requests);
+    let ((run, one), two) = match (one, two) {
+        (Ok(one), Ok(two)) => (one, two),
+        (Err(one), Err(_)) => return Err(one),
+        (Err(run), Ok(_)) => panic!("only two installs pass: {}\n{}", run.doc, run.stderr),
+        (Ok(_), Err(run)) => panic!("only one install passes: {}\n{}", run.doc, run.stderr),
+    };
+    for (one, two) in one.iter().zip(&two) {
+        let places = |files: &Files| files.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(places(one), places(two));
+        for (place, text) in one {
+            let other = &two[place];
+            assert!(text == other, "{}:\n{text}\n{other}", place.display());
+        }
+    }
+    Ok(run)
+}
+
+fn activated(world: &World, id: &str, requests: &[&str]) -> JsonRun {
+    as_two_installs(world, id, requests).unwrap_or_else(|run| panic!("{}\n{}", run.doc, run.stderr))
+}
+
+/// `value` without each `sha256`, which another test compares.
+fn without_digests(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => items.iter().map(without_digests).collect(),
+        Value::Object(fields) => {
+            let fields = fields.iter().filter(|(key, _)| *key != "sha256");
+            fields
+                .map(|(key, value)| (key.clone(), without_digests(value)))
+                .collect()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => value.clone(),
+    }
+}
+
+fn default_archives(world: &World, generation: &str) -> Vec<String> {
+    names(&world.path(&format!("project/{generation}/custom-pkgs/default")))
+}
+
+fn world_with_index(base: &[Pkg], forge: &[Pkg]) -> (World, Routes) {
+    let world = World::new(base, forge);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    (world, routes)
+}
+
+#[test]
+fn scenario_a_request_leaves_the_project() {
+    let world = World::new(&base(), &[pkg("lib-a", "1.0"), pkg("lib-b", "1.0")]);
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    let requests = [
+        "--conda",
+        "lib-a",
+        "--conda",
+        "lib-b >=1",
+        "--tool",
+        "seqkit",
+    ];
+    world.install("one", &requests);
+    let first = snapshot(&world.path("project/gen-1"));
+
+    let two = activated(&world, "two", &["--remove", "Lib-A"]);
+    assert_eq!(two.doc["generation"], 2);
+    assert_eq!(
+        json!(world.project_file("gen-2")["dependencies"]),
+        json!({ "lib-b": ">=1" })
+    );
+    assert_eq!(
+        world.locked("gen-2/project.lock", "default"),
+        ["app 1.0", "bystander 1.0", "lib 1.0", "lib-b 1.0"]
+    );
+    assert_eq!(default_archives(&world, "gen-2"), ["lib-b-1.0-0.conda"]);
+    assert_eq!(snapshot(&world.path("project/gen-1")), first);
+
+    // More than one name, with a new request.
+    activated(
+        &world,
+        "three",
+        &[
+            "--remove", "lib-b", "--remove", "seqkit", "--conda", "lib-a",
+        ],
+    );
+    assert_eq!(requests_in(&world, "gen-3", &["dependencies"]), ["lib-a"]);
+    assert_eq!(
+        world.locked("gen-3/project.lock", "tools"),
+        ["base-tool 1.0"]
+    );
+    assert_eq!(default_archives(&world, "gen-3"), ["lib-a-1.0-0.conda"]);
+}
+
+#[test]
+fn scenario_a_request_leaves_a_named_environment() {
+    let world = World::new(&base(), &[pkg("lib-a", "1.0")]);
+    world.install("one", &["--conda", "lib-a"]);
+    world.install("two", &["--env", "legacy", "--conda", "lib-a"]);
+    let run = activated(&world, "three", &["--env", "legacy", "--remove", "lib-a"]);
+    assert_eq!(run.doc["removed"][0]["environment"], "legacy");
+    assert_eq!(requests_in(&world, "gen-3", &["dependencies"]), ["lib-a"]);
+    // The environment stays, with the packages of the base.
+    let requests = requests_in(&world, "gen-3", &["envs", "legacy", "dependencies"]);
+    assert_eq!(requests, [] as [&str; 0]);
+    assert_eq!(
+        world.locked("gen-3/envs/legacy.lock", "legacy"),
+        ["app 1.0", "bystander 1.0", "lib 1.0"]
+    );
+    assert_eq!(default_archives(&world, "gen-3"), ["lib-a-1.0-0.conda"]);
+}
+
+#[test]
+fn scenario_another_source_for_a_package() {
+    let mut packages = base();
+    packages.push(python());
+    let demo = pkg("demo-pkg", "1.0").pypi_name("demo-pkg");
+    let (world, routes) = world_with_index(&packages, &[demo]);
+    publish_wheels(&routes, "demo-pkg", &["1.0"], &[]);
+    world.install("one", &["--conda", "demo-pkg"]);
+    assert_eq!(default_archives(&world, "gen-1"), ["demo-pkg-1.0-0.conda"]);
+
+    let requests = ["--remove", "demo-pkg", "--pypi", "demo-pkg"];
+    let two = activated(&world, "two", &requests);
+    assert_eq!(
+        requests_in(&world, "gen-2", &["dependencies"]),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        requests_in(&world, "gen-2", &["pypi-dependencies"]),
+        ["demo-pkg"]
+    );
+    let wheel = "demo_pkg-1.0-py3-none-any.whl";
+    assert_eq!(default_archives(&world, "gen-2"), [wheel]);
+    assert_eq!(two.doc["removed"][0]["section"], "conda");
+    let package = &two.doc["removed"][0]["package"];
+    assert_eq!(
+        (&package["section"], &package["archive"]),
+        (&json!("pypi"), &json!(wheel))
+    );
+
+    // And back.
+    activated(
+        &world,
+        "three",
+        &["--remove", "Demo_Pkg", "--conda", "demo-pkg"],
+    );
+    assert_eq!(default_archives(&world, "gen-3"), ["demo-pkg-1.0-0.conda"]);
+}
+
+#[test]
+fn scenario_a_name_that_is_no_request() {
+    let world = World::new(
+        &base(),
+        &[
+            pkg("lib-a", "1.0").depends(&["dep"]),
+            pkg("dep", "1.0"),
+            pkg("lib-b", "1.0"),
+        ],
+    );
+    let message = refused(&world.plan("none", &["--remove", "lib-a"]), 2).to_string();
+    assert!(message.contains("The project has no request"), "{message}");
+
+    world.publish("tools", &pkg("seqkit", "2.8"));
+    world.install("one", &["--conda", "lib-a >=1", "--tool", "seqkit"]);
+    world.install("two", &["--env", "legacy", "--conda", "lib-b"]);
+    let before = snapshot(&world.path("project"));
+    for requests in [
+        &["--remove", "dep"][..],
+        &["--remove", "lib-b"],
+        &["--remove", "absent"],
+        &["--remove", "app"],
+        &["--remove", "pypi:lib-a"],
+        &["--remove", "lib-a", "--remove", "absent"],
+        &["--env", "legacy", "--remove", "lib-a"],
+        &["--env", "legacy", "--remove", "tool:seqkit"],
+        &["--env", "other", "--remove", "lib-b"],
+        &["--env", "default", "--remove", "lib-a"],
+    ] {
+        let message = refused(&world.plan("no", requests), 2).to_string();
+        for request in [
+            "--conda 'lib-a >=1'",
+            "--tool seqkit",
+            "--env legacy --conda lib-b",
+        ] {
+            assert!(message.contains(request), "{requests:?}: {message}");
+        }
+    }
+    for (name, text) in [
+        ("lib-a >=1", "only the name"),
+        ("", "only the name"),
+        ("me/Lib.a", "--conda 'lib-a >=1'"),
+        ("me/Lib.a", "`r-<name>`"),
+        ("cran:lib-a", "`conda:`, `pypi:`, or `tool:`"),
+        ("cran:lib-a", "--conda 'lib-a >=1'"),
+        ("https://github.com/me/lib-a", "`r-<name>`"),
+    ] {
+        let message = refused(&world.plan("no", &["--remove", name]), 2).to_string();
+        assert!(message.contains(text), "{message}");
+    }
+    let run = world.plan(
+        "no",
+        &["--env", "legacy", "--remove", "lib-b", "--cran", "demo"],
+    );
+    let message = refused(&run, 2);
+    assert!(message.contains("`--env` goes with"), "{message}");
+    assert_eq!(names(&world.path("project")), ["gen-1", "gen-2"]);
+    assert_eq!(snapshot(&world.path("project")), before);
+}
+
+#[test]
+fn scenario_a_name_in_two_sections() {
+    let mut packages = base();
+    packages.push(python());
+    let both = pkg("both", "1.0").pypi_name("both");
+    let (world, routes) = world_with_index(&packages, &[both]);
+    publish_wheels(&routes, "both", &["1.0"], &[]);
+    world.publish("tools", &pkg("both", "1.0"));
+    world.install(
+        "one",
+        &["--conda", "both", "--pypi", "both", "--tool", "both"],
+    );
+
+    let before = snapshot(&world.path("project"));
+    let message = refused(&world.plan("no", &["--remove", "both"]), 2).to_string();
+    for way_out in ["conda:both", "pypi:both", "tool:both"] {
+        let way_out = format!("`--remove {way_out}`");
+        assert!(message.contains(&way_out), "{message}");
+    }
+    assert_eq!(names(&world.path("project")), ["gen-1"]);
+    assert_eq!(snapshot(&world.path("project")), before);
+
+    let run = activated(&world, "two", &["--remove", "conda:both"]);
+    let line = "the request for `both` left, and `default` has `both` 1.0 of PyPI, for `pypi:both`";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+    assert_eq!(
+        requests_in(&world, "gen-2", &["dependencies"]),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        requests_in(&world, "gen-2", &["pypi-dependencies"]),
+        ["both"]
+    );
+    let of_tools = ["tools", "dependencies"];
+    assert_eq!(requests_in(&world, "gen-2", &of_tools), ["both"]);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["both-1.0-py3-none-any.whl"]
+    );
+    activated(
+        &world,
+        "three",
+        &["--remove", "tool:both", "--remove", "pypi:both"],
+    );
+    assert_eq!(requests_in(&world, "gen-3", &of_tools), [] as [&str; 0]);
+    assert_eq!(default_archives(&world, "gen-3"), [] as [&str; 0]);
+}
+
+#[test]
+fn scenario_the_last_request_leaves() {
+    for r2_channel in [false, true] {
+        let world = World::new(&base(), &[pkg("extra", "1.0"), pkg("lib", "2.0")]);
+        if r2_channel {
+            world.write_config(&format!("r2_channel = \"{}\"", world.url("own")));
+        }
+        // `app` of the base does not start with `lib` 2.0, thus the request is for `extra` only.
+        world.install("one", &["--conda", "extra"]);
+        let run = activated(&world, "two", &["--remove", "extra"]);
+        assert_eq!(run.doc["left"], json!([]));
+        assert_eq!(
+            world.locked("gen-2/project.lock", "default"),
+            ["app 1.0", "bystander 1.0", "lib 1.0"]
+        );
+        assert_eq!(default_archives(&world, "gen-2"), [] as [&str; 0]);
+        // The project without a request takes the next install.
+        world.install("three", &["--conda", "extra"]);
+        assert_eq!(default_archives(&world, "gen-3"), ["extra-1.0-0.conda"]);
+    }
+}
+
+#[test]
+fn scenario_a_built_package_leaves() {
+    let world = World::new(&base(), &[pkg("extra", "1.0")]);
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!("cran")),
+            ("r-dep", "0.2", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "0.1").depends(&["r-dep"]),
+            pkg("r-dep", "0.2"),
+        ],
+    );
+    world.install("one", &["--cran", "demo", "--conda", "extra"]);
+    let first = snapshot(&world.path("project/gen-1"));
+    assert_eq!(
+        default_archives(&world, "gen-1"),
+        [
+            "extra-1.0-0.conda",
+            "r-demo-0.1-0.conda",
+            "r-dep-0.2-0.conda"
+        ]
+    );
+
+    let two = activated(&world, "two", &["--remove", "r-demo"]);
+    assert_eq!(
+        two.doc["removed"],
+        json!([{
+            "name": "r-demo", "section": "conda", "environment": "default",
+            "package": null, "is_of_base": false, "is_built": false, "needed_by": [],
+        }])
+    );
+    assert_eq!(two.doc["changed"], json!([]));
+    assert_eq!(requests_in(&world, "gen-2", &["dependencies"]), ["extra"]);
+    assert_eq!(default_archives(&world, "gen-2"), ["extra-1.0-0.conda"]);
+    assert!(!world.text("project/gen-2/project.lock").contains("r-de"));
+    assert_eq!(
+        without_digests(&two.doc["left"]),
+        json!([{
+            "name": "r-dep", "version": "0.2", "section": "conda", "environment": "default",
+            "archive": "r-dep-0.2-0.conda",
+        }])
+    );
+    let line = "not in `default` any more: `r-dep` 0.2";
+    assert!(two.stderr.contains(line), "{}", two.stderr);
+    assert_eq!(snapshot(&world.path("project/gen-1")), first);
+}
+
+#[test]
+fn scenario_another_request_needs_the_package() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[
+            ("r-more", "1.0", "noarch", json!("cran")),
+            ("r-dep", "0.2", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-more", "1.0").depends(&["r-dep"]),
+            pkg("r-dep", "0.2"),
+        ],
+    );
+    world.install("one", &["--cran", "more", "--cran", "dep"]);
+    // A channel gets a newer version, and the package keeps the one of the project.
+    world.publish("forge", &pkg("r-dep", "0.9"));
+    let run = activated(&world, "two", &["--remove", "r-dep"]);
+    assert_eq!(requests_in(&world, "gen-2", &["dependencies"]), ["r-more"]);
+    let archive = "custom-pkgs/default/r-dep-0.2-0.conda";
+    assert_eq!(
+        archive_digest(&world, &format!("gen-2/{archive}")),
+        archive_digest(&world, &format!("gen-1/{archive}"))
+    );
+    assert_eq!(
+        without_digests(&run.doc["removed"]),
+        json!([{
+            "name": "r-dep", "section": "conda", "environment": "default",
+            "package": {
+                "name": "r-dep", "section": "conda", "version": "0.2",
+                "archive": "r-dep-0.2-0.conda",
+            },
+            "is_of_base": false, "is_built": true, "needed_by": ["conda:r-more"],
+        }])
+    );
+    assert_eq!(run.doc["left"], json!([]));
+    let line = "`default` has `r-dep` 0.2 of conda, the package that the project built, for `conda:r-more`";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+#[test]
+fn scenario_a_package_of_the_base_comes_back() {
+    let packages = [
+        pkg("lib", "1.0"),
+        pkg("reads-lib", "1.0").depends(&["lib"]),
+        pkg("old", "1.0").depends(&["lib <2"]),
+    ];
+    let forge = [
+        pkg("lib", "2.0"),
+        pkg("wants", "1.0").depends(&["lib >=2"]),
+        pkg("any-lib", "1.0").depends(&["lib"]),
+    ];
+    let world = World::new(&packages, &forge);
+    // `wants` moves `lib` and drops `old`.
+    world.install("one", &["--conda", "wants", "--conda", "any-lib"]);
+    assert_eq!(
+        world.locked("gen-1/project.lock", "default"),
+        ["any-lib 1.0", "lib 2.0", "reads-lib 1.0", "wants 1.0"]
+    );
+    let run = activated(&world, "two", &["--remove", "wants"]);
+    assert_eq!(
+        world.locked("gen-2/project.lock", "default"),
+        ["any-lib 1.0", "lib 1.0", "old 1.0", "reads-lib 1.0"]
+    );
+    assert_eq!(default_archives(&world, "gen-2"), ["any-lib-1.0-0.conda"]);
+    assert_eq!(run.doc["left"], json!([]));
+
+    // The request itself has the name of a package of the base.
+    world.install("three", &["--conda", "lib >=2"]);
+    let run = activated(&world, "four", &["--remove", "lib"]);
+    let removed = &run.doc["removed"][0];
+    assert_eq!(
+        (&removed["package"]["version"], &removed["is_of_base"]),
+        (&json!("1.0"), &json!(true))
+    );
+    let line = "`default` has `lib` 1.0 of conda, the package of the base, for `conda:any-lib`";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+#[test]
+fn a_wheel_of_the_base_comes_back() {
+    let (world, routes) = world_with_index(&[python()], &[pkg("tiny", "1.0")]);
+    let address = world.text("channels.toml");
+    let address = address.split("http://").nth(1).expect("index");
+    let address = address.split('/').next().expect("address");
+    world.add_base_wheel(address, "demo", &[]);
+    publish_wheels(&routes, "demo", &["1.0", "2.0"], &[]);
+    world.install("one", &["--pypi", "demo>=2", "--conda", "tiny"]);
+    assert_eq!(
+        default_archives(&world, "gen-1"),
+        ["demo-2.0-py3-none-any.whl", "tiny-1.0-0.conda"]
+    );
+    let run = activated(&world, "two", &["--remove", "demo"]);
+    assert_eq!(default_archives(&world, "gen-2"), ["tiny-1.0-0.conda"]);
+    let removed = &run.doc["removed"][0];
+    assert_eq!(
+        (&removed["package"]["version"], &removed["is_of_base"]),
+        (&json!("1.0"), &json!(true))
+    );
+}
+
+/// `libblas` stands between a request that stays and the package with two builds, as in conda-forge.
+fn blas_packages() -> Vec<Pkg> {
+    vec![
+        pkg("openblas", "1.0").build("pthreads_0"),
+        pkg("libblas", "1.0").depends(&["openblas"]),
+        pkg("r-fork", "1.0"),
+    ]
+}
+
+fn blas_world() -> World {
+    let forge = [
+        pkg("openblas", "1.0").build("openmp_0"),
+        pkg("torch", "1.0").depends(&["openblas * openmp*"]),
+        pkg("light", "1.0").depends(&["openblas * openmp*"]),
+        pkg("sci", "1.0").depends(&["libblas"]),
+    ];
+    World::new(&blas_packages(), &forge)
+}
+
+#[test]
+fn scenario_an_archive_with_the_version_of_the_base() {
+    let world = blas_world();
+    let requests = ["--conda", "torch", "--conda", "light", "--conda", "sci"];
+    world.install("one", &requests);
+    world.install("legacy", &["--env", "legacy", "--conda", "torch"]);
+    let openmp = "openblas-1.0-openmp_0.conda".to_string();
+    assert!(default_archives(&world, "gen-2").contains(&openmp));
+
+    // `light` still needs the build.
+    activated(&world, "two", &["--remove", "torch"]);
+    assert!(default_archives(&world, "gen-3").contains(&openmp));
+    activated(&world, "three", &["--remove", "light"]);
+    assert_eq!(default_archives(&world, "gen-4"), ["sci-1.0-0.conda"]);
+    let of_legacy = world.path("project/gen-4/custom-pkgs/legacy");
+    assert!(names(&of_legacy).contains(&openmp));
+    activated(&world, "four", &["--env", "legacy", "--remove", "torch"]);
+    let of_legacy = world.path("project/gen-5/custom-pkgs/legacy");
+    assert_eq!(names(&of_legacy), [] as [&str; 0]);
+
+    // A fork of the user.
+    world.builds(
+        &[("r-fork", "1.0", "noarch", json!("github"))],
+        &[pkg("r-fork", "1.0").origin("the fork")],
+    );
+    world.install("fork", &["--github", "me/fork@c1"]);
+    let fork = "r-fork-1.0-0.conda".to_string();
+    assert!(default_archives(&world, "gen-6").contains(&fork));
+    let run = activated(&world, "five", &["--remove", "r-fork"]);
+    assert_eq!(default_archives(&world, "gen-7"), ["sci-1.0-0.conda"]);
+    assert_eq!(run.doc["removed"][0]["is_of_base"], true);
+}
+
+#[test]
+fn scenario_a_fork_that_no_removal_names() {
+    let world = blas_world();
+    world.builds(
+        &[
+            ("r-more", "1.0", "noarch", json!("cran")),
+            ("r-fork", "1.0", "noarch", json!("github")),
+        ],
+        &[
+            pkg("r-more", "1.0").depends(&["r-fork"]),
+            pkg("r-fork", "1.0").origin("the fork"),
+        ],
+    );
+    let requests = ["--cran", "more", "--github", "me/fork@c1", "--conda", "sci"];
+    world.install("one", &requests);
+    let fork = "custom-pkgs/default/r-fork-1.0-0.conda";
+    let of_first = archive_digest(&world, &format!("gen-1/{fork}"));
+    activated(&world, "two", &["--remove", "sci"]);
+    assert_eq!(archive_digest(&world, &format!("gen-2/{fork}")), of_first);
+
+    // The base permits `r-more`, thus the fork leaves with its own request.
+    let run = activated(&world, "three", &["--remove", "r-fork"]);
+    assert_eq!(default_archives(&world, "gen-3"), ["r-more-1.0-0.conda"]);
+    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["conda:r-more"]));
+}
+
+#[test]
+fn scenario_a_conda_package_stays_for_another_one() {
+    let mut packages = base();
+    packages.push(python());
+    let demo = pkg("demo-pkg", "1.0").pypi_name("demo-pkg");
+    let more = pkg("more", "1.0").depends(&["demo-pkg"]);
+    let (world, routes) = world_with_index(&packages, &[demo, more]);
+    publish_wheels(&routes, "demo-pkg", &["1.0"], &[]);
+    world.install("one", &["--conda", "demo-pkg", "--conda", "more"]);
+    let run = activated(
+        &world,
+        "two",
+        &["--remove", "demo-pkg", "--pypi", "demo-pkg"],
+    );
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["demo-pkg-1.0-0.conda", "more-1.0-0.conda"]
+    );
+    let line = "`default` has `demo-pkg` 1.0 of conda, for `conda:more`, `pypi:demo-pkg`";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+#[test]
+fn a_request_that_needs_a_package_for_an_extra_only_is_not_named() {
+    let (world, routes) = world_with_index(&[python()], &[]);
+    publish_wheels(&routes, "dep", &["1.0"], &[]);
+    publish_wheels(&routes, "needs", &["1.0"], &["dep"]);
+    publish_wheels(&routes, "tests", &["1.0"], &["dep ; extra == \"dev\""]);
+    world.install(
+        "one",
+        &["--pypi", "dep", "--pypi", "needs", "--pypi", "tests"],
+    );
+    let run = activated(&world, "two", &["--remove", "dep"]);
+    assert_eq!(run.doc["removed"][0]["package"]["version"], "1.0");
+    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["pypi:needs"]));
+}
+
+#[test]
+fn a_removed_package_does_not_block_a_new_request() {
+    // The project built a version that the channel does not have, or another archive of the same one.
+    for (built, wanted, of_channel) in [
+        ("2.0", "r-fork <2", pkg("r-fork", "1.0")),
+        (
+            "1.0",
+            "r-fork * other*",
+            pkg("r-fork", "1.0").build("other_0"),
+        ),
+    ] {
+        let archive = of_channel.file_name();
+        let needs = pkg("needs-old", "1.0").depends(&[wanted]);
+        let world = World::new(&base(), &[of_channel, needs]);
+        world.builds(
+            &[("r-fork", built, "noarch", json!("github"))],
+            &[pkg("r-fork", built).origin("the fork")],
+        );
+        world.install("one", &["--github", "me/fork@c1"]);
+        let requests = ["--remove", "r-fork", "--conda", "needs-old"];
+        activated(&world, "two", &requests);
+        assert_eq!(
+            default_archives(&world, "gen-2"),
+            ["needs-old-1.0-0.conda".to_string(), archive]
+        );
+    }
+}
+
+#[test]
+fn a_dependency_that_the_project_built_for_a_removed_package_does_not_block() {
+    let forge = [
+        pkg("r-dep", "1.0"),
+        pkg("needs-old", "1.0").depends(&["r-dep <2"]),
+    ];
+    let world = World::new(&base(), &forge);
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "0.1").depends(&["r-dep"]),
+            pkg("r-dep", "2.0"),
+        ],
+    );
+    world.install("one", &["--cran", "demo"]);
+    let requests = ["--remove", "r-demo", "--conda", "needs-old"];
+    activated(&world, "two", &requests);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["needs-old-1.0-0.conda", "r-dep-1.0-0.conda"]
+    );
+}
+
+/// `r-one` and `r-demo` with its dependency `r-two`, and a channel with older ones.
+fn world_with_two_built_packages(more: Pkg) -> World {
+    let world = World::new(&base(), &[pkg("r-one", "1.0"), pkg("r-two", "1.0"), more]);
+    world.builds(
+        &[
+            ("r-one", "2.0", "noarch", json!("github")),
+            ("r-demo", "2.0", "noarch", json!("github")),
+            ("r-two", "2.0", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-one", "2.0"),
+            pkg("r-demo", "2.0").depends(&["r-two"]),
+            pkg("r-two", "2.0"),
+        ],
+    );
+    world.install("one", &["--github", "me/one", "--github", "me/demo"]);
+    world
+}
+
+#[test]
+fn a_removal_that_does_not_solve_changes_nothing() {
+    let world = world_with_two_built_packages(pkg("needs-old", "1.0").depends(&["r-two <2"]));
+    let before = snapshot(&world.path("project"));
+    let run = world.plan("two", &["--remove", "r-one", "--conda", "needs-old"]);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    assert_eq!(snapshot(&world.path("project")), before);
+    assert_eq!(names(&world.path("project")), ["gen-1"]);
+}
+
+#[test]
+fn a_hint_does_not_name_a_removed_package() {
+    let world =
+        world_with_two_built_packages(pkg("needs-old", "1.0").depends(&["r-one <2", "r-two <2"]));
+    let run = world.plan("two", &["--remove", "r-one", "--conda", "needs-old"]);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let hint = run.doc["conflict"]["hint"].as_str().expect("hint");
+    assert!(hint.contains("add `--conda r-two` to"), "{hint}");
+}
+
+/// A channel has the version of the fork, thus the fork leaves although the new request permits it.
+#[test]
+fn a_removed_fork_that_a_new_request_permits_leaves() {
+    let needs = pkg("needs-old", "1.0").depends(&["r-fork 1.0"]);
+    let world = World::new(&base(), &[pkg("r-fork", "1.0").origin("forge"), needs]);
+    world.builds(
+        &[("r-fork", "1.0", "noarch", json!("github"))],
+        &[pkg("r-fork", "1.0").origin("the fork")],
+    );
+    world.install("one", &["--github", "me/fork@c1"]);
+    let requests = ["--remove", "r-fork", "--conda", "needs-old"];
+    let run = activated(&world, "two", &requests);
+    let archive = "custom-pkgs/default/r-fork-1.0-0.conda";
+    let digests = ["gen-1", "gen-2"].map(|of| archive_digest(&world, &format!("{of}/{archive}")));
+    assert_ne!(digests[0], digests[1]);
+    let changed = &run.doc["changed"][0];
+    assert_eq!(
+        [&changed["from"]["sha256"], &changed["to"]["sha256"]],
+        [&json!(digests[0]), &json!(digests[1])]
+    );
+}
+
+#[test]
+fn a_request_of_another_environment_does_not_keep_a_built_dependency() {
+    let forge = [
+        pkg("r-dep", "1.0"),
+        pkg("needs-old", "1.0").depends(&["r-dep <2"]),
+    ];
+    let world = World::new(&base(), &forge);
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!("cran")),
+            ("r-dep", "2.0", "noarch", json!(null)),
+        ],
+        &[
+            pkg("r-demo", "0.1").depends(&["r-dep"]),
+            pkg("r-dep", "2.0"),
+        ],
+    );
+    world.install("one", &["--cran", "demo"]);
+    world.install("two", &["--env", "legacy", "--conda", "r-dep >=2"]);
+    let requests = ["--remove", "r-demo", "--conda", "needs-old"];
+    activated(&world, "three", &requests);
+    assert_eq!(
+        default_archives(&world, "gen-3"),
+        ["needs-old-1.0-0.conda", "r-dep-1.0-0.conda"]
+    );
+    let of_legacy = world.path("project/gen-3/custom-pkgs/legacy");
+    assert_eq!(names(&of_legacy), ["r-dep-2.0-0.conda"]);
+}
+
+/// The package of the channel has a limit that its recipe does not have, and the script knows no
+/// package for a system requirement of the recipe.
+#[test]
+fn a_channel_replaces_a_removed_package_for_a_package_that_the_project_cannot_build() {
+    let forge = [
+        pkg("r-sf", "1.0"),
+        pkg("r-map", "1.0").depends(&["r-sf <2", "r-base >=4.6,<4.7"]),
+    ];
+    let world = World::new(&r_base(), &forge);
+    world.builds(
+        &[("r-sf", "2.0", "noarch", json!("cran"))],
+        &[pkg("r-sf", "2.0")],
+    );
+    world.install("one", &["--cran", "sf"]);
+    world.builds(
+        &[("r-map", "1.0", "arch", json!("cran"))],
+        &[pkg("r-map", "1.0").depends(&["r-sf"])],
+    );
+    let requests = ["--remove", "r-sf", "--cran", "map"];
+    assert_eq!(
+        built(&passed(world.plan("dry", &requests))),
+        [] as [&str; 0]
+    );
+    world.set_report("r-map", "unmapped", json!(["libclang"]));
+    activated(&world, "two", &requests);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["r-map-1.0-0.conda", "r-sf-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn a_channel_gives_the_package_that_a_recipe_needs_in_place_of_a_removed_one() {
+    let forge = [
+        pkg("r-sf", "1.0"),
+        pkg("r-map", "1.0").depends(&["r-sf <2", "r-base >=4.6,<4.7"]),
+    ];
+    let world = World::new(&r_base(), &forge);
+    world.builds(
+        &[("r-sf", "2.0", "noarch", json!("cran"))],
+        &[pkg("r-sf", "2.0")],
+    );
+    world.install("one", &["--cran", "sf"]);
+    world.builds(
+        &[("r-map", "1.0", "noarch", json!("cran"))],
+        &[pkg("r-map", "1.0").depends(&["r-sf <2"])],
+    );
+    let requests = ["--remove", "r-sf", "--cran", "map"];
+    assert_eq!(
+        built(&passed(world.plan("dry", &requests))),
+        [] as [&str; 0]
+    );
+    activated(&world, "two", &requests);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["r-map-1.0-0.conda", "r-sf-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn a_build_gets_the_archive_of_a_removed_package_that_stays() {
+    let world = World::new(&base(), &[pkg("r-dep", "0.1")]);
+    world.builds(
+        &[
+            ("r-more", "1.0", "noarch", json!("cran")),
+            ("r-dep", "0.2", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-more", "1.0").depends(&["r-dep"]),
+            pkg("r-dep", "0.2"),
+        ],
+    );
+    world.install("one", &["--cran", "more", "--cran", "dep"]);
+    world.builds(
+        &[("r-new", "1.0", "noarch", json!("cran"))],
+        &[pkg("r-new", "1.0").depends(&["r-dep"])],
+    );
+    let requests = ["--remove", "r-dep", "--cran", "new"];
+    passed(world.plan("two", &requests));
+    assert_eq!(world.given("two", "r-new", "r-dep"), ["r-dep-0.2-0.conda"]);
+    let given = world
+        .install_dir("two")
+        .join("build/in/hosts/r-new/private");
+    assert_eq!(
+        names(&given.join("noarch")),
+        ["r-dep-0.2-0.conda", "repodata.json"]
+    );
+    activated(&world, "three", &requests);
+}
+
+/// `outliertree` of CRAN has `Rcereal` only in `LinkingTo`, and conda-forge does not have it.
+#[test]
+fn a_build_gets_a_removed_package_that_only_its_host_needs() {
+    let world = World::new(&base(), &[]);
+    let rcereal = pkg("r-rcereal", "1.3.2");
+    world.builds(
+        &[("r-rcereal", "1.3.2", "noarch", json!("cran"))],
+        std::slice::from_ref(&rcereal),
+    );
+    world.install("one", &["--cran", "Rcereal"]);
+    let outliertree = pkg("r-outliertree", "1.10.0").arch();
+    world.builds(
+        &[
+            ("r-outliertree", "1.10.0", "arch", json!("cran")),
+            ("r-rcereal", "1.3.2", "noarch", json!(null)),
+        ],
+        &[outliertree, rcereal],
+    );
+    world.set_report("r-outliertree", "requirements", linking(&["r-rcereal"]));
+    let requests = ["--remove", "r-rcereal", "--cran", "outliertree"];
+    assert_eq!(
+        built(&passed(world.plan("dry", &requests))),
+        ["r-rcereal", "r-outliertree"]
+    );
+    activated(&world, "two", &requests);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["r-outliertree-1.10.0-0.conda"]
+    );
+}
+
+/// `ANN2` of CRAN has `testthat` only in `LinkingTo`, and conda-forge has `testthat`.
+#[test]
+fn a_build_gets_the_package_of_a_channel_and_not_a_removed_fork() {
+    for (fork, depends, of_new) in [
+        ("1.0", &[][..], &["r-fork"][..]),
+        ("1.0.1", &[], &["r-fork"]),
+        // The fork itself does not fit into the build.
+        ("1.0", &["x-lib >=2"], &["r-fork", "x-lib <2"]),
+    ] {
+        let forge = [
+            pkg("r-fork", "1.0"),
+            pkg("x-lib", "1.0"),
+            pkg("x-lib", "2.0"),
+        ];
+        let world = World::new(&base(), &forge);
+        world.builds(
+            &[("r-fork", fork, "noarch", json!("github"))],
+            &[pkg("r-fork", fork).depends(depends).origin("the fork")],
+        );
+        world.install("one", &["--github", "me/fork@c1"]);
+        world.builds(
+            &[("r-new", "1.0", "noarch", json!("cran"))],
+            &[pkg("r-new", "1.0")],
+        );
+        world.set_report("r-new", "requirements", linking(of_new));
+        let requests = ["--remove", "r-fork", "--cran", "new"];
+        passed(world.plan("dry", &requests));
+        let host = world.install_dir("dry").join("build/in/hosts/r-new");
+        assert!(!names(&host).contains(&"private".to_string()));
+        let given = world.given("dry", "r-new", "r-fork");
+        assert_eq!(given, ["r-fork-1.0-0.conda"]);
+        activated(&world, "two", &requests);
+    }
+}
+
+#[test]
+fn a_removed_package_of_a_channel_does_not_block_a_new_request() {
+    let forge = [
+        pkg("r-sf", "1.0"),
+        pkg("r-sf", "2.0"),
+        pkg("r-map", "1.0").depends(&["r-sf <2", "r-base >=4.6,<4.7"]),
+    ];
+    let world = World::new(&r_base(), &forge);
+    world.install("one", &["--conda", "r-sf"]);
+    world.builds(
+        &[("r-map", "1.0", "arch", json!("cran"))],
+        &[pkg("r-map", "1.0").depends(&["r-sf"])],
+    );
+    world.set_report("r-map", "unmapped", json!(["libclang"]));
+    activated(&world, "two", &["--remove", "r-sf", "--cran", "map"]);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["r-map-1.0-0.conda", "r-sf-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn a_package_of_the_base_stays_after_the_removal_of_its_fork() {
+    let mut packages = r_base();
+    packages.push(pkg("r-dep", "1.0"));
+    let forge = [
+        pkg("r-dep", "1.5"),
+        pkg("r-map", "1.0").depends(&["r-dep >=1.5,<2", "r-base >=4.6,<4.7"]),
+    ];
+    let world = World::new(&packages, &forge);
+    world.builds(
+        &[("r-dep", "2.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "2.0")],
+    );
+    world.install("one", &["--github", "me/dep@c1"]);
+    world.builds(
+        &[("r-map", "1.0", "noarch", json!("cran"))],
+        &[pkg("r-map", "1.0").depends(&["r-dep"])],
+    );
+    activated(&world, "two", &["--remove", "r-dep", "--cran", "map"]);
+    assert_eq!(default_archives(&world, "gen-2"), ["r-map-1.0-0.conda"]);
+    assert!(
+        world
+            .locked("gen-2/project.lock", "default")
+            .contains(&"r-dep 1.0".to_string())
+    );
+}
+
+#[test]
+fn a_package_that_the_base_lost_before_a_removal_explains_no_build() {
+    let forge = [
+        pkg("libz", "2.0"),
+        pkg("wants", "1.0").depends(&["libz ==2.0"]),
+        pkg("extra", "1.0"),
+        demo(OUR_R, &[]),
+    ];
+    let world = World::new(&r_base(), &forge);
+    // `wants` drops `r-lib` of the base.
+    world.install("one", &["--conda", "wants", "--conda", "extra"]);
+    world.builds(
+        &[("r-demo", "1.0", "noarch", json!("cran"))],
+        &[pkg("r-demo", "1.0").depends(&["absent"])],
+    );
+    let requests = ["--remove", "extra", "--cran", "demo"];
+    assert_eq!(
+        built(&passed(world.plan("dry", &requests))),
+        [] as [&str; 0]
+    );
+    activated(&world, "two", &requests);
+}
+
+/// The project has a package whose archive only the other environment of the base has.
+#[test]
+fn an_archive_of_the_other_environment_of_the_base_is_as_after_two_installs() {
+    let forge = [
+        pkg("base-tool", "1.0"),
+        pkg("base-tool", "2.0"),
+        pkg("uses", "1.0").depends(&["base-tool <2"]),
+        pkg("uses", "2.0").depends(&["base-tool"]),
+        pkg("extra", "1.0"),
+    ];
+    for environment in [&[][..], &["--env", "legacy"]] {
+        let world = World::new(&base(), &forge);
+        let request = |requests: &[&'static str]| [environment, requests].concat();
+        let old = request(&["--conda", "uses ==1.0", "--conda", "extra"]);
+        world.install("one", &old);
+        let new = request(&["--remove", "extra", "--conda", "uses ==2.0"]);
+        activated(&world, "two", &new);
+    }
+
+    let mut packages = base();
+    packages.push(pkg("libz", "1.0"));
+    let world = World::new(&packages, &[]);
+    for package in [
+        pkg("libz", "1.0"),
+        pkg("libz", "2.0"),
+        pkg("aligner", "1.0").depends(&["libz <2"]),
+        pkg("aligner", "2.0").depends(&["libz"]),
+        pkg("extra", "1.0"),
+    ] {
+        world.publish("tools", &package);
+    }
+    world.install("one", &["--tool", "aligner ==1.0", "--tool", "extra"]);
+    let requests = ["--remove", "extra", "--tool", "aligner ==2.0"];
+    activated(&world, "two", &requests);
+}
+
+/// A world whose base has only `old`, and the `base.lock` of the next release, which has `new`.
+fn world_before_a_release(old: &Pkg, new: &[Pkg], forge: &[Pkg]) -> (World, String) {
+    let world = World::new(new, forge);
+    let next = world.text("base/base.lock");
+    let (archive, record) = old.write(&world.path("forge"));
+    let unpacked = world.path("base/pkg-cache").join(old.stem());
+    rattler_package_streaming::fs::extract(&archive, &unpacked).expect("unpack into pkg-cache");
+    let url = format!("file://{}", archive.display());
+    let lock = lock_text(&[("default", &[(url, record)])]);
+    write_file(&world.path("base/base.lock"), lock);
+    (world, next)
+}
+
+/// The base of a new release that refuses the requests `old-a` and `old-b` of `gen-1`.
+fn world_with_two_refused_requests() -> World {
+    let forge = [
+        pkg("old-a", "1.0").depends(&["lib <2"]),
+        pkg("old-b", "1.0").depends(&["lib <2"]),
+        pkg("old-b", "2.0"),
+        pkg("tiny", "1.0"),
+        pkg("other", "1.0"),
+    ];
+    let new = [pkg("lib", "2.0"), pkg("core", "1.0").depends(&["lib >=2"])];
+    let (world, new_base) = world_before_a_release(&pkg("lib", "1.0"), &new, &forge);
+    let requests = [
+        "--conda", "old-a", "--conda", "old-b <2", "--conda", "other",
+    ];
+    world.install("one", &requests);
+    write_file(&world.path("base/base.lock"), new_base);
+    world
+}
+
+/// One removal after the other would stop at the first one.
+#[test]
+fn all_removals_of_an_install_leave_in_one_solve() {
+    let world = world_with_two_refused_requests();
+    for name in ["old-a", "old-b"] {
+        assert_eq!(world.plan(name, &["--remove", name]).code, 3);
+    }
+    let requests = ["--remove", "old-a", "--remove", "old-b", "--conda", "tiny"];
+    activated(&world, "two", &requests);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["other-1.0-0.conda", "tiny-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn a_refused_request_that_a_new_one_replaces_must_leave_too() {
+    let world = world_with_two_refused_requests();
+    let before = snapshot(&world.path("project"));
+    let requests = ["--remove", "old-a", "--conda", "old-b >=2"];
+    let run = world.plan("no", &requests);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let hint = run.doc["conflict"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("add `--remove conda:old-b` to the install"),
+        "{hint}"
+    );
+    assert_eq!(snapshot(&world.path("project")), before);
+    let command = [&requests[..], &["--remove", "conda:old-b"]].concat();
+    activated(&world, "two", &command);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["old-b-2.0-0.conda", "other-1.0-0.conda"]
+    );
+
+    // A new release can refuse an old request before the solve.
+    let world = world_with_two_refused_requests();
+    let project = world.text("project/gen-1/project.toml");
+    let project = project.replace("old-b = \"<2\"", "old-b = \"one or two\"");
+    write_file(&world.path("project/gen-1/project.toml"), project);
+    let run = world.plan("no", &requests);
+    let message = refused(&run, 2);
+    for text in ["one or two", "add `--remove conda:old-b` to the install"] {
+        assert!(message.contains(text), "{message}");
+    }
+
+    // No hint, when the install does not solve with it.
+    let world = world_with_two_refused_requests();
+    let run = world.plan("no", &["--remove", "old-a", "--conda", "old-b >=3"]);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let hint = run.doc["conflict"]["hint"].as_str().unwrap_or_default();
+    assert!(!hint.contains("--remove"), "{hint}");
+}
+
+/// The project built `r-one` and `r-two`, and a new release has another minor version of R.
+#[test]
+fn a_request_with_the_same_text_as_the_old_one_must_leave_too() {
+    let built_for = |name: &str, r: &str| pkg(name, "1.0").depends(&[r]);
+    let (world, new_base) =
+        world_before_a_release(&pkg("r-base", "4.6.2"), &[pkg("r-base", "4.7.1")], &[]);
+    let report = ["r-one", "r-two"].map(|name| (name, "1.0", "noarch", json!("cran")));
+    let archives = ["r-one", "r-two"].map(|name| built_for(name, "r-base >=4.6,<4.7"));
+    world.builds(&report, &archives);
+    world.install("one", &["--cran", "one", "--cran", "two"]);
+    write_file(&world.path("base/base.lock"), new_base);
+    world.builds(&report[1..], &[built_for("r-two", "r-base >=4.7,<4.8")]);
+    let requests = ["--remove", "r-one", "--cran", "two"];
+    let run = world.plan("no", &requests);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let hint = run.doc["conflict"]["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("add `--remove conda:r-two` to the install"),
+        "{hint}"
+    );
+    let command = [&requests[..], &["--remove", "conda:r-two"]].concat();
+    activated(&world, "two", &command);
+    assert_eq!(default_archives(&world, "gen-2"), ["r-two-1.0-0.conda"]);
+}
+
+#[test]
+fn a_dependency_that_comes_from_another_source_did_not_leave() {
+    let mut packages = base();
+    packages.push(python());
+    let forge = [
+        pkg("demo-pkg", "1.0")
+            .pypi_name("demo-pkg")
+            .depends(&["six-pkg"]),
+        pkg("six-pkg", "1.0").pypi_name("six-pkg"),
+    ];
+    let (world, routes) = world_with_index(&packages, &forge);
+    publish_wheels(&routes, "demo-pkg", &["1.0"], &["six-pkg"]);
+    publish_wheels(&routes, "six-pkg", &["1.0"], &[]);
+    world.install("one", &["--conda", "demo-pkg"]);
+    let requests = ["--remove", "demo-pkg", "--pypi", "demo-pkg"];
+    let run = activated(&world, "two", &requests);
+    assert_eq!(run.doc["left"], json!([]));
+    let changed = &run.doc["changed"];
+    assert_eq!(changed[1]["from"]["section"], "conda");
+    assert_eq!(
+        without_digests(&changed[1]["to"]),
+        json!({
+            "name": "six-pkg", "version": "1.0", "section": "pypi",
+            "archive": "six_pkg-1.0-py3-none-any.whl",
+        })
+    );
+    let line = "changed in `default`: `demo-pkg` 1.0 of conda -> 1.0 of PyPI, `six-pkg` 1.0 of conda -> 1.0 of PyPI";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+/// `matplotlib` of conda-forge needs `matplotlib-base`, and the two give one PyPI name.
+#[test]
+fn a_package_that_left_did_not_change_into_another_one_that_was_there() {
+    let small = pkg("matplotlib-base", "3.10.0").pypi_name("matplotlib");
+    let forge = [
+        pkg("matplotlib", "3.10.0")
+            .pypi_name("matplotlib")
+            .depends(&["matplotlib-base", "pyside6"]),
+        pkg("pyside6", "6.9.0"),
+        pkg("plots", "1.0").depends(&["matplotlib"]),
+    ];
+    let world = World::new(&[python(), small], &forge);
+    world.install("one", &["--conda", "plots"]);
+    let run = activated(&world, "two", &["--remove", "plots"]);
+    let line = "not in `default` any more: `matplotlib` 3.10.0, `pyside6` 6.9.0\n";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+    assert_eq!(run.doc["changed"], json!([]));
+}
+
+/// `ray-core` and `ray-default` of conda-forge give one PyPI name.
+#[test]
+fn a_package_of_the_base_still_gives_the_name_of_a_request_that_left() {
+    let core = pkg("ray-core", "2.0").pypi_name("ray");
+    let forge = [pkg("ray-default", "2.0")
+        .pypi_name("ray")
+        .depends(&["ray-core"])];
+    let (world, _) = world_with_index(&[python(), core], &forge);
+    world.install("one", &["--conda", "ray-default", "--pypi", "ray"]);
+    let requests = ["--remove", "ray-default", "--remove", "ray"];
+    let run = activated(&world, "two", &requests);
+    let line = "the request for `ray` left, and `default` has `ray-core` 2.0 of conda, the package of the base";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+#[test]
+fn the_text_names_the_new_package_when_its_name_is_another_one() {
+    let mut packages = base();
+    packages.push(python());
+    let pytorch = pkg("pytorch", "1.0").pypi_name("torch");
+    let (world, routes) = world_with_index(&packages, &[pytorch]);
+    publish_wheels(&routes, "torch", &["1.0"], &[]);
+    world.install("one", &["--conda", "pytorch"]);
+    let run = activated(&world, "two", &["--remove", "pytorch", "--pypi", "torch"]);
+    let line = "changed in `default`: `pytorch` 1.0 of conda -> `torch` 1.0 of PyPI\n";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+#[test]
+fn another_commit_with_the_same_version_is_a_change() {
+    let (world, _) = project_with_a_commit(&[]);
+    world.builds(
+        &[("r-dep", "1.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "1.0").origin("the second commit")],
+    );
+    world.prepare("commit", &["--github", "me/dep@c2"]);
+    let run = passed(world.activate("commit"));
+    let changed = &run.doc["changed"][0];
+    assert_eq!(changed["from"]["archive"], changed["to"]["archive"]);
+    for (side, generation) in [("from", "gen-1"), ("to", "gen-2")] {
+        let archive = format!("{generation}/custom-pkgs/default/r-dep-1.0-0.conda");
+        assert_eq!(changed[side]["sha256"], archive_digest(&world, &archive));
+    }
+    assert!(
+        run.stderr.contains("`r-dep` 1.0 (another archive)"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_conda_package_of_the_base_comes_back_for_a_wheel() {
+    let num = pkg("num", "1.0").pypi_name("num").depends(&["python"]);
+    let (world, routes) = world_with_index(&[python(), num], &[pkg("tiny", "1.0")]);
+    publish_wheels(&routes, "num", &["1.0", "2.0"], &[]);
+    world.install("one", &["--pypi", "num", "--conda", "tiny"]);
+    let run = activated(&world, "two", &["--remove", "num"]);
+    let removed = &run.doc["removed"][0];
+    assert_eq!(
+        (&removed["package"]["section"], &removed["is_of_base"]),
+        (&json!("conda"), &json!(true))
+    );
+    let line =
+        "the request for `num` left, and `default` has `num` 1.0 of conda, the package of the base";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+#[test]
+fn a_package_that_goes_back_to_the_base_is_named() {
+    let mut packages = blas_packages();
+    packages.extend([python(), pkg("lib", "2.0")]);
+    let forge = [
+        pkg("openblas", "1.0").build("openmp_0"),
+        pkg("torch", "1.0").depends(&["openblas * openmp*"]),
+        pkg("lib", "1.0"),
+        pkg("oldtool", "1.0").depends(&["lib <2"]),
+    ];
+    let (world, routes) = world_with_index(&packages, &forge);
+    let address = world.text("channels.toml");
+    let address = address.split("http://").nth(1).expect("index");
+    world.add_base_wheel(address.split('/').next().expect("address"), "dep", &[]);
+    publish_wheels(&routes, "dep", &["1.0", "2.0"], &[]);
+    publish_wheels(&routes, "needs", &["1.0"], &["dep>=2"]);
+    let requests = ["--conda", "torch", "--conda", "oldtool", "--pypi", "needs"];
+    world.install("one", &requests);
+    let run = activated(
+        &world,
+        "two",
+        &[
+            "--remove", "torch", "--remove", "oldtool", "--remove", "needs",
+        ],
+    );
+    let line = "changed in `default`: `lib` 1.0 -> 2.0, `openblas` 1.0 (openblas-1.0-openmp_0.conda -> openblas-1.0-pthreads_0.conda), `dep` 2.0 -> 1.0\n";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+    assert_eq!(run.doc["changed"].as_array().expect("changed").len(), 3);
+}
+
+#[test]
+fn a_conda_package_and_a_wheel_with_one_name_are_two_packages() {
+    let forge = [
+        pkg("graphviz", "1.0"),
+        pkg("ctool", "1.0").depends(&["graphviz"]),
+    ];
+    let (world, routes) = world_with_index(&[python()], &forge);
+    publish_wheels(&routes, "graphviz", &["1.0"], &[]);
+    publish_wheels(&routes, "needs", &["1.0"], &["graphviz"]);
+    let requests = [
+        "--conda", "graphviz", "--conda", "ctool", "--pypi", "graphviz", "--pypi", "needs",
+    ];
+    world.install("one", &requests);
+    let run = activated(&world, "two", &["--remove", "pypi:graphviz"]);
+    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["pypi:needs"]));
+    let run = activated(&world, "three", &["--remove", "conda:graphviz"]);
+    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["conda:ctool"]));
+}
+
+#[test]
+fn a_requirement_for_another_platform_or_python_does_not_count() {
+    let (world, routes) = world_with_index(&[python()], &[]);
+    publish_wheels(&routes, "dep", &["1.0"], &[]);
+    let of = |name: &str, requirement: &str| {
+        publish_wheels(&routes, name, &["1.0"], &[requirement]);
+    };
+    of("windows", "dep ; sys_platform == \"win32\"");
+    of("old", "dep ; python_version < \"3.8\"");
+    of(
+        "linux",
+        "dep ; sys_platform == \"linux\" and python_version >= \"3.8\"",
+    );
+    let requests = [
+        "--pypi", "dep", "--pypi", "windows", "--pypi", "old", "--pypi", "linux",
+    ];
+    world.install("one", &requests);
+    let run = activated(&world, "two", &["--remove", "dep"]);
+    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["pypi:linux"]));
+}
+
+#[test]
+fn the_last_tool_leaves_when_the_base_has_no_tools() {
+    let world = World::new(&base(), &[]);
+    let (url, record) = pkg("lib", "1.0").write(&world.path("forge"));
+    let url = format!("file://{}", url.display());
+    write_file(
+        &world.path("base/base.lock"),
+        lock_text(&[("default", &[(url, record)])]),
+    );
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    world.install("one", &["--tool", "seqkit"]);
+    world.prepare("two", &["--remove", "seqkit"]);
+    let run = passed(world.activate("two"));
+    assert_eq!(run.doc["removed"][0]["package"], Value::Null);
+    assert_eq!(run.doc["left"], json!([]));
+}
+
+#[test]
+fn a_removal_changes_only_its_environment() {
+    let world = blas_world();
+    // The request permits each build now, but the environment keeps the one that it has.
+    world.install("one", &["--conda", "openblas * openmp*"]);
+    world.install("two", &["--conda", "openblas"]);
+    world.install("three", &["--env", "legacy", "--conda", "sci"]);
+    let openmp = "openblas-1.0-openmp_0.conda";
+    assert_eq!(default_archives(&world, "gen-3"), [openmp]);
+    activated(&world, "four", &["--env", "legacy", "--remove", "sci"]);
+    assert_eq!(default_archives(&world, "gen-4"), [openmp]);
+}
+
+#[test]
+fn an_archive_of_the_tools_comes_back() {
+    let world = World::new(&base(), &[]);
+    world.publish("tools", &pkg("base-tool", "1.0").build("other_0"));
+    let needs = pkg("seqkit", "2.8").depends(&["base-tool * other*"]);
+    world.publish("tools", &needs.program(STARTS));
+    world.publish("tools", &pkg("tiny", "1.0").program(STARTS));
+    // Without a request, the solver gives the base as it is.
+    world.install("one", &["--tool", "seqkit", "--tool", "tiny"]);
+    let of_tools =
+        |generation: &str| names(&world.path(&format!("project/{generation}/custom-pkgs/tools")));
+    assert_eq!(
+        of_tools("gen-1"),
+        [
+            "base-tool-1.0-other_0.conda",
+            "seqkit-2.8-0.conda",
+            "tiny-1.0-0.conda"
+        ]
+    );
+    activated(&world, "two", &["--remove", "seqkit"]);
+    assert_eq!(of_tools("gen-2"), ["tiny-1.0-0.conda"]);
+}
+
+#[test]
+fn the_removal_of_a_wheel_does_not_replace_a_fork_with_its_name() {
+    let mut packages = blas_packages();
+    packages.push(python());
+    let (world, routes) = world_with_index(&packages, &[]);
+    publish_wheels(&routes, "r-fork", &["1.0"], &[]);
+    world.builds(
+        &[("r-fork", "1.0", "noarch", json!("github"))],
+        &[pkg("r-fork", "1.0").origin("the fork")],
+    );
+    world.install("one", &["--github", "me/fork@c1", "--pypi", "r-fork"]);
+    activated(&world, "two", &["--remove", "pypi:r-fork"]);
+    assert_eq!(default_archives(&world, "gen-2"), ["r-fork-1.0-0.conda"]);
+}
+
+#[test]
+fn a_removal_is_the_way_out_when_a_new_base_refuses_an_old_request() {
+    let lib = pkg("lib", "1.0");
+    let openblas = pkg("libopenblas", "1.0");
+    let forge = [
+        openblas.clone().build("openmp_0"),
+        pkg("torch", "1.0").depends(&["libopenblas * openmp*"]),
+        pkg("tiny", "1.0"),
+    ];
+    let openblas = openblas.build("pthreads_0");
+    let (world, new_base) = world_before_a_release(&lib, &[lib.clone(), openblas], &forge);
+    world.install("one", &["--conda", "torch"]);
+
+    write_file(&world.path("base/base.lock"), new_base);
+    let run = world.plan("no", &["--conda", "tiny"]);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    assert_eq!(run.doc["conflict"]["chain"][0]["name"], "torch");
+    activated(&world, "two", &["--remove", "torch", "--conda", "tiny"]);
+    assert_eq!(default_archives(&world, "gen-2"), ["tiny-1.0-0.conda"]);
+}
