@@ -246,6 +246,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "astral-ini"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a671d9d254e3df4064b15d8c3c7c81be7d1deb1eb0030b1d474d688a144e582"
+dependencies = [
+ "indexmap 2.15.0",
+ "memchr",
+ "rustc-hash 2.1.4",
+]
+
+[[package]]
 name = "astral-mail-headers"
 version = "0.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2498,7 +2509,7 @@ dependencies = [
  "tokio",
  "toml",
  "url",
- "uv-normalize",
+ "uv-normalize 0.0.107",
  "walkdir",
  "yaml_serde",
 ]
@@ -2508,7 +2519,7 @@ name = "inflexa-pkg"
 version = "0.4.0"
 dependencies = [
  "anstream",
- "astral-ini",
+ "astral-ini 0.0.1",
  "async-trait",
  "clap",
  "cyclonedx-bom",
@@ -2541,27 +2552,27 @@ dependencies = [
  "tokio",
  "toml",
  "url",
- "uv-cache",
- "uv-client",
- "uv-configuration",
- "uv-distribution",
- "uv-distribution-filename",
- "uv-distribution-types",
- "uv-extract",
- "uv-git",
- "uv-install-wheel",
- "uv-normalize",
- "uv-pep440",
- "uv-pep508",
- "uv-platform-tags",
- "uv-preview",
- "uv-pypi-types",
- "uv-python-interpreter",
+ "uv-cache 0.0.107",
+ "uv-client 0.0.107",
+ "uv-configuration 0.0.107",
+ "uv-distribution 0.0.107",
+ "uv-distribution-filename 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-extract 0.0.107",
+ "uv-git 0.0.107",
+ "uv-install-wheel 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-python-interpreter 0.0.107",
  "uv-resolver",
- "uv-resolver-types",
- "uv-static",
- "uv-types",
- "uv-workspace",
+ "uv-resolver-types 0.0.110",
+ "uv-static 0.0.107",
+ "uv-types 0.0.107",
+ "uv-workspace 0.0.107",
  "walkdir",
  "yaml_serde",
  "zip",
@@ -6513,16 +6524,52 @@ dependencies = [
  "toml",
  "tracing",
  "url",
- "uv-fs",
- "uv-keyring",
- "uv-netrc",
- "uv-once-map",
- "uv-preview",
- "uv-redacted",
- "uv-small-str",
- "uv-state",
- "uv-static",
- "uv-warnings",
+ "uv-fs 0.0.107",
+ "uv-keyring 0.0.107",
+ "uv-netrc 0.0.107",
+ "uv-once-map 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-small-str 0.0.107",
+ "uv-state 0.0.107",
+ "uv-static 0.0.107",
+ "uv-warnings 0.0.107",
+]
+
+[[package]]
+name = "uv-auth"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7af1a68725f1099acb61764be4ead7b4eb49795bfe1adbd1f3be3f8828f9a887"
+dependencies = [
+ "anyhow",
+ "astral-reqwest-middleware",
+ "async-trait",
+ "base64 0.23.1",
+ "fs-err",
+ "http",
+ "itertools 0.14.0",
+ "percent-encoding",
+ "reqsign",
+ "reqwest",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "uv-fs 0.0.110",
+ "uv-keyring 0.0.110",
+ "uv-netrc 0.0.110",
+ "uv-once-map 0.0.110",
+ "uv-preview 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-small-str 0.0.110",
+ "uv-state 0.0.110",
+ "uv-static 0.0.110",
+ "uv-warnings 0.0.110",
 ]
 
 [[package]]
@@ -6553,22 +6600,67 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "uv-distribution-filename",
- "uv-errors",
- "uv-fs",
- "uv-globfilter",
- "uv-macros",
- "uv-normalize",
- "uv-options-metadata",
- "uv-pep440",
- "uv-pep508",
- "uv-platform-tags",
- "uv-preview",
- "uv-pypi-types",
- "uv-static",
- "uv-toml",
- "uv-version",
- "uv-warnings",
+ "uv-distribution-filename 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-globfilter 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-options-metadata 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-static 0.0.107",
+ "uv-toml 0.0.107",
+ "uv-version 0.13.15",
+ "uv-warnings 0.0.107",
+ "walkdir",
+]
+
+[[package]]
+name = "uv-build-backend"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "363c9f7b4ff7eb46ce2e05625cc6a916b04d6f8fd43b6236764499d005068733"
+dependencies = [
+ "astral-version-ranges",
+ "astral_async_zip",
+ "base64 0.23.1",
+ "csv",
+ "flate2",
+ "fs-err",
+ "futures-lite",
+ "globset",
+ "indexmap 2.15.0",
+ "itertools 0.14.0",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "spdx",
+ "tar-codec",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "uv-distribution-filename 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-globfilter 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-options-metadata 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-preview 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-toml 0.0.110",
+ "uv-version 0.14.0",
+ "uv-warnings 0.0.110",
  "walkdir",
 ]
 
@@ -6586,16 +6678,44 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
- "uv-cache-info",
- "uv-cache-key",
- "uv-dirs",
- "uv-distribution-types",
- "uv-fastid",
- "uv-fs",
- "uv-normalize",
- "uv-pypi-types",
- "uv-redacted",
- "uv-static",
+ "uv-cache-info 0.0.107",
+ "uv-cache-key 0.0.107",
+ "uv-dirs 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-fastid 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-static 0.0.107",
+ "walkdir",
+]
+
+[[package]]
+name = "uv-cache"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "709a37570ff64c4ba90c543fd096b6b4ea9862d20bb848ccfdb7265455ddf7a5"
+dependencies = [
+ "fs-err",
+ "rmp-serde",
+ "rustc-hash 2.1.4",
+ "same-file",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uv-cache-info 0.0.110",
+ "uv-cache-key 0.0.110",
+ "uv-dirs 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-fastid 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-static 0.0.110",
  "walkdir",
 ]
 
@@ -6611,8 +6731,25 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "tracing",
- "uv-fs",
- "uv-macros",
+ "uv-fs 0.0.107",
+ "uv-macros 0.0.107",
+ "walkdir",
+]
+
+[[package]]
+name = "uv-cache-info"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0730849fdefd23f876e0be12dcd6477431ad4e31c24e40787eb3278a73ffbd0a"
+dependencies = [
+ "fs-err",
+ "globwalk",
+ "serde",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+ "uv-fs 0.0.110",
+ "uv-macros 0.0.110",
  "walkdir",
 ]
 
@@ -6626,7 +6763,20 @@ dependencies = [
  "memchr",
  "percent-encoding",
  "seahash",
- "uv-redacted",
+ "uv-redacted 0.0.107",
+]
+
+[[package]]
+name = "uv-cache-key"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eab6ef08d0d3c6e73938c8b10d10e4d2600227b6c839c1c8ddff6843bb3d2a75"
+dependencies = [
+ "hex",
+ "memchr",
+ "percent-encoding",
+ "seahash",
+ "uv-redacted 0.0.110",
 ]
 
 [[package]]
@@ -6669,33 +6819,105 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
- "uv-auth",
- "uv-cache",
- "uv-cache-key",
- "uv-configuration",
- "uv-distribution-filename",
- "uv-distribution-types",
- "uv-errors",
- "uv-extract",
- "uv-fastid",
- "uv-fs",
- "uv-git",
- "uv-macros",
- "uv-metadata",
- "uv-normalize",
- "uv-pep440",
- "uv-pep508",
- "uv-platform",
- "uv-platform-tags",
- "uv-preview",
- "uv-pypi-types",
- "uv-redacted",
- "uv-small-str",
- "uv-static",
- "uv-threads",
- "uv-torch",
- "uv-version",
- "uv-warnings",
+ "uv-auth 0.0.107",
+ "uv-cache 0.0.107",
+ "uv-cache-key 0.0.107",
+ "uv-configuration 0.0.107",
+ "uv-distribution-filename 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-extract 0.0.107",
+ "uv-fastid 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-git 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-metadata 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-small-str 0.0.107",
+ "uv-static 0.0.107",
+ "uv-threads 0.0.107",
+ "uv-torch 0.0.107",
+ "uv-version 0.13.15",
+ "uv-warnings 0.0.107",
+ "webpki-root-certs",
+ "x509-parser",
+ "zerocopy",
+]
+
+[[package]]
+name = "uv-client"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccbc9105982753221cd0b53e1f4967d8c450af640f915159a7d0db2af3129b75"
+dependencies = [
+ "anyhow",
+ "astral-html",
+ "astral-reqwest-middleware",
+ "astral-reqwest-retry",
+ "astral_async_http_range_reader",
+ "astral_async_zip",
+ "async-trait",
+ "bitflags",
+ "bytecheck",
+ "crc32fast",
+ "fs-err",
+ "futures",
+ "h2",
+ "hex",
+ "http",
+ "itertools 0.14.0",
+ "jiff 0.2.46",
+ "owo-colors",
+ "percent-encoding",
+ "reqwest",
+ "rkyv",
+ "rmp-serde",
+ "rustc-hash 2.1.4",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uv-auth 0.0.110",
+ "uv-cache 0.0.110",
+ "uv-cache-key 0.0.110",
+ "uv-configuration 0.0.110",
+ "uv-distribution-filename 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-extract 0.0.110",
+ "uv-fastid 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-git 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-metadata 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-platform 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-preview 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-small-str 0.0.110",
+ "uv-static 0.0.110",
+ "uv-threads 0.0.110",
+ "uv-torch 0.0.110",
+ "uv-version 0.14.0",
+ "uv-warnings 0.0.110",
  "webpki-root-certs",
  "x509-parser",
  "zerocopy",
@@ -6721,22 +6943,60 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "uv-auth",
- "uv-cache",
- "uv-cache-info",
- "uv-distribution-types",
- "uv-fs",
- "uv-git",
- "uv-macros",
- "uv-normalize",
- "uv-pep440",
- "uv-pep508",
- "uv-platform-tags",
- "uv-preview",
- "uv-pypi-types",
- "uv-redacted",
- "uv-static",
- "uv-warnings",
+ "uv-auth 0.0.107",
+ "uv-cache 0.0.107",
+ "uv-cache-info 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-git 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-static 0.0.107",
+ "uv-warnings 0.0.107",
+]
+
+[[package]]
+name = "uv-configuration"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adc604a9f922120204ba125ad80032a1c1d13ebd50cc34c21daa60ca0e0393a9"
+dependencies = [
+ "anstream",
+ "astral-version-ranges",
+ "either",
+ "fs-err",
+ "indexmap 2.15.0",
+ "jiff 0.2.46",
+ "reqwest",
+ "rustc-hash 2.1.4",
+ "same-file",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uv-auth 0.0.110",
+ "uv-cache 0.0.110",
+ "uv-cache-info 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-git 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-preview 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-static 0.0.110",
+ "uv-warnings 0.0.110",
 ]
 
 [[package]]
@@ -6747,7 +7007,18 @@ checksum = "986e3fb7502283cd4c4da40f4d8ccbc1fc2151448cf01e713f10d3272b6f3530"
 dependencies = [
  "etcetera",
  "tracing",
- "uv-static",
+ "uv-static 0.0.107",
+]
+
+[[package]]
+name = "uv-dirs"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "123260054c167d3425ca9ec172121d91d9f0307c15add905eb067fc57098b6ab"
+dependencies = [
+ "etcetera",
+ "tracing",
+ "uv-static 0.0.110",
 ]
 
 [[package]]
@@ -6776,36 +7047,95 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "uv-auth",
- "uv-cache",
- "uv-cache-info",
- "uv-client",
- "uv-configuration",
- "uv-distribution-filename",
- "uv-distribution-types",
- "uv-errors",
- "uv-extract",
- "uv-fastid",
- "uv-flags",
- "uv-fs",
- "uv-git",
- "uv-git-types",
- "uv-install-wheel",
- "uv-macros",
- "uv-metadata",
- "uv-normalize",
- "uv-pep440",
- "uv-pep508",
- "uv-platform-tags",
- "uv-preview",
- "uv-pypi-types",
- "uv-python-types",
- "uv-redacted",
- "uv-static",
- "uv-threads",
- "uv-torch",
- "uv-types",
- "uv-workspace",
+ "uv-auth 0.0.107",
+ "uv-cache 0.0.107",
+ "uv-cache-info 0.0.107",
+ "uv-client 0.0.107",
+ "uv-configuration 0.0.107",
+ "uv-distribution-filename 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-extract 0.0.107",
+ "uv-fastid 0.0.107",
+ "uv-flags 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-git 0.0.107",
+ "uv-git-types 0.0.107",
+ "uv-install-wheel 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-metadata 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-python-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-static 0.0.107",
+ "uv-threads 0.0.107",
+ "uv-torch 0.0.107",
+ "uv-types 0.0.107",
+ "uv-workspace 0.0.107",
+ "walkdir",
+]
+
+[[package]]
+name = "uv-distribution"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968c99f3dd1f8cddabb67377482effb1f3f540e52dd1a1c127b971a80a9f7962"
+dependencies = [
+ "anyhow",
+ "astral-reqwest-middleware",
+ "astral-version-ranges",
+ "either",
+ "fs-err",
+ "futures",
+ "http-content-range",
+ "owo-colors",
+ "rayon",
+ "reqwest",
+ "rmp-serde",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uv-auth 0.0.110",
+ "uv-cache 0.0.110",
+ "uv-cache-info 0.0.110",
+ "uv-client 0.0.110",
+ "uv-configuration 0.0.110",
+ "uv-distribution-filename 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-extract 0.0.110",
+ "uv-fastid 0.0.110",
+ "uv-flags 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-git 0.0.110",
+ "uv-git-types 0.0.110",
+ "uv-install-wheel 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-metadata 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-preview 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-python-types 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-static 0.0.110",
+ "uv-threads 0.0.110",
+ "uv-torch 0.0.110",
+ "uv-types 0.0.110",
+ "uv-workspace 0.0.110",
  "walkdir",
 ]
 
@@ -6820,12 +7150,31 @@ dependencies = [
  "serde",
  "smallvec",
  "thiserror 2.0.21",
- "uv-cache-key",
- "uv-macros",
- "uv-normalize",
- "uv-pep440",
- "uv-platform-tags",
- "uv-small-str",
+ "uv-cache-key 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-small-str 0.0.107",
+]
+
+[[package]]
+name = "uv-distribution-filename"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f6171e9a6cb30ca456e6511b81f4a543dfdc1ad219c558748295c8f17f96b4f"
+dependencies = [
+ "memchr",
+ "rkyv",
+ "serde",
+ "smallvec",
+ "thiserror 2.0.21",
+ "uv-cache-key 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-small-str 0.0.110",
 ]
 
 [[package]]
@@ -6851,23 +7200,66 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
- "uv-auth",
- "uv-cache-info",
- "uv-cache-key",
- "uv-distribution-filename",
- "uv-errors",
- "uv-fs",
- "uv-git-types",
- "uv-install-wheel",
- "uv-macros",
- "uv-normalize",
- "uv-pep440",
- "uv-pep508",
- "uv-platform-tags",
- "uv-pypi-types",
- "uv-redacted",
- "uv-small-str",
- "uv-warnings",
+ "uv-auth 0.0.107",
+ "uv-cache-info 0.0.107",
+ "uv-cache-key 0.0.107",
+ "uv-distribution-filename 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-git-types 0.0.107",
+ "uv-install-wheel 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-small-str 0.0.107",
+ "uv-warnings 0.0.107",
+]
+
+[[package]]
+name = "uv-distribution-types"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09d2df4b370b0e3f981a2d1596188395d7438bbae07e76c1a29a158e56b45f15"
+dependencies = [
+ "astral-version-ranges",
+ "bitflags",
+ "fs-err",
+ "http",
+ "indexmap 2.15.0",
+ "itertools 0.14.0",
+ "jiff 0.2.46",
+ "memchr",
+ "owo-colors",
+ "percent-encoding",
+ "petgraph",
+ "rkyv",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
+ "uv-auth 0.0.110",
+ "uv-cache-info 0.0.110",
+ "uv-cache-key 0.0.110",
+ "uv-distribution-filename 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-git-types 0.0.110",
+ "uv-install-wheel 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-small-str 0.0.110",
+ "uv-warnings 0.0.110",
 ]
 
 [[package]]
@@ -6880,7 +7272,20 @@ dependencies = [
  "owo-colors",
  "terminal_size",
  "textwrap",
- "uv-static",
+ "uv-static 0.0.107",
+]
+
+[[package]]
+name = "uv-errors"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5ce1128dea5e88d2ff08b679a67dda57fa774d9954ffa1adae0e9f03509833e"
+dependencies = [
+ "anstream",
+ "owo-colors",
+ "terminal_size",
+ "textwrap",
+ "uv-static 0.0.110",
 ]
 
 [[package]]
@@ -6909,11 +7314,43 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uv-distribution-filename",
- "uv-macros",
- "uv-pypi-types",
- "uv-static",
- "uv-threads",
+ "uv-distribution-filename 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-static 0.0.107",
+ "uv-threads 0.0.107",
+]
+
+[[package]]
+name = "uv-extract"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bb7ffc018a501389fae5d44d4f68f1b850ecc399b6b1eb5d0b7e033b2aaa88f"
+dependencies = [
+ "astral_async_zip",
+ "async-compression",
+ "blake2",
+ "blake3",
+ "flate2",
+ "fs-err",
+ "futures",
+ "md-5",
+ "rayon",
+ "regex",
+ "reqwest",
+ "rustc-hash 2.1.4",
+ "sha2 0.11.3",
+ "tar-codec",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uv-distribution-filename 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-static 0.0.110",
+ "uv-threads 0.0.110",
 ]
 
 [[package]]
@@ -6927,10 +7364,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "uv-fastid"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db05a56b79be0b8b752cd3383bd8086f8ff38d9bafaffa8f585fca97f5abb188"
+dependencies = [
+ "rand 0.10.5",
+ "serde",
+]
+
+[[package]]
 name = "uv-flags"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "487f79ce35be2d023771e75c75c1df74f10f975b439026db61c3a052162c309f"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "uv-flags"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac931c12fcdf923a92925bcb69550737d7e3f57750ba94234981e5e0e68d4dec"
 dependencies = [
  "bitflags",
 ]
@@ -6961,9 +7417,42 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "uv-static",
- "uv-warnings",
- "uv-windows",
+ "uv-static 0.0.107",
+ "uv-warnings 0.0.107",
+ "uv-windows 0.0.107",
+ "walkdir",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "uv-fs"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ef0d2ddab04136c4796a243a0977fa4d7a0a8e5a2c0623443bc895bb18b704c"
+dependencies = [
+ "backon",
+ "dunce",
+ "either",
+ "encoding_rs_io",
+ "fs-err",
+ "junction",
+ "libc",
+ "linux-raw-sys 0.12.1",
+ "path-slash",
+ "percent-encoding",
+ "reflink-copy",
+ "rustc-hash 2.1.4",
+ "rustix 1.1.6",
+ "same-file",
+ "self-replace",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uv-static 0.0.110",
+ "uv-warnings 0.0.110",
+ "uv-windows 0.0.110",
  "walkdir",
  "windows 0.61.3",
 ]
@@ -6984,14 +7473,41 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "uv-auth",
- "uv-cache-key",
- "uv-fs",
- "uv-git-types",
- "uv-redacted",
- "uv-static",
- "uv-version",
- "uv-warnings",
+ "uv-auth 0.0.107",
+ "uv-cache-key 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-git-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-static 0.0.107",
+ "uv-version 0.13.15",
+ "uv-warnings 0.0.107",
+ "which",
+]
+
+[[package]]
+name = "uv-git"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f239383c22bd440a89028c8820059e964d338511c7670d9c8e6802b3c7ab2f44"
+dependencies = [
+ "anyhow",
+ "astral-reqwest-middleware",
+ "cargo-util",
+ "fs-err",
+ "owo-colors",
+ "papaya",
+ "reqwest",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uv-auth 0.0.110",
+ "uv-cache-key 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-git-types 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-static 0.0.110",
+ "uv-version 0.14.0",
+ "uv-warnings 0.0.110",
  "which",
 ]
 
@@ -7005,9 +7521,24 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
- "uv-cache-key",
- "uv-redacted",
- "uv-static",
+ "uv-cache-key 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-static 0.0.107",
+]
+
+[[package]]
+name = "uv-git-types"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9de2dcc94139a5b10cb3a1e04e414d1e50f5d6f70d386d1c18dc42b5fa8498a7"
+dependencies = [
+ "percent-encoding",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
+ "uv-cache-key 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-static 0.0.110",
 ]
 
 [[package]]
@@ -7021,7 +7552,22 @@ dependencies = [
  "regex-automata",
  "thiserror 2.0.21",
  "tracing",
- "uv-errors",
+ "uv-errors 0.0.107",
+ "walkdir",
+]
+
+[[package]]
+name = "uv-globfilter"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef65e420930f9aa9b32b0dcbc8df8040b1eaeb2391d99e4bd8cf31f4a4fc880d"
+dependencies = [
+ "globset",
+ "regex",
+ "regex-automata",
+ "thiserror 2.0.21",
+ "tracing",
+ "uv-errors 0.0.110",
  "walkdir",
 ]
 
@@ -7031,7 +7577,7 @@ version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "44200ac916a4c0df7a438cfebbf312fb609b876d3411382559e1fa33c386511b"
 dependencies = [
- "astral-ini",
+ "astral-ini 0.0.1",
  "astral-mail-headers",
  "csv",
  "data-encoding",
@@ -7049,17 +7595,55 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tracing",
- "uv-distribution-filename",
- "uv-flags",
- "uv-fs",
- "uv-macros",
- "uv-normalize",
- "uv-pep440",
- "uv-preview",
- "uv-pypi-types",
- "uv-shell",
- "uv-trampoline-builder",
- "uv-warnings",
+ "uv-distribution-filename 0.0.107",
+ "uv-flags 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-shell 0.0.107",
+ "uv-trampoline-builder 0.0.107",
+ "uv-warnings 0.0.107",
+ "walkdir",
+]
+
+[[package]]
+name = "uv-install-wheel"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2640ee05d4e7b55795c4cfc9d4c599d7eceaea3fc877b6b672bcf8fc6a081574"
+dependencies = [
+ "astral-ini 0.0.2",
+ "astral-mail-headers",
+ "csv",
+ "data-encoding",
+ "fs-err",
+ "itertools 0.14.0",
+ "owo-colors",
+ "pathdiff",
+ "regex",
+ "regex-automata",
+ "rustc-hash 2.1.4",
+ "same-file",
+ "self-replace",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tracing",
+ "uv-distribution-filename 0.0.110",
+ "uv-flags 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-preview 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-shell 0.0.110",
+ "uv-trampoline-builder 0.0.110",
+ "uv-warnings 0.0.110",
  "walkdir",
 ]
 
@@ -7068,6 +7652,22 @@ name = "uv-keyring"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ac3ec36d6461fcf63596026b2aca7bd7105c25ced7d1bace225dd1379769514"
+dependencies = [
+ "async-trait",
+ "byteorder",
+ "secret-service",
+ "security-framework",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows 0.61.3",
+ "zeroize",
+]
+
+[[package]]
+name = "uv-keyring"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86c0d5f35c0a33dce802d0875ed9654ff2ccf825d98c1f0481347c52703aace9"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -7089,7 +7689,20 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "textwrap",
- "uv-version",
+ "uv-version 0.13.15",
+]
+
+[[package]]
+name = "uv-macros"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "711be3894ca27c8bdfa1c73ad06ee55fcc97560bc96e94d0898bfd98dbc8f037"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "textwrap",
+ "uv-version 0.14.0",
 ]
 
 [[package]]
@@ -7105,10 +7718,29 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uv-distribution-filename",
- "uv-distribution-types",
- "uv-normalize",
- "uv-pypi-types",
+ "uv-distribution-filename 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pypi-types 0.0.107",
+]
+
+[[package]]
+name = "uv-metadata"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb22538e122bd239173fc09bfaa4a2181eedbc2708039abe8d6827df7124bb5b"
+dependencies = [
+ "astral_async_zip",
+ "fs-err",
+ "futures",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uv-distribution-filename 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pypi-types 0.0.110",
 ]
 
 [[package]]
@@ -7116,6 +7748,16 @@ name = "uv-netrc"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f8bb34f566ab862651234bc64a061e210a28405cc53b41b364d41ab1bdf191a"
+dependencies = [
+ "shellexpand",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "uv-netrc"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc30502ceb2959b032b04b15cb397616e0ce5be7af894054d5ca17b2ebaf36f8"
 dependencies = [
  "shellexpand",
  "thiserror 2.0.21",
@@ -7130,7 +7772,19 @@ dependencies = [
  "rkyv",
  "serde",
  "thiserror 2.0.21",
- "uv-small-str",
+ "uv-small-str 0.0.107",
+]
+
+[[package]]
+name = "uv-normalize"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "328eb11e63ba82f698f29195f6aca023e9a15429bf9f2900b8357c988f8f181c"
+dependencies = [
+ "rkyv",
+ "serde",
+ "thiserror 2.0.21",
+ "uv-small-str 0.0.110",
 ]
 
 [[package]]
@@ -7138,6 +7792,17 @@ name = "uv-once-map"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf03ac0f92ad069d887044db987f1293b65d754c195f5dfd9c93abb03be0fb0b"
+dependencies = [
+ "futures",
+ "papaya",
+ "tokio",
+]
+
+[[package]]
+name = "uv-once-map"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57d6bbaeb565b077d478f3cbc773bf01ffe928501f6360750987264650b0a63d"
 dependencies = [
  "futures",
  "papaya",
@@ -7154,6 +7819,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "uv-options-metadata"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2567921201af296e53a5fa59d15a6506876cbd95fb63a30252f4fede245ccbd4"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "uv-pep440"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7165,7 +7839,22 @@ dependencies = [
  "tracing",
  "unicode-width",
  "unscanny",
- "uv-cache-key",
+ "uv-cache-key 0.0.107",
+]
+
+[[package]]
+name = "uv-pep440"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20d842102173a00c408764a25a0d0f480febae75713f867ea8f1a44bda887b79"
+dependencies = [
+ "astral-version-ranges",
+ "rkyv",
+ "serde",
+ "tracing",
+ "unicode-width",
+ "unscanny",
+ "uv-cache-key 0.0.110",
 ]
 
 [[package]]
@@ -7187,11 +7876,37 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-width",
  "url",
- "uv-cache-key",
- "uv-fs",
- "uv-normalize",
- "uv-pep440",
- "uv-redacted",
+ "uv-cache-key 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-redacted 0.0.107",
+]
+
+[[package]]
+name = "uv-pep508"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c66a4d5cdb406d92a04a581f16729cb66284cbdd8321cc5a517a8610fde075bd"
+dependencies = [
+ "arcstr",
+ "astral-version-ranges",
+ "boxcar",
+ "hashbrown 0.17.2",
+ "indexmap 2.15.0",
+ "itertools 0.14.0",
+ "rkyv",
+ "rustc-hash 2.1.4",
+ "serde",
+ "smallvec",
+ "thiserror 2.0.21",
+ "unicode-width",
+ "url",
+ "uv-cache-key 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-redacted 0.0.110",
 ]
 
 [[package]]
@@ -7208,9 +7923,29 @@ dependencies = [
  "target-lexicon",
  "thiserror 2.0.21",
  "tracing",
- "uv-fs",
- "uv-platform-tags",
- "uv-static",
+ "uv-fs 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-static 0.0.107",
+ "windows-version",
+]
+
+[[package]]
+name = "uv-platform"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a620ffcc6b7a2f030906420f8ee1a244a019a66de69d8bd0716e7d12ff535da"
+dependencies = [
+ "fs-err",
+ "goblin",
+ "procfs",
+ "regex",
+ "rustix 1.1.6",
+ "target-lexicon",
+ "thiserror 2.0.21",
+ "tracing",
+ "uv-fs 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-static 0.0.110",
  "windows-version",
 ]
 
@@ -7226,8 +7961,24 @@ dependencies = [
  "rustc-hash 2.1.4",
  "serde",
  "thiserror 2.0.21",
- "uv-macros",
- "uv-small-str",
+ "uv-macros 0.0.107",
+ "uv-small-str 0.0.107",
+]
+
+[[package]]
+name = "uv-platform-tags"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8319c0cfc5e5e689febe2c9cf4b0b0bc8c76a2fd650c5e7147a5cdd519cd4a23"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "rkyv",
+ "rustc-hash 2.1.4",
+ "serde",
+ "thiserror 2.0.21",
+ "uv-macros 0.0.110",
+ "uv-small-str 0.0.110",
 ]
 
 [[package]]
@@ -7240,8 +7991,22 @@ dependencies = [
  "itertools 0.14.0",
  "serde",
  "thiserror 2.0.21",
- "uv-macros",
- "uv-warnings",
+ "uv-macros 0.0.107",
+ "uv-warnings 0.0.107",
+]
+
+[[package]]
+name = "uv-preview"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aadbee60bdfd3aa464b445f54d475ae5709b543a2983b3a67cd3a8873d99c2ef"
+dependencies = [
+ "enumflags2",
+ "itertools 0.14.0",
+ "serde",
+ "thiserror 2.0.21",
+ "uv-macros 0.0.110",
+ "uv-warnings 0.0.110",
 ]
 
 [[package]]
@@ -7264,15 +8029,46 @@ dependencies = [
  "thiserror 2.0.21",
  "toml_edit",
  "tracing",
- "uv-cache-key",
- "uv-distribution-filename",
- "uv-git-types",
- "uv-macros",
- "uv-normalize",
- "uv-pep440",
- "uv-pep508",
- "uv-redacted",
- "uv-small-str",
+ "uv-cache-key 0.0.107",
+ "uv-distribution-filename 0.0.107",
+ "uv-git-types 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-small-str 0.0.107",
+]
+
+[[package]]
+name = "uv-pypi-types"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9dfb976e09deaf59c34e619ebf5b7cff069877472ca09dd3620956f5d8f2b461"
+dependencies = [
+ "astral-mail-headers",
+ "hashbrown 0.17.2",
+ "icu_properties",
+ "indexmap 2.15.0",
+ "itertools 0.14.0",
+ "jiff 0.2.46",
+ "petgraph",
+ "rkyv",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml_edit",
+ "tracing",
+ "uv-cache-key 0.0.110",
+ "uv-distribution-filename 0.0.110",
+ "uv-git-types 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-small-str 0.0.110",
 ]
 
 [[package]]
@@ -7282,7 +8078,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cf989d0e40f83f219b32097efab141e18e9bec0bfbc0b6d576a5489b379f1d4"
 dependencies = [
  "anyhow",
- "astral-ini",
+ "astral-ini 0.0.1",
  "dunce",
  "fs-err",
  "owo-colors",
@@ -7293,22 +8089,60 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
- "uv-cache",
- "uv-cache-info",
- "uv-cache-key",
- "uv-errors",
- "uv-fs",
- "uv-install-wheel",
- "uv-pep440",
- "uv-pep508",
- "uv-platform",
- "uv-platform-tags",
- "uv-preview",
- "uv-pypi-types",
- "uv-python-types",
- "uv-static",
- "uv-trampoline-builder",
- "uv-warnings",
+ "uv-cache 0.0.107",
+ "uv-cache-info 0.0.107",
+ "uv-cache-key 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-install-wheel 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-python-types 0.0.107",
+ "uv-static 0.0.107",
+ "uv-trampoline-builder 0.0.107",
+ "uv-warnings 0.0.107",
+ "which",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "uv-python-interpreter"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "837bde14c3e9c334802077af1bdfb2dd1c066ac096babe298b22e98bacf6210f"
+dependencies = [
+ "anyhow",
+ "astral-ini 0.0.2",
+ "dunce",
+ "fs-err",
+ "owo-colors",
+ "rmp-serde",
+ "same-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uv-cache 0.0.110",
+ "uv-cache-info 0.0.110",
+ "uv-cache-key 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-install-wheel 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-platform 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-preview 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-python-types 0.0.110",
+ "uv-static 0.0.110",
+ "uv-trampoline-builder 0.0.110",
+ "uv-warnings 0.0.110",
  "which",
  "windows 0.61.3",
 ]
@@ -7323,12 +8157,30 @@ dependencies = [
  "serde",
  "target-lexicon",
  "thiserror 2.0.21",
- "uv-cache-key",
- "uv-fs",
- "uv-pep440",
- "uv-pep508",
- "uv-platform",
- "uv-static",
+ "uv-cache-key 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform 0.0.107",
+ "uv-static 0.0.107",
+]
+
+[[package]]
+name = "uv-python-types"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7441d5cf3a1886d6b31fb6e98f28f345fcd9b751f7c1310b2e2a26359827a9e"
+dependencies = [
+ "ref-cast",
+ "serde",
+ "target-lexicon",
+ "thiserror 2.0.21",
+ "uv-cache-key 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-platform 0.0.110",
+ "uv-static 0.0.110",
 ]
 
 [[package]]
@@ -7336,6 +8188,18 @@ name = "uv-redacted"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "172ebcba4c08df86bab1219c68b770f8c3af131c0af33dde8fa753868802d6fa"
+dependencies = [
+ "ref-cast",
+ "serde",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
+name = "uv-redacted"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a66345dba5a7fbee7c5db4bdfd63de3a7699e28f8c868c5dfdd7ad805bd43abb"
 dependencies = [
  "ref-cast",
  "serde",
@@ -7355,16 +8219,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "unscanny",
- "uv-client",
- "uv-configuration",
- "uv-distribution-types",
- "uv-errors",
- "uv-fs",
- "uv-normalize",
- "uv-pep508",
- "uv-pypi-types",
- "uv-redacted",
- "uv-warnings",
+ "uv-client 0.0.107",
+ "uv-configuration 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-warnings 0.0.107",
 ]
 
 [[package]]
@@ -7394,34 +8258,34 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
- "uv-cache",
- "uv-cache-key",
- "uv-client",
- "uv-configuration",
- "uv-distribution",
- "uv-distribution-filename",
- "uv-distribution-types",
- "uv-errors",
- "uv-fs",
- "uv-git",
- "uv-macros",
- "uv-metadata",
- "uv-normalize",
- "uv-once-map",
- "uv-pep440",
- "uv-pep508",
- "uv-platform-tags",
- "uv-preview",
- "uv-pypi-types",
- "uv-python-interpreter",
- "uv-python-types",
- "uv-redacted",
+ "uv-cache 0.0.107",
+ "uv-cache-key 0.0.107",
+ "uv-client 0.0.107",
+ "uv-configuration 0.0.107",
+ "uv-distribution 0.0.107",
+ "uv-distribution-filename 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-git 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-metadata 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-once-map 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-preview 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-python-interpreter 0.0.107",
+ "uv-python-types 0.0.107",
+ "uv-redacted 0.0.107",
  "uv-requirements-txt",
- "uv-resolver-types",
- "uv-static",
- "uv-torch",
- "uv-types",
- "uv-warnings",
+ "uv-resolver-types 0.0.107",
+ "uv-static 0.0.107",
+ "uv-torch 0.0.107",
+ "uv-types 0.0.107",
+ "uv-warnings 0.0.107",
 ]
 
 [[package]]
@@ -7435,16 +8299,39 @@ dependencies = [
  "reqwest",
  "rustc-hash 2.1.4",
  "thiserror 2.0.21",
- "uv-configuration",
- "uv-distribution",
- "uv-distribution-types",
- "uv-metadata",
- "uv-normalize",
- "uv-once-map",
- "uv-pep440",
- "uv-pep508",
- "uv-pypi-types",
- "uv-torch",
+ "uv-configuration 0.0.107",
+ "uv-distribution 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-metadata 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-once-map 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-torch 0.0.107",
+]
+
+[[package]]
+name = "uv-resolver-types"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e570b55fb634894a0fb26926003241203ef0f33cec300b6a8b531555a2f48de6"
+dependencies = [
+ "indexmap 2.15.0",
+ "petgraph",
+ "reqwest",
+ "rustc-hash 2.1.4",
+ "thiserror 2.0.21",
+ "uv-configuration 0.0.110",
+ "uv-distribution 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-metadata 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-once-map 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-torch 0.0.110",
 ]
 
 [[package]]
@@ -7459,8 +8346,26 @@ dependencies = [
  "same-file",
  "tokio",
  "tracing",
- "uv-fs",
- "uv-static",
+ "uv-fs 0.0.107",
+ "uv-static 0.0.107",
+ "windows 0.61.3",
+ "windows-registry 0.5.3",
+]
+
+[[package]]
+name = "uv-shell"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "014257bef7056d1769c5bd26f5591c62acc83b91975fd0d1268e529f0ff1a4c3"
+dependencies = [
+ "anyhow",
+ "fs-err",
+ "nix 0.31.4",
+ "same-file",
+ "tokio",
+ "tracing",
+ "uv-fs 0.0.110",
+ "uv-static 0.0.110",
  "windows 0.61.3",
  "windows-registry 0.5.3",
 ]
@@ -7477,13 +8382,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "uv-small-str"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f66801beb670db648e25946890354d3e06642f12007168f84b7e3920e39d5761"
+dependencies = [
+ "arcstr",
+ "rkyv",
+ "serde",
+]
+
+[[package]]
 name = "uv-state"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ede723e2d9026060015066628ec55c9855098991829e2028a40dba0f8a8a694d"
 dependencies = [
  "tempfile",
- "uv-dirs",
+ "uv-dirs 0.0.107",
+]
+
+[[package]]
+name = "uv-state"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c12484db3cffcf9ed7fed8885055f6705175ff57358d4a7e987a381c61ce1daf"
+dependencies = [
+ "tempfile",
+ "uv-dirs 0.0.110",
 ]
 
 [[package]]
@@ -7493,7 +8419,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3fe57b9b7736df7531a3ca0148ed2f84a72049c8585ec0d82799e7a39af1d78"
 dependencies = [
  "thiserror 2.0.21",
- "uv-macros",
+ "uv-macros 0.0.107",
+]
+
+[[package]]
+name = "uv-static"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a96e2cbb354cffee6e13eae2c1a53b04ae17a6718daead7beb94b8a4069192d"
+dependencies = [
+ "thiserror 2.0.21",
+ "uv-macros 0.0.110",
 ]
 
 [[package]]
@@ -7503,7 +8439,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ff38505dca986cb22fac2f60e62e9f2c2358eba4fc0945be16bfab9a0458929"
 dependencies = [
  "rayon",
- "uv-static",
+ "uv-static 0.0.107",
+]
+
+[[package]]
+name = "uv-threads"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f736fdde16b5810f3860c26fb5466be2dbefa9b9176ae78392114eed019d58f8"
+dependencies = [
+ "rayon",
+ "uv-static 0.0.110",
 ]
 
 [[package]]
@@ -7511,6 +8457,15 @@ name = "uv-toml"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10b8b9e70812dc4442e02f31a2c4e5a43c059f2accd2e105e06e395e9fc97730"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "uv-toml"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c59fc30ddbc69046d72a84d30f93a278b79b493599f66f05db734a4edc1b2066"
 dependencies = [
  "serde",
 ]
@@ -7526,11 +8481,30 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
- "uv-distribution-types",
- "uv-normalize",
- "uv-pep440",
- "uv-platform-tags",
- "uv-redacted",
+ "uv-distribution-types 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-platform-tags 0.0.107",
+ "uv-redacted 0.0.107",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "uv-torch"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9065288c09822932008c8b266475a98bfb8ba2628177ddc990719468ec13c77e"
+dependencies = [
+ "either",
+ "fs-err",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
+ "uv-distribution-types 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-platform-tags 0.0.110",
+ "uv-redacted 0.0.110",
  "windows 0.61.3",
 ]
 
@@ -7547,7 +8521,24 @@ dependencies = [
  "futures-lite",
  "goblin",
  "thiserror 2.0.21",
- "uv-fs",
+ "uv-fs 0.0.107",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "uv-trampoline-builder"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62b2392987c38e3594227a65ed6b24c48fb473c199e9754bfd0bbbbd0039ad1f"
+dependencies = [
+ "anyhow",
+ "astral_async_zip",
+ "editpe",
+ "fs-err",
+ "futures-lite",
+ "goblin",
+ "thiserror 2.0.21",
+ "uv-fs 0.0.110",
  "windows 0.61.3",
 ]
 
@@ -7561,20 +8552,45 @@ dependencies = [
  "papaya",
  "rustc-hash 2.1.4",
  "thiserror 2.0.21",
- "uv-cache",
- "uv-configuration",
- "uv-distribution-filename",
- "uv-distribution-types",
- "uv-errors",
- "uv-git",
- "uv-normalize",
- "uv-once-map",
- "uv-pep440",
- "uv-pypi-types",
- "uv-python-interpreter",
- "uv-redacted",
- "uv-static",
- "uv-workspace",
+ "uv-cache 0.0.107",
+ "uv-configuration 0.0.107",
+ "uv-distribution-filename 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-git 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-once-map 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-python-interpreter 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-static 0.0.107",
+ "uv-workspace 0.0.107",
+]
+
+[[package]]
+name = "uv-types"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b006ee90a156d81c7c1580a07e0a9b0ede6bc550d7df457e8147519845669fcc"
+dependencies = [
+ "anyhow",
+ "papaya",
+ "rustc-hash 2.1.4",
+ "thiserror 2.0.21",
+ "uv-cache 0.0.110",
+ "uv-configuration 0.0.110",
+ "uv-distribution-filename 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-git 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-once-map 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-python-interpreter 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-workspace 0.0.110",
 ]
 
 [[package]]
@@ -7582,6 +8598,12 @@ name = "uv-version"
 version = "0.13.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e118553e56ee03c0b138ba373e048494428520d9755397b1495494ce56db5b06"
+
+[[package]]
+name = "uv-version"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d32a475d880ba6c5d98b8fc7a07f73c1bf96a3a26bad5b51cfa1159287b7acc"
 
 [[package]]
 name = "uv-warnings"
@@ -7592,7 +8614,19 @@ dependencies = [
  "anstream",
  "owo-colors",
  "rustc-hash 2.1.4",
- "uv-errors",
+ "uv-errors 0.0.107",
+]
+
+[[package]]
+name = "uv-warnings"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7933d3407621a3e64993c2ba08a0b3a113f303809a579917bcc0d0fbc4ae8c0c"
+dependencies = [
+ "anstream",
+ "owo-colors",
+ "rustc-hash 2.1.4",
+ "uv-errors 0.0.110",
 ]
 
 [[package]]
@@ -7600,6 +8634,16 @@ name = "uv-windows"
 version = "0.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1c70cacaa32f5f1add87f1384ce1d970243d9eb3eaeea75f8258d77a32d2ef7"
+dependencies = [
+ "arrayvec",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "uv-windows"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c32b27aef45ac3d6acb8c805de0bdaf8fe4b17392de51c99e65e94df3a8e7f19"
 dependencies = [
  "arrayvec",
  "windows 0.61.3",
@@ -7621,23 +8665,58 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "uv-build-backend",
- "uv-cache",
- "uv-configuration",
- "uv-distribution-types",
- "uv-errors",
- "uv-fs",
- "uv-macros",
- "uv-normalize",
- "uv-once-map",
- "uv-options-metadata",
- "uv-pep440",
- "uv-pep508",
- "uv-pypi-types",
- "uv-redacted",
- "uv-static",
- "uv-toml",
- "uv-warnings",
+ "uv-build-backend 0.0.107",
+ "uv-cache 0.0.107",
+ "uv-configuration 0.0.107",
+ "uv-distribution-types 0.0.107",
+ "uv-errors 0.0.107",
+ "uv-fs 0.0.107",
+ "uv-macros 0.0.107",
+ "uv-normalize 0.0.107",
+ "uv-once-map 0.0.107",
+ "uv-options-metadata 0.0.107",
+ "uv-pep440 0.0.107",
+ "uv-pep508 0.0.107",
+ "uv-pypi-types 0.0.107",
+ "uv-redacted 0.0.107",
+ "uv-static 0.0.107",
+ "uv-toml 0.0.107",
+ "uv-warnings 0.0.107",
+]
+
+[[package]]
+name = "uv-workspace"
+version = "0.0.110"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a91598638e0faef8031c027283477ea9c5ddd12fa366daa0c1796698e5b6223"
+dependencies = [
+ "fs-err",
+ "glob",
+ "ignore",
+ "itertools 0.14.0",
+ "rustc-hash 2.1.4",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "uv-build-backend 0.0.110",
+ "uv-cache 0.0.110",
+ "uv-configuration 0.0.110",
+ "uv-distribution-types 0.0.110",
+ "uv-errors 0.0.110",
+ "uv-fs 0.0.110",
+ "uv-macros 0.0.110",
+ "uv-normalize 0.0.110",
+ "uv-once-map 0.0.110",
+ "uv-options-metadata 0.0.110",
+ "uv-pep440 0.0.110",
+ "uv-pep508 0.0.110",
+ "uv-pypi-types 0.0.110",
+ "uv-redacted 0.0.110",
+ "uv-static 0.0.110",
+ "uv-toml 0.0.110",
+ "uv-warnings 0.0.110",
 ]
 
 [[package]]
