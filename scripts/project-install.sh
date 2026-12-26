@@ -34,6 +34,7 @@ Requests, at least one, each one can repeat:
   --build                    build each new R package, also when a channel has it
 
 Set GITHUB_TOKEN for more than a few requests to GitHub. Only the first step gets it.
+A build uses the cores and the memory of the machine. Set CPU_COUNT to give it a number of jobs.
 EOF
   exit 2
 }
@@ -117,6 +118,8 @@ readonly locked=(docker run --rm --init --user "$(caller_uid_gid)" --cap-drop AL
   --security-opt no-new-privileges --read-only --pids-limit 4096 -e HOME=/tmp)
 readonly proxy=(-e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY -e http_proxy -e https_proxy -e no_proxy)
 readonly at=(--project /project --id "${id}")
+# With its path, because a package can bring a program with the same name to the front of `PATH`.
+readonly pkg=/usr/local/bin/inflexa-pkg
 
 # step <name> <docker arguments>... -- <arguments of the step>...
 step() {
@@ -128,7 +131,7 @@ step() {
   done
   shift
   echo "project-install: ${name}" >&2
-  "${docker_args[@]}" inflexa-pkg install "${name}" --json "$@" >"${work}/${name}.json" || rc=$?
+  "${docker_args[@]}" "${pkg}" install "${name}" --json "$@" >"${work}/${name}.json" || rc=$?
   if [[ "${rc}" -ne 0 || "${name}" == activate ]]; then
     [[ "${json}" == false ]] || cat -- "${work}/${name}.json"
     exit "${rc}"
@@ -141,7 +144,7 @@ step plan "${locked[@]}" --tmpfs /tmp "${proxy[@]}" -e GITHUB_TOKEN \
   "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} "${requests[@]}"
 
 # `/tmp` holds R and the compilers, thus it is a volume on the disk and not a tmpfs.
-step build "${locked[@]}" "${COMPILER_DOCKER_ARGS[@]}" -v /tmp "${proxy[@]}" \
+step build "${locked[@]}" "${COMPILER_DOCKER_ARGS[@]}" -v /tmp "${proxy[@]}" -e CPU_COUNT \
   -v "${install}/build/in:/in:ro" -v "${install}/build/out:/out" "${provisioner_image}" -- \
   --in /in --out /out
 
@@ -169,7 +172,7 @@ check_on_ready() {
   echo "project-install: check on the ready base" >&2
   mkdir -- "${layers}" "${layers}/env" "${layers}/tools" || return 1
   "${offline[@]}" -v "${layers}/env:/opt/env" -v "${layers}/tools:/opt/tools" "${runtime_image}" \
-    inflexa-pkg install layer "${at[@]}" >"${work}/layer.txt" 2>"${work}/layer.log" || rc=$?
+    "${pkg}" install layer "${at[@]}" >"${work}/layer.txt" 2>"${work}/layer.log" || rc=$?
   if [[ "${rc}" -ne 0 ]]; then
     not_on_ready "\`layer\`" "${rc}" "${work}/layer.log"
     return 1
@@ -191,7 +194,7 @@ check_on_ready() {
     return 1
   fi
   "${offline[@]}" "${mounts[@]}" "${runtime_image}" \
-    inflexa-pkg install check --json "${at[@]}" "${ready[@]}" >"${work}/check.json" 2>"${work}/check.log" || rc=$?
+    "${pkg}" install check --json "${at[@]}" "${ready[@]}" >"${work}/check.json" 2>"${work}/check.log" || rc=$?
   if [[ "${rc}" -ne 0 ]]; then
     not_on_ready "\`check\` on the ready base" "${rc}" "${work}/check.log"
     return 1

@@ -48,7 +48,7 @@ else
   [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
   readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
 fi
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust geospatial strangers rebuild channel ready)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages rust geospatial strangers rebuild channel jobs ready)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -450,6 +450,32 @@ EOF
   GITHUB_TOKEN=canary install channel-second channel --config "${tmp}/channels.toml" --cran demo
   saw="$(use channel/gen-2 default bash -c 'cd /opt/env/share && cat zdep/version demo/saw' | tr '\n' ' ')"
   [[ "${saw}" == "1.0 1.0 " ]] || fail "the versions of zdep, and of zdep in demo: ${saw}"
+}
+
+# The rules of `jobs` and `jobs-r` end only when `CPU_COUNT` of them run at the same time, and the ones
+# of `order` pass only one after the other.
+case_jobs() {
+  local image="${hostile}" log="${tmp}/limits.log" again
+  CPU_COUNT=3 GITHUB_TOKEN=canary install jobs jobs --cran jobs --cran jobs-r --cran order
+  use jobs/gen-1 default Rscript --vanilla -e 'stopifnot(jobsr::answer() == 42)'
+  again="$(grep "runs again with one job" "${tmp}/install.log")" || fail "no second build: $(cat "${tmp}/install.log")"
+  [[ "$(wc -l <<<"${again}")" -eq 1 && "${again}" == *"\`r-order\` failed with 3 jobs"* ]] || fail "another second build: ${again}"
+
+  mkdir -p "${tmp}/limits/in/recipes" "${tmp}/limits/out"
+  cp -R "${here}/recipes/jobs" "${tmp}/limits/in/recipes/r-jobs"
+  printf '{"platform":"%s","recipes":[{"name":"r-jobs","channels":[]}],"channels":["https://conda.anaconda.org/conda-forge"]}\n' \
+    "${platform}" >"${tmp}/limits/in/build.json"
+  # limited <jobs> <docker argument>...
+  limited() {
+    local jobs="$1"
+    shift
+    docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges --read-only \
+      -e HOME=/tmp -v /tmp "$@" -v "${tmp}/limits/in:/in:ro" -v "${tmp}/limits/out:/out" "${provisioner}" \
+      inflexa-pkg install build --in /in --out /out >"${log}" 2>&1 || fail "the build with $*: $(cat "${log}")"
+    grep -qE "(^|[^+] )jobs: ${jobs}\$" "${log}" || fail "not ${jobs} jobs with $*: $(cat "${log}")"
+  }
+  limited 2 --cpus 2 --memory 7g
+  limited 1 --cpus 2 --memory 6g
 }
 
 case_ready() {

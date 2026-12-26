@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Temporary, #130. In front of rattler-build: the flag that the measurement examines.
+exec rattler-build-real "$@" --parallel-builds "1:$(cat /usr/local/share/jobs)"
