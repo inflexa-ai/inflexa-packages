@@ -2430,15 +2430,22 @@ grep -q "the upload of ci-smoke/crash/README.txt failed (HTTP 403)" "${tmp_root}
 [[ "$(grep -c "\.source\.tar\.gz is in the channel already$" "${tmp_root}/note-403.log")" -eq 1 ]]
 assert_no_package_put "a package went up after a refused note"
 
-# A stored source that the run cannot read stops it.
-: > "${proxy_log}"
-echo "GET .source.tar.gz 403 99" > "${proxy_faults}"
-if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/no-comparison.log" 2>&1; then
-  echo "error: a source without a comparison must stop the publication" >&2; exit 1
-fi
-rm -f -- "${proxy_faults}"
-grep -q "error: ci-smoke/crash/noarch/dag-mid-.* is in the channel already, and the download for the comparison failed" "${tmp_root}/no-comparison.log"
-assert_no_package_put "a package went up after a source without a comparison"
+# A stored source that the run cannot read stops it. The body of a redirect and half of a body are not the stored source.
+for fault in 403 302 cut; do
+  status="${fault/cut/000}"
+  : > "${proxy_log}"
+  echo "GET .source.tar.gz ${fault} 99" > "${proxy_faults}"
+  if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/no-comparison.log" 2>&1; then
+    echo "error: a source without a comparison must stop the publication" >&2; exit 1
+  fi
+  rm -f -- "${proxy_faults}"
+  if ! grep -q "error: ci-smoke/crash/noarch/dag-mid-.* is in the channel already, and the download for the comparison failed (HTTP ${status})" "${tmp_root}/no-comparison.log" \
+    || ! grep -q '"Re-run failed jobs" of the workflow run' "${tmp_root}/no-comparison.log"; then
+    echo "error: HTTP ${status} for a stored source must be a failed download" >&2
+    cat "${tmp_root}/no-comparison.log" >&2; exit 1
+  fi
+  assert_no_package_put "a package went up after a source without a comparison"
+done
 
 # A run that stops between the sources and the packages leaves only sources. The next run takes them.
 : > "${proxy_log}"
@@ -2644,6 +2651,8 @@ assert sorted(indexed) == sorted(archives), indexed
 PY
 
 # A package with other bytes than the stored one stops the run, which names it. The stored bytes and the index stay.
+# The run ends after the slow upload that it started, also when each upload of the list started before the comparison
+# ended. The comparison is slow too, thus it cannot stop an upload before its start.
 other_pkgs="${tmp_root}/other-pkgs"
 cp -R "${pub1_pkgs}" "${other_pkgs}"
 other_rel="$(awk '/\/dag-mid-/ { print $2 }' "${pub1_manifest}")"
@@ -2651,6 +2660,7 @@ printf 'other bytes' >> "${other_pkgs}/${other_rel}"
 awk -v rel="${other_rel}" -v sha256="$(sha256_of "${other_pkgs}/${other_rel}")" '$2 == rel { $1 = sha256 } { print $1 "  " $2 }' \
   "${pub1_manifest}" > "${tmp_root}/other-pkgs.sha256"
 : > "${proxy_log}"
+printf '%s\n' "GET ${other_rel} 2s 1" "PUT $(awk '/\/dag-top-/ { print $2 }' "${pub1_manifest}") 6s 1" > "${proxy_faults}"
 if run_publish_s3_local \
   --publish-mode test-prefix \
   --prefix ci-smoke/run1 \
@@ -2659,13 +2669,15 @@ if run_publish_s3_local \
   echo "error: a stored package with other bytes must stop the publication" >&2
   exit 1
 fi
+cp -- "${proxy_log}" "${tmp_root}/dup.jsonl"
+rm -f -- "${proxy_faults}"
 [[ "$(grep "^error: ci-smoke" "${tmp_root}/dup.log")" == "error: ci-smoke/run1/${other_rel} is in the channel already with other bytes"* ]]
-python3 -I - "${proxy_log}" "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/run1/${other_rel}" "${pub1_pkgs}/${other_rel}" <<'PY'
+python3 -I - "${tmp_root}/dup.jsonl" "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/run1/${other_rel}" "${pub1_pkgs}/${other_rel}" <<'PY'
 import json, sys, urllib.request
 from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
 puts = [(e["path"], e["status"]) for e in entries if e["method"] == "PUT" and not e["path"].endswith((".source.tar.gz", "README.txt"))]
-assert len(puts) == 3 and all(p.endswith(".conda") and status == 412 for p, status in puts), puts
+assert len(puts) == 3 and all(p.endswith(".conda") and status == 412 for p, status in puts), f"the run must end after each of its 3 uploads: {puts}"
 assert urllib.request.urlopen(sys.argv[2], timeout=15).read() == Path(sys.argv[3]).read_bytes()
 PY
 

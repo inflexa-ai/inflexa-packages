@@ -11,8 +11,9 @@ S3/R2 (never looser):
   4. Records every request (accepted or rejected) as JSONL to `--log-file`.
 
 A line `<method> <path suffix> <fault> <count>` of `--faults-file` gives a fault to the first
-`<count>` requests that match it. The fault is an HTTP status, which the store does not see, or
-`reset`: the store gets the request, and the client gets no answer.
+`<count>` requests that match it. The fault is an HTTP status, which the store does not see,
+`reset`: the store gets the request, and the client gets no answer, `cut`: the client gets half of
+the body, or `<n>s`: the store gets the request after <n> seconds.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import re
 import signal
 import sys
 import threading
+import time
 import urllib.parse
 from collections import Counter
 from pathlib import Path
@@ -157,8 +159,10 @@ def make_handler(
             )
             status = 400
             fault = faults.take(self.command, self.path) if reason is None else None
-            if fault is not None and fault != "reset":
+            if fault is not None and fault.isdigit():
                 status, reason = int(fault), "fault of the test"
+            elif fault is not None and fault.endswith("s"):
+                time.sleep(int(fault.removesuffix("s")))
             if reason is not None:
                 payload = (reason + "\n").encode("utf-8")
                 self._record(status, reason)
@@ -204,7 +208,7 @@ def make_handler(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 if self.command != "HEAD" and resp_body:
-                    self.wfile.write(resp_body)
+                    self.wfile.write(resp_body[: len(resp_body) // 2] if fault == "cut" else resp_body)
             finally:
                 conn.close()
 
