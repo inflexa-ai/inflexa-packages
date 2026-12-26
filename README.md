@@ -40,7 +40,7 @@ scripts/project-install.sh --project my-project --base /mnt/base --cache ~/.cach
 | `--cran <name>`, `--bioc <name>`, `--github owner/repo[/subdir][@ref]` | An R package of CRAN, Bioconductor, or GitHub |
 | `--remove <name>` | No package: an earlier request leaves the project. With `--env <name>`, it leaves the named environment |
 
-Each request can repeat. A successful install makes the directory `gen-<N>` in the project, with `project.toml`, `project.lock`, and each new archive. The generation with the highest number is the active one, and an older generation does not change. A later install keeps the earlier packages and their versions, unless a request needs a different version. If an install fails, the active generation stays the same. If a request is impossible, the script exits with code `3` and gives the conflict before it builds a package. The limits below name the exceptions. If two installs start from the same generation, the second one fails with a message, and you can run it again.
+Each request can repeat. A successful install makes the directory `gen-<N>` in the project, with `project.toml`, `project.lock`, and each new archive. The generation with the highest number is the active one, and an older generation does not change. A later install keeps the earlier packages and their versions, unless a request needs a different version. For this, a project also keeps each archive that the base has only for the other one of `/opt/env` and `/opt/tools`: `streamlit` and `csvtk` as tools take 100 MB in place of 78 MB. If an install fails, the active generation stays the same. If a request is impossible, the script exits with code `3` and gives the conflict before it builds a package. The limits below name the exceptions. If two installs start from the same generation, the second one fails with a message, and you can run it again.
 
 `--remove` can go alone, or together with new requests. This command replaces the source of a package:
 
@@ -109,7 +109,7 @@ A conflict exits with code `3` and gives the chain of the requests that cannot s
 
 ## Run `inflexa-pkg fetch`
 
-`inflexa-pkg fetch` downloads each archive that one environment of a solved lockfile has and the base catalog does not have. The output directory is the `--custom-pkgs` of `materialize` for the same lockfile and the same environment:
+`inflexa-pkg fetch` downloads each archive of one environment of a solved lockfile that the base catalog does not give to this environment. The output directory is the `--custom-pkgs` of `materialize` for the same lockfile and the same environment:
 
 ```sh
 cargo run --locked -p inflexa-pkg -- fetch \
