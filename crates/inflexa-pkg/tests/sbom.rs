@@ -764,9 +764,9 @@ packages:
         "  - conda missing-conda 1.0.0 (https://conda.anaconda.org/conda-forge/linux-64/missing-conda-1.0.0-0.conda)".to_string(),
         "  - conda unknown-conda 2.0.0 (https://conda.anaconda.org/conda-forge/linux-64/unknown-conda-2.0.0-0.conda)".to_string(),
         format!("  - pypi missing-sdist 0.2.0 ({base_url}/packages/missing-sdist-0.2.0.tar.gz)"),
-        format!("  - pypi no-meta-lic 1.0.0 ({base_url}/packages/no_meta_lic-1.0.0-py3-none-any.whl)"),
+        format!("  - pypi no-meta-lic 1.0.0 ({base_url}/packages/no_meta_lic-1.0.0-py3-none-any.whl; `--pkg-cache` also reads the license files of a wheel)"),
         format!("  - pypi null-info-sdist 0.3.0 ({base_url}/packages/null-info-sdist-0.3.0.tar.gz)"),
-        format!("  - pypi placeholder-pkg 0.1.0 ({base_url}/packages/placeholder_pkg-0.1.0-py3-none-any.whl)"),
+        format!("  - pypi placeholder-pkg 0.1.0 ({base_url}/packages/placeholder_pkg-0.1.0-py3-none-any.whl; `--pkg-cache` also reads the license files of a wheel)"),
     ];
     let actual_lines: Vec<String> = stderr.lines().map(ToString::to_string).collect();
     assert_eq!(
@@ -2116,6 +2116,145 @@ packages:
     );
 
     server.abort();
+}
+
+#[test]
+fn scenario_offline_wheel_without_license_metadata_takes_its_license_files() {
+    const MIT: &str = "MIT License\r\n\r\nCopyright (c) 2019 A\r\n";
+    const BSD: &str = "\n\nBSD 3-Clause License\n\nCopyright (c) 2022 B\n";
+    let sbom_of = |headers: &str, files: &[(&str, &[u8])], link: Option<&str>| {
+        let tmp = TempDir::new().expect("tempdir");
+        let wheel = tmp.path().join("cache/wheels/demo-1.0-py3-none-any");
+        let metadata = format!("Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n{headers}");
+        write_unpacked_wheel_metadata(&wheel, "demo-1.0.dist-info", metadata.as_bytes());
+        let dist_info = wheel.join("demo-1.0.dist-info");
+        for (name, content) in files {
+            let path = dist_info.join(name);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write license file");
+        }
+        if let Some(name) = link {
+            let outside = tmp.path().join("outside");
+            fs::create_dir(&outside).expect("mkdir");
+            fs::write(outside.join("LICENSE"), MIT).expect("write outside");
+            let target = if name == "licenses" {
+                outside
+            } else {
+                outside.join("LICENSE")
+            };
+            std::os::unix::fs::symlink(target, dist_info.join(name)).expect("symlink");
+        }
+        let url = "https://files.pythonhosted.org/packages/demo-1.0-py3-none-any.whl";
+        let lock = tmp.path().join("pixi.lock");
+        fs::write(
+            &lock,
+            format!(
+                r#"version: 7
+platforms:
+- name: linux-64
+  virtual-packages:
+  - __unix=0
+environments:
+  default:
+    channels:
+    - url: https://conda.anaconda.org/conda-forge/
+    indexes:
+    - https://pypi.org/simple
+    packages:
+      linux-64:
+      - pypi: {url}
+packages:
+- pypi: {url}
+  name: demo
+  version: '1.0'
+  sha256: {SHA256_A}
+"#
+            ),
+        )
+        .expect("write lockfile");
+        let out = tmp.path().join("sbom.json");
+        let run = run_sbom_cli(&[
+            "--lockfile",
+            lock.to_str().expect("utf8"),
+            "--pkg-cache",
+            tmp.path().join("cache").to_str().expect("utf8"),
+            "--output",
+            out.to_str().expect("utf8"),
+        ]);
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        let licenses = fs::read(&out).ok().map(|bytes| {
+            let bom: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            bom["components"][0]["licenses"].clone()
+        });
+        (run.status.code(), stderr, licenses)
+    };
+    let text = |name: &str, content: &str| {
+        serde_json::json!({"license": {
+            "name": name,
+            "text": {"contentType": "text/plain", "content": content},
+        }})
+    };
+    let mit = text("MIT License", "MIT License\n\nCopyright (c) 2019 A");
+    let bsd = text(
+        "BSD 3-Clause License",
+        "BSD 3-Clause License\n\nCopyright (c) 2022 B",
+    );
+
+    for (headers, files, expected) in [
+        ("", vec![("LICENSE", MIT)], vec![&mit]),
+        (
+            "License: UNKNOWN\n",
+            vec![("licenses/LICENSE.txt", MIT)],
+            vec![&mit],
+        ),
+        (
+            "",
+            vec![("licence.md", MIT), ("COPYING", BSD), ("NOTICE", "notice")],
+            vec![&bsd, &mit],
+        ),
+    ] {
+        let files: Vec<_> = files.iter().map(|(n, c)| (*n, c.as_bytes())).collect();
+        let (code, stderr, licenses) = sbom_of(headers, &files, None);
+        assert_eq!(code, Some(0), "{files:?}: {stderr}");
+        assert_eq!(licenses, Some(serde_json::json!(expected)), "{files:?}");
+    }
+
+    let (code, stderr, licenses) = sbom_of("License: MIT\n", &[("LICENSE", BSD.as_bytes())], None);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        licenses,
+        Some(serde_json::json!([{"license": {"id": "MIT"}}])),
+        "the metadata wins over the files"
+    );
+
+    for (files, link) in [
+        (vec![("LICENSE", "  \n")], None),
+        (vec![("NOTICE", MIT), ("other/LICENSE", MIT)], None),
+        (vec![], Some("LICENSE")),
+        (vec![], Some("licenses")),
+    ] {
+        let files: Vec<_> = files.iter().map(|(n, c)| (*n, c.as_bytes())).collect();
+        let (code, stderr, licenses) = sbom_of("", &files, link);
+        assert_eq!(code, Some(i32::from(EXIT_USAGE)), "{files:?} {link:?}");
+        assert!(stderr.contains("  - pypi demo 1.0 ("), "{stderr}");
+        assert_eq!(licenses, None, "{files:?} {link:?}");
+    }
+
+    let huge = vec![b'x'; 2 * 1024 * 1024 + 1];
+    let (code, stderr, _) = sbom_of("", &[("LICENSE", &huge)], None);
+    assert_eq!(code, Some(i32::from(EXIT_USAGE)), "{stderr}");
+    assert!(stderr.contains("LICENSE` exceeds maximum size"), "{stderr}");
+
+    for (count, expected) in [(64, 0), (65, i32::from(EXIT_USAGE))] {
+        let names: Vec<_> = (0..count)
+            .map(|i| format!("licenses/LICENSE.{i}"))
+            .collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), MIT.as_bytes())).collect();
+        let (code, stderr, _) = sbom_of("", &files, None);
+        assert_eq!(code, Some(expected), "{count}: {stderr}");
+        let refused = stderr.contains("demo-1.0.dist-info` has more than 64 license files");
+        assert_eq!(refused, expected != 0, "{count}: {stderr}");
+    }
 }
 
 #[tokio::test]

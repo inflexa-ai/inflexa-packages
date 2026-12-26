@@ -234,7 +234,7 @@ pub struct SbomArgs {
     #[arg(long = "environment")]
     pub environments: Vec<String>,
 
-    /// Read unpacked PyPI wheel `*.dist-info/METADATA` from `pkg-cache/` offline (zero network requests)
+    /// Read the metadata and the license files of unpacked PyPI wheels from `pkg-cache/` offline (zero network requests)
     #[arg(long)]
     pub pkg_cache: Option<PathBuf>,
 }

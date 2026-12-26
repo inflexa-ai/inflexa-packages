@@ -13,11 +13,13 @@ use crate::error::{
     PkgError, Result, canonical_dir, format_error_chain, read_bytes_bounded, sanitize_single_line,
 };
 use crate::lockfile::wheel_cache_dir_name;
-use crate::sbom::license::PypiLicenseMetadata;
+use crate::sbom::license::{PypiLicenseMetadata, resolve_pypi_license};
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
 
 const MAX_CONCURRENT_FETCHES: usize = 16;
 const MAX_PEP658_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LICENSE_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LICENSE_FILES: usize = 64;
 const MAX_PYPI_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const DEFAULT_PYPI_ORIGIN: &str = "https://pypi.org";
 
@@ -144,6 +146,7 @@ pub(crate) async fn fetch_pypi_licenses(
                                 license_expression: parsed.license_expression,
                                 license: parsed.license,
                                 classifiers: parsed.classifiers,
+                                license_files: Vec::new(),
                             },
                         });
                     }
@@ -232,6 +235,7 @@ pub(crate) async fn fetch_pypi_licenses(
                                             license_expression: info.license_expression,
                                             license: info.license,
                                             classifiers: info.classifiers.unwrap_or_default(),
+                                            license_files: Vec::new(),
                                         }
                                     }
                                     None => PypiLicenseMetadata::default(),
@@ -410,16 +414,70 @@ fn parse_wheel_metadata(wheel_dir: &Path) -> Result<ParsedWheelMetadata> {
         ))
     })?;
 
+    let mut license = PypiLicenseMetadata {
+        license_expression: parsed.license_expression,
+        license: parsed.license,
+        classifiers: parsed.classifiers,
+        license_files: Vec::new(),
+    };
+    if resolve_pypi_license(&license).is_none() {
+        license.license_files = read_license_files(&dist_info_dir)?;
+    }
+
     Ok(ParsedWheelMetadata {
         metadata_path_display,
         name: parsed.name,
         version: parsed.version,
-        license: PypiLicenseMetadata {
-            license_expression: parsed.license_expression,
-            license: parsed.license,
-            classifiers: parsed.classifiers,
-        },
+        license,
     })
+}
+
+/// The texts of the license files of a wheel, in the order of their paths. A wheel can have such a
+/// file without a `License-File` header.
+fn read_license_files(dist_info_dir: &Path) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for dir in [dist_info_dir.to_path_buf(), dist_info_dir.join("licenses")] {
+        let failed = |source| PkgError::Io {
+            path: sanitize_single_line(&dir.display().to_string()),
+            source,
+        };
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                return Err(failed(source));
+            }
+            _ => continue,
+        }
+        for entry in fs::read_dir(&dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+            let is_license = ["LICENSE", "LICENCE", "COPYING"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+            if is_license && entry.file_type().map_err(failed)?.is_file() {
+                if paths.len() == MAX_LICENSE_FILES {
+                    return Err(PkgError::Lock(format!(
+                        "`{}` has more than {MAX_LICENSE_FILES} license files",
+                        sanitize_single_line(&dist_info_dir.display().to_string())
+                    )));
+                }
+                paths.push(entry.path());
+            }
+        }
+    }
+    paths.sort();
+    paths
+        .iter()
+        .map(|path| {
+            let bytes = read_bytes_bounded(path, MAX_LICENSE_FILE_BYTES, || {
+                PkgError::Lock(format!(
+                    "license file `{}` exceeds maximum size of {MAX_LICENSE_FILE_BYTES} bytes",
+                    sanitize_single_line(&path.display().to_string())
+                ))
+            })?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect()
 }
 
 fn probe_existing_dir(path: &Path) -> Result<bool> {
