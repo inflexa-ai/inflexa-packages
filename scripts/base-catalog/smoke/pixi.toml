@@ -3,7 +3,9 @@
 # `zstdless` of the `python` dependencies, which need them. The PyPI wheels
 # cover a pure wheel (`six`), wheels with console scripts (`pygments`,
 # `markdown-it-py`), and a wheel with native code for each platform (`numpy`).
-# `numba` is the package of the warm workload `warm/numba.py`.
+# `numba` is the package of the warm workload `warm/numba.py`. Only the
+# owner and the group can read the files of `patool` 5.0.0, as those of
+# `palantir` in the catalog. Another version can have other modes.
 [workspace]
 name = "base-catalog-smoke"
 channels = ["conda-forge"]
@@ -20,6 +22,7 @@ six = "*"
 rich = "*"
 numpy = "*"
 numba = "*"
+patool = "==5.0.0"
 
 # `jq` is a CLI that links `libonig`: `load-check` runs `jq --help`.
 [feature.tools.dependencies]

@@ -145,6 +145,8 @@ docker run --rm \
     }
     export -f fetch_wheel
     xargs -r -P 8 -d "\n" -n 1 bash -euo pipefail -c "fetch_wheel \"\$0\"" </work/wheels.list
+    # `unzip` keeps the modes of a wheel, and in some wheels only the owner can read the files.
+    chmod -R a+rX /pkg-cache/wheels
 
     cp "${lock}" /work/stage/base.lock
     inflexa-pkg sbom --lockfile "${lock}" --platform "${PLATFORM}" \
