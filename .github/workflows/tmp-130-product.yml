@@ -20,14 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: sf
-            run: |
-              bash .github/tmp-130/one.sh before tmp-130-provisioner --cran sf
-              bash .github/tmp-130/one.sh after tmp-130-after --cran sf
-          - name: limit
-            run: |
-              export BUILD_FLAGS="--memory 8g --memory-swap 8g"
-              bash .github/tmp-130/one.sh limit-own-choice tmp-130-after --cran mlpack
+          - name: own-choice-8g
+            run: BUILD_FLAGS="--memory 8g --memory-swap 8g" bash .github/tmp-130/one.sh own-choice tmp-130-after --build --cran mlpack
+          - name: four-jobs-4g
+            run: CPU_COUNT=4 BUILD_FLAGS="--memory 4g --memory-swap 4g" bash .github/tmp-130/one.sh four-jobs tmp-130-after --build --cran mlpack
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
