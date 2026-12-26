@@ -12,6 +12,7 @@ pub(crate) struct PypiLicenseMetadata {
     pub license_expression: Option<String>,
     pub license: Option<String>,
     pub classifiers: Vec<String>,
+    pub license_files: Vec<String>,
 }
 
 pub(crate) fn is_placeholder_license(raw: &str) -> bool {
@@ -66,16 +67,7 @@ pub(crate) fn resolve_pypi_license(metadata: &PypiLicenseMetadata) -> Option<Lic
                 return Some(Licenses(classifier_licenses));
             }
 
-            let title = first_non_empty_line(trimmed)
-                .map(|line| truncate_chars(line, MAX_CONCISE_LICENSE_NAME_CHARS))
-                .unwrap_or_else(|| "Declared license text".to_string());
-            let mut license = License::named_license(&title);
-            license.text = Some(AttachedText {
-                content_type: Some(NormalizedString::new("text/plain")),
-                encoding: None,
-                content: normalize_line_endings(trimmed),
-            });
-            return Some(Licenses(vec![LicenseChoice::License(license)]));
+            return Some(Licenses(vec![license_with_text(trimmed)]));
         }
     }
 
@@ -83,7 +75,27 @@ pub(crate) fn resolve_pypi_license(metadata: &PypiLicenseMetadata) -> Option<Lic
         return Some(Licenses(classifier_licenses));
     }
 
-    None
+    let from_files: Vec<LicenseChoice> = metadata
+        .license_files
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !is_placeholder_license(text))
+        .map(license_with_text)
+        .collect();
+    (!from_files.is_empty()).then_some(Licenses(from_files))
+}
+
+fn license_with_text(text: &str) -> LicenseChoice {
+    let title = first_non_empty_line(text)
+        .map(|line| truncate_chars(line, MAX_CONCISE_LICENSE_NAME_CHARS))
+        .unwrap_or_else(|| "Declared license text".to_string());
+    let mut license = License::named_license(&title);
+    license.text = Some(AttachedText {
+        content_type: Some(NormalizedString::new("text/plain")),
+        encoding: None,
+        content: normalize_line_endings(text),
+    });
+    LicenseChoice::License(license)
 }
 
 fn exact_spdx_license_id(value: &str) -> Option<&'static str> {
@@ -283,6 +295,7 @@ mod tests {
                 license_expression: None,
                 license: None,
                 classifiers: vec![classifier.to_string()],
+                license_files: Vec::new(),
             })
             .expect("ambiguous classifier must resolve as named license");
             assert!(licenses.validate_version(SpecVersion::V1_6).passed());
@@ -318,6 +331,7 @@ mod tests {
                     license_expression: None,
                     license: Some(placeholder.to_string()),
                     classifiers: vec!["License :: OSI Approved".to_string()],
+                    license_files: Vec::new(),
                 })
                 .is_none(),
                 "pypi placeholder {placeholder:?} must not resolve"
@@ -333,6 +347,7 @@ mod tests {
             license_expression: None,
             license: Some(long_expr.to_string()),
             classifiers: Vec::new(),
+            license_files: Vec::new(),
         })
         .expect("long SPDX expression must resolve");
         assert!(licenses.validate_version(SpecVersion::V1_6).passed());
@@ -348,6 +363,7 @@ mod tests {
             license_expression: None,
             license: Some(long_prose),
             classifiers: Vec::new(),
+            license_files: Vec::new(),
         })
         .expect("long prose must resolve");
         match &prose_licenses.0[0] {
@@ -372,6 +388,7 @@ mod tests {
             license_expression: Some("LicenseRef-NVIDIA-Proprietary".to_string()),
             license: Some("BSD".to_string()),
             classifiers: vec!["License :: OSI Approved :: MIT License".to_string()],
+            license_files: Vec::new(),
         })
         .expect("pep639 must resolve");
         assert!(matches!(pep639.0[0], LicenseChoice::Expression(_)));
@@ -381,6 +398,7 @@ mod tests {
             license_expression: None,
             license: Some("MIT License".to_string()),
             classifiers: vec!["License :: OSI Approved :: MIT License".to_string()],
+            license_files: Vec::new(),
         })
         .expect("single + osi classifier must resolve");
         assert!(is_spdx_id_choice(&single_with_osi.0[0]));
@@ -389,6 +407,7 @@ mod tests {
             license_expression: None,
             license: Some("BSD 3-Clause License\n\nCopyright (c) Example".to_string()),
             classifiers: Vec::new(),
+            license_files: Vec::new(),
         })
         .expect("multiline without classifier must resolve");
         assert!(

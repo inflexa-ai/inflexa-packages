@@ -197,8 +197,13 @@ pub async fn render_sbom_json(
             .cloned()
             .unwrap_or_default();
         let Some(licenses) = resolve_pypi_license(&meta) else {
+            let hint = if pkg_cache.is_none() && item.url.path().ends_with(".whl") {
+                "; `--pkg-cache` also reads the license files of a wheel"
+            } else {
+                ""
+            };
             missing_licenses.push(format!(
-                "pypi {} {} ({})",
+                "pypi {} {} ({}{hint})",
                 item.name,
                 item.version,
                 redact_url_for_error(&item.url)

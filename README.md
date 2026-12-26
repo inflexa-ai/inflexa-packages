@@ -132,7 +132,7 @@ cargo run --locked -p inflexa-pkg -- sbom \
   --output sbom.cdx.json
 ```
 
-Pass `--platform` or `--environment` to limit the SBOM to specific platforms or environments. Pass `--pkg-cache <dir>` to read unpacked PyPI wheel `*.dist-info/METADATA` offline with zero network requests. If a package has no resolved license, `inflexa-pkg sbom` fails with exit code `2`, names each missing package, and writes no output file.
+Pass `--platform` or `--environment` to limit the SBOM to specific platforms or environments. Pass `--pkg-cache <dir>` to read unpacked PyPI wheel `*.dist-info/METADATA` offline with zero network requests. When this metadata names no license, the license files of the wheel give it. If a package has no resolved license, `inflexa-pkg sbom` fails with exit code `2`, names each missing package, and writes no output file.
 
 ## Run `inflexa-pkg load-check` and `inflexa-pkg elf-audit`
 
