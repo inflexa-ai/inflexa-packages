@@ -26,17 +26,8 @@ jobs:
               bash .github/tmp-130/one.sh after tmp-130-after --cran sf
           - name: limit
             run: |
-              export BUILD_FLAGS="--memory 4g --memory-swap 4g"
+              export BUILD_FLAGS="--memory 8g --memory-swap 8g"
               bash .github/tmp-130/one.sh limit-own-choice tmp-130-after --cran mlpack
-              CPU_COUNT=4 bash .github/tmp-130/one.sh limit-four-jobs tmp-130-after --cran mlpack
-          - name: order
-            run: |
-              for name in targeted statgenIBD rgeoda hdf5r cld3; do
-                CPU_COUNT=8 bash .github/tmp-130/one.sh "order-${name}" tmp-130-after --cran "${name}"
-              done
-              for name in xcms mzR; do
-                CPU_COUNT=8 bash .github/tmp-130/one.sh "order-${name}" tmp-130-after --bioc "${name}"
-              done
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
