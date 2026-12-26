@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::channels::{Installed, built_packages, is_own, read_environments, versions_of};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MAX_DOCUMENT_BYTES, MovedForBuild, PROJECT_FILE,
-    PROJECT_LOCK, Plan, PlannedBuild, Source, create_dir, solve_into,
+    PROJECT_LOCK, Plan, PlannedBuild, Source, create_dir, solve_request,
 };
 use crate::archive::OpenArchive;
 use crate::config::ChannelConfig;
@@ -23,7 +23,7 @@ use crate::materialize::conda::index_custom_conda_archives;
 use crate::output::Report;
 use crate::project::ProjectFile;
 use crate::rendered::{RENDERED_RECIPE, ResolvedRecord, parse_rendered};
-use crate::solve::{Dropped, InstalledEnv, Moved};
+use crate::solve::{Dropped, InstalledEnv, Moved, solve_project};
 
 #[derive(Debug, Clone)]
 pub struct LockRequest {
@@ -64,10 +64,7 @@ impl Report for LockSummary {
             out.push_str(&environment.format_report());
         }
         for moved in &self.moved {
-            out.push_str(&format!(
-                "moved `{}` {} -> {} ({})\n",
-                moved.name, moved.from, moved.to, moved.environment
-            ));
+            out.push_str(&format!("{moved}\n"));
         }
         for dropped in &self.dropped {
             out.push_str(&format!(
@@ -83,6 +80,10 @@ impl Report for LockSummary {
         }
         out
     }
+
+    fn warnings(&self) -> Vec<&str> {
+        self.moved.iter().filter_map(Moved::warning).collect()
+    }
 }
 
 /// Solve the project with the packages of the build, and fill the new generation.
@@ -97,7 +98,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let project = ProjectFile::read(&generation.join(PROJECT_FILE))?;
     let mut installed = Installed::read(dir, &plan)?;
     installed.select(&plan, built_packages(dir, &plan, &built)?);
-    let solved = solve_into(
+    let solved = solve_project(solve_request(
         &generation,
         &request.base_lock,
         project.manifest()?,
@@ -105,7 +106,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         &request.cache_dir,
         plan.platform,
         installed.for_solver(&dir.root().join("private"), plan.platform)?,
-    )
+    ))
     .await?;
 
     let mut locks = Vec::new();

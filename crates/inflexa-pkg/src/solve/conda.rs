@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::str::FromStr;
@@ -19,11 +20,11 @@ use rattler_solve::{ChannelPriority, RepoDataIter, SolveError, SolverImpl, Solve
 
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::solve::explain::{
-    Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict, settle,
-    unexplained_conflict,
+    Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict, limit_error,
+    settle, unexplained_conflict,
 };
 use crate::solve::result::{
-    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Requirement, SolveConflict,
+    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion, Requirement, SolveConflict,
 };
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
@@ -77,6 +78,18 @@ pub struct CondaSolveOutput {
     pub relaxed_queries: usize,
 }
 
+impl CondaSolveOutput {
+    pub(super) fn unchanged(records: Vec<RepoDataRecord>) -> Self {
+        Self {
+            records,
+            dropped: Vec::new(),
+            moved: Vec::new(),
+            solves: 0,
+            relaxed_queries: 0,
+        }
+    }
+}
+
 type RootSpec = RootItem<PackageName>;
 
 pub fn build_gateway(cache_dir: &Path) -> Result<Gateway> {
@@ -102,31 +115,14 @@ pub async fn solve_conda(
     input: &CondaSolveInput<'_>,
 ) -> Result<CondaSolveOutput> {
     if input.base_records.is_empty() && input.requested.is_empty() {
-        return Ok(CondaSolveOutput {
-            records: Vec::new(),
-            dropped: Vec::new(),
-            moved: Vec::new(),
-            solves: 0,
-            relaxed_queries: 0,
-        });
+        return Ok(CondaSolveOutput::unchanged(Vec::new()));
     }
 
     if input.requested.is_empty() && input.r2_channel.is_none() {
-        return Ok(CondaSolveOutput {
-            records: input.base_records.to_vec(),
-            dropped: Vec::new(),
-            moved: Vec::new(),
-            solves: 0,
-            relaxed_queries: 0,
-        });
+        return Ok(CondaSolveOutput::unchanged(input.base_records.to_vec()));
     }
 
-    let mut sources = Vec::new();
-    if let Some(private) = input.private_channel {
-        sources.push(Source::Channel(private.clone()));
-    }
-    sources.extend(build_sources(gateway, input.r2_channel, input.channels, input.subdir).await?);
-
+    let sources = sources_of(gateway, input).await?;
     let mut requested_names = BTreeSet::new();
     for spec in input.requested {
         if let Some(exact) = spec.name.as_exact() {
@@ -234,7 +230,7 @@ pub async fn solve_conda(
                 ecosystem: Ecosystem::Conda,
                 environment: input.environment.to_string(),
                 platform: input.subdir.to_string(),
-                reason: explanation.derivation,
+                reason: explanation.derivation.text,
                 needed_by: explanation
                     .set
                     .iter()
@@ -260,6 +256,112 @@ pub async fn solve_conda(
         solves: facts.solves(),
         relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
     })
+}
+
+async fn sources_of(gateway: &Gateway, input: &CondaSolveInput<'_>) -> Result<Vec<Source>> {
+    let mut sources = Vec::new();
+    if let Some(private) = input.private_channel {
+        sources.push(Source::Channel(private.clone()));
+    }
+    sources.extend(build_sources(gateway, input.r2_channel, input.channels, input.subdir).await?);
+    Ok(sources)
+}
+
+/// A minimal set of the requests that excludes a version, as indexes, and the derivation.
+pub(super) struct Holders {
+    pub requests: Vec<usize>,
+    pub derivation: String,
+}
+
+/// For each package of `lower`, the requests that exclude its version in the base and each newer
+/// one. `None` when the requests permit one of them, and no entry after the error that stopped the
+/// search.
+/// `solves` has the count of solves that are left.
+pub(super) async fn holders(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+    lower: &[(PackageName, Version)],
+    solves: &Cell<usize>,
+) -> (BTreeMap<PackageName, Option<Holders>>, Option<PkgError>) {
+    let mut found = BTreeMap::new();
+    let searched = find_holders(gateway, input, lower, solves, &mut found).await;
+    (found, searched.err())
+}
+
+async fn find_holders(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+    lower: &[(PackageName, Version)],
+    solves: &Cell<usize>,
+    found: &mut BTreeMap<PackageName, Option<Holders>>,
+) -> Result<()> {
+    if lower.is_empty() {
+        return Ok(());
+    }
+    if solves.get() == 0 {
+        return Err(limit_error());
+    }
+    let sources = sources_of(gateway, input).await?;
+    let not_lower = lower.iter().map(|(name, version)| {
+        let mut spec = MatchSpec::from(name.clone());
+        spec.version = Some(VersionSpec::Range(
+            RangeOperator::GreaterEquals,
+            version.clone(),
+        ));
+        spec
+    });
+    let requested: Vec<MatchSpec> = input.requested.iter().cloned().chain(not_lower).collect();
+    let of_requests = CondaSolveInput {
+        base_records: &[],
+        requested: &requested,
+        ..*input
+    };
+    let base_versions = BTreeMap::new();
+    let mut root = CondaRoot {
+        selected: BTreeMap::new(),
+        gateway,
+        sources: &sources,
+        input: &of_requests,
+        base_versions: &base_versions,
+        unused: &[],
+        repodata: Vec::new(),
+        relaxed_repodata: tokio::sync::OnceCell::new(),
+        relaxed_queries: AtomicUsize::new(0),
+        locked: preferred_records(&of_requests),
+    };
+    // The channel of each package must be the one of the solution, thus only the requests select it.
+    root.repodata = root.query(input.requested).await?;
+    let root = root.with_each_version().await?;
+    let facts = Facts::new(&root, input.requested.len()).with_limit(solves.get());
+    let explained = explain_lower(&facts, lower, found).await;
+    solves.set(solves.get() - facts.solves());
+    explained
+}
+
+async fn explain_lower(
+    facts: &Facts<'_, PackageName, CondaRoot<'_>>,
+    lower: &[(PackageName, Version)],
+    found: &mut BTreeMap<PackageName, Option<Holders>>,
+) -> Result<()> {
+    let requests = facts.with_project(&[]);
+    for (index, (name, _)) in lower.iter().enumerate() {
+        let not_lower = [RootSpec::Project(requests.len() + index)];
+        if !facts.fails(&[&not_lower, &requests[..]].concat()).await? {
+            found.insert(name.clone(), None);
+            continue;
+        }
+        let explanation = facts.explain(&not_lower, &requests, &[]).await?;
+        let of_set = explanation.set.iter().filter_map(|item| match item {
+            RootSpec::Project(index) => Some(*index),
+            RootSpec::Base(_) | RootSpec::Pinned(_) => None,
+        });
+        let holders = Holders {
+            requests: of_set.collect(),
+            derivation: explanation.derivation.text,
+        };
+        found.insert(name.clone(), Some(holders));
+    }
+    Ok(())
 }
 
 fn preferred_records<'a>(input: &CondaSolveInput<'a>) -> Vec<&'a RepoDataRecord> {
@@ -341,7 +443,7 @@ impl<'a> CondaRoot<'a> {
                 let chain = root.requested.clone();
                 let reason = format!(
                     "{}\n\nThe query for the other versions of the requested packages failed ({query_error}). Thus the chain has each request of the project and is not minimal.",
-                    reason.unwrap_or_default().trim_end()
+                    reason.as_ref().map_or("", |reason| reason.text.trim_end())
                 );
                 PkgError::Conflict(Box::new(SolveConflict::new(root, chain, reason)))
             }
@@ -576,27 +678,27 @@ fn moved_entries(
 ) -> Vec<Moved> {
     moves
         .into_iter()
-        .map(|found| Moved {
-            name: found.moved.as_normalized().to_string(),
-            from: base_versions[&found.moved].to_string(),
-            to: records
+        .map(|found| {
+            let package = |version: &VersionWithSource| PackageVersion {
+                ecosystem: Ecosystem::Conda,
+                name: found.moved.as_normalized().to_string(),
+                version: version.to_string(),
+            };
+            let from = package(&base_versions[&found.moved]);
+            // A moved package is a root requirement (by name or of the project), thus each solution
+            // holds it.
+            let to = records
                 .iter()
                 .find(|record| record.package_record.name == found.moved)
-                .map(|record| record.package_record.version.to_string())
-                // A moved package is a root requirement (by name or of the project), thus each
-                // solution holds it.
-                .expect("a moved package is in the solution"),
-            ecosystem: Ecosystem::Conda,
-            environment: input.environment.to_string(),
-            platform: input.subdir.to_string(),
-            reason: found.explanation.derivation,
-            needed_by: found
+                .expect("a moved package is in the solution");
+            let to = package(&to.package_record.version);
+            let needed_by = found
                 .explanation
                 .set
                 .iter()
                 .map(|item| requirement(item, input.requested, base_versions))
-                .collect(),
-            advice: MoveAdvice::new(found.pin.map(|(index, version)| {
+                .collect();
+            let advice = MoveAdvice::new(found.pin.map(|(index, version)| {
                 let mut pin = input.requested[index].clone();
                 pin.version = Some(VersionSpec::Exact(
                     EqualityOperator::Equals,
@@ -604,7 +706,16 @@ fn moved_entries(
                     Version::from_str(&version).expect("a record version parses"),
                 ));
                 Requirement::conda(&pin)
-            })),
+            }));
+            Moved::new(
+                from,
+                to,
+                input.environment,
+                input.subdir,
+                found.explanation.derivation.text,
+                needed_by,
+                advice,
+            )
         })
         .collect()
 }
@@ -919,12 +1030,15 @@ mod tests {
                 "from": "1.0.0",
                 "to": "2.0.0",
                 "ecosystem": "conda",
+                "to_ecosystem": "conda",
+                "to_package": "core",
                 "environment": "default",
                 "platform": "linux-64",
                 "reason": moved[0]["reason"],
                 "needed_by": [{ "name": "alpha", "specifier": ">=2.0", "source": "project" }],
                 "suggestion": "pin-base",
                 "pin": { "name": "alpha", "specifier": "==1.0.0", "source": "project" },
+                "warning": null,
             }])
         );
         assert!(

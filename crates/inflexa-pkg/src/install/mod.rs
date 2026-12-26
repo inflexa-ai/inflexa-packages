@@ -29,7 +29,7 @@ pub use plan::{PlanRequest, PlanSummary, Requests, plan};
 
 use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
 use crate::extract::sha256_hex;
-use crate::solve::{SolveRequest, SolveSummary, solve_project};
+use crate::solve::{MAX_SOLVES_FOR_HOLDERS, SolveRequest};
 
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const PROJECT_FILE: &str = "project.toml";
@@ -192,8 +192,8 @@ fn create_dir(path: &Path) -> Result<()> {
     crate::error::create_dir_all_with_mode(path, 0o755)
 }
 
-/// Solve the project of an install, with the lockfiles below `out`.
-async fn solve_into(
+/// The solve of the project of an install, with the lockfiles below `out`.
+fn solve_request(
     out: &Path,
     base_lock: &Path,
     manifest: crate::project::ProjectManifest,
@@ -201,8 +201,8 @@ async fn solve_into(
     cache_dir: &Path,
     platform: Subdir,
     installed: crate::solve::InstalledProject,
-) -> Result<SolveSummary> {
-    solve_project(SolveRequest {
+) -> SolveRequest {
+    SolveRequest {
         base_lock_path: base_lock.to_path_buf(),
         output_lock_path: out.join(PROJECT_LOCK),
         envs_dir: out.join(ENVS_DIR),
@@ -211,8 +211,8 @@ async fn solve_into(
         platforms: Some(vec![platform]),
         cache_dir: Some(cache_dir.join("solve")),
         installed,
-    })
-    .await
+        solves_for_holders: MAX_SOLVES_FOR_HOLDERS,
+    }
 }
 
 /// The files and the folders of a generation.

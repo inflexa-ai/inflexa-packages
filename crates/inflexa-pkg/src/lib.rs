@@ -257,6 +257,7 @@ async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
         platforms,
         cache_dir: args.cache_dir,
         installed: solve::InstalledProject::default(),
+        solves_for_holders: solve::MAX_SOLVES_FOR_HOLDERS,
     };
 
     solve::solve_project(request).await

@@ -56,11 +56,13 @@ use crate::lockfile::{
     strip_url_credentials,
 };
 use crate::solve::explain::{
-    Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict, settle,
-    unexplained_conflict,
+    Explanation, Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict,
+    settle, unexplained_conflict,
 };
+use crate::solve::replaced::CondaChanges;
 use crate::solve::result::{
-    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Requirement as SolveRequirement,
+    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion,
+    Requirement as SolveRequirement,
 };
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
@@ -84,9 +86,9 @@ pub struct PypiSolveInput<'a> {
     pub has_base_python: bool,
     pub requested: &'a [pep508_rs::Requirement],
     pub cache_dir: &'a Path,
-    /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the packages
-    /// and the outcome are the same.
-    pub explains: bool,
+    /// With it, the solve gives the moves, the drops, and the minimal chain of a conflict. Without
+    /// it, the packages and the outcome are the same.
+    pub conda_changes: Option<&'a CondaChanges<'a>>,
     /// Whether the solve can drop a base package. When it cannot, a request that needs a drop is a
     /// conflict.
     pub may_drop: bool,
@@ -128,6 +130,7 @@ pub(crate) fn conda_changes_require_pypi_resolve(
 }
 
 pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
+    let explains = input.conda_changes.is_some();
     if input.base_packages.is_empty() && input.requested.is_empty() {
         return Ok(PypiSolveOutput {
             packages: Vec::new(),
@@ -236,7 +239,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     };
     let facts = Facts::new(&root, requested_uv.len());
     let settle_base = async |base: &[PackageName], unused: &[PackageName]| {
-        let settled = settle(&facts, base, unused, input.explains).await?;
+        let settled = settle(&facts, base, unused, explains).await?;
         Ok::<_, PkgError>(match settled {
             Settled::Solved { output, moves } => {
                 let moved = moved_entries(input, &base_versions, &output, moves);
@@ -246,7 +249,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         })
     };
     let conflict = async |items: &[RootReq]| {
-        if !input.explains {
+        if !explains {
             return unexplained_conflict(pypi_root(input));
         }
         explain_conflict(pypi_root(input), &facts, items, |item| {
@@ -294,7 +297,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
     let root_reqs = facts.with_project(&kept_unused);
     let mut dropped = Vec::new();
-    if input.explains {
+    if explains {
         let failed = facts.with_project(&unused_sorted);
         facts
             .solve_unforced(unused_sorted.iter().cloned(), &failed)
@@ -310,12 +313,8 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
                 ecosystem: Ecosystem::Pypi,
                 environment: input.environment.to_string(),
                 platform: input.subdir.to_string(),
-                reason: explanation.derivation,
-                needed_by: explanation
-                    .set
-                    .iter()
-                    .map(|item| requirement(item, input.requested, &base_versions))
-                    .collect(),
+                needed_by: needed_by(input, &explanation, &base_versions),
+                reason: explanation.derivation.text,
             });
         }
     }
@@ -353,26 +352,19 @@ fn moved_entries(
     let solved = output_versions(output);
     moves
         .into_iter()
-        .map(|found| Moved {
-            name: found.moved.to_string(),
-            from: base_versions[&found.moved].to_string(),
-            to: solved
-                .get(&found.moved)
-                .map(ToString::to_string)
-                // A moved package is a root requirement (by name or of the project), thus each
-                // solution holds it.
-                .expect("a moved package is in the solution"),
-            ecosystem: Ecosystem::Pypi,
-            environment: input.environment.to_string(),
-            platform: input.subdir.to_string(),
-            reason: found.explanation.derivation,
-            needed_by: found
-                .explanation
-                .set
-                .iter()
-                .map(|item| requirement(item, input.requested, base_versions))
-                .collect(),
-            advice: MoveAdvice::new(found.pin.map(|(index, version)| {
+        .map(|found| {
+            let package = |version: &Version| PackageVersion {
+                ecosystem: Ecosystem::Pypi,
+                name: found.moved.to_string(),
+                version: version.to_string(),
+            };
+            let from = package(&base_versions[&found.moved]);
+            // A moved package is a root requirement (by name or of the project), thus each solution
+            // holds it.
+            let to = solved.get(&found.moved);
+            let to = package(to.expect("a moved package is in the solution"));
+            let needed_by = needed_by(input, &found.explanation, base_versions);
+            let advice = MoveAdvice::new(found.pin.map(|(index, version)| {
                 let mut pin = input.requested[index].clone();
                 pin.version_or_url = Some(pep508_rs::VersionOrUrl::VersionSpecifier(
                     // `version` is the version of a solved package, thus `==<version>` parses.
@@ -380,8 +372,35 @@ fn moved_entries(
                         .expect("an exact pin of a solved version parses"),
                 ));
                 SolveRequirement::pypi(&pin)
-            })),
+            }));
+            Moved::new(
+                from,
+                to,
+                input.environment,
+                input.subdir,
+                found.explanation.derivation.text,
+                needed_by,
+                advice,
+            )
         })
+        .collect()
+}
+
+/// The minimal set of the solver, then the conda requests that take part in its conflict.
+fn needed_by(
+    input: &PypiSolveInput<'_>,
+    explanation: &Explanation<PackageName>,
+    base_versions: &BTreeMap<PackageName, Version>,
+) -> Vec<SolveRequirement> {
+    let is_request = |item: &RootReq| matches!(item, RootItem::Project(_));
+    let has_request = explanation.set.iter().any(is_request);
+    let conda = input
+        .conda_changes
+        .into_iter()
+        .flat_map(|changes| changes.requests_for(&explanation.derivation.named, has_request));
+    let set = explanation.set.iter();
+    set.map(|item| requirement(item, input.requested, base_versions))
+        .chain(conda)
         .collect()
 }
 
@@ -543,28 +562,63 @@ static PYPI_NAMES: LazyLock<HashMap<&str, Vec<PackageName>>> = LazyLock::new(|| 
         .collect()
 });
 
-/// The PyPI packages that a conda package gives, the ones of the list before its own name.
-pub(crate) fn pypi_names(record: &RepoDataRecord) -> Vec<PackageName> {
+/// The PyPI packages in the metadata of a conda package: of its record, else of the list.
+fn metadata_names(record: &RepoDataRecord) -> Vec<PackageName> {
     match &record.package_record.purls {
         Some(purls) => purls
             .iter()
             .filter(|purl| purl.package_type() == "pypi")
             .filter_map(|purl| PackageName::from_str(purl.name()).ok())
             .collect(),
-        None => {
-            let conda_name = record.package_record.name.as_normalized();
-            let mut names = PYPI_NAMES.get(conda_name).cloned().unwrap_or_default();
-            // PyPI can have one project under two names, and the archive has only one of them: the
-            // conda package `cvxpy-base` has the metadata of `cvxpy`.
-            if conda_name != "python"
-                && depends_on_python(record)
-                && let Ok(own) = PackageName::from_str(conda_name)
-                && !names.contains(&own)
-            {
-                names.push(own);
-            }
-            names
+        None => PYPI_NAMES
+            .get(record.package_record.name.as_normalized())
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+/// The PyPI packages that a conda package gives, the ones of the list before its own name.
+pub(crate) fn pypi_names(record: &RepoDataRecord) -> Vec<PackageName> {
+    let mut names = metadata_names(record);
+    let conda_name = record.package_record.name.as_normalized();
+    // PyPI can have one project under two names, and the archive has only one of them: the conda
+    // package `cvxpy-base` has the metadata of `cvxpy`.
+    if record.package_record.purls.is_none()
+        && conda_name != "python"
+        && depends_on_python(record)
+        && let Ok(own) = PackageName::from_str(conda_name)
+        && !names.contains(&own)
+    {
+        names.push(own);
+    }
+    names
+}
+
+/// The conda package that gives each Python package, and its version: the first one whose version is
+/// one of PEP 440. The PyPI solve does not see another one.
+pub(crate) fn python_providers(
+    records: &[RepoDataRecord],
+) -> BTreeMap<PackageName, (&RepoDataRecord, Version)> {
+    let mut providers = BTreeMap::new();
+    for record in records {
+        let Ok(version) = Version::from_str(&record.package_record.version.to_string()) else {
+            continue;
+        };
+        for name in pypi_names(record) {
+            providers.entry(name).or_insert((record, version.clone()));
         }
+    }
+    providers
+}
+
+/// The names of `pypi_names` that have the version of the conda package. An archive with metadata of
+/// its own name can also have other packages with versions of their own: `rpy2` 3.6.9 has
+/// `rpy2-rinterface` 3.6.7. The channel does not tell these versions.
+pub(crate) fn versioned_pypi_names(record: &RepoDataRecord) -> Vec<PackageName> {
+    let own = PackageName::from_str(record.package_record.name.as_normalized()).ok();
+    match own.filter(|own| metadata_names(record).contains(own)) {
+        Some(own) => vec![own],
+        None => pypi_names(record),
     }
 }
 
@@ -575,28 +629,22 @@ struct CondaInstalledPackages {
 
 impl CondaInstalledPackages {
     fn from_conda_records(records: &[RepoDataRecord]) -> Self {
-        let mut by_name = BTreeMap::new();
-        for record in records {
-            let version_str = record.package_record.version.to_string();
-            let Ok(version) = Version::from_str(&version_str) else {
-                continue;
-            };
-
-            for name in pypi_names(record) {
+        let installed = python_providers(records)
+            .into_iter()
+            .map(|(name, (_, version))| {
+                let path = PathBuf::from(format!("/conda/{name}-{version}.dist-info"));
                 let dist =
                     InstalledDist::from(InstalledDistKind::Registry(InstalledRegistryDist {
                         name: name.clone(),
-                        version: version.clone(),
-                        path: PathBuf::from(format!("/conda/{name}-{version}.dist-info"))
-                            .into_boxed_path(),
+                        version,
+                        path: path.into_boxed_path(),
                         cache_info: None,
                         build_info: None,
                     }));
-                by_name.entry(name).or_insert(dist);
-            }
-        }
+                (name, dist)
+            });
         Self {
-            by_name: Arc::new(by_name),
+            by_name: Arc::new(installed.collect()),
         }
     }
 
@@ -1620,6 +1668,7 @@ impl BuildContext for NoBuildContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solve::conda::CondaSolveOutput;
 
     #[test]
     fn newer_than_a_local_version_drops_the_local_part() {
@@ -1721,6 +1770,8 @@ mod tests {
             build_string: "0".parse().expect("build string"),
         }];
         let cache = tempfile::TempDir::new().expect("tempdir");
+        let conda = CondaSolveOutput::unchanged(Vec::new());
+        let changes = CondaChanges::new("default", Subdir::Linux64, &[], &[], &base, &conda);
         let solved = solve_pypi(&PypiSolveInput {
             environment: "default",
             subdir: Subdir::Linux64,
@@ -1734,7 +1785,7 @@ mod tests {
             has_base_python: true,
             requested: &["app".parse().expect("request")],
             cache_dir: cache.path(),
-            explains,
+            conda_changes: explains.then_some(&changes),
             may_drop: true,
         })
         .await;

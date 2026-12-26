@@ -3950,6 +3950,34 @@ fn a_wheel_that_requires_a_moved_conda_package_is_checked() {
 }
 
 #[test]
+fn scenario_an_install_replaces_a_wheel_of_the_base() {
+    let demo = pkg("demo", "0.9").pypi_name("demo");
+    let world = World::new(&[python()], &[demo, pkg("user", "1.0").depends(&["demo"])]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "demo", &["1.0"], &[]);
+    world.add_base_wheel(&address, "demo", &[]);
+    passed(world.plan("one", &["--conda", "user"]));
+    passed(world.build("one"));
+    let lock = passed(world.lock("one"));
+    let warning =
+        format!("`demo` goes to a lower major version in `default` ({PLATFORM}): 1.0 -> 0.9");
+    let moved = &lock.doc["moved"];
+    assert_eq!(moved.as_array().map(Vec::len), Some(1), "{moved}");
+    assert_eq!(moved[0]["to_ecosystem"], "conda");
+    assert_eq!(moved[0]["warning"], warning);
+    for line in [
+        format!(
+            "moved pypi base package `demo` in `default` ({PLATFORM}): 1.0 -> 0.9 of conda `demo`, needed by user\n"
+        ),
+        format!("warning: {warning}\n"),
+    ] {
+        assert!(lock.stderr.contains(&line), "{}", lock.stderr);
+    }
+}
+
+#[test]
 fn a_conda_package_with_a_dist_info_without_a_record_is_installed() {
     let mut owner = pkg("vtk-base", "1.0");
     owner.files.push((

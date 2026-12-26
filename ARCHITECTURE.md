@@ -105,7 +105,7 @@ Links to the folders of `base-env/` cannot replace the overlay: the kernel resol
 - **Tier 3:** Put active packages that conflict into a named lockfile (`envs/<name>.lock`).
 - **Tier 4:** If a single-process request is impossible, print the PubGrub conflict chain before download or compile.
 
-A Python package comes from conda or from PyPI, and not from the two. The repodata of conda has no PyPI name, thus `solve` reads the names from `crates/inflexa-pkg/src/solve/conda_names/names.txt` when the lock has none. The name of the conda package counts too. The file has a row for each package of `conda-forge` that gives another Python package than its own name (`pytorch` gives `torch`). `cargo run --locked -p inflexa-catalog -- conda-names` writes it from the data of `prefix-dev/parselmouth`. Run it when the test `the_list_has_the_names_of_the_base` fails after an update of `pixi.lock`.
+A Python package comes from conda or from PyPI, and not from the two. Thus a conda package can replace a wheel of the base. After the solves of an environment, `solve` compares the Python packages of the base with the ones of the solution, and `moved` names each new version, also when the source changes. The repodata of conda has no PyPI name, thus `solve` reads the names from `crates/inflexa-pkg/src/solve/conda_names/names.txt` when the lock has none. The name of the conda package counts too. The file has a row for each package of `conda-forge` that gives another Python package than its own name (`pytorch` gives `torch`). `cargo run --locked -p inflexa-catalog -- conda-names` writes it from the data of `prefix-dev/parselmouth`. Run it when the test `the_list_has_the_names_of_the_base` fails after an update of `pixi.lock`.
 
 ## Workspace lint policy
 

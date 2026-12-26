@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 use rattler_conda_types::version_spec::{EqualityOperator, LogicalOperator};
-use rattler_conda_types::{MatchSpec, VersionSpec};
+use rattler_conda_types::{MatchSpec, Subdir, Version, VersionSpec};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Serialize;
 
@@ -249,7 +251,12 @@ pub struct Moved {
     pub name: String,
     pub from: String,
     pub to: String,
+    /// The source of `from`, where the package has the name `name`.
     pub ecosystem: Ecosystem,
+    /// The source of `to`.
+    pub to_ecosystem: Ecosystem,
+    /// The name of the package in `to_ecosystem`.
+    pub to_package: String,
     pub environment: String,
     pub platform: String,
     #[serde(serialize_with = "serialize_redacted")]
@@ -257,6 +264,99 @@ pub struct Moved {
     pub needed_by: Vec<Requirement>,
     #[serde(flatten)]
     pub advice: MoveAdvice,
+    /// Set when `to` has a lower major version than `from`.
+    #[schemars(required, schema_with = "nullable::<String>")]
+    warning: Option<String>,
+}
+
+/// A package of a source, in one version.
+pub(crate) struct PackageVersion {
+    pub ecosystem: Ecosystem,
+    pub name: String,
+    pub version: String,
+}
+
+impl Moved {
+    pub(crate) fn new(
+        from: PackageVersion,
+        to: PackageVersion,
+        environment: &str,
+        platform: Subdir,
+        reason: String,
+        needed_by: Vec<Requirement>,
+        advice: MoveAdvice,
+    ) -> Self {
+        let is_lower = major(&to.version)
+            .zip(major(&from.version))
+            .is_some_and(|(to, from)| to < from);
+        let warning = is_lower.then(|| {
+            format!(
+                "`{}` goes to a lower major version in `{environment}` ({platform}): {} -> {}",
+                from.name, from.version, to.version
+            )
+        });
+        Self {
+            name: from.name,
+            from: from.version,
+            to: to.version,
+            ecosystem: from.ecosystem,
+            to_ecosystem: to.ecosystem,
+            to_package: to.name,
+            environment: environment.to_string(),
+            platform: platform.to_string(),
+            reason,
+            needed_by,
+            advice,
+            warning,
+        }
+    }
+
+    pub(crate) fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+}
+
+/// The epoch and the first number of a version.
+fn major(version: &str) -> Option<(u64, u64)> {
+    let version = Version::from_str(version).ok()?;
+    let first = version.segments().next()?;
+    let number = first.components().next()?.as_number()?;
+    Some((version.epoch(), number))
+}
+
+impl fmt::Display for Moved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "moved {} base package `{}` in `{}` ({}): {} -> {}",
+            variant_name(&self.ecosystem),
+            self.name,
+            self.environment,
+            self.platform,
+            self.from,
+            self.to,
+        )?;
+        if (self.ecosystem, &self.name) != (self.to_ecosystem, &self.to_package) {
+            let source = variant_name(&self.to_ecosystem);
+            write!(f, " of {source} `{}`", self.to_package)?;
+        }
+        if self.needed_by.is_empty() {
+            f.write_str(", the base version does not solve alone")?;
+        } else {
+            let needed_by: Vec<String> = self.needed_by.iter().map(Requirement::text).collect();
+            write!(f, ", needed by {}", needed_by.join(", "))?;
+        }
+        if let Some(pin) = &self.advice.pin {
+            write!(
+                f,
+                "; pin `{}` keeps `{}` at {}",
+                pin.text(),
+                self.name,
+                self.from
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// The suggestion of a move and its pin. `MoveAdvice::new` is the only constructor, thus
@@ -308,37 +408,17 @@ impl Report for SolveSummary {
             ));
         }
         for moved in &self.moved {
-            out.push_str(&format!(
-                "moved {} base package `{}` in `{}` ({}): {} -> {}, ",
-                variant_name(&moved.ecosystem),
-                moved.name,
-                moved.environment,
-                moved.platform,
-                moved.from,
-                moved.to,
-            ));
-            if moved.needed_by.is_empty() {
-                out.push_str("the base version does not solve alone");
-            } else {
-                let needed_by: Vec<String> =
-                    moved.needed_by.iter().map(Requirement::text).collect();
-                out.push_str(&format!("needed by {}", needed_by.join(", ")));
-            }
-            if let Some(pin) = &moved.advice.pin {
-                out.push_str(&format!(
-                    "; pin `{}` keeps `{}` at {}",
-                    pin.text(),
-                    moved.name,
-                    moved.from
-                ));
-            }
-            out.push('\n');
+            out.push_str(&format!("{moved}\n"));
         }
         out.push_str(&format!("solved lockfile: {}\n", self.lock));
         for (name, path) in &self.envs {
             out.push_str(&format!("solved named env `{name}`: {path}\n"));
         }
         out
+    }
+
+    fn warnings(&self) -> Vec<&str> {
+        self.moved.iter().filter_map(Moved::warning).collect()
     }
 }
 
@@ -386,6 +466,14 @@ mod tests {
 
     fn pypi(raw: &str) -> Requirement {
         Requirement::pypi(&pep508_rs::Requirement::from_str(raw).expect("requirement"))
+    }
+
+    fn package(version: &str) -> PackageVersion {
+        PackageVersion {
+            ecosystem: Ecosystem::Pypi,
+            name: "anndata".to_string(),
+            version: version.to_string(),
+        }
     }
 
     fn root() -> ConflictRoot {
@@ -437,16 +525,16 @@ mod tests {
 
     #[test]
     fn a_move_gives_its_pin_and_one_text_line() {
-        let moved = |pin| Moved {
-            name: "anndata".to_string(),
-            from: "0.13.2".to_string(),
-            to: "0.12.2".to_string(),
-            ecosystem: Ecosystem::Pypi,
-            environment: "default".to_string(),
-            platform: "linux-64".to_string(),
-            reason: String::new(),
-            needed_by: vec![pypi("mdvtools==1.4.0")],
-            advice: MoveAdvice::new(pin),
+        let moved = |pin| {
+            Moved::new(
+                package("0.13.2"),
+                package("0.12.2"),
+                "default",
+                Subdir::Linux64,
+                String::new(),
+                vec![pypi("mdvtools==1.4.0")],
+                MoveAdvice::new(pin),
+            )
         };
         let with_pin = serde_json::to_value(moved(Some(pypi("mdvtools==1.2.4")))).expect("json");
         assert_eq!(with_pin["suggestion"], "pin-base");
@@ -472,6 +560,31 @@ mod tests {
              moved pypi base package `anndata` in `default` (linux-64): 0.13.2 -> 0.12.2, the base version does not solve alone\n\
              solved lockfile: project.lock\n"
         );
+    }
+
+    #[test]
+    fn a_lower_major_version_has_a_warning() {
+        for (from, to, warns) in [
+            ("2026.9.0", "2022.11.0", true),
+            ("2.0", "1.9", true),
+            ("1!1.0", "2.0", true),
+            ("1.0", "1!0.9", false),
+            ("1.43.117", "1.27.59", false),
+            ("0.13.2", "0.12.2", false),
+            ("2.15.0+cpu", "2.15.0", false),
+            ("1.0", "2.0", false),
+        ] {
+            let moved = Moved::new(
+                package(from),
+                package(to),
+                "default",
+                Subdir::Linux64,
+                String::new(),
+                Vec::new(),
+                MoveAdvice::new(None),
+            );
+            assert_eq!(moved.warning().is_some(), warns, "{from} -> {to}");
+        }
     }
 
     #[test]
