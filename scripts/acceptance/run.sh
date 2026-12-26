@@ -117,9 +117,6 @@ summary() {
       | (if $target == null then "" else "\($target) s: " + (if ($seconds | tonumber) <= $target then "reached" else "**missed**" end) end)
       | "| \($name) | \($seconds) | \($code) | \(.) |"' "${out}/times.tsv"
   fi
-  if [[ "${passed}" == false && -n "$(find "${base}"/base-env/*-conda-linux-gnu/sysroot/usr/lib64/libc.so -type l 2>/dev/null)" ]]; then
-    printf '\n%s\n' 'Known cause of a failure: `inflexa-pkg` of these images links the scripts of `ld` in place of a copy. Thus code that compiles at run time does not link (`Rcpp`, `RcppArmadillo`, `mrgsolve`, `nlmixr2`, `PKPDsim`). The next release has the correction.'
-  fi
   if [[ -s "${out}/load-check.json" ]]; then
     jq -r 'select(.outcome != "passed") | "\n## Packages that do not load\n\n```json\n\(.failures // .error | tojson[:4000] | gsub("`"; " "))\n```"' "${out}/load-check.json"
   fi

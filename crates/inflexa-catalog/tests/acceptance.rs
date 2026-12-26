@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -63,11 +63,6 @@ impl Run {
         fs::create_dir_all(&meta).expect("conda-meta");
         let numpy = r#"{"name": "numpy", "version": "1.0"}"#;
         fs::write(meta.join("numpy-1.0-0.json"), numpy).expect("numpy");
-        let sysroot = root
-            .path()
-            .join("base/base-env/x86_64-conda-linux-gnu/sysroot/usr/lib64");
-        fs::create_dir_all(&sysroot).expect("sysroot");
-        symlink("/base/pkg-cache/libc.so", sysroot.join("libc.so")).expect("libc.so");
         fs::create_dir_all(root.path().join("base/pkg-cache")).expect("pkg-cache");
         fs::write(root.path().join("base/base.lock"), "").expect("base.lock");
         executable(
@@ -137,7 +132,6 @@ fn a_failed_part_does_not_hide_the_later_parts() {
         "{summary}"
     );
     assert!(summary.contains("r-unloadable"), "{summary}");
-    assert!(summary.contains("Known cause of a failure"), "{summary}");
 }
 
 #[test]
@@ -185,7 +179,6 @@ fn a_run_that_passes_names_the_libraries_that_wait() {
         summary.contains("| refused | 97 | 3 | 2 s: **missed** |"),
         "{summary}"
     );
-    assert!(!summary.contains("Known cause of a failure"), "{summary}");
     assert_eq!(run.read("cases").lines().count(), 5);
 }
 

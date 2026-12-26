@@ -15,7 +15,8 @@ usage() {
 usage: scripts/project-install.sh --project <dir> --base <dir> [options] <request>...
 
   --project <dir>            the folder of the project, with its generations gen-<N>
-  --base <dir>               the mounted base image, with base.lock and pkg-cache/
+  --base <dir>               the mounted base image, with base.lock and pkg-cache/. With base-env/
+                             and base-tools/ too, the check makes only the new packages
   --cache <dir>              keep the package indexes there for the next install
   --config <file>            the TOML configuration of the channels
   --provisioner-image <image>
@@ -95,6 +96,8 @@ cleanup() {
   rm -rf -- "${work}" "${install}"
 }
 trap cleanup EXIT
+# Docker catches Ctrl-C and exits with 130, thus without this line the next command starts.
+trap 'exit 130' INT
 mkdir -- "${work}/env" "${work}/tools" "${work}/cache"
 if [[ -n "${cache}" ]]; then
   mkdir -p -- "${cache}"
@@ -147,10 +150,59 @@ step lock "${locked[@]}" --tmpfs /tmp "${proxy[@]}" \
   ${config_mount[@]+"${config_mount[@]}"} "${provisioner_image}" -- \
   "${at[@]}" ${config_flag[@]+"${config_flag[@]}"}
 
-step check "${locked[@]}" --tmpfs /tmp:rw,nosuid,nodev,size=2g --network none \
-  -v "${project}:/project:ro" -v "${base}:/base:ro" \
-  -v "${work}/env:/opt/env" -v "${work}/tools:/opt/tools" "${runtime_image}" -- \
-  "${at[@]}"
+# shellcheck disable=SC2054 # The commas are in the options of the tmpfs.
+readonly offline=("${locked[@]}" --tmpfs /tmp:rw,nosuid,nodev,size=2g --network none
+  -v "${project}:/project:ro" -v "${base}:/base:ro")
+
+# not_on_ready <step> <exit code> <file with its messages>. From 125, the message is the one of Docker or
+# of a signal. Below that, the complete check gives a failure of a package, thus it must not come two times.
+not_on_ready() {
+  [[ "$2" -lt 125 ]] || cat -- "$3" >&2
+  echo "project-install: $1 exits $2, thus the check makes the complete environment" >&2
+}
+
+# The check on the ready environments of the base, with only the new packages as a layer on top. The
+# Docker daemon mounts the two, thus no container gets a right for it. This check can only pass:
+# after each other result the complete check decides, thus no list of reasons is necessary here.
+check_on_ready() {
+  local layers="${work}/layers" mounts=() ready=() place name folder rc=0
+  echo "project-install: check on the ready base" >&2
+  mkdir -- "${layers}" "${layers}/env" "${layers}/tools" || return 1
+  "${offline[@]}" -v "${layers}/env:/opt/env" -v "${layers}/tools:/opt/tools" "${runtime_image}" \
+    inflexa-pkg install layer "${at[@]}" >"${work}/layer.txt" 2>"${work}/layer.log" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    not_on_ready "\`layer\`" "${rc}" "${work}/layer.log"
+    return 1
+  fi
+  for place in default:env tools:tools; do
+    name="${place%:*}"
+    folder="${place#*:}"
+    if [[ -n "$(ls -A -- "${layers}/${folder}")" ]]; then
+      ready+=(--ready "${name}")
+      # `readonly` is an error for a volume without a name. An overlay with no upper layer is read-only.
+      mounts+=(--mount "type=volume,target=/opt/${folder},volume-driver=local,volume-opt=type=overlay,volume-opt=device=overlay,volume-opt=o=lowerdir=${layers}/${folder}:${base}/base-${folder}")
+    else
+      mounts+=(-v "${layers}/${folder}:/opt/${folder}")
+    fi
+  done
+  if [[ ${#ready[@]} -eq 0 ]]; then
+    # Without a line, no environment has something to load, and the complete check makes none.
+    [[ ! -s "${work}/layer.txt" ]] || echo "project-install: $(head -n 1 "${work}/layer.txt"), thus the check makes the complete environment" >&2
+    return 1
+  fi
+  "${offline[@]}" "${mounts[@]}" "${runtime_image}" \
+    inflexa-pkg install check --json "${at[@]}" "${ready[@]}" >"${work}/check.json" 2>"${work}/check.log" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    not_on_ready "\`check\` on the ready base" "${rc}" "${work}/check.log"
+    return 1
+  fi
+  cat -- "${work}/check.log" >&2
+}
+
+if ! check_on_ready; then
+  step check "${offline[@]}" -v "${work}/env:/opt/env" -v "${work}/tools:/opt/tools" "${runtime_image}" -- \
+    "${at[@]}"
+fi
 
 step activate "${locked[@]}" --network none \
   -v "${project}:/project" -v "${work}/check.json:/check.json:ro" "${runtime_image}" -- \

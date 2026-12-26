@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Make `<dir>/pkg-cache/` of the base image for `<dir>/base.lock`, with the `inflexa-pkg` of an image.
+# Make `pkg-cache/`, `base-env/`, and `base-tools/` of the base image for `<dir>/base.lock`, with the
+# `inflexa-pkg` of an image.
 #   scripts/project-install/unpack-base.sh <runtime image> <linux-64|linux-aarch64> <dir>
 set -euo pipefail
 export LC_ALL=C
@@ -27,4 +28,15 @@ docker run --rm --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-
     done
   done
   inflexa-pkg extract --lock /base/base.lock --platform "$1" --env default --env tools --archives-dir /tmp/archives --out /base/pkg-cache
+' bash "${platform}"
+
+# As in the image, a prefix has hardlinks and no other mount. Thus one mount has the two ends of each link.
+docker run --rm --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges --network none \
+  -e HOME=/tmp -v "${base}:/opt" "${runtime}" bash -euo pipefail -c '
+  # The image has /opt/env/bin first, and a program of the base must not win.
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  inflexa-pkg materialize --lock /opt/base.lock --platform "$1" --env default --prefix /opt/env --pkg-cache /opt/pkg-cache
+  inflexa-pkg materialize --lock /opt/base.lock --platform "$1" --env tools --prefix /opt/tools --pkg-cache /opt/pkg-cache
+  mv /opt/env /opt/base-env
+  mv /opt/tools /opt/base-tools
 ' bash "${platform}"
