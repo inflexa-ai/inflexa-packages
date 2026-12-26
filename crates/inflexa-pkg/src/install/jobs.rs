@@ -10,10 +10,13 @@ use crate::error::{PkgError, Result};
 /// The conda tools and the build scripts of conda-forge take the number of jobs from it.
 pub(super) const CPU_COUNT: &str = "CPU_COUNT";
 
-const MEMORY_OF_A_JOB: u64 = 2 << 30;
+/// The four largest compilers of a Stan model (`rstanarm`) have a peak of 3.5, 2.9, 2.7, and 2.7 GiB.
+const MEMORY_OF_A_JOB: u64 = 3 << 30;
+/// For the tools beside the compilers, and for a single compiler above `MEMORY_OF_A_JOB`.
+const MEMORY_OF_THE_REST: u64 = 1 << 30;
 
 /// The number of jobs that `asked`, the value of `CPU_COUNT`, gives. Else each core that this
-/// container can use has one job, and each job has `MEMORY_OF_A_JOB` of its memory.
+/// container can use has one job, and each job has `MEMORY_OF_A_JOB`.
 pub(super) fn jobs(asked: Option<&OsStr>) -> Result<NonZeroUsize> {
     if let Some(asked) = asked.filter(|asked| !asked.is_empty()) {
         return asked
@@ -33,7 +36,9 @@ pub(super) fn jobs(asked: Option<&OsStr>) -> Result<NonZeroUsize> {
 
 fn for_machine(cores: NonZeroUsize, memory: Option<u64>) -> NonZeroUsize {
     memory
-        .and_then(|memory| usize::try_from(memory / MEMORY_OF_A_JOB).ok())
+        .and_then(|memory| {
+            usize::try_from(memory.saturating_sub(MEMORY_OF_THE_REST) / MEMORY_OF_A_JOB).ok()
+        })
         .and_then(NonZeroUsize::new)
         .map_or(NonZeroUsize::MIN, |of_memory| of_memory.min(cores))
 }
@@ -176,9 +181,11 @@ mod tests {
     #[test]
     fn each_job_has_a_core_and_its_memory() {
         let cases = [
-            (4, Some(16 * GIB), 4),
-            (4, Some(8 * GIB), 4),
-            (4, Some(8 * GIB - 1), 3),
+            (4, Some(64 * GIB), 4),
+            (4, Some(13 * GIB), 4),
+            (4, Some(13 * GIB - 1), 3),
+            (4, Some(7 * GIB), 2),
+            (4, Some(7 * GIB - 1), 1),
             (4, Some(GIB), 1),
             (4, Some(0), 1),
             (4, None, 1),

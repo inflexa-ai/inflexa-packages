@@ -474,8 +474,8 @@ case_jobs() {
       inflexa-pkg install build --in /in --out /out >"${log}" 2>&1 || fail "the build with $*: $(cat "${log}")"
     grep -qE "(^|[^+] )jobs: ${jobs}\$" "${log}" || fail "not ${jobs} jobs with $*: $(cat "${log}")"
   }
-  limited 2 --cpus 2 --memory 8g
-  limited 1 --cpus 2 --memory 3g
+  limited 2 --cpus 2 --memory 7g
+  limited 1 --cpus 2 --memory 6g
 }
 
 case_ready() {
