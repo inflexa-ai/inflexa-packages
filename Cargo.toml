@@ -14,6 +14,7 @@ license = "Apache-2.0"
 repository = "https://github.com/inflexa-ai/inflexa-packages"
 
 [workspace.dependencies]
+anstream = { version = "1", default-features = false }
 astral-ini = "=0.0.1"
 async-trait = "0.1"
 bzip2 = "0.6"
