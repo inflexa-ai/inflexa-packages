@@ -83,7 +83,10 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    fn machine(files: &[(&str, &str)]) -> tempfile::TempDir {
+    /// The path and the text of each file.
+    type Files<'a> = &'a [(&'a str, &'a str)];
+
+    fn machine(files: Files<'_>) -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("tempdir");
         for (path, text) in files {
             let path = root.path().join(path);
@@ -100,7 +103,7 @@ mod tests {
 
     #[test]
     fn the_smallest_limit_of_the_memory_counts() {
-        let cases: [(&str, &[(&str, &str)], Option<u64>); 8] = [
+        let cases: [(&str, Files<'_>, Option<u64>); 8] = [
             ("no file", &[], None),
             ("no cgroup", &[FREE_12_GIB], Some(12 * GIB)),
             (

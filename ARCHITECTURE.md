@@ -165,6 +165,7 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 
 ### R, `rattler-build`, and R2 channel traps
 
+- **The jobs of a user build are a flag, not a recipe:** `rattler-build` gives a script a clean environment, thus a `MAKEFLAGS` of the container does not reach `make`. `install build` uses `--parallel-builds 1:<jobs>`, which gives each script a jobserver and `CPU_COUNT`. Do not put `MAKEFLAGS` into a recipe or into `inflexa-r-recipes`: each package of the catalog builds again. The catalog builds do not use the flag.
 - **Never pull R packages from `bioconda`:** `bioconda` serves stale Bioconductor and R builds. The generator reads their recipes as data only. Keep `bioconda` isolated in `tools` through `pixi.toml`. Reject `r`, `r-*`, `_r-*`, and `bioconductor-*` packages in `tools` with `inflexa-catalog check-lock`.
 - **Conda `r-base` `Makeconf` compiler wrappers:** `conda-forge` `r-base 4.6.2` bakes prefixed compiler names (for example `x86_64-conda-linux-gnu-gcc`) into `lib/R/etc/Makeconf`. Dynamic `provisioner` builds must activate the conda compiler environment (`CC`, `CXX`, `FC`, `CONDA_PREFIX`) so `R CMD INSTALL` finds GCC and `gfortran`.
 - **`LinkingTo` is build-time only:** Put R `LinkingTo` packages (`RcppEigen`, `RcppNumerical`, `BH`) into `requirements.host`, never into `requirements.run`.
