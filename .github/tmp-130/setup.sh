@@ -22,6 +22,8 @@ printf '%s\n' '[default]' 'r2_channel = "http://172.17.0.1:8010"' 'conda_channel
 sudo mkdir -p /mnt/base
 sudo mount -t squashfs -o loop,ro "${tmp}"/base/*.sqfs /mnt/base
 [[ -x "${tmp}/binary/inflexa-pkg" ]] || get 51991397046 tmp-114-speed-binary "${tmp}/binary"
+[[ -z "${AFTER:-}" ]] || printf 'FROM %s\nCOPY --chmod=0755 inflexa-pkg /usr/local/bin/inflexa-pkg\n' "${PROJECT_PROVISIONER_IMAGE}" |
+  docker build --quiet --tag tmp-130-after --file - "$(dirname "${AFTER}")"
 for kind in PROVISIONER RUNTIME; do
   image="PROJECT_${kind}_IMAGE"
   printf 'FROM %s\nCOPY --chmod=0755 inflexa-pkg /usr/local/bin/inflexa-pkg\n' "${!image}" |

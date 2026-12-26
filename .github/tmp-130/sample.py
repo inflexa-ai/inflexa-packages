@@ -22,6 +22,15 @@ while True:
         peak[key] = max(peak.get(key, 0), int(field["VmHWM"]) / 1048576)
         total += int(field["VmRSS"]) / 1048576
         count += 1
+    for scope in glob.glob("/sys/fs/cgroup/system.slice/docker-*.scope"):
+        try:
+            limit = open(scope + "/memory.max").read().strip()
+            used = int(open(scope + "/memory.peak").read()) / 1073741824
+            kills = int(open(scope + "/memory.events").read().split("oom_kill ")[1].split()[0])
+        except (OSError, IndexError, ValueError):
+            continue
+        if limit != "max":
+            best["limited"] = {**best.get("limited", {}), scope[-18:-6]: [limit, round(used, 2), kills]}
     best["sum_gib"] = max(best["sum_gib"], total)
     best["compilers"] = max(best["compilers"], count)
     if int((time.time() - started) * 5) % 25 == 0:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Temporary, #130. In front of docker: the time and the result of each step, and more flags for `build`.
 set -uo pipefail
-step="$(sed -n 's/.* inflexa-pkg install \([a-z]*\) .*/\1/p' <<<" $* ")"
+step="$(sed -n 's/.*[ /]inflexa-pkg install \([a-z]*\) .*/\1/p' <<<" $* ")"
 [[ -n "${step}" ]] || exec /usr/bin/docker "$@"
 shift
 extra=()

@@ -1,0 +1,60 @@
+name: Temporary measurement of a build with jobs
+# Deleted after the measurement. Nothing here publishes.
+on:
+  push:
+    branches: [feat/130-parallel-build]
+    paths: [".github/workflows/tmp-130-product.yml"]
+permissions:
+  contents: read
+  actions: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  GITHUB_TOKEN: ${{ github.token }}
+  AFTER: ${{ github.workspace }}/target/release/inflexa-pkg
+jobs:
+  product:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: sf
+            run: |
+              bash .github/tmp-130/one.sh before tmp-130-provisioner --cran sf
+              bash .github/tmp-130/one.sh after tmp-130-after --cran sf
+          - name: limit
+            run: |
+              export BUILD_FLAGS="--memory 4g --memory-swap 4g"
+              bash .github/tmp-130/one.sh limit-own-choice tmp-130-after --cran mlpack
+              CPU_COUNT=4 bash .github/tmp-130/one.sh limit-four-jobs tmp-130-after --cran mlpack
+          - name: order
+            run: |
+              for name in targeted statgenIBD rgeoda hdf5r cld3; do
+                CPU_COUNT=8 bash .github/tmp-130/one.sh "order-${name}" tmp-130-after --cran "${name}"
+              done
+              for name in xcms mzR; do
+                CPU_COUNT=8 bash .github/tmp-130/one.sh "order-${name}" tmp-130-after --bioc "${name}"
+              done
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo build --locked --release -p inflexa-pkg
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.86.0
+          run-install: false
+          cache: false
+      - run: bash .github/tmp-130/setup.sh
+      - run: ${{ matrix.run }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tmp-130-product-${{ matrix.name }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 5

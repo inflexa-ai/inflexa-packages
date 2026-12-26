@@ -9,7 +9,7 @@ python3 .github/tmp-130/sample.py "${out}/${name}/memory.json" &
 sampler=$! rc=0
 (while sleep 1; do awk '/MemAvailable/ {print $2}' /proc/meminfo; done >"${out}/${name}/available") &
 free=$!
-STEP_LOG="${out}/${name}" TMPDIR="${work}" PATH="${PWD}/.github/tmp-130:${PATH}" env -u RUNNER_TEMP \
+STEP_LOG="${out}/${name}" TMPDIR="${work}" PATH="${PWD}/.github/tmp-130:${PATH}" env -u RUNNER_TEMP -u GH_TOKEN \
   scripts/project-install.sh --json --project "${work}/${name}" --base /mnt/base --cache "${work}/cache" --config "${work}/channels.toml" \
   --provisioner-image "${image}" --runtime-image tmp-130-runtime "$@" >"${out}/${name}/result.json" 2>"${out}/${name}/log" || rc=$?
 kill "${sampler}" "${free}"
