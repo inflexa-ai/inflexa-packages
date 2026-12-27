@@ -1707,7 +1707,7 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
         }
     }
     writers.sort();
-    assert_eq!(writers, ["index", "publish"]);
+    assert_eq!(writers, ["index", "promote", "publish"]);
     let index_steps = parse_job_steps(index_job);
     let install_step_idx = index_steps
         .iter()
@@ -2338,6 +2338,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "scripts/dag-ci/install-publish-tools.sh",
         "scripts/dag-ci/build.sh",
         "scripts/dag-ci/gate.sh",
+        "scripts/dag-ci/channel-manifest.sh",
+        "scripts/dag-ci/promote.sh",
         "scripts/dag-ci/publish.sh",
         "scripts/dag-ci/smoke-install.sh",
     ] {
@@ -2511,6 +2513,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "scripts/dag-ci/common.sh",
         "scripts/dag-ci/build.sh",
         "scripts/dag-ci/gate.sh",
+        "scripts/dag-ci/channel-manifest.sh",
+        "scripts/dag-ci/promote.sh",
         "scripts/dag-ci/publish.sh",
         "scripts/dag-ci/smoke-install.sh",
         "scripts/dag-ci/test.sh",

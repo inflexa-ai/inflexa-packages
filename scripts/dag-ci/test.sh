@@ -2663,23 +2663,47 @@ note = next(p for p in puts if p.endswith("/ci-smoke/run1/README.txt"))
 assert puts[: len(sources) + 1] == [*sources, note], f"each source and the note must come first: {puts}"
 PY
 
+# A promotion publishes the same bytes into another prefix, whose index is empty. The calls are the ones of `promote.yml`.
+promoted="${tmp_root}/promoted"
+head -n 3 "${pub_sources}.sha256" > "${tmp_root}/promoted-sources.sha256"
+promoted_sources_sha="$(sha256_of "${tmp_root}/promoted-sources.sha256")"
+bash "${SCRIPT_DIR}/promote.sh" \
+  --from-prefix ci-smoke/run1 \
+  --prefix ci-smoke/empty \
+  --channel-root "http://127.0.0.1:${minio_port}/${TEST_BUCKET}" \
+  --manifest-sha256 "${pub1_manifest_sha}" \
+  --sources-manifest-sha256 "${promoted_sources_sha}" \
+  --inflexa-catalog "${inflexa_catalog_bin}" \
+  --out "${promoted}"
+run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/empty \
+  --packages-dir "${promoted}/packages" \
+  --manifest "${pub1_manifest_sha}:${promoted}/manifest.sha256" \
+  --sources-dir "${promoted}/sources" \
+  --sources-manifest "${promoted_sources_sha}:${promoted}/manifest-sources.sha256"
+bash "${SCRIPT_DIR}/channel-manifest.sh" "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/empty" | diff "${promoted}/manifest.sha256" -
+
 # Anyone gets each source and the note, and the index holds the packages only.
-python3 -I - "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/run1" "${pub1_manifest}" "${pub_sources}" "${SCRIPT_DIR}/channel-readme.txt" <<'PY'
-import json, sys, urllib.request
+for prefix in ci-smoke/run1 ci-smoke/empty; do
+  python3 -I - "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/${prefix}" "${pub1_manifest}" "${pub_sources}" "${SCRIPT_DIR}/channel-readme.txt" <<'PY'
+import hashlib, json, sys, urllib.request
 from pathlib import Path
 root, manifest, sources, readme = sys.argv[1], *map(Path, sys.argv[2:])
 get = lambda key: urllib.request.urlopen(f"{root}/{key}", timeout=15).read()
-archives = [l.split("  ")[1] for l in manifest.read_text(encoding="utf-8").splitlines()]
-for archive in archives:
+digests = {archive: sha256 for sha256, archive in (l.split("  ") for l in manifest.read_text(encoding="utf-8").splitlines())}
+for archive in digests:
     package = Path(archive).name.rsplit("-", 1)[0]
+    assert hashlib.sha256(get(archive)).hexdigest() == digests[archive], archive
     assert get(archive.removesuffix(".conda") + ".source.tar.gz") == (sources / f"{package}.source.tar.gz").read_bytes(), archive
 assert get("README.txt") == readme.read_bytes()
 indexed = []
 for subdir in ("noarch", "linux-64", "linux-aarch64"):
     index = json.loads(get(f"{subdir}/repodata.json"))
     indexed += [f"{subdir}/{f}" for f in {**index["packages"], **index["packages.conda"]}]
-assert sorted(indexed) == sorted(archives), indexed
+assert sorted(indexed) == sorted(digests), indexed
 PY
+done
 
 # A package with other bytes than the stored one stops the run, which names it. The stored bytes and the index stay.
 # The run ends after the slow upload that it started, also when each upload of the list started before the comparison
