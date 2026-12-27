@@ -92,6 +92,8 @@ pub struct ClosurePackage {
     pub kind: PackageKind,
     /// The flag of the command line that names the package.
     pub root: Option<RootFlag>,
+    /// The text of the argument of that flag.
+    pub request: Option<String>,
     #[serde(flatten)]
     pub recipe: Option<RecipeFacts>,
 }
@@ -371,7 +373,8 @@ enum Packages {
     AdHoc {
         cran_roots: Vec<String>,
         bioc_roots: Vec<String>,
-        github_roots: Vec<GitHubRef>,
+        /// Each root with its text.
+        github_roots: Vec<(String, GitHubRef)>,
         lock: Option<RLock>,
         /// The names of the index roots.
         seen: BTreeMap<String, String>,
@@ -389,11 +392,12 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
         .github_roots
         .iter()
         .map(|spec| {
-            parse_github_ref(spec).ok_or_else(|| {
+            let root = parse_github_ref(spec).ok_or_else(|| {
                 RecipeError::usage(format!(
                     "malformed --github {spec:?}: use owner/repo[/subdir] or owner/repo[/subdir]@ref"
                 ))
-            })
+            })?;
+            Ok((spec.clone(), root))
         })
         .collect::<Result<Vec<_>>>()?;
     let ad_hoc = [
@@ -505,12 +509,14 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             let mut live = Vec::new();
             for (key, package) in closure.packages {
                 if run.is_locked(&key) {
+                    let (root, request) = roots.get(&key).cloned().unzip();
                     run.report.locked.push(conda_name(&key));
                     run.report.packages.push(ClosurePackage {
                         name: conda_name(&package.name),
                         version: package.version,
                         kind: PackageKind::Locked,
-                        root: roots.get(&key).copied(),
+                        root,
+                        request,
                         recipe: None,
                     });
                     continue;
@@ -551,7 +557,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
     };
     let root_of = |conda_name: &str| {
         let key = conda_name.strip_prefix("r-")?;
-        roots.get(key).copied()
+        roots.get(key).cloned()
     };
     for outcome in generate_packages(&run, &channel, packages).await? {
         let built = match outcome {
@@ -560,8 +566,10 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                 conda_name,
                 version,
             } => {
+                let (root, request) = root_of(&conda_name).unzip();
                 run.report.packages.push(ClosurePackage {
-                    root: root_of(&conda_name),
+                    root,
+                    request,
                     name: conda_name.clone(),
                     version,
                     kind: PackageKind::Skipped,
@@ -572,6 +580,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             }
         };
         let noarch = built.recipe.build.noarch.is_some();
+        let (root, text) = root_of(&built.conda_name).unzip();
         run.report.packages.push(ClosurePackage {
             name: built.conda_name.clone(),
             version: built.version.clone(),
@@ -580,7 +589,8 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             } else {
                 PackageKind::Arch
             },
-            root: root_of(&built.conda_name),
+            root,
+            request: text,
             recipe: Some(RecipeFacts {
                 requirements: built.recipe.requirements.for_solver(),
                 unmapped: built.unmapped.clone(),
@@ -612,32 +622,36 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
     Ok(run.report)
 }
 
-/// The closure of the ad hoc roots, and the flag of each root by lowercase
+/// The closure of the ad hoc roots, and the flag and the text of each root by lowercase
 /// name. A root that has a row keeps it.
 async fn ad_hoc_closure(
     run: &mut Run<'_>,
     cran_roots: &[String],
     bioc_roots: &[String],
-    github_roots: &[GitHubRef],
-) -> Result<(crate::resolve::Closure, BTreeMap<String, RootFlag>)> {
+    github_roots: &[(String, GitHubRef)],
+) -> Result<(
+    crate::resolve::Closure,
+    BTreeMap<String, (RootFlag, String)>,
+)> {
     let (cran, bioc) = fetch_indexes(run.fetch, &run.bioc_version).await?;
     let sources: Vec<ExplicitSource> = github_roots
         .iter()
-        .cloned()
-        .map(ExplicitSource::AdHocGithub)
+        .map(|(_, root)| ExplicitSource::AdHocGithub(root.clone()))
         .collect();
-    load_explicit(run, &sources).await?;
+    let keys = load_explicit(run, &sources).await?;
+    let mut requests = BTreeMap::new();
+    for (key, (text, _)) in keys.into_iter().zip(github_roots) {
+        requests.insert(key, (RootFlag::Github, text.clone()));
+    }
     let mut roots: Vec<Root> = run.explicit.keys().cloned().map(Root::Explicit).collect();
-    roots.extend(cran_roots.iter().cloned().map(Root::Cran));
-    roots.extend(bioc_roots.iter().cloned().map(Root::Bioc));
-    let flags = roots
-        .iter()
-        .map(|root| match root {
-            Root::Explicit(key) => (key.clone(), RootFlag::Github),
-            Root::Cran(name) => (name.to_ascii_lowercase(), RootFlag::Cran),
-            Root::Bioc(name) => (name.to_ascii_lowercase(), RootFlag::Bioc),
-        })
-        .collect();
+    for name in cran_roots {
+        requests.insert(name.to_ascii_lowercase(), (RootFlag::Cran, name.clone()));
+        roots.push(Root::Cran(name.clone()));
+    }
+    for name in bioc_roots {
+        requests.insert(name.to_ascii_lowercase(), (RootFlag::Bioc, name.clone()));
+        roots.push(Root::Bioc(name.clone()));
+    }
     let closure = resolve_locked(run, &cran, &bioc, &roots, Constraints::OfLocked).await?;
     for package in closure.iter() {
         if let Origin::CranArchive { file } = &package.origin {
@@ -645,7 +659,7 @@ async fn ad_hoc_closure(
             run.report.archives.push(line);
         }
     }
-    Ok((closure, flags))
+    Ok((closure, requests))
 }
 
 /// Read each CRAN root that the index lacks and that is not locked from the
@@ -1383,8 +1397,13 @@ async fn github_default_branch(
 }
 
 /// Read each explicit source: resolve its commit, read its `DESCRIPTION`,
-/// refuse a name that two sources give.
-pub(crate) async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource]) -> Result<()> {
+/// refuse a name that two sources give. The result is the lowercase name of the package of each
+/// source, in the order of `sources`.
+pub(crate) async fn load_explicit(
+    run: &mut Run<'_>,
+    sources: &[ExplicitSource],
+) -> Result<Vec<String>> {
+    let mut keys = Vec::with_capacity(sources.len());
     for source in sources {
         let (origin, label, declared_name) = match source {
             ExplicitSource::CatalogGithub(entry) => {
@@ -1465,6 +1484,7 @@ pub(crate) async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource])
             .await
             .map_err(|err| map_fetch_error(&label, err))?;
         run.unlock(&key, format!("the {label} gives it"));
+        keys.push(key.clone());
         run.explicit.insert(
             key,
             ExplicitPackage {
@@ -1474,7 +1494,7 @@ pub(crate) async fn load_explicit(run: &mut Run<'_>, sources: &[ExplicitSource])
             },
         );
     }
-    Ok(())
+    Ok(keys)
 }
 
 /// The `DESCRIPTION` and the `src` entry of a git source at its commit.

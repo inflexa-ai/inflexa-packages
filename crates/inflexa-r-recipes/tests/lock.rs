@@ -987,29 +987,55 @@ async fn the_json_report_has_each_package_of_the_closure() {
         "Package: Mine\nTitle: T\nVersion: 0.1\nDescription: D.\nLicense: MIT\nImports: dep, helper\n",
     );
     let report = world
-        .install(&["root"], &[&format!("me/Repo@{COMMIT}")])
+        .install(&["Root"], &[&format!("me/Repo@{COMMIT}")])
         .await;
     let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
     assert_eq!(
         json["packages"],
         serde_json::json!([
-            { "name": "r-bdep", "version": "1.0", "kind": "locked", "root": null },
-            { "name": "r-dep", "version": "1.0", "kind": "locked", "root": null },
+            { "name": "r-bdep", "version": "1.0", "kind": "locked", "root": null, "request": null },
+            { "name": "r-dep", "version": "1.0", "kind": "locked", "root": null, "request": null },
             {
-                "name": "r-helper", "version": "1.0_2", "kind": "noarch", "root": null,
+                "name": "r-helper", "version": "1.0_2", "kind": "noarch", "root": null, "request": null,
                 "requirements": { "host": ["r-base ==4.6.2"], "run": ["r-base ==4.6.2"] },
                 "unmapped": []
             },
             {
                 "name": "r-mine", "version": "0.1", "kind": "noarch", "root": "github",
+                "request": format!("me/Repo@{COMMIT}"),
                 "requirements": {
                     "host": ["r-base ==4.6.2", "r-dep", "r-helper"],
                     "run": ["r-base ==4.6.2", "r-dep", "r-helper"]
                 },
                 "unmapped": []
             },
-            { "name": "r-root", "version": "1.0_1", "kind": "locked", "root": "cran" },
+            { "name": "r-root", "version": "1.0_1", "kind": "locked", "root": "cran", "request": "Root" },
         ])
+    );
+}
+
+/// Spec: "Two GitHub roots". The order of the names is not the one of the roots.
+#[tokio::test]
+async fn each_github_root_has_its_own_request() {
+    let mut world = locked_world().await;
+    for (repo, name) in [("me/first", "Pear"), ("me/second", "Apple")] {
+        let description =
+            format!("Package: {name}\nTitle: T\nVersion: 0.1\nDescription: D.\nLicense: MIT\n");
+        world.fake.add_github(repo, COMMIT, &description);
+    }
+    let [first, second] = ["me/first", "me/second"].map(|repo| format!("{repo}@{COMMIT}"));
+    let report = world.install(&[], &[&first, &second]).await;
+    let found: Vec<(&str, Option<&str>)> = report
+        .packages
+        .iter()
+        .map(|of| (of.name.as_str(), of.request.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("r-apple", Some(second.as_str())),
+            ("r-pear", Some(first.as_str()))
+        ]
     );
 }
 
