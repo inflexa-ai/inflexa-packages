@@ -1725,7 +1725,7 @@ fn write_scripts(world: &World) {
     );
     world.script(
         "inflexa-r-recipes",
-        "while [ \"$1\" != --out ]; do shift; done\nmkdir -p \"$2\"\ncp -R \"$root/recipes.d/.\" \"$2/\"\ncat \"$root/report.json\"\n",
+        "while [ \"$1\" != --out ]; do shift; done\nmkdir -p \"$2\"\ncp -R \"$root/recipes.d/.\" \"$2/\"\ncat \"$root/answer.json\"\n",
     );
 }
 

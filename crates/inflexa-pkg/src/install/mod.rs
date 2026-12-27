@@ -27,7 +27,7 @@ pub use build::{BuildSummary, build};
 pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
 pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
 pub use lock::{LockRequest, LockSummary, lock};
-pub use plan::{PlanRequest, PlanSummary, Requests, plan};
+pub use plan::{PlanRequest, PlanSummary, PlannedRequest, RequestFlag, Requests, plan};
 pub use removed::{ChangedPackage, LeftPackage, LockedPackage, RemovedRequest};
 
 use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
@@ -124,7 +124,7 @@ pub(crate) struct Root {
     pub(crate) source: Source,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Source {
     Conda,

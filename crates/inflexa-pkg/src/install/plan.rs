@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -25,10 +26,12 @@ use crate::error::{
 use crate::lockfile::{
     extract_env_records, read_lockfile, require_env_records, strip_url_credentials,
 };
-use crate::output::Report;
+use crate::output::{Report, variant_name};
 use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::retry::relay_waits;
-use crate::solve::{HostSolveInput, HostSolver, SolveConflict, SolveRequest, solve_project};
+use crate::solve::{
+    HostSolveInput, HostSolver, SolveConflict, SolveRequest, nullable, solve_project,
+};
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
 
@@ -81,10 +84,56 @@ pub struct PlanRequest {
     pub requests: Requests,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestFlag {
+    Conda,
+    Pypi,
+    Tool,
+    Cran,
+    Bioc,
+    Github,
+}
+
+/// A request of the command line, and its place in `project.toml` of the new generation.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PlannedRequest {
+    pub flag: RequestFlag,
+    /// The text of the argument.
+    pub request: String,
+    pub environment: String,
+    pub section: Section,
+    pub name: String,
+    /// The request that `project.toml` of the new generation has in this place. It does not have the
+    /// commit of a GitHub package: two commits with one version give the same text.
+    pub value: String,
+    /// The request that the active generation has in the same place, also when it is equal to `value`.
+    #[schemars(required, schema_with = "nullable::<String>")]
+    pub replaces: Option<String>,
+}
+
+impl fmt::Display for PlannedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`--{} {}` is `{}` of `{}`",
+            variant_name(&self.flag),
+            sanitize_single_line(&self.request),
+            sanitize_single_line(&self.value),
+            self.environment
+        )?;
+        match &self.replaces {
+            Some(old) => write!(f, ", in place of `{}`", sanitize_single_line(old)),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PlanSummary {
     /// The number of the generation that this install makes.
     pub generation: u64,
+    pub requests: Vec<PlannedRequest>,
     pub builds: Vec<PlannedBuild>,
 }
 
@@ -95,6 +144,9 @@ impl Report for PlanSummary {
             self.generation,
             self.builds.len()
         );
+        for request in &self.requests {
+            out.push_str(&format!("  {request}\n"));
+        }
         for build in &self.builds {
             out.push_str(&format!("  build {} {}\n", build.name, build.version));
         }
@@ -128,6 +180,7 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     } else {
         ProjectFile::default()
     };
+    let mut of_active: BTreeMap<RequestPlace, String> = project.requests().into_iter().collect();
     let mut plan = Plan {
         generation: active + 1,
         platform: request.platform,
@@ -138,24 +191,23 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         removed: project.remove(environment, &requests.remove)?,
     };
     let removals = (plan.clone(), project.clone());
-    let mut conda = BTreeSet::new();
+    let mut asked = Asked::default();
     for spec in &requests.conda {
-        let name = project.request_conda(environment, spec)?;
-        add_once(&mut conda, name.clone())?;
+        let place = project.request_conda(environment, spec)?;
         if environment.is_none() {
             plan.roots.push(Root {
-                name,
+                name: place.name.clone(),
                 source: Source::Conda,
             });
         }
+        asked.add(RequestFlag::Conda, spec, place)?;
     }
-    let mut pypi = BTreeSet::new();
     for requirement in &requests.pypi {
-        add_once(&mut pypi, project.request_pypi(environment, requirement)?)?;
+        let place = project.request_pypi(environment, requirement)?;
+        asked.add(RequestFlag::Pypi, requirement, place)?;
     }
-    let mut tools = BTreeSet::new();
     for spec in &requests.tools {
-        add_once(&mut tools, project.request_tool(spec)?)?;
+        asked.add(RequestFlag::Tool, spec, project.request_tool(spec)?)?;
     }
     let base_lock = read_lockfile(&request.base_lock)?;
     let (base, _) = extract_env_records(&base_lock, "default", plan.platform)?;
@@ -164,27 +216,32 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     create_dir(&dir.build_in())?;
     create_dir(&dir.build_out())?;
     let recipes = if requests.has_r() {
-        generate_recipes(request, &of_base, &mut plan, &mut project, &mut conda).await?
+        generate_recipes(request, &of_base, &mut plan, &mut project, &mut asked).await?
     } else {
         Vec::new()
     };
     write_atomic(&dir.generation().join(PROJECT_FILE), &project.to_toml()?)?;
-    let of_env = environment.unwrap_or("default");
-    let requested: BTreeSet<RequestPlace> = [
-        (of_env, Section::Conda, &conda),
-        (of_env, Section::Pypi, &pypi),
-        ("tools", Section::Tool, &tools),
-    ]
-    .into_iter()
-    .flat_map(|(environment, section, names)| {
-        names.iter().map(move |name| RequestPlace {
-            environment: environment.to_string(),
-            section,
-            name: name.clone(),
+    let Asked {
+        places,
+        list: asked,
+    } = asked;
+    let conda = places.iter().filter(|of| of.section == Section::Conda);
+    let conda = conda.map(|place| place.name.clone()).collect();
+    let mut of_new: BTreeMap<RequestPlace, String> = project.requests().into_iter().collect();
+    let planned_requests = asked
+        .into_iter()
+        .map(|(flag, request, place)| PlannedRequest {
+            flag,
+            request,
+            // `project` has each place, and `Asked` has each place one time.
+            value: of_new.remove(&place).expect("the request"),
+            replaces: of_active.remove(&place),
+            environment: place.environment,
+            section: place.section,
+            name: place.name,
         })
-    })
-    .collect();
-    let refused = solve_removals(request, &base_lock, removals, &requested).await?;
+        .collect();
+    let refused = solve_removals(request, &base_lock, removals, &places).await?;
     let installed = Installed::read(dir, &plan, &base_lock)?;
 
     let default = &request.config.default;
@@ -307,6 +364,7 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     write_json(&dir.plan_file(), &plan)?;
     Ok(PlanSummary {
         generation: plan.generation,
+        requests: planned_requests,
         builds: plan.builds,
     })
 }
@@ -655,14 +713,25 @@ impl<'a> Inputs<'a> {
     }
 }
 
-fn add_once(names: &mut BTreeSet<String>, name: String) -> Result<()> {
-    if names.contains(&name) {
-        return Err(PkgError::Usage(format!(
-            "two requests for `{name}`: give one request for each package"
-        )));
+/// The new requests of one install.
+#[derive(Default)]
+struct Asked {
+    places: BTreeSet<RequestPlace>,
+    /// Each one with its flag and its text.
+    list: Vec<(RequestFlag, String, RequestPlace)>,
+}
+
+impl Asked {
+    fn add(&mut self, flag: RequestFlag, text: &str, place: RequestPlace) -> Result<()> {
+        if !self.places.insert(place.clone()) {
+            return Err(PkgError::Usage(format!(
+                "two requests for `{}`: give one request for each package",
+                place.name
+            )));
+        }
+        self.list.push((flag, text.to_string(), place));
+        Ok(())
     }
-    names.insert(name);
-    Ok(())
 }
 
 /// The part of the report of `inflexa-r-recipes generate --json` that a plan needs.
@@ -678,6 +747,8 @@ struct GeneratedPackage {
     version: String,
     kind: Kind,
     root: Option<Source>,
+    /// The argument of the flag that `root` names.
+    request: Option<String>,
     #[serde(flatten)]
     recipe: Option<RecipeFacts>,
 }
@@ -703,12 +774,17 @@ async fn generate_recipes(
     of_base: &BTreeMap<String, Version>,
     plan: &mut Plan,
     project: &mut ProjectFile,
-    conda: &mut BTreeSet<String>,
+    asked: &mut Asked,
 ) -> Result<Vec<Recipe>> {
     let mut recipes = Vec::new();
+    let mut places = HashMap::new();
+    let wrong_report = |detail: String| {
+        PkgError::Install(format!(
+            "the report of `{RECIPE_GENERATOR}` has {detail}: use the two programs of one release"
+        ))
+    };
     for package in run_generator(request, of_base).await? {
         if let Some(source) = package.root {
-            add_once(conda, package.name.clone())?;
             let spec = match source {
                 // The recipe pins a commit, thus no other version is the request.
                 Source::Github => format!("=={}", package.version),
@@ -718,7 +794,16 @@ async fn generate_recipes(
                 name: package.name.clone(),
                 source,
             });
-            project.request_r(&package.name, &spec);
+            let place = project.request_r(&package.name, &spec);
+            let text = package
+                .request
+                .ok_or_else(|| wrong_report(format!("no request for `{}`", package.name)))?;
+            if let Some(first) = places.insert((source, text), place) {
+                return Err(wrong_report(format!(
+                    "`{}` and `{}` for one request",
+                    first.name, package.name
+                )));
+            }
         }
         let noarch = match package.kind {
             Kind::Noarch => true,
@@ -742,6 +827,22 @@ async fn generate_recipes(
             facts.requirements,
             facts.unmapped,
         )?);
+    }
+    let requests = &request.requests;
+    for (flag, source, texts) in [
+        (RequestFlag::Cran, Source::Cran, &requests.cran),
+        (RequestFlag::Bioc, Source::Bioc, &requests.bioc),
+        (RequestFlag::Github, Source::Github, &requests.github),
+    ] {
+        for text in texts {
+            let place = places.remove(&(source, text.clone())).ok_or_else(|| {
+                wrong_report(format!("no package for `--{} {text}`", variant_name(&flag)))
+            })?;
+            asked.add(flag, text, place)?;
+        }
+    }
+    if let Some(place) = places.values().min() {
+        return Err(wrong_report(format!("`{}` for no request", place.name)));
     }
     Ok(recipes)
 }

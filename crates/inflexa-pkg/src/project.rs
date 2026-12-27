@@ -138,6 +138,14 @@ impl fmt::Display for RequestPlace {
 }
 
 impl RequestPlace {
+    fn new(environment: &str, section: Section, name: String) -> Self {
+        Self {
+            environment: environment.to_string(),
+            section,
+            name,
+        }
+    }
+
     fn named_environment(&self) -> Option<&str> {
         // `validate_env_name` permits no named environment with one of these names.
         Some(self.environment.as_str()).filter(|name| !["default", "tools"].contains(name))
@@ -161,34 +169,40 @@ impl ProjectFile {
         toml::to_string(&self.0).map_err(|err| PkgError::Project(err.to_string()))
     }
 
-    /// The result of each request is the normalized name of its package.
+    /// The result of each request is its place, with the normalized name of its package.
     pub(crate) fn request_conda(
         &mut self,
         environment: Option<&str>,
         spec: &str,
-    ) -> Result<String> {
+    ) -> Result<RequestPlace> {
         let (name, version) = split_conda_request("--conda", spec)?;
         let section = match environment {
             Some(name) => &mut self.environment(name).dependencies,
             None => &mut self.0.dependencies,
         };
         section.insert(name.clone(), version);
-        Ok(name)
+        let environment = environment.unwrap_or("default");
+        Ok(RequestPlace::new(environment, Section::Conda, name))
     }
 
-    pub(crate) fn request_tool(&mut self, spec: &str) -> Result<String> {
+    pub(crate) fn request_tool(&mut self, spec: &str) -> Result<RequestPlace> {
         let (name, version) = split_conda_request("--tool", spec)?;
         self.0.tools.dependencies.insert(name.clone(), version);
-        Ok(name)
+        Ok(RequestPlace::new("tools", Section::Tool, name))
     }
 
-    pub(crate) fn request_r(&mut self, conda_name: &str, version: &str) {
+    pub(crate) fn request_r(&mut self, conda_name: &str, version: &str) -> RequestPlace {
         self.0
             .dependencies
             .insert(conda_name.to_string(), version.to_string());
+        RequestPlace::new("default", Section::Conda, conda_name.to_string())
     }
 
-    pub(crate) fn request_pypi(&mut self, environment: Option<&str>, spec: &str) -> Result<String> {
+    pub(crate) fn request_pypi(
+        &mut self,
+        environment: Option<&str>,
+        spec: &str,
+    ) -> Result<RequestPlace> {
         let refused = |detail: &str| PkgError::Usage(format!("`--pypi` {spec:?}: {detail}"));
         let requirement = pep508_rs::Requirement::<url::Url>::from_str(spec)
             .map_err(|err| refused(&err.to_string()))?;
@@ -215,7 +229,8 @@ impl ProjectFile {
         };
         let name = requirement.name.to_string();
         section.insert(name.clone(), value);
-        Ok(name)
+        let environment = environment.unwrap_or("default");
+        Ok(RequestPlace::new(environment, Section::Pypi, name))
     }
 
     /// Each request, with its value as text.
@@ -227,11 +242,7 @@ impl ProjectFile {
         let default = ("default", &project.dependencies, &project.pypi_dependencies);
         let mut requests = Vec::new();
         let mut add = |environment: &str, section, name: &str, value| {
-            let place = RequestPlace {
-                environment: environment.to_string(),
-                section,
-                name: name.to_string(),
-            };
+            let place = RequestPlace::new(environment, section, name.to_string());
             requests.push((place, value));
         };
         for (name, version) in &project.tools.dependencies {

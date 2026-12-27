@@ -9,7 +9,7 @@ done
 while [ "$1" != --out ]; do shift; done
 out="$2"
 packages=""
-# add <recipe> <root>
+# add <recipe> <root> <request>
 add() {
   file="/recipes/$1/recipe.yaml"
   name="$(sed -n 's/^  name: //p' "$file")"
@@ -19,12 +19,12 @@ add() {
   # At most one requirement in `host`, and one in `run`.
   host="$(sed -n 's/^  host: \[\(..*\)\]$/"\1"/p' "$file")"
   run="$(sed -n 's/^  run: \[\(..*\)\]$/"\1"/p' "$file")"
-  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":$2,\"requirements\":{\"host\":[$host],\"run\":[$run]},\"unmapped\":[]}"
+  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":$2,\"request\":$3,\"requirements\":{\"host\":[$host],\"run\":[$run]},\"unmapped\":[]}"
 }
 for recipe in $recipes; do
-  add "$recipe" '"cran"'
+  add "$recipe" '"cran"' "\"$recipe\""
   if [ -f "/recipes/$recipe/closure" ]; then
-    for need in $(cat "/recipes/$recipe/closure"); do add "$need" null; done
+    for need in $(cat "/recipes/$recipe/closure"); do add "$need" null null; done
   fi
 done
 [ "${GITHUB_TOKEN:-}" = canary ] || { echo "plan has no token" >&2; exit 1; }
