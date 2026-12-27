@@ -11,7 +11,7 @@ The channel indexing workflow SHALL run R2 writes only on `main` (`push` on chan
 
 #### Scenario: Empty R2 channel is initialized across target subdirs
 - **WHEN** the indexing workflow runs on `main` against an empty R2 bucket
-- **THEN** `rattler-index s3` writes `repodata.json`, `repodata.json.zst`, and `repodata_shards.msgpack.zst` for `noarch`, `linux-64`, and `linux-aarch64` with ETag preconditions enabled
+- **THEN** `rattler-index s3` writes `repodata.json` and `repodata.json.zst` for `noarch`, `linux-64`, and `linux-aarch64` with ETag preconditions enabled
 
 #### Scenario: Already-indexed channel re-indexes idempotently without dropping packages
 - **WHEN** the indexing workflow runs again against a channel whose subdirs already contain repodata and published packages
@@ -37,22 +37,22 @@ The indexing workflow MUST read `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_
 - **THEN** the script exits non-zero with a diagnostic naming the invalid parameter without printing the secret, account ID, endpoint, or bucket value
 
 ### Requirement: Unauthenticated smoke test verifies public read, write rejection, and pixi lock
-The channel smoke test SHALL accept only `https://packages.inflexa.dev` or a local `file://<absolute-dir>` path, clear ambient `AWS_*`, `S3_*`, `R2_*`, `PIXI_*`, `RATTLER_*`, `CONDA_*`, `NETRC`, and `CURL_HOME` variables, isolate `HOME`, XDG directories, `curl -q`, and `pixi` config/auth/cache, verify repodata (`repodata.json`, `repodata.json.zst`, `repodata_shards.msgpack.zst`) for `noarch`, `linux-64`, and `linux-aarch64`, verify anonymous `PUT` returns HTTP 401 or 403 in `https` mode, and verify `pixi lock` succeeds across `linux-64` and `linux-aarch64`.
+The channel smoke test SHALL accept only `https://packages.inflexa.dev` or a local `file://<absolute-dir>` path, clear ambient `AWS_*`, `S3_*`, `R2_*`, `PIXI_*`, `RATTLER_*`, `CONDA_*`, `NETRC`, and `CURL_HOME` variables, isolate `HOME`, XDG directories, `curl -q`, and `pixi` config/auth/cache, verify repodata (`repodata.json`, `repodata.json.zst`) and the absence of `repodata_shards.msgpack.zst` for `noarch`, `linux-64`, and `linux-aarch64`, verify anonymous `PUT` returns HTTP 401 or 403 in `https` mode, and verify `pixi lock` succeeds across `linux-64` and `linux-aarch64`.
 
 #### Scenario: Live public channel passes unauthenticated smoke verification after indexing
 - **WHEN** the unauthenticated `smoke-live` job runs after the `index` job on `main` against `https://packages.inflexa.dev` with no `environment` and no credentials
-- **THEN** `repodata.json` returns HTTP 200 with valid JSON matching each subdir, `.json.zst` and `repodata_shards.msgpack.zst` return HTTP 200, anonymous `PUT` to a unique probe key outside indexed subdirs returns HTTP 401 or 403, and `pixi lock` succeeds and records `https://packages.inflexa.dev/` in `pixi.lock`
+- **THEN** `repodata.json` returns HTTP 200 with valid JSON matching each subdir, `.json.zst` returns HTTP 200, `repodata_shards.msgpack.zst` returns HTTP 404, anonymous `PUT` to a unique probe key outside indexed subdirs returns HTTP 401 or 403, and `pixi lock` succeeds and records `https://packages.inflexa.dev/` in `pixi.lock`
 
 #### Scenario: Missing repodata, invalid JSON, disallowed URL, or writable anonymous PUT fails smoke verification
-- **WHEN** the smoke script receives an empty or disallowed URL, a target subdir lacks valid repodata, or anonymous `PUT` returns HTTP 200
+- **WHEN** the smoke script receives an empty or disallowed URL, a target subdir lacks valid repodata or has `repodata_shards.msgpack.zst`, or anonymous `PUT` returns HTTP 200
 - **THEN** the smoke script exits non-zero with an error identifying the failed check and reporting the probe key if an anonymous write succeeded
 
 ### Requirement: Pull-request dry check tests locked indexing and smoke scripts against a local folder channel
-The workflow SHALL run a secret-free `dry-check` job on `pull_request` (and before R2 writes on `main`) that installs the SHA-256-locked `rattler-index` binary, runs `scripts/index-channel.sh fs` against a temporary local directory, and runs `scripts/smoke-channel.sh` against that directory via `file://` to verify `repodata.json`, `.json.zst`, `repodata_shards.msgpack.zst`, and `pixi lock` without secrets.
+The workflow SHALL run a secret-free `dry-check` job on `pull_request` (and before R2 writes on `main`) that installs the SHA-256-locked `rattler-index` binary, runs `scripts/index-channel.sh fs` against a temporary local directory, and runs `scripts/smoke-channel.sh` against that directory via `file://` to verify `repodata.json`, `.json.zst`, the absence of `repodata_shards.msgpack.zst`, and `pixi lock` without secrets.
 
 #### Scenario: PR dry check verifies locked install, local indexing, and file:// pixi lock
 - **WHEN** the `dry-check` job runs on a pull request with no secrets
-- **THEN** `install-rattler-index.sh` installs the locked binary with `--locked`, `index-channel.sh fs` writes repodata for `noarch`, `linux-64`, and `linux-aarch64`, and `smoke-channel.sh file://<dir>` verifies the JSON schema, compressed/sharded artifacts, and `pixi lock`
+- **THEN** `install-rattler-index.sh` installs the locked binary with `--locked`, `index-channel.sh fs` writes repodata for `noarch`, `linux-64`, and `linux-aarch64`, and `smoke-channel.sh file://<dir>` verifies the JSON schema, the compressed repodata, the absence of shards, and `pixi lock`
 
 ### Requirement: Current repository files use packages.inflexa.dev as the canonical channel address
 Current repository files (`ARCHITECTURE.md`, `pixi.toml`, and `r-sources.toml`) MUST reference `https://packages.inflexa.dev` and MUST NOT reference the retired legacy `.ai` channel hostname. Historical archived changes under `openspec/changes/archive/` SHALL remain unmodified.
@@ -60,3 +60,20 @@ Current repository files (`ARCHITECTURE.md`, `pixi.toml`, and `r-sources.toml`) 
 #### Scenario: Current repository files contain no retired legacy channel hostname
 - **WHEN** the repository hygiene test scans repository files outside `openspec/changes/`
 - **THEN** zero files contain the retired legacy `.ai` channel hostname, archived OpenSpec changes remain intact, `scripts/channel-index/pixi.lock` contains only SHA-256-pinned `conda-forge` `.conda` packages with zero PyPI records, and per-job workflow invariants hold for `channel-index.yml`
+
+### Requirement: The channel has no shards
+`scripts/index-channel.sh` SHALL be the only script that writes an index of the channel, and SHALL write each index with `write-shards = false`. A client then gets the complete index of a subdir in one file, and does not send one request for each package name.
+
+A client takes `<subdir>/repodata_shards.msgpack.zst` when it is there, and `rattler-index` does not delete it. Thus `index-channel.sh` SHALL refuse a channel that has this object in `noarch`, `linux-64`, or `linux-aarch64`: in `fs` mode before it writes, in `s3` mode before the index, and for `publish.sh` before the first upload. For R2, it SHALL ask the store, and only HTTP 404 for each one permits a write. The script SHALL NOT delete an object.
+
+#### Scenario: An index run writes no shards
+- **WHEN** `index-channel.sh` indexes a channel with packages in `fs` or `s3` mode
+- **THEN** each subdir has `repodata.json` and `repodata.json.zst`, and no shard and no `repodata_shards.msgpack.zst`
+
+#### Scenario: The channel has an index of the shards
+- **WHEN** `index-channel.sh` runs in `fs` or `s3` mode, and the channel has `linux-64/repodata_shards.msgpack.zst`
+- **THEN** it exits non-zero, writes nothing, and names the object, for R2 without the name of the bucket
+
+#### Scenario: The store gives no clear answer
+- **WHEN** the store answers the question with HTTP 403
+- **THEN** `index-channel.sh s3` exits non-zero, writes nothing, and names the object and the status
