@@ -29,6 +29,7 @@ pub struct LoadedRecipe {
     pub version_key: Version,
     pub noarch: bool,
     pub deps: BTreeSet<String>,
+    pub run_constraints: Vec<String>,
     /// `None` for a published package, which comes from the lock of the R packages.
     pub dir: Option<PathBuf>,
 }
@@ -149,6 +150,7 @@ pub fn load_recipes(recipes_dir: &Path) -> Result<BTreeMap<String, LoadedRecipe>
                 version_key: hdr.version_key,
                 noarch: hdr.noarch,
                 deps: hdr.deps,
+                run_constraints: hdr.run_constraints,
                 dir: Some(recipe_dir),
             },
         );
@@ -199,6 +201,7 @@ fn add_published(
                 version_key,
                 noarch,
                 deps,
+                run_constraints: Vec::new(),
                 dir: None,
             },
         );

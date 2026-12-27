@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Make a directory with the layout of the base catalog image (`base.lock`, `pkg-cache/`, `base-env/`,
 # `base-tools/`) from the packages of a channel. It has the conda packages of `pixi.toml` and each R
-# package of the lock at its version, but no PyPI package. The mounted image of
-# `scripts/base-catalog/build.sh` replaces it when `pixi.lock` has the R packages.
+# package of `r-lock.json` at its version, but no PyPI package and no Python package of ours: the
+# suite installs these from the channel. Thus it tests a channel before `pixi.lock` can name it.
 #   scripts/acceptance/base.sh --channel <url> --out <dir> [--r-lock <r-lock.json>] [--lock-only]
 # `--lock-only` stops after `base.lock`: the channel has each R package, and all of them go together.
 set -euo pipefail
@@ -50,20 +50,26 @@ mkdir -p -- "${out}"
 out="$(real_dir "${out}")"
 mkdir -- "${out}/work"
 
-# `channel` in a row: `conda-forge` has some of these packages too, and it must not hide an absent one.
-jq -r --arg channel "${channel}" '.packages[]
-  | "\"r-\(.name | ascii_downcase)\" = { version = \"==\(.version | gsub("-"; "_"))\", channel = \"\($channel)\" }"' "${r_lock}" >"${out}/work/rows"
 # pixi writes the PyPI name of each conda package (`purls`) only for an environment with a PyPI
 # dependency. Without it, an install does not see that `matplotlib-base` is `matplotlib`. `numpy` adds
 # no PyPI package, because the base has it from conda.
-awk -v channel="${channel}" -v platform="${platform}" -v rows="${out}/work/rows" '
+# The rows of `inflexa-catalog channel-packages` go away, because they are for the public channel.
+awk -v platform="${platform}" '
+  /^# The packages of our channel\. / { exit }
   /^\[/ { skip = /pypi-dependencies/ }
   /^\[pypi-dependencies\]$/ { print; print "numpy = \"*\"" }
   skip { next }
-  /^channels = \["conda-forge"\]$/ { print "channels = [\"" channel "\", \"conda-forge\"]"; next }
   /^platforms = / { print "platforms = [\"" platform "\"]"; next }
-  { print }
-  /^\[dependencies\]$/ { while ((getline row < rows) > 0) print row }' "${root}/pixi.toml" >"${out}/work/pixi.toml"
+  { print }' "${root}/pixi.toml" >"${out}/work/pixi.toml"
+# `channel` in a row: `conda-forge` has some of these packages too, and it must not hide an absent one.
+jq -r --arg channel "${channel}" '"[feature.inflexa]",
+  "channels = [\"\($channel)\", \"conda-forge\"]",
+  "[feature.inflexa.dependencies]",
+  (.packages[]
+    | "\"r-\(.name | ascii_downcase)\" = { version = \"==\(.version | gsub("-"; "_"))\", channel = \"\($channel)\" }")' \
+  "${r_lock}" >>"${out}/work/pixi.toml"
+# Do not write the channel into the list of channels of this lock: pixi then keeps the archives of
+# the public channel for the same versions, and the suite tests them in place of the channel.
 cp -- "${root}/pixi.lock" "${out}/work/pixi.lock"
 
 readonly locked=(docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL

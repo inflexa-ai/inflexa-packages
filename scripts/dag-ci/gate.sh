@@ -5,8 +5,7 @@
 #
 # - Rule 1 (One extractor): all archive extraction runs exclusively through `inflexa-pkg extract`.
 # - Rule 3 + C295 (Archive-only cache): `--cache-dir` holds ONLY SHA-256-verified downloaded
-#   archives (`conda/`, `pypi/`), mounted `:ro` into throwaway sdist `provisioner` containers.
-#   Zero persistent `built-wheels/` cache and zero extracted trees survive a run.
+#   archives (`conda/`, `pypi/`). Zero extracted trees survive a run.
 # - Rule 4 (Single-place link policy): `scripts/dag-ci/check-links.py` runs on the materialized
 #   prefixes + `/pkg-cache` inside offline read-only `base-catalog` (`--user 1000:1000`).
 # - Rule 5 (C294) + C301 Point 4: zero inline Python, zero PyYAML, zero format parsing in bash
@@ -47,7 +46,6 @@ usage:
     [--packages-dir <dir> --built-channel <url> --manifest <sha256>:<path> ...] \
     [--env <name> ...] \
     [--runtime-image <image>] \
-    [--provisioner-image <image>] \
     [--inflexa-pkg-bin <abs-path>] \
     [--inflexa-catalog-bin <abs-path>] \
     [--out-dir <dir>]
@@ -390,8 +388,6 @@ case "${subcmd}" in
     # Ephemeral `rattler-index` in `${tmp_work}/tools` (never inside persistent `--cache-dir`, C295).
     rattler_index_bin="$(ensure_rattler_index_bin "${rattler_index_arg}" "${tmp_work}/tools")"
     run_index_channel_fs "${rattler_index_bin}" "${local_chan}" "${runtime_image}"
-    "${catalog_bin}" gate-exceptions --exceptions "${exceptions}" --lock "${lock}" \
-      --platform "${platform}" --local-channel "${local_chan}" > "${tmp_work}/check-exceptions.toml"
 
     # Filter out uninitialized cold channels (noarch 404/absent) via `inflexa-catalog probe-channel`.
     active_extra_channels=()
@@ -515,7 +511,6 @@ case "${subcmd}" in
     built_manifests=()
     envs=()
     runtime_image="${DEFAULT_RUNTIME_IMAGE}"
-    provisioner_image="${DEFAULT_PROVISIONER_IMAGE}"
     inflexa_pkg_bin=""
     inflexa_catalog_arg=""
     out_dir=""
@@ -532,7 +527,6 @@ case "${subcmd}" in
         --manifest) built_manifests+=("${2:-}"); shift 2 ;;
         --env) envs+=("${2:-}"); shift 2 ;;
         --runtime-image) runtime_image="${2:-}"; shift 2 ;;
-        --provisioner-image) provisioner_image="${2:-}"; shift 2 ;;
         --inflexa-pkg-bin) inflexa_pkg_bin="${2:-}"; shift 2 ;;
         --inflexa-catalog-bin) inflexa_catalog_arg="${2:-}"; shift 2 ;;
         --out-dir) out_dir="${2:-}"; shift 2 ;;
@@ -600,15 +594,12 @@ case "${subcmd}" in
     lock_copy="${lock_in_dir}/pixi.lock"
     install -m 0644 -- "${lock_abs}" "${lock_copy}"
 
-    # C288 + C293 + C294 + C295 + C301 Point 2: Host downloads & verifies upstream locked conda,
-    # PyPI wheel, and PyPI sdist archives into `<cache-dir>/{conda,pypi}/`, while staging any
+    # C288 + C293 + C294 + C295 + C301 Point 2: Host downloads & verifies upstream locked conda
+    # and PyPI wheel archives into `<cache-dir>/{conda,pypi}/`, while staging any
     # local/handed-off built `.conda` archives strictly in ephemeral `run_archives` (CF44).
     run_archives="${tmp_work}/run-archives"
     mkdir -p -- "${run_archives}"
     chmod 0755 "${run_archives}"
-    sdist_plan="${tmp_work}/sdist-plan.json"
-    sdist_rows="${tmp_work}/sdist-rows.tsv"
-    conda_locks_dir="${tmp_work}/conda-locks"
     stage_env_args=()
     for e in "${envs[@]}"; do
       stage_env_args+=(--env "${e}")
@@ -618,9 +609,6 @@ case "${subcmd}" in
       --cache-dir "${cache_abs}" \
       --run-archives-dir "${run_archives}" \
       --platform "${platform}" \
-      --sdist-plan-out "${sdist_plan}" \
-      --sdist-rows-out "${sdist_rows}" \
-      --conda-lock-dir "${conda_locks_dir}" \
       ${built_pkg_fetch_args[@]+"${built_pkg_fetch_args[@]}"} \
       "${stage_env_args[@]}"
 
@@ -632,151 +620,8 @@ case "${subcmd}" in
 
     ensure_docker_image "${runtime_image}"
 
-    # C295: Rebuild EVERY locked PyPI sdist fresh inside a throwaway `provisioner` container
-    # (`--cache-dir` mounted `:ro`, fresh `/out:rw` inside `tmp_work`, `/tmp/cc-bin` target-prefix
-    # GCC wrappers + `/opt/build/bin` + system paths + `${prefix}/bin` at end of `PATH`, KF35).
-    if [[ -s "${sdist_rows}" ]]; then
-      ensure_docker_image "${provisioner_image}"
-      uid_gid="$(caller_uid_gid)"
-      set_docker_loopback_args
-      sdist_outs_dir="${tmp_work}/sdist-outs"
-      mkdir -p -- "${sdist_outs_dir}"
-
-      # Extract & materialize each sdist env's conda-only prefix via `inflexa-pkg extract` + `materialize`.
-      while IFS= read -r senv; do
-        [[ -z "${senv}" ]] && continue
-        case "${senv}" in
-          default) sc_pref="/opt/env" ;;
-          tools) sc_pref="/opt/tools" ;;
-          *) sc_pref="/opt/${senv}" ;;
-        esac
-        sdist_conda_cache="${tmp_work}/sdist-pkg-cache-${senv}"
-        run_inflexa_pkg_extract "${runtime_image}" "${inflexa_pkg_bin}" \
-          --ro "${conda_locks_dir}" --ro "${cache_abs}" --ro "${run_archives}" --out "${sdist_conda_cache}" -- \
-          --lock "${conda_locks_dir}/conda-only-${senv}.lock" \
-          --archives-dir "${cache_abs}" \
-          --archives-dir "${run_archives}" \
-          --platform "${platform}" \
-          --env "${senv}" \
-          > "${tmp_work}/sdist-ext-${senv}.json"
-        "${catalog_bin}" check-gate-json --kind extract --path "${tmp_work}/sdist-ext-${senv}.json"
-
-        run_runtime_materialize "${runtime_image}" "${sdist_conda_cache}" "/pkg-cache" \
-          "${conda_locks_dir}/conda-only-${senv}.lock" "${senv}" \
-          "${tmp_work}/sdist-conda-${senv}" "${sc_pref}" "${platform}" \
-          "${tmp_work}/sdist-mat-${senv}.json" \
-          ${bin_mount[@]+"${bin_mount[@]}"}
-      done < <(cut -f1 "${sdist_rows}" | LC_ALL=C sort -u)
-
-      while IFS=$'\t' read -r senv sc_pref sname sver sdist_store sdist_rel sdist_sha spy_ver sglibc; do
-        [[ -z "${senv}" ]] && continue
-        case "${sdist_store}" in
-          cache) sdist_container_path="/cache/${sdist_rel}" ;;
-          run-archives) sdist_container_path="/run-archives/${sdist_rel}" ;;
-          *)
-            echo "error: unknown sdist archive store '${sdist_store}' for ${sname}==${sver}" >&2
-            exit 1
-            ;;
-        esac
-        echo "gate.sh catalog: building PyPI sdist ${sname}==${sver} (${senv}) fresh in throwaway provisioner"
-        item_out="${sdist_outs_dir}/${senv}/${sdist_sha}"
-        mkdir -p -- "${item_out}"
-        chmod 0755 "${item_out}"
-        if [[ "$(id -u)" -eq 0 ]]; then
-          chown -R "${uid_gid}" "${item_out}" 2>/dev/null || true
-        fi
-        docker run --rm \
-          --user "${uid_gid}" \
-          --cap-drop ALL \
-          --security-opt no-new-privileges \
-          "${COMPILER_DOCKER_ARGS[@]}" \
-          "${DOCKER_LOOPBACK_ARGS[@]}" \
-          -e HOME=/tmp/home \
-          -e TMPDIR=/tmp/work \
-          -e UV_CACHE_DIR=/tmp/uv-cache \
-          -e LC_ALL=C \
-          -v "${cache_abs}:/cache:ro" \
-          -v "${run_archives}:/run-archives:ro" \
-          -v "${tmp_work}/sdist-pkg-cache-${senv}:/pkg-cache:ro" \
-          -v "${tmp_work}/sdist-conda-${senv}:${sc_pref}:ro" \
-          -v "${item_out}:/out:rw" \
-          "${provisioner_image}" \
-          /bin/bash -euo pipefail -c '
-            prefix="$1"
-            sdist_path="$2"
-            umask 022
-            mkdir -p /tmp/home /tmp/work /tmp/uv-cache /tmp/cc-bin
-            # conda-gcc-specs in /opt/build injects `-rpath /opt/build/lib` into every
-            # linked ELF via conda.specs; rewrite it to the target runtime prefix so
-            # compiled PyPI extensions carry clean in-prefix DT_RPATH and pass elf-audit.
-            conda_specs="$(find /opt/build/lib/gcc -name conda.specs -print -quit)"
-            if [[ -z "${conda_specs}" || ! -f "${conda_specs}" ]]; then
-              echo "error: conda.specs not found under /opt/build/lib/gcc" >&2
-              exit 1
-            fi
-            specs_body="$(<"${conda_specs}")"
-            printf "%s\n" "${specs_body//\/opt\/build\/lib/${prefix}/lib}" > /tmp/target.specs
-            for tool_path in /opt/build/bin/cc /opt/build/bin/gcc /opt/build/bin/c++ \
-              /opt/build/bin/g++ /opt/build/bin/gfortran \
-              /opt/build/bin/*-conda-linux-gnu-cc /opt/build/bin/*-conda-linux-gnu-gcc \
-              /opt/build/bin/*-conda-linux-gnu-c++ /opt/build/bin/*-conda-linux-gnu-g++ \
-              /opt/build/bin/*-conda-linux-gnu-gfortran; do
-              [[ -x "${tool_path}" ]] || continue
-              tool_name="$(basename "${tool_path}")"
-              cat > "/tmp/cc-bin/${tool_name}" <<WRAP
-#!/bin/sh
-exec "${tool_path}" -specs=/tmp/target.specs "\$@"
-WRAP
-              chmod 0755 "/tmp/cc-bin/${tool_name}"
-            done
-            # KF35: Append `${prefix}/bin` at the end of PATH so sdists like rpy2_rinterface
-            # (`R`) and pybigwig (`curl-config`) find target-prefix tools without shadowing compilers.
-            export PATH="/tmp/cc-bin:/opt/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${prefix}/bin"
-            export CC=/tmp/cc-bin/gcc
-            export CXX=/tmp/cc-bin/g++
-            export FC=/tmp/cc-bin/gfortran
-            export CPPFLAGS="-I${prefix}/include"
-            export LDFLAGS="-L${prefix}/lib"
-            /opt/build/bin/uv build \
-              --wheel \
-              --python "${prefix}/bin/python" \
-              --no-python-downloads \
-              --out-dir /out \
-              "${sdist_path}"
-            chmod 0644 /out/*.whl 2>/dev/null || true
-          ' -- "${sc_pref}" "${sdist_container_path}"
-
-        # Rule 5 & KF36 & KF46 & C305: Validate PEP 427/503/440/425 wheel filename via `inflexa-catalog verify-built-wheel` (delegating to `inflexa-pkg::materialize::pypi`).
-        py_ver_args=()
-        if [[ -n "${spy_ver}" && "${spy_ver}" != "-" ]]; then
-          py_ver_args=(--python-version "${spy_ver}")
-        fi
-        whl_path="$("${catalog_bin}" verify-built-wheel \
-          --out-dir "${item_out}" \
-          --name "${sname}" \
-          --version "${sver}" \
-          --platform "${platform}" \
-          --glibc "${sglibc:-2.28}" \
-          ${py_ver_args[@]+"${py_ver_args[@]}"})"
-
-        # Rule 1: Validate emitted `.whl` contents (`METADATA`, `WHEEL` tags, `RECORD` SHA-256)
-        # via `inflexa-pkg extract --archive`. Never persist into `<cache-dir>` (C295).
-        whl_verify_dir="${tmp_work}/verify-whl-${senv}-${sdist_sha}"
-        run_inflexa_pkg_extract "${runtime_image}" "${inflexa_pkg_bin}" \
-          --ro "$(dirname "${whl_path}")" --out "${whl_verify_dir}" -- \
-          --archive "${whl_path}" \
-          --platform "${platform}" \
-          > "${tmp_work}/verify-whl-${senv}-${sdist_sha}.json"
-        "${catalog_bin}" check-gate-json --kind extract --path "${tmp_work}/verify-whl-${senv}-${sdist_sha}.json"
-        rm -rf -- "${whl_verify_dir}"
-
-        printf '%s\n' "${whl_path}" >> "${tmp_work}/env-wheels-${senv}.txt"
-      done < "${sdist_rows}"
-      rm -rf -- "${tmp_work}/sdist-pkg-cache-"* "${tmp_work}/sdist-conda-"*
-    fi
-
     # Rule 1 & KF36: Extract each environment into its own `<staged_cache>/<env>/` directory
-    # solely via `inflexa-pkg extract` so distinct environments never collide on built-wheel stems
+    # solely via `inflexa-pkg extract` so distinct environments never collide on wheel stems
     # while every symlink in `/opt/env` and `/opt/tools` resolves inside `/pkg-cache`.
     staged_cache="${tmp_work}/pkg-cache"
     mkdir -p -- "${staged_cache}"
@@ -788,24 +633,14 @@ WRAP
     declare -a env_host_pairs=()
 
     for e in "${envs[@]}"; do
-      env_wheel_flags=()
-      env_wheel_ro=()
-      if [[ -f "${tmp_work}/env-wheels-${e}.txt" ]]; then
-        while IFS= read -r wpath; do
-          [[ -z "${wpath}" ]] && continue
-          env_wheel_flags+=(--wheel "${wpath}")
-          env_wheel_ro+=(--ro "$(dirname "${wpath}")")
-        done < "${tmp_work}/env-wheels-${e}.txt"
-      fi
       run_inflexa_pkg_extract "${runtime_image}" "${inflexa_pkg_bin}" \
-        --ro "${lock_in_dir}" --ro "${cache_abs}" --ro "${run_archives}" ${env_wheel_ro[@]+"${env_wheel_ro[@]}"} \
+        --ro "${lock_in_dir}" --ro "${cache_abs}" --ro "${run_archives}" \
         --out "${staged_cache}/${e}" -- \
         --lock "${lock_copy}" \
         --archives-dir "${cache_abs}" \
         --archives-dir "${run_archives}" \
         --platform "${platform}" \
         --env "${e}" \
-        ${env_wheel_flags[@]+"${env_wheel_flags[@]}"} \
         > "${gate_out}/extract-${e}.json"
       "${catalog_bin}" check-gate-json --kind extract --path "${gate_out}/extract-${e}.json"
 

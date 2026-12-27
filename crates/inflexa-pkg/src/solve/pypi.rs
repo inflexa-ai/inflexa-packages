@@ -1877,6 +1877,7 @@ mod tests {
         let lock = crate::lockfile::read_lockfile(&path).expect("pixi.lock");
         let mut compared = 0;
         let mut wrong = BTreeSet::new();
+        let mut by_manifest = BTreeSet::new();
         for platform in lock.platforms() {
             let (conda, _) =
                 crate::lockfile::extract_env_records(&lock, "default", platform.subdir())
@@ -1888,6 +1889,10 @@ mod tests {
                 }
                 compared += 1;
                 let conda_name = record.package_record.name.as_normalized();
+                if ["tbb", "tcm"].contains(&conda_name) {
+                    let subdir = platform.subdir();
+                    by_manifest.insert(format!("{subdir} {conda_name}: {}", of_lock.join(" ")));
+                }
                 let own = PackageName::from_str(conda_name).map(|name| name.to_string());
                 let of_list = names(&record);
                 let is_missing = of_lock.iter().any(|name| !of_list.contains(name));
@@ -1907,5 +1912,12 @@ mod tests {
             wrong, expected,
             "run `inflexa-catalog conda-names`, and remove a package from `expected` when it has a row now"
         );
+        let expected = [
+            "linux-64 tbb: tbb",
+            "linux-64 tcm: tcmlib",
+            "linux-aarch64 tbb: tbb",
+            "linux-aarch64 tcm: tcmlib",
+        ];
+        assert_eq!(by_manifest, BTreeSet::from(expected.map(String::from)));
     }
 }

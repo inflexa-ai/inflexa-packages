@@ -247,8 +247,6 @@ build:
     EOF
     printf '#!/bin/sh\necho "usage: dag-exit255"\nexit 255\n' > "$PREFIX/bin/dag-exit255"
     chmod 0755 "$PREFIX/bin/dag-exit255"
-    printf '#!/bin/sh\necho "prefix-tool-ok"\n' > "$PREFIX/bin/dag-prefix-tool"
-    chmod 0755 "$PREFIX/bin/dag-prefix-tool"
     printf 'non-executable data file in bin\n' > "$PREFIX/bin/dag-nonexec"
     chmod 0644 "$PREFIX/bin/dag-nonexec"
     # Large >10% prefix-placeholder file (200 KiB) to prove placeholder copies do NOT fail #33 10% gate.
@@ -1338,26 +1336,62 @@ if grep -q "these checks have no result" "${tmp_root}/bad-checks.log"; then
 fi
 grep -q -- "load-check --json --jobs 4 " "${docker_log_dir}/args"
 
-echo "=== [4/7] Offline runtime catalog gate: conda + PyPI wheel + pure & native C-extension sdists + ldd Q6 + #33 10% bound (D4, D5, Q1, Q5, Q6, KF25, C288) ==="
+echo "=== [4/7] Offline runtime catalog gate: conda + pure & native PyPI wheels + ldd Q6 + #33 10% bound (D4, D5, Q1, Q5, Q6, C288) ==="
 # Create a local PyPI PEP 503 index serving:
 #   1) pure wheel (`fixwheel-1.0.0-py3-none-any.whl`)
-#   2) pure sdist (`fixsdist-1.0.0.tar.gz`)
-#   3) native C-extension sdist (`fixcsdist-1.0.0.tar.gz`) compiled with `/opt/build/bin/gcc`
-#      against `/opt/env/include/python3.12/Python.h` inside ephemeral `provisioner` (KF25)
-#      AND invoking `dag-prefix-tool` from `${prefix}/bin` on `PATH` (KF35)!
-# Uses `shutil.make_archive(..., "zip", ...)` and `/usr/bin/tar -czf` (zero `tarfile`/`zipfile`, C293 Rule 1).
+#   2) native wheel (`fixnative-1.0.0-cp312-cp312-manylinux_2_28_<arch>.whl`)
+# Uses `shutil.make_archive(..., "zip", ...)` (zero `zipfile`, C293 Rule 1).
 pypi_idx="${tmp_root}/local-pypi"
-mkdir -p "${pypi_idx}/simple/fixwheel" "${pypi_idx}/simple/fixsdist" "${pypi_idx}/simple/fixcsdist" "${pypi_idx}/files"
-python3 -I - "${pypi_idx}" <<'PY'
+native_out="${tmp_root}/fixnative"
+mkdir -p "${pypi_idx}/simple/fixwheel" "${pypi_idx}/simple/fixnative" "${pypi_idx}/files" "${native_out}"
+# The toolchain has no `Python.h`, thus the file declares the part of the stable ABI that it uses.
+cat > "${native_out}/native.c" <<'EOF'
+struct module_def {
+    long refcount;
+    void *type, *init;
+    long index;
+    void *copy;
+    const char *name, *doc;
+    long size;
+    void *methods, *slots, *traverse, *clear, *free;
+};
+static struct module_def def = {.refcount = 1, .name = "_native", .size = -1};
+
+extern int dag_base_value(void);
+extern void *PyModule_Create2(struct module_def *, int);
+
+void *PyInit__native(void) {
+    return dag_base_value() == 42 ? PyModule_Create2(&def, 1013) : 0;
+}
+EOF
+# Without a search path of its own, the library finds `libdagbase.so.1` only through the `DT_RPATH`
+# of `python`. The plugin has a row in the exceptions file.
+docker run --rm \
+  --network none \
+  --user "$(caller_uid_gid)" \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  -v "${native_out}:/work:rw" \
+  --workdir /work \
+  "${provisioner_image}" \
+  /bin/bash -euo pipefail -c '
+    export PATH=/opt/build/bin:/usr/bin:/bin
+    cc -shared -fPIC native.c -o native.so
+    patchelf --remove-rpath --add-needed libdagbase.so.1 native.so
+    patchelf --replace-needed libdagbase.so.1 libabsent_plugin.so.1 --output plugin.so native.so
+  '
+python3 -I - "${pypi_idx}" "${native_out}" "${native_platform}" <<'PY'
 import base64
 import hashlib
 import os
 import shutil
-import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-root = Path(__import__("sys").argv[1])
+root = Path(sys.argv[1])
+native_out = Path(sys.argv[2])
+arch = {"linux-64": "x86_64", "linux-aarch64": "aarch64"}[sys.argv[3]]
 files_dir = root / "files"
 
 def pack_wheel_from_entries(out_whl: Path, entries: list[tuple[str, bytes, int]], dist_info: str) -> None:
@@ -1380,16 +1414,6 @@ def pack_wheel_from_entries(out_whl: Path, entries: list[tuple[str, bytes, int]]
         zip_path = Path(shutil.make_archive(str(base), "zip", root_dir=stage))
         shutil.move(str(zip_path), str(out_whl))
 
-def pack_tar_gz(out_tgz: Path, top_dir: str, entries: list[tuple[str, bytes]]) -> None:
-    with tempfile.TemporaryDirectory() as td:
-        base = Path(td)
-        for rel, data in entries:
-            p = base / top_dir / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-        env = dict(os.environ, COPYFILE_DISABLE="1")
-        subprocess.check_call(["tar", "--format=ustar", "-C", str(base), "-czf", str(out_tgz), top_dir], env=env)
-
 # 1) Pure Python wheel: fixwheel-1.0.0-py3-none-any.whl
 whl_path = files_dir / "fixwheel-1.0.0-py3-none-any.whl"
 meta = "Metadata-Version: 2.1\nName: fixwheel\nVersion: 1.0.0\n"
@@ -1408,184 +1432,34 @@ pack_wheel_from_entries(
 )
 whl_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
 
-# 2) Pure Python sdist with in-tree PEP 517 backend (zero network build deps)
-sdist_path = files_dir / "fixsdist-1.0.0.tar.gz"
-pyproject = (
-    '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
-    '[project]\nname = "fixsdist"\nversion = "1.0.0"\n'
-)
-backend_py = '''
-import base64, hashlib, os, shutil, tempfile
-from pathlib import Path
-
-def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    fname = "fixsdist-1.0.0-py3-none-any.whl"
-    out = Path(wheel_directory) / fname
-    meta = b"Metadata-Version: 2.1\\nName: fixsdist\\nVersion: 1.0.0\\n"
-    whl = b"Wheel-Version: 1.0\\nGenerator: in-tree\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"
-    init = b"SDIST_OK = True\\n"
-    entries = [
-        ("fixsdist/__init__.py", init),
-        ("fixsdist-1.0.0.dist-info/METADATA", meta),
-        ("fixsdist-1.0.0.dist-info/WHEEL", whl),
-    ]
-    with tempfile.TemporaryDirectory() as td:
-        stage = Path(td) / "stage"
-        recs = []
-        for name, data in entries:
-            p = stage / name
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-            os.chmod(p, 0o644)
-            h = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-            recs.append(f"{name},sha256={h},{len(data)}")
-        recs.append("fixsdist-1.0.0.dist-info/RECORD,,")
-        (stage / "fixsdist-1.0.0.dist-info/RECORD").write_text("\\n".join(recs) + "\\n", encoding="utf-8")
-        zp = shutil.make_archive(str(Path(td) / "w"), "zip", root_dir=stage)
-        shutil.move(zp, str(out))
-    return fname
-'''
-pkg_info = "Metadata-Version: 2.1\nName: fixsdist\nVersion: 1.0.0\n"
-pack_tar_gz(
-    sdist_path,
-    "fixsdist-1.0.0",
+# 2) Native wheel: the import fails when `python` does not find `libdagbase.so.1`.
+native_tag = f"cp312-cp312-manylinux_2_28_{arch}"
+native_path = files_dir / f"fixnative-1.0.0-{native_tag}.whl"
+native_meta = "Metadata-Version: 2.1\nName: fixnative\nVersion: 1.0.0\n"
+native_wheel_txt = f"Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: false\nTag: {native_tag}\n"
+pack_wheel_from_entries(
+    native_path,
     [
-        ("PKG-INFO", pkg_info.encode()),
-        ("pyproject.toml", pyproject.encode()),
-        ("backend.py", backend_py.encode()),
+        ("fixnative/__init__.py", b"from . import _native\n", 0o644),
+        (f"fixnative/_native.cpython-312-{arch}-linux-gnu.so", (native_out / "native.so").read_bytes(), 0o755),
+        ("fixnative/plugins/libfixplugin.so", (native_out / "plugin.so").read_bytes(), 0o755),
+        ("fixnative-1.0.0.dist-info/METADATA", native_meta.encode(), 0o644),
+        ("fixnative-1.0.0.dist-info/WHEEL", native_wheel_txt.encode(), 0o644),
     ],
+    "fixnative-1.0.0.dist-info",
 )
-sdist_sha = hashlib.sha256(sdist_path.read_bytes()).hexdigest()
-
-# 3) Native C-extension PyPI sdist (`fixcsdist`, KF25 + KF35): invokes `dag-prefix-tool` from
-# `${prefix}/bin` on `PATH` and compiles `_native` against `Python.h` using `/opt/build/bin/gcc`.
-csdist_path = files_dir / "fixcsdist-1.0.0.tar.gz"
-c_pyproject = (
-    '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
-    '[project]\nname = "fixcsdist"\nversion = "1.0.0"\n'
-)
-c_src = '''\
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
-
-extern int dag_base_value(void);
-
-static PyObject *add_one(PyObject *self, PyObject *args) {
-    long x = 0;
-    if (!PyArg_ParseTuple(args, "l", &x)) {
-        return NULL;
-    }
-    return PyLong_FromLong(x + dag_base_value() - 41);
-}
-
-static PyMethodDef Methods[] = {
-    {"add_one", add_one, METH_VARARGS, "Return x + 1."},
-    {NULL, NULL, 0, NULL}
-};
-
-static struct PyModuleDef moduledef = {
-    PyModuleDef_HEAD_INIT, "_native", NULL, -1, Methods
-};
-
-PyMODINIT_FUNC PyInit__native(void) {
-    return PyModule_Create(&moduledef);
-}
-'''
-c_backend_py = '''
-import base64, hashlib, os, platform, resource, shutil, subprocess, sys, sysconfig, tempfile
-from pathlib import Path
-
-def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    hard_stack = resource.getrlimit(resource.RLIMIT_STACK)[1]
-    assert hard_stack == 64 * 1024 * 1024, f"hard stack limit {hard_stack}"
-    # KF35: Verify target-prefix `${prefix}/bin` tool is callable on PATH during sdist builds!
-    tool_out = subprocess.check_output(["dag-prefix-tool"], text=True).strip()
-    assert tool_out == "prefix-tool-ok", f"unexpected dag-prefix-tool output: {tool_out!r}"
-
-    cc = os.environ.get("CC") or "gcc"
-    inc = sysconfig.get_path("include")
-    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    arch = platform.machine().lower()
-    if arch == "amd64":
-        arch = "x86_64"
-    elif arch == "arm64":
-        arch = "aarch64"
-    tag = f"{py_tag}-{py_tag}-linux_{arch}"
-    so_name = f"_native{ext_suffix}"
-    so_path = Path(wheel_directory) / so_name
-    subprocess.check_call([
-        cc, "-shared", "-fPIC", f"-I{inc}", "native.c", "-o", str(so_path),
-    ])
-    # Without a search path of its own, the library finds `libdagbase.so.1` only through the `DT_RPATH`
-    # of `python`. The plugin has a row in the exceptions file.
-    subprocess.check_call([
-        "/opt/build/bin/patchelf", "--remove-rpath", "--add-needed", "libdagbase.so.1", str(so_path),
-    ])
-    so_bytes = so_path.read_bytes()
-    subprocess.check_call([
-        "/opt/build/bin/patchelf", "--replace-needed", "libdagbase.so.1", "libabsent_plugin.so.1", str(so_path),
-    ])
-    plugin_bytes = so_path.read_bytes()
-    so_path.unlink()
-
-    fname = f"fixcsdist-1.0.0-{tag}.whl"
-    out = Path(wheel_directory) / fname
-    meta = b"Metadata-Version: 2.1\\nName: fixcsdist\\nVersion: 1.0.0\\n"
-    whl = (
-        f"Wheel-Version: 1.0\\nGenerator: in-tree-c\\nRoot-Is-Purelib: false\\nTag: {tag}\\n"
-    ).encode()
-    init = b"from ._native import add_one\\nassert add_one(41) == 42\\n"
-    entries = [
-        ("fixcsdist/__init__.py", init, 0o644),
-        (f"fixcsdist/{so_name}", so_bytes, 0o755),
-        ("fixcsdist/plugins/libfixplugin.so", plugin_bytes, 0o755),
-        ("fixcsdist-1.0.0.dist-info/METADATA", meta, 0o644),
-        ("fixcsdist-1.0.0.dist-info/WHEEL", whl, 0o644),
-    ]
-    with tempfile.TemporaryDirectory() as td:
-        stage = Path(td) / "stage"
-        recs = []
-        for name, data, mode in entries:
-            p = stage / name
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-            os.chmod(p, mode)
-            h = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-            recs.append(f"{name},sha256={h},{len(data)}")
-        recs.append("fixcsdist-1.0.0.dist-info/RECORD,,")
-        (stage / "fixcsdist-1.0.0.dist-info/RECORD").write_text("\\n".join(recs) + "\\n", encoding="utf-8")
-        zp = shutil.make_archive(str(Path(td) / "w"), "zip", root_dir=stage)
-        shutil.move(zp, str(out))
-    return fname
-'''
-c_pkg_info = "Metadata-Version: 2.1\nName: fixcsdist\nVersion: 1.0.0\n"
-pack_tar_gz(
-    csdist_path,
-    "fixcsdist-1.0.0",
-    [
-        ("PKG-INFO", c_pkg_info.encode()),
-        ("pyproject.toml", c_pyproject.encode()),
-        ("backend.py", c_backend_py.encode()),
-        ("native.c", c_src.encode()),
-    ],
-)
-csdist_sha = hashlib.sha256(csdist_path.read_bytes()).hexdigest()
+native_sha = hashlib.sha256(native_path.read_bytes()).hexdigest()
 
 (root / "simple" / "index.html").write_text(
-    '<!doctype html><a href="fixwheel/">fixwheel</a><a href="fixsdist/">fixsdist</a><a href="fixcsdist/">fixcsdist</a>\n',
+    '<!doctype html><a href="fixwheel/">fixwheel</a><a href="fixnative/">fixnative</a>\n',
     encoding="utf-8",
 )
 (root / "simple" / "fixwheel" / "index.html").write_text(
     f'<!doctype html><a href="../../files/{whl_path.name}#sha256={whl_sha}">{whl_path.name}</a>\n',
     encoding="utf-8",
 )
-(root / "simple" / "fixsdist" / "index.html").write_text(
-    f'<!doctype html><a href="../../files/{sdist_path.name}#sha256={sdist_sha}">{sdist_path.name}</a>\n',
-    encoding="utf-8",
-)
-(root / "simple" / "fixcsdist" / "index.html").write_text(
-    f'<!doctype html><a href="../../files/{csdist_path.name}#sha256={csdist_sha}">{csdist_path.name}</a>\n',
+(root / "simple" / "fixnative" / "index.html").write_text(
+    f'<!doctype html><a href="../../files/{native_path.name}#sha256={native_sha}">{native_path.name}</a>\n',
     encoding="utf-8",
 )
 PY
@@ -1629,8 +1503,7 @@ dag-top = "==1.0.0"
 
 [pypi-dependencies]
 fixwheel = "==1.0.0"
-fixsdist = "==1.0.0"
-fixcsdist = "==1.0.0"
+fixnative = "==1.0.0"
 
 [feature.tools.dependencies]
 dag-base = "==1.0.0"
@@ -1671,15 +1544,16 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   mv "${cat_work}/pixi.lock.host" "${cat_work}/pixi.lock"
 fi
 
-# KF56 / CF54 proof: rewrite `fixsdist` to a local `file://` URL while keeping `fixcsdist` on HTTP,
+# KF56 / CF54 proof: rewrite `fixwheel` to a local `file://` URL while keeping `fixnative` on HTTP,
 # so `gate.sh catalog` simultaneously exercises BOTH stores (`run-archives` via `/run-archives:ro`
-# and `cache` via `/cache:ro`) and NEVER persists the local `file://` sdist into `${pixi_cache}/pypi/`!
-local_sdist_sha="$(sha256_of "${pypi_idx}/files/fixsdist-1.0.0.tar.gz")"
-http_csdist_sha="$(sha256_of "${pypi_idx}/files/fixcsdist-1.0.0.tar.gz")"
-rm -f -- "${pixi_cache}/pypi/${local_sdist_sha}.tar.gz"
-sed "s|http://127\.0\.0\.1:${pypi_port}/files/fixsdist-1\.0\.0\.tar\.gz|file://${pypi_idx}/files/fixsdist-1.0.0.tar.gz|g" \
+# and `cache` via `/cache:ro`) and NEVER persists the local `file://` wheel into `${pixi_cache}/pypi/`!
+local_wheel_sha="$(sha256_of "${pypi_idx}/files/fixwheel-1.0.0-py3-none-any.whl")"
+http_wheel_sha="$(sha256_of "${pypi_idx}/files/fixnative-1.0.0-"*.whl)"
+rm -f -- "${pixi_cache}/pypi/${local_wheel_sha}.whl"
+sed "s|http://127\.0\.0\.1:${pypi_port}/files/fixwheel-|file://${pypi_idx}/files/fixwheel-|g" \
   "${cat_work}/pixi.lock" > "${cat_work}/pixi.lock.loc"
 mv "${cat_work}/pixi.lock.loc" "${cat_work}/pixi.lock"
+grep -qF "file://${pypi_idx}/files/fixwheel-" "${cat_work}/pixi.lock"
 
 # CF16 proof: remove `conda-channel` from the HTTP server AND clear `pixi_cache/conda` for our
 # freshly built archives so `gate.sh catalog` MUST resolve `dag-base`/`dag-mid`/`dag-top`
@@ -1696,8 +1570,8 @@ cat > "${catalog_rows}" <<EOF
 check = "elf-audit"
 platform = "${native_platform}"
 prefix = "/opt/env"
-package = "fixcsdist"
-file = "lib/python3.12/site-packages/fixcsdist/plugins/libfixplugin.so"
+package = "fixnative"
+file = "lib/python3.12/site-packages/fixnative/plugins/libfixplugin.so"
 failure = "unresolved DT_NEEDED \`libabsent_plugin.so.1\` (not found in prefix RPATH/RUNPATH or glibc floor)"
 reason = "Fixture"
 
@@ -1711,10 +1585,8 @@ failure = "exited with status 1: fixbroken: fixture"
 reason = "Fixture"
 EOF
 
-# Run 1: compiles local `file://` pure `fixsdist` (from `/run-archives:ro`, KF56/CF54) AND HTTP
-# native C-extension `fixcsdist` (from `/cache:ro`, calling `dag-prefix-tool` from `${prefix}/bin`,
-# KF35) fresh in throwaway `provisioner`, validates via `verify-built-wheel` and `inflexa-pkg extract`,
-# and checks links/ELF/ldd/load-check (zero `built-wheels/`, C295)!
+# Run 1: takes the local `file://` `fixwheel` from `/run-archives:ro` (KF56/CF54) and the HTTP `fixnative`
+# from `/cache:ro`, and checks links/ELF/ldd/load-check.
 bash "${SCRIPT_DIR}/gate.sh" catalog \
   --lock "${cat_work}/pixi.lock" \
   --exceptions "${catalog_rows}" \
@@ -1724,13 +1596,12 @@ bash "${SCRIPT_DIR}/gate.sh" catalog \
   --built-channel "http://127.0.0.1:${pypi_port}/conda-channel" \
   --manifest "${build1_manifest_sha}:${build1_out}/manifest.sha256" \
   --runtime-image "${runtime_image}" \
-  --provisioner-image "${provisioner_image}" \
   ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
   --out-dir "${tmp_root}/gate-catalog-ok"
 
 # C288 A1 + C295 + CF44 / C301 Point 2 + KF56/CF54 proof: persistent cache holds verified downloaded
 # archives ONLY (zero extracted `pkgs/` or `uv-cache/` trees, zero `built-wheels/`, zero
-# `built-conda/`, zero `tools/`, zero local `file://` sdists, and ZERO handed-off built `.conda`
+# `built-conda/`, zero `tools/`, zero local `file://` wheels, and ZERO handed-off built `.conda`
 # archives persisted in `${pixi_cache}/`!).
 test ! -d "${pixi_cache}/pkgs"
 test ! -d "${pixi_cache}/uv-cache"
@@ -1739,8 +1610,8 @@ test ! -d "${pixi_cache}/built-conda"
 test ! -d "${pixi_cache}/tools"
 test -d "${pixi_cache}/conda"
 test -d "${pixi_cache}/pypi"
-test -f "${pixi_cache}/pypi/${http_csdist_sha}.tar.gz"
-test ! -e "${pixi_cache}/pypi/${local_sdist_sha}.tar.gz"
+test -f "${pixi_cache}/pypi/${http_wheel_sha}.whl"
+test ! -e "${pixi_cache}/pypi/${local_wheel_sha}.whl"
 while IFS= read -r line; do
   [[ -z "${line}" ]] && continue
   b_sha="$(awk '{print $1}' <<<"${line}")"
@@ -2009,7 +1880,7 @@ assert cl_doc["ok"] is True and cl_doc["symlinks_checked"] > 0, cl_doc
 ea_doc = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
 assert ea_doc["schema"] == 1 and ea_doc["outcome"] == "passed", ea_doc
 assert [f["file"] for p in ea_doc["prefixes"] for f in p["accepted"]] == [
-    "lib/python3.12/site-packages/fixcsdist/plugins/libfixplugin.so"
+    "lib/python3.12/site-packages/fixnative/plugins/libfixplugin.so"
 ], ea_doc
 assert all(isinstance(p.get("elf_files"), list) and len(p["elf_files"]) >= p["elf_files_audited"] for p in ea_doc["prefixes"]), ea_doc
 assert any(ef["file"] == "bin/dag-top" and ef["kind"] == "executable" and ef["dynamic"] is True for p in ea_doc["prefixes"] for ef in p["elf_files"]), ea_doc

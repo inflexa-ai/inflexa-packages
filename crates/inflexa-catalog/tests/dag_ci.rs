@@ -7,7 +7,7 @@ use inflexa_catalog::cache_prep::{
     BuiltCondaResult, FailureStatus, RecipeFailure, check_build_complete, check_built_environments,
     check_gate_json, check_local_lock, check_smoke_lock, collect_wave, eval_recipe_condition,
     fetch_locked_archives, find_built_conda, prepare_recipes_with_r_source_cache, skipped_recipes,
-    verify_built_conda, verify_built_wheel,
+    verify_built_conda,
 };
 use inflexa_catalog::conda_names::{CondaNamesSource, write_conda_names};
 use inflexa_catalog::dag_common::{
@@ -18,9 +18,7 @@ use inflexa_catalog::dag_common::{
 use inflexa_catalog::dag_plan::{
     BuildOrder, check_plan_dir, compute_plan, load_recipes, read_build_order, write_plan_outputs,
 };
-use inflexa_catalog::lock::{
-    RuntimePackage, gate_exceptions, gate_requirements, write_lock_channel,
-};
+use inflexa_catalog::lock::{RuntimePackage, gate_requirements, write_lock_channel};
 use inflexa_catalog::manifest::{
     parse_archive_entry, parse_manifest_line, select_smoke_target, verify_manifests, write_manifest,
 };
@@ -1074,50 +1072,7 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
         "CF55: check_build_complete must emit reconciled status=published digest"
     );
 
-    // 4. verify_built_wheel (KF36 via inflexa_pkg::materialize::pypi single reader)
-    let whl_out = tmp.path().join("whl-out");
-    fs::create_dir_all(&whl_out).expect("mkdir whl-out");
-    let good_whl = whl_out.join("fixcsdist-1.0.0-cp312-cp312-linux_x86_64.whl");
-    fs::write(&good_whl, b"PK").expect("write whl");
-    verify_built_wheel(
-        &whl_out,
-        "fixcsdist",
-        "1.0.0",
-        "linux-64",
-        Some((3, 12)),
-        (2, 28),
-    )
-    .expect("matching wheel passes KF36");
-    let err_arch = verify_built_wheel(
-        &whl_out,
-        "fixcsdist",
-        "1.0.0",
-        "linux-aarch64",
-        Some((3, 12)),
-        (2, 28),
-    )
-    .expect_err("wrong arch must fail KF36");
-    assert!(
-        err_arch
-            .to_string()
-            .contains("does not fit `linux-aarch64`"),
-        "KF36 wrong arch err: {err_arch}"
-    );
-    let err_abi = verify_built_wheel(
-        &whl_out,
-        "fixcsdist",
-        "1.0.0",
-        "linux-64",
-        Some((3, 11)),
-        (2, 28),
-    )
-    .expect_err("wrong python ABI must fail KF36");
-    assert!(
-        err_abi.to_string().contains("with Python 3.11"),
-        "KF36 wrong abi err: {err_abi}"
-    );
-
-    // 5. fetch_locked_archives stages handed-off built & local archives ONLY in ephemeral
+    // 4. fetch_locked_archives stages handed-off built & local archives ONLY in ephemeral
     //    `run_archives_dir` (NEVER in persistent `cache_dir/conda/`, CF44/C301 Point 2), and
     //    scopes substitution strictly to `--built-channel` (CF47, never across `conda-forge`)!
     let built_dir = tmp.path().join("built-pkgs");
@@ -1138,10 +1093,13 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
     )
     .expect("write colliding built file");
 
-    let sdist_bytes = b"SDIST_TAR_BYTES".to_vec();
-    let sdist_sha = sha256_bytes(&sdist_bytes);
+    let wheel_bytes = b"WHEEL_BYTES".to_vec();
+    let wheel_sha = sha256_bytes(&wheel_bytes);
     let mut pypi_routes = BTreeMap::new();
-    pypi_routes.insert("/fixsdist-1.0.0.tar.gz".to_string(), (200, sdist_bytes));
+    pypi_routes.insert(
+        "/fixwheel-1.0.0-py3-none-any.whl".to_string(),
+        (200, wheel_bytes),
+    );
     pypi_routes.insert(
         "/conda-forge/linux-64/sharedname-1.0.0-h0_0.conda".to_string(),
         (200, cf_bytes),
@@ -1152,16 +1110,13 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
     fs::write(
         &fetch_lock,
         format!(
-            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: https://packages.inflexa.dev\n    - url: http://127.0.0.1:{pport}/conda-forge\n    packages:\n      linux-64:\n      - conda: https://packages.inflexa.dev/linux-64/python-3.12.0-h0_0.conda\n      - conda: http://127.0.0.1:{pport}/conda-forge/linux-64/sharedname-1.0.0-h0_0.conda\n      - pypi: http://127.0.0.1:{pport}/fixsdist-1.0.0.tar.gz\npackages:\n- conda: https://packages.inflexa.dev/linux-64/python-3.12.0-h0_0.conda\n  sha256: {conda_sha}\n- conda: http://127.0.0.1:{pport}/conda-forge/linux-64/sharedname-1.0.0-h0_0.conda\n  sha256: {cf_sha}\n- pypi: http://127.0.0.1:{pport}/fixsdist-1.0.0.tar.gz\n  name: fixsdist\n  version: 1.0.0\n  sha256: {sdist_sha}\n"
+            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: https://packages.inflexa.dev\n    - url: http://127.0.0.1:{pport}/conda-forge\n    packages:\n      linux-64:\n      - conda: https://packages.inflexa.dev/linux-64/python-3.12.0-h0_0.conda\n      - conda: http://127.0.0.1:{pport}/conda-forge/linux-64/sharedname-1.0.0-h0_0.conda\n      - pypi: http://127.0.0.1:{pport}/fixwheel-1.0.0-py3-none-any.whl\npackages:\n- conda: https://packages.inflexa.dev/linux-64/python-3.12.0-h0_0.conda\n  sha256: {conda_sha}\n- conda: http://127.0.0.1:{pport}/conda-forge/linux-64/sharedname-1.0.0-h0_0.conda\n  sha256: {cf_sha}\n- pypi: http://127.0.0.1:{pport}/fixwheel-1.0.0-py3-none-any.whl\n  name: fixwheel\n  version: 1.0.0\n  sha256: {wheel_sha}\n"
         ),
     )
     .expect("write fetch.lock");
 
     let fetch_cache_dir = tmp.path().join("fetch-cache");
     let run_archives_dir = tmp.path().join("fetch-run-archives");
-    let sdist_plan_path = tmp.path().join("sdist-plan.json");
-    let sdist_rows_path = tmp.path().join("sdist-rows.tsv");
-    let conda_locks_dir = tmp.path().join("conda-locks");
 
     // CF47: omitting `--built-channel` with `--built-packages-dir` MUST fail closed.
     let err_cf47 = fetch_locked_archives(
@@ -1173,9 +1128,6 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
         &[],
         std::slice::from_ref(&built_dir),
         &[],
-        Some(&sdist_plan_path),
-        Some(&sdist_rows_path),
-        Some(&conda_locks_dir),
     )
     .await
     .expect_err("CF47: --built-packages-dir without --built-channel must fail");
@@ -1184,7 +1136,7 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
         "CF47 err: {err_cf47}"
     );
 
-    let (cn, pn, sdists) = fetch_locked_archives(
+    let (cn, pn) = fetch_locked_archives(
         &fetch_lock,
         &fetch_cache_dir,
         &run_archives_dir,
@@ -1193,9 +1145,6 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
         &[],
         &[built_dir],
         &["https://packages.inflexa.dev".to_string()],
-        Some(&sdist_plan_path),
-        Some(&sdist_rows_path),
-        Some(&conda_locks_dir),
     )
     .await
     .expect("fetch_locked_archives CF16 + C295 + CF44 + CF47");
@@ -1203,8 +1152,6 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
 
     assert_eq!(cn, 2);
     assert_eq!(pn, 1);
-    assert_eq!(sdists.len(), 1);
-    assert_eq!(sdists[0].py_ver, Some((3, 12)));
     // Built archive goes ONLY to ephemeral run_archives_dir/conda/, NEVER to persistent cache_dir/conda/ (CF44).
     assert!(
         run_archives_dir
@@ -1227,7 +1174,7 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
     );
     assert!(
         fetch_cache_dir
-            .join(format!("pypi/{sdist_sha}.tar.gz"))
+            .join(format!("pypi/{wheel_sha}.whl"))
             .is_file()
     );
     assert!(
@@ -1235,9 +1182,8 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
             && !fetch_cache_dir.join("built-conda").exists(),
         "C295: builder cache must NEVER create built-wheels/ or built-conda/"
     );
-    assert!(conda_locks_dir.join("conda-only-default.lock").is_file());
 
-    // 6. check_gate_json exact 10% boundary & bool rejection (Q5, KF13)
+    // 5. check_gate_json exact 10% boundary & bool rejection (Q5, KF13)
     let mat_json = tmp.path().join("mat.json");
     fs::write(
         &mat_json,
@@ -2138,70 +2084,51 @@ async fn kf50_kf46_kf52_kf53_negative_validation_coverage() {
         "cbc extra err: {err_cbc_ext}"
     );
 
-    // 7. KF46: `py_ver = None` emits `-` sentinel in `sdist-rows.tsv`, and `select_smoke_target`
-    //    emits `-` sentinel for empty sha.
-    // `py_ver = None` in `fetch_locked_archives` emits `-` sentinel before glibc, and local `file://`
-    // conda archives stage strictly in ephemeral `run_archives_dir/conda/` (never `cache_dir/conda/`, CF44).
+    // 7. Local `file://` conda archives stage strictly in ephemeral `run_archives_dir/conda/` (never
+    // `cache_dir/conda/`, CF44), and `select_smoke_target` emits `-` sentinel for empty sha.
     let local_c_bytes = b"LOCAL_FILE_CONDA".to_vec();
     let local_c_sha = sha256_bytes(&local_c_bytes);
-    let local_c_dir = tmp.path().join("nopy-local-chan");
+    let local_c_dir = tmp.path().join("loc-chan");
     fs::create_dir_all(local_c_dir.join("noarch")).expect("mkdir");
     fs::write(
         local_c_dir.join("noarch/loc-1.0.0-h0_0.conda"),
         &local_c_bytes,
     )
     .expect("write loc");
-    let sdist_bytes = b"NO_PY_SDIST".to_vec();
-    let sdist_sha = sha256_bytes(&sdist_bytes);
-    let mut routes = BTreeMap::new();
-    routes.insert("/nopy-1.0.0.tar.gz".to_string(), (200, sdist_bytes));
-    let (nport, nsrv) = spawn_http_server(routes).await;
-    let nopy_lock = tmp.path().join("nopy.lock");
+    let loc_lock = tmp.path().join("loc.lock");
     fs::write(
-        &nopy_lock,
+        &loc_lock,
         format!(
-            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: file:///local-pkgs\n    packages:\n      linux-64:\n      - conda: file:///local-pkgs/noarch/loc-1.0.0-h0_0.conda\n      - pypi: http://127.0.0.1:{nport}/nopy-1.0.0.tar.gz\npackages:\n- conda: file:///local-pkgs/noarch/loc-1.0.0-h0_0.conda\n  subdir: noarch\n  sha256: {local_c_sha}\n- pypi: http://127.0.0.1:{nport}/nopy-1.0.0.tar.gz\n  name: nopy\n  version: 1.0.0\n  sha256: {sdist_sha}\n"
+            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: file:///local-pkgs\n    packages:\n      linux-64:\n      - conda: file:///local-pkgs/noarch/loc-1.0.0-h0_0.conda\npackages:\n- conda: file:///local-pkgs/noarch/loc-1.0.0-h0_0.conda\n  subdir: noarch\n  sha256: {local_c_sha}\n"
         ),
     )
-    .expect("write nopy lock");
-    let nopy_cache = tmp.path().join("nopy-cache");
-    let nopy_run_arc = tmp.path().join("nopy-run-arc");
-    let nopy_rows = tmp.path().join("nopy-rows.tsv");
+    .expect("write loc lock");
+    let loc_conda_cache = tmp.path().join("loc-conda-cache");
+    let loc_run_arc = tmp.path().join("loc-run-arc");
     fetch_locked_archives(
-        &nopy_lock,
-        &nopy_cache,
-        &nopy_run_arc,
+        &loc_lock,
+        &loc_conda_cache,
+        &loc_run_arc,
         &["default".to_string()],
         "linux-64",
         &[("/local-pkgs".to_string(), local_c_dir)],
         &[],
         &[],
-        None,
-        Some(&nopy_rows),
-        Some(&tmp.path().join("nopy-clocks")),
     )
     .await
-    .expect("fetch nopy");
-    nsrv.abort();
+    .expect("fetch loc");
     assert!(
-        nopy_run_arc
+        loc_run_arc
             .join(format!("conda/{local_c_sha}.conda"))
             .is_file(),
         "CF44: local file:// archive must stage in ephemeral run_archives_dir"
     );
     assert!(
-        !nopy_cache
+        !loc_conda_cache
             .join(format!("conda/{local_c_sha}.conda"))
             .exists(),
         "CF44: local file:// archive must NEVER persist in cache_dir/conda/"
     );
-    let r_txt = fs::read_to_string(&nopy_rows).expect("read nopy rows");
-    let r_cols: Vec<&str> = r_txt.trim_end().split('\t').collect();
-    assert_eq!(r_cols.len(), 9, "sdist-rows.tsv: {r_txt:?}");
-    assert_eq!(r_cols[4], "cache", "KF56: HTTP sdist store must be `cache`");
-    assert_eq!(r_cols[7], "-", "KF46: absent py_ver must emit `-` sentinel");
-    assert_eq!(r_cols[8], "2.28", "KF46: glibc column must stay in col 9");
-
     // `select_smoke_target` emits `-` sentinel for empty sha when `--expect-archive` has no manifest.
     let exp_out = tmp.path().join("sm-exp.txt");
     let tgt_out = tmp.path().join("sm-tgt.tsv");
@@ -2261,9 +2188,6 @@ async fn c305_failing_first_regression_probes() {
         &[],
         &[],
         &[],
-        None,
-        None,
-        None,
     )
     .await
     .expect_err("TF21: equal cache-dir and run-archives-dir must fail");
@@ -2281,9 +2205,6 @@ async fn c305_failing_first_regression_probes() {
         &[],
         &[],
         &[],
-        None,
-        None,
-        None,
     )
     .await
     .expect_err("TF21: run-archives-dir inside cache-dir must fail");
@@ -2383,62 +2304,59 @@ async fn c305_failing_first_regression_probes() {
         );
     }
 
-    // 4. KF56 / CF54: local `file://` PyPI sdist stages ONLY in `run_archives_dir/pypi/` and
-    //    records `sdist_store == "run-archives"` in both `SdistBuildEntry` and `sdist-rows.tsv`.
-    let loc_sdist_dir = tmp.path().join("loc-sdist-src");
-    fs::create_dir_all(&loc_sdist_dir).expect("mkdir");
-    let loc_sdist_bytes = b"LOCAL_FILE_SDIST_TAR_GZ";
-    let loc_sdist_sha = sha256_bytes(loc_sdist_bytes);
-    let loc_sdist_file = loc_sdist_dir.join("locpkg-1.0.0.tar.gz");
-    fs::write(&loc_sdist_file, loc_sdist_bytes).expect("write local sdist");
-    let loc_sdist_lock = tmp.path().join("loc-sdist.lock");
-    fs::write(
-        &loc_sdist_lock,
-        format!(
-            "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64:\n      - pypi: file://{}\npackages:\n- pypi: file://{}\n  name: locpkg\n  version: 1.0.0\n  sha256: {loc_sdist_sha}\n",
-            loc_sdist_file.display(),
-            loc_sdist_file.display()
-        ),
-    )
-    .expect("write loc sdist lock");
-    let loc_cache = tmp.path().join("loc-sdist-cache");
-    let loc_run = tmp.path().join("loc-sdist-run");
-    let loc_rows = tmp.path().join("loc-sdist-rows.tsv");
-    let (_, _, loc_sdists) = fetch_locked_archives(
-        &loc_sdist_lock,
-        &loc_cache,
-        &loc_run,
-        &["default".to_string()],
-        "linux-64",
-        &[],
-        &[],
-        &[],
-        None,
-        Some(&loc_rows),
-        Some(&tmp.path().join("loc-sdist-clocks")),
-    )
-    .await
-    .expect("KF56/CF54: local file:// sdist fetch_locked_archives must succeed");
-    assert_eq!(loc_sdists.len(), 1);
-    assert_eq!(loc_sdists[0].sdist_store, "run-archives");
+    // 4. KF56 / CF54: a local `file://` wheel stages ONLY in `run_archives_dir/pypi/`, and a source
+    //    archive is refused before a download.
+    let loc_src = tmp.path().join("loc-wheel-src");
+    fs::create_dir_all(&loc_src).expect("mkdir");
+    let loc_bytes = b"LOCAL_FILE_WHEEL";
+    let loc_sha = sha256_bytes(loc_bytes);
+    let loc_lock = tmp.path().join("loc-wheel.lock");
+    let loc_cache = tmp.path().join("loc-wheel-cache");
+    let loc_run = tmp.path().join("loc-wheel-run");
+    let fetch_local = async |file: &str| {
+        let path = loc_src.join(file);
+        fs::write(&path, loc_bytes).expect("write local archive");
+        let path = path.display();
+        fs::write(
+            &loc_lock,
+            format!(
+                "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64:\n      - pypi: file://{path}\npackages:\n- pypi: file://{path}\n  name: locpkg\n  version: 1.0.0\n  sha256: {loc_sha}\n"
+            ),
+        )
+        .expect("write loc lock");
+        fetch_locked_archives(
+            &loc_lock,
+            &loc_cache,
+            &loc_run,
+            &["default".to_string()],
+            "linux-64",
+            &[],
+            &[],
+            &[],
+        )
+        .await
+    };
+    let err_source = fetch_local("locpkg-1.0.0.tar.gz")
+        .await
+        .expect_err("a source archive must fail");
     assert!(
-        loc_run
-            .join(format!("pypi/{loc_sdist_sha}.tar.gz"))
-            .is_file(),
-        "KF56/CF54: local file:// sdist must stage in run_archives_dir/pypi/"
+        err_source
+            .to_string()
+            .contains("locpkg-1.0.0.tar.gz is not a wheel"),
+        "{err_source}"
+    );
+    assert!(!loc_cache.exists() && !loc_run.exists());
+    let found = fetch_local("locpkg-1.0.0-py3-none-any.whl")
+        .await
+        .expect("KF56/CF54: local file:// wheel");
+    assert_eq!(found, (0, 1));
+    assert!(
+        loc_run.join(format!("pypi/{loc_sha}.whl")).is_file(),
+        "KF56/CF54: local file:// wheel must stage in run_archives_dir/pypi/"
     );
     assert!(
-        !loc_cache
-            .join(format!("pypi/{loc_sdist_sha}.tar.gz"))
-            .exists(),
-        "KF56/CF54: local file:// sdist must NEVER persist in cache_dir/pypi/"
-    );
-    let loc_rows_txt = fs::read_to_string(&loc_rows).expect("read loc rows");
-    let loc_cols: Vec<&str> = loc_rows_txt.trim_end().split('\t').collect();
-    assert_eq!(loc_cols.len(), 9, "loc rows: {loc_rows_txt:?}");
-    assert_eq!(
-        loc_cols[4], "run-archives",
-        "KF56/CF54: sdist-rows.tsv col 5 must report run-archives"
+        !loc_cache.join(format!("pypi/{loc_sha}.whl")).exists(),
+        "KF56/CF54: local file:// wheel must NEVER persist in cache_dir/pypi/"
     );
 
     // 5. CF55: unlocked all-reconciled build hands `manifest-reconciled.sha256` to `verify_manifests`
@@ -2568,9 +2486,6 @@ async fn c314_failing_first_regression_probes() {
         &[],
         &[],
         &[],
-        None,
-        None,
-        None,
     )
     .await
     .expect_err("KF62/CF62: <parent>/absent/../cache/run must be rejected before dir creation");
@@ -2594,9 +2509,6 @@ async fn c314_failing_first_regression_probes() {
         &[],
         &[],
         &[],
-        None,
-        None,
-        None,
     )
     .await
     .expect_err("KF62/CF62: <cache>/absent/.. must be rejected");
@@ -3276,15 +3188,20 @@ fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
             "2.15.0+cpu",
             "torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl",
         ),
-        ("cell2location", "0.1.5", "cell2location-0.1.5.tar.gz"),
-        ("airr", "2.0.0", "airr-2.0.0.tar.gz"),
-        ("sorted-nearest", "0.0.42", "sorted_nearest-0.0.42.tar.gz"),
+        (
+            "cell2location",
+            "0.1.5",
+            "cell2location-0.1.5-py3-none-any.whl",
+        ),
         ("seaborn", "0.13.2", "seaborn-0.13.2-py3-none-any.whl"),
         ("matplotlib", "3.11.2", "matplotlib-3.11.2-py3-none-any.whl"),
         ("latex", "1.0.2", "latex-1.0.2-py3-none-any.whl"),
     ];
-    let mut env = format!("      - conda: {forge}\n");
-    let mut packages = format!("- conda: {forge}\n  sha256: {sha}\n  purls:\n  - pkg:pypi/numpy\n");
+    let ours = "https://packages.inflexa.dev/linux-64/sorted_nearest-0.0.42-py312_0.conda";
+    let mut env = format!("      - conda: {forge}\n      - conda: {ours}\n");
+    let mut packages = format!(
+        "- conda: {forge}\n  sha256: {sha}\n  purls:\n  - pkg:pypi/numpy\n- conda: {ours}\n  sha256: {sha}\n  purls:\n  - pkg:pypi/sorted-nearest\n"
+    );
     for (name, version, file) in files {
         env.push_str(&format!("      - pypi: {pypi}/{file}\n"));
         packages.push_str(&format!(
@@ -3292,7 +3209,7 @@ fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
         ));
         if name == "scvi-tools" {
             packages.push_str(
-                "  requires_dist:\n  - torch>=2\n  - NumPy>=1.21\n  - airr\n  - cell2location\n  - absent ; extra == 'dev'\n  - seaborn ; extra == 'plot'\n",
+                "  requires_dist:\n  - torch>=2\n  - NumPy>=1.21\n  - sorted_nearest\n  - cell2location\n  - absent ; extra == 'dev'\n  - seaborn ; extra == 'plot'\n",
             );
         }
         if name == "matplotlib" {
@@ -3334,20 +3251,9 @@ fn the_package_gate_gets_the_wheels_that_a_built_package_names() {
     };
     assert_eq!(
         gate("cell2location", &["scvi_tools >=1.3.0", "torch >=1.9.0"]),
-        "\"numpy\" = \"*\"\n\n[pypi-dependencies]\n\"latex\" = \"==1.0.2\"\n\"matplotlib\" = \"==3.11.2\"\n\"scvi-tools\" = \"==1.5.3\"\n\"torch\" = { version = \"==2.15.0+cpu\", index = \"https://download.pytorch.org/whl/cpu\" }\n\n[pypi-options]\nno-build = true\n"
+        "\"numpy\" = \"*\"\n\"sorted_nearest\" = \"*\"\n\n[pypi-dependencies]\n\"latex\" = \"==1.0.2\"\n\"matplotlib\" = \"==3.11.2\"\n\"scvi-tools\" = \"==1.5.3\"\n\"torch\" = { version = \"==2.15.0+cpu\", index = \"https://download.pytorch.org/whl/cpu\" }\n\n[pypi-options]\nno-build = true\n"
     );
     assert_eq!(gate("r-demo", &["__glibc >=2.17", "numpy >=2"]), "");
-
-    let exceptions = tmp.path().join("check-exceptions.toml");
-    let row = |package: &str| format!("[[exception]]\npackage = \"{package}\"\n");
-    let rows = [row("sorted-nearest"), row("dag-tool"), row("torch")];
-    fs::write(&exceptions, rows.join("\n")).expect("exceptions");
-    let rows_for = |built: &str| {
-        gate(built, &[]);
-        gate_exceptions(&exceptions, &lock, "linux-64", &tmp.path().join(built)).expect("rows")
-    };
-    assert_eq!(rows_for("sorted_nearest"), rows[1..].join("\n"));
-    assert_eq!(rows_for("dag-tool"), rows.join("\n"));
 }
 
 /// Spec: "A wheel with a local version".
@@ -3377,13 +3283,10 @@ async fn fetch_cache_takes_a_wheel_with_an_encoded_local_version() {
             &[],
             &[],
             &[],
-            None,
-            None,
-            None,
         )
         .await
     };
-    let (_, wheels, _) = fetch("torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl")
+    let (_, wheels) = fetch("torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl")
         .await
         .expect("the CPU wheel of torch");
     assert_eq!(wheels, 1);
@@ -3413,7 +3316,6 @@ fn each_python_recipe_has_one_pypi_archive_and_agrees_with_the_lock() {
         let wheels: BTreeMap<String, String> = records
             .pypi
             .iter()
-            .filter(|package| package.location().inner().as_str().ends_with(".whl"))
             .map(|package| {
                 let version = package.version().expect("version");
                 (package.name().to_string(), version.to_string())
