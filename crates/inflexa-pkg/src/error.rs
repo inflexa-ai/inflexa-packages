@@ -74,6 +74,9 @@ pub enum PkgError {
     #[error("install error: {}", Sanitized(.0))]
     Install(String),
 
+    #[error("the project changed after `plan`: run this install again")]
+    ProjectChanged,
+
     #[error("missing resolved license for {}:\n{}", format_missing_count(.0.len()), format_missing_licenses(.0))]
     MissingLicense(Vec<String>),
 
@@ -109,6 +112,7 @@ impl PkgError {
             | Self::Extract(_)
             | Self::Fetch(_)
             | Self::Install(_)
+            | Self::ProjectChanged
             | Self::Sbom(_)
             | Self::ElfAudit(_)
             | Self::LoadCheck(_) => EXIT_ERROR,
@@ -130,6 +134,7 @@ impl PkgError {
             | Self::Extract(_)
             | Self::Fetch(_)
             | Self::Install(_)
+            | Self::ProjectChanged
             | Self::MissingLicense(_)
             | Self::Sbom(_)
             | Self::ElfAudit(_)

@@ -3891,6 +3891,7 @@ fn scenario_a_result_that_is_not_for_these_bytes() {
         write_file(&world.check_file("one"), bytes);
         let run = world.activate("one");
         let message = refused(&run, 1).to_string();
+        assert_eq!(run.doc["error"]["class"], "io");
         assert_eq!(
             names(&world.path("project")),
             [".install-one", ".install-other"]
@@ -3931,6 +3932,7 @@ fn scenario_two_installs_from_one_generation() {
     let run = world.activate("one");
     let message = refused(&run, 1);
     assert!(message.contains("run this install again"), "{message}");
+    assert_eq!(run.doc["error"]["class"], "project-changed");
     assert_eq!(snapshot(&world.path("project")), before);
 
     world.install("again", &["--conda", "extra"]);
