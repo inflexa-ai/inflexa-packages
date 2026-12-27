@@ -3,7 +3,7 @@
 ## Why
 
 - A normal client gets HTTP 429 from the channel. The index has one shard for each package name (CEP-16), and a client sends one request for each shard. A solve of the catalog needs more than 750 requests in a few seconds. The channel permits 300 requests in 10 seconds for one address.
-- Without shards, a client gets the complete index of a subdir in one file. `repodata.json.zst` had less than 50 KB for the 757 packages of the second rehearsal, in each subdir.
+- Without shards, a client gets the complete index of a subdir in one file. `repodata.json.zst` had less than 50 KB in each subdir of the second rehearsal, which had 757 package names in total.
 
 ## What Changes
 
