@@ -76,13 +76,14 @@ if [[ "${mode}" == "https" ]]; then
     fi
     validate_repodata_json "${subdir}" "${body_file}" "${repodata_url}"
 
-    for artifact in repodata.json.zst repodata_shards.msgpack.zst; do
-      artifact_url="${channel_url}/${subdir}/${artifact}"
+    # A client takes an index of the shards that is there, and an old one hides each newer package.
+    for artifact in "repodata.json.zst 200" "repodata_shards.msgpack.zst 404"; do
+      artifact_url="${channel_url}/${subdir}/${artifact% *}"
       artifact_status="$(HOME="${tmp_dir}/home" curl -q -sS "${CURL_TIMEOUT_ARGS[@]}" \
         --proto =https --proto-redir =https \
         -I -o /dev/null -w '%{http_code}' "${artifact_url}")"
-      if [[ "${artifact_status}" != "200" ]]; then
-        echo "error: HEAD ${artifact_url} returned HTTP ${artifact_status} (expected 200)" >&2
+      if [[ "${artifact_status}" != "${artifact#* }" ]]; then
+        echo "error: HEAD ${artifact_url} returned HTTP ${artifact_status} (expected ${artifact#* })" >&2
         exit 1
       fi
     done
@@ -108,13 +109,14 @@ else
     fi
     validate_repodata_json "${subdir}" "${repodata_file}" "${repodata_file}"
 
-    for artifact in repodata.json.zst repodata_shards.msgpack.zst; do
-      artifact_file="${local_dir}/${subdir}/${artifact}"
-      if [[ ! -s "${artifact_file}" ]]; then
-        echo "error: missing or empty ${artifact_file}" >&2
-        exit 1
-      fi
-    done
+    if [[ ! -s "${local_dir}/${subdir}/repodata.json.zst" ]]; then
+      echo "error: missing or empty ${local_dir}/${subdir}/repodata.json.zst" >&2
+      exit 1
+    fi
+    if [[ -e "${local_dir}/${subdir}/repodata_shards.msgpack.zst" ]]; then
+      echo "error: ${local_dir}/${subdir} has an index of the shards" >&2
+      exit 1
+    fi
   done
 fi
 

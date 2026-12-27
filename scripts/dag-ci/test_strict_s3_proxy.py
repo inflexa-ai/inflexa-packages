@@ -28,6 +28,13 @@ class StrictS3ProxyTests(unittest.TestCase):
             reason = proxy.check_strict_rules("PUT", path, host, bucket, bad_im, None)
             self.assertIsNotNone(reason, f"expected rejection for If-Match={bad_im!r}")
 
+    def test_a_put_of_a_shard_is_refused(self) -> None:
+        for key in ("repodata_shards.msgpack.zst", "shards/0a.msgpack.zst"):
+            reason = proxy.check_strict_rules("PUT", f"/b/noarch/{key}", "127.0.0.1:9000", "b", None, "*")
+            self.assertIn("no shards", reason or "")
+        path = "/b/ci-smoke/shards/noarch/repodata.json"
+        self.assertIsNone(proxy.check_strict_rules("PUT", path, "127.0.0.1:9000", "b", None, "*"))
+
     def test_source_put_requires_if_none_match_star(self) -> None:
         bucket = "inflexa-test"
         path = f"/{bucket}/noarch/a-1-0.source.tar.gz"

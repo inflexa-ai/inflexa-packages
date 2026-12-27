@@ -1764,7 +1764,7 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
     fs::write(
         &fake_bin,
         format!(
-            "#!/usr/bin/env bash\nprintf 'ARGS=%s|EP=%s|REG=%s|STYLE=%s|ACC=%s|AWS=%s|STOK=%s\\n' \"$*\" \"${{S3_ENDPOINT_URL:-}}\" \"${{S3_REGION:-}}\" \"${{S3_ADDRESSING_STYLE:-}}\" \"${{R2_ACCOUNT_ID:-}}\" \"${{AWS_ENDPOINT_URL_S3:-}}\" \"${{S3_SESSION_TOKEN:-}}\" >> {:?}\n",
+            "#!/usr/bin/env bash\ngrep -qx 'write-shards = false' \"$2\" || exit 9\nshift 4\nprintf 'ARGS=%s|EP=%s|REG=%s|STYLE=%s|ACC=%s|AWS=%s|STOK=%s\\n' \"$*\" \"${{S3_ENDPOINT_URL:-}}\" \"${{S3_REGION:-}}\" \"${{S3_ADDRESSING_STYLE:-}}\" \"${{R2_ACCOUNT_ID:-}}\" \"${{AWS_ENDPOINT_URL_S3:-}}\" \"${{S3_SESSION_TOKEN:-}}\" >> {:?}\n",
             record_file
         ),
     )
@@ -1775,8 +1775,29 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
     }
 
+    // The store: the index of the shards of linux-64 has the status `SHARDS`. Only the three expected URLs get an answer.
+    let fake_curl = tmp.path().join("bin/curl");
+    fs::create_dir(tmp.path().join("bin")).expect("create bin");
+    fs::write(&fake_curl, r#"#!/usr/bin/env bash
+channel=https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/valid-bucket
+case "${@: -1}" in
+  "${channel}/linux-64/repodata_shards.msgpack.zst") printf '%s' "${SHARDS:-404}" ;;
+  "${channel}/noarch/repodata_shards.msgpack.zst" | "${channel}/linux-aarch64/repodata_shards.msgpack.zst") printf 404 ;;
+  *) exit 6 ;;
+esac
+"#).expect("write fake curl");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+    }
+
     let index_script = root.join("scripts/index-channel.sh");
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let path_env = format!(
+        "{}:{}",
+        tmp.path().join("bin").display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+    );
     let base_index_env = [
         ("RATTLER_INDEX_BIN", fake_bin.to_str().expect("utf8 path")),
         ("R2_BUCKET", "valid-bucket"),
@@ -1839,6 +1860,37 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
         "fs mode must pass `--` before channel dir: {fs_recorded}"
     );
 
+    fs::remove_file(&record_file).expect("clear invocations log before fs refusal");
+    fs::create_dir(dash_dir.join("linux-64")).expect("create subdir");
+    fs::write(
+        dash_dir.join("linux-64/repodata_shards.msgpack.zst"),
+        b"shards",
+    )
+    .expect("write an index of the shards");
+    for (args, code, expected_err) in [
+        (
+            vec!["fs", "-chan"],
+            1,
+            "error: the channel has an index of the shards: -chan/linux-64/repodata_shards.msgpack.zst",
+        ),
+        (vec!["s3-check"], 2, "s3-check <s3-uri>"),
+        (vec!["s3-uri"], 2, "s3-uri <s3-uri>"),
+    ] {
+        let out = Command::new("bash")
+            .arg(&index_script)
+            .args(&args)
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("PATH", &path_env)
+            .env("RATTLER_INDEX_BIN", &fake_bin)
+            .output()
+            .expect("run index-channel.sh");
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected_err), "{args:?}: {stderr}");
+        assert!(!record_file.exists(), "{args:?} must not index");
+    }
+
     for (label, extra, expected_err) in [
         (
             "relative binary path",
@@ -1864,6 +1916,16 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
             "secret with newline rejected",
             vec![("S3_SECRET_ACCESS_KEY", "abc\ndef")],
             "without whitespace or control characters",
+        ),
+        (
+            "index of the shards in the channel",
+            vec![("SHARDS", "200")],
+            "the channel has an index of the shards: linux-64/repodata_shards.msgpack.zst",
+        ),
+        (
+            "no answer about the index of the shards",
+            vec![("SHARDS", "403")],
+            "repodata_shards.msgpack.zst failed (HTTP 403)",
         ),
     ] {
         if record_file.exists() {
@@ -1891,6 +1953,12 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
             stderr.contains(expected_err),
             "case `{label}` stderr `{stderr}` missing `{expected_err}`"
         );
+        for secret in ["valid-bucket", base_index_env[2].1, base_index_env[4].1] {
+            assert!(
+                !stderr.contains(secret),
+                "case `{label}` shows a secret: {stderr}"
+            );
+        }
     }
 
     let smoke_script = root.join("scripts/smoke-channel.sh");
@@ -1930,8 +1998,6 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
             )
             .expect("write repodata.json");
             fs::write(sd.join("repodata.json.zst"), b"zst").expect("write repodata.json.zst");
-            fs::write(sd.join("repodata_shards.msgpack.zst"), b"shards")
-                .expect("write repodata_shards.msgpack.zst");
         }
     };
 
@@ -1966,6 +2032,25 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("invalid repodata JSON"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let shards_dir = tmp.path().join("smoke-shards");
+    make_valid_local_channel(&shards_dir);
+    fs::write(
+        shards_dir.join("linux-64/repodata_shards.msgpack.zst"),
+        b"shards",
+    )
+    .expect("write an index of the shards");
+    let out = Command::new("bash")
+        .arg(&smoke_script)
+        .arg(format!("file://{}", shards_dir.display()))
+        .output()
+        .expect("run smoke with an index of the shards");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("has an index of the shards") && stderr.contains("linux-64"),
         "unexpected stderr: {stderr}"
     );
 

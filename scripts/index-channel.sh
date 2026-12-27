@@ -10,6 +10,49 @@ if [[ -z "${RATTLER_INDEX_BIN:-}" || "${RATTLER_INDEX_BIN}" != /* || ! -f "${RAT
   exit 1
 fi
 
+# index_subdirs <fs|s3> <channel>: write the index of each subdir, without shards.
+index_subdirs() {
+  local subdir cores
+  # With `--config`, the default is 50 packages in memory at the same time.
+  cores="$(getconf _NPROCESSORS_ONLN)"
+  for subdir in "${SUBDIRS[@]}"; do
+    echo "Indexing subdir: ${subdir}"
+    # `common.sh` mounts only this script into a container, thus the configuration is not a file of the repository.
+    "${RATTLER_INDEX_BIN}" --config <(printf '[index-config]\nwrite-shards = false\n') --max-parallel "${cores}" \
+      "$1" --target-platform "${subdir}" -- "$2"
+  done
+}
+
+# refuse_shard_index <s3://bucket[/prefix]>: stop when the channel has an index of the shards. rattler-index does not
+# delete it, and a client takes it in place of `repodata.json.zst`. Thus the client sees no package that came later.
+refuse_shard_index() {
+  local path="${1#s3://}" user="${S3_ACCESS_KEY_ID}:${S3_SECRET_ACCESS_KEY}" subdir object status found=false
+  user="${user//\\/\\\\}"
+  for subdir in "${SUBDIRS[@]}"; do
+    object="${path}/${subdir}/repodata_shards.msgpack.zst"
+    status="$(curl -q --config <(printf 'user = "%s"\n' "${user//\"/\\\"}") --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+      --silent --connect-timeout 30 --max-time 60 \
+      --retry 2 --retry-delay 10 --retry-all-errors --head --output /dev/null --write-out '%{http_code}' \
+      "${S3_ENDPOINT_URL}/${object}")" || status="000, curl error $?"
+    # The name of the bucket and the host are secrets.
+    case "${status}" in
+      404) ;;
+      200)
+        echo "error: the channel has an index of the shards: ${object#*/}" >&2
+        found=true
+        ;;
+      *)
+        echo "error: the request for ${object#*/} failed (HTTP ${status})" >&2
+        exit 1
+        ;;
+    esac
+  done
+  if [[ "${found}" == true ]]; then
+    echo "error: a client does not see new packages in this channel; see 'The channel has an index of the shards' in README.md" >&2
+    exit 1
+  fi
+}
+
 mode="${1:-s3}"
 case "${mode}" in
   fs)
@@ -22,9 +65,12 @@ case "${mode}" in
       unset "${var}"
     done
     for subdir in "${SUBDIRS[@]}"; do
-      echo "Indexing subdir: ${subdir}"
-      "${RATTLER_INDEX_BIN}" fs --target-platform "${subdir}" -- "${target_dir}"
+      if [[ -e "${target_dir}/${subdir}/repodata_shards.msgpack.zst" ]]; then
+        echo "error: the channel has an index of the shards: ${target_dir}/${subdir}/repodata_shards.msgpack.zst" >&2
+        exit 1
+      fi
     done
+    index_subdirs fs "${target_dir}"
     ;;
   s3)
     if [[ $# -gt 1 ]]; then
@@ -78,10 +124,21 @@ case "${mode}" in
     export S3_ACCESS_KEY_ID
     export S3_SECRET_ACCESS_KEY
 
-    for subdir in "${SUBDIRS[@]}"; do
-      echo "Indexing subdir: ${subdir}"
-      "${RATTLER_INDEX_BIN}" s3 --target-platform "${subdir}" -- "s3://${R2_BUCKET}"
-    done
+    refuse_shard_index "s3://${R2_BUCKET}"
+    index_subdirs s3 "s3://${R2_BUCKET}"
+    ;;
+  s3-check | s3-uri)
+    # Only for `publish.sh`, which examined the `S3_*` variables and the URI. It asks before its first upload, and no other
+    # job writes the channel until its index.
+    if [[ $# -ne 2 ]]; then
+      echo "usage: $0 ${mode} <s3-uri>" >&2
+      exit 2
+    fi
+    if [[ "${mode}" == "s3-check" ]]; then
+      refuse_shard_index "$2"
+    else
+      index_subdirs s3 "$2"
+    fi
     ;;
   *)
     echo "usage: $0 [s3 | fs <channel-dir>]" >&2

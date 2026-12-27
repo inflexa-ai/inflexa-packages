@@ -144,12 +144,14 @@ while :; do
         --subdir "${subdir}" \
         --path "${tmp_dir}/${subdir}-repodata.json" \
         --label "${repodata_file}"
-      for artifact in repodata.json.zst repodata_shards.msgpack.zst; do
-        if [[ ! -s "${local_dir}/${subdir}/${artifact}" ]]; then
-          echo "error: missing or empty ${local_dir}/${subdir}/${artifact}" >&2
-          exit 1
-        fi
-      done
+      if [[ ! -s "${local_dir}/${subdir}/repodata.json.zst" ]]; then
+        echo "error: missing or empty ${local_dir}/${subdir}/repodata.json.zst" >&2
+        exit 1
+      fi
+      if [[ -e "${local_dir}/${subdir}/repodata_shards.msgpack.zst" ]]; then
+        echo "error: ${local_dir}/${subdir} has an index of the shards" >&2
+        exit 1
+      fi
     done
   else
     curl_proto=()
@@ -176,15 +178,16 @@ while :; do
         all_ok=0
         break
       fi
-      for artifact in repodata.json.zst repodata_shards.msgpack.zst; do
-        artifact_url="${channel_url}/${subdir}/${artifact}"
+      # A client takes an index of the shards that is there, and an old one hides each newer package.
+      for artifact in "repodata.json.zst 200" "repodata_shards.msgpack.zst 404"; do
+        artifact_url="${channel_url}/${subdir}/${artifact% *}"
         astatus="$(HOME="${tmp_dir}/home" curl -q -sS "${CURL_TIMEOUT_ARGS[@]}" \
           ${curl_proto[@]+"${curl_proto[@]}"} \
           -I -o /dev/null -w '%{http_code}' "${artifact_url}" 2>/dev/null || true)"
         [[ -n "${astatus}" ]] || astatus="000"
-        if [[ "${astatus}" != "200" ]]; then
+        if [[ "${astatus}" != "${artifact#* }" ]]; then
           all_ok=0
-          echo "waiting: HEAD ${artifact_url} returned HTTP ${astatus}" >&2
+          echo "waiting: HEAD ${artifact_url} returned HTTP ${astatus} (expected ${artifact#* })" >&2
           break 2
         fi
       done
@@ -268,7 +271,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
 fi
 
 # Retry `pixi install`/`lock` within the remaining `--retry-seconds` budget so incremental
-# publications survive Cloudflare's 60 s edge cache on `repodata_shards.msgpack.zst` (KF5).
+# publications survive Cloudflare's 60 s edge cache on `repodata.json.zst` (KF5).
 pixi_log="${tmp_dir}/pixi.log"
 while :; do
   rm -rf "${tmp_dir}/cache" "${tmp_dir}/workspace/.pixi" "${tmp_dir}/workspace/pixi.lock"
@@ -319,7 +322,7 @@ while :; do
     echo "error: anonymous pixi ${pixi_subcmd} failed and did not converge within ${retry_seconds}s" >&2
     exit 1
   fi
-  echo "waiting: anonymous pixi ${pixi_subcmd} exited ${pixi_rc} (possible CDN shard TTL); retrying in 5s" >&2
+  echo "waiting: anonymous pixi ${pixi_subcmd} exited ${pixi_rc} (possible CDN TTL of the index); retrying in 5s" >&2
   sleep 5
 done
 

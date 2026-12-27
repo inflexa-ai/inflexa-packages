@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-phase digest-verified R2/S3 publisher for `.conda` archives and sharded repodata
+# Two-phase digest-verified R2/S3 publisher for `.conda` archives and repodata
 # (Rule D8; Codex C1, C2, W2, CF12; KF16, KF20, KF27; C294 Rule 5; C295).
 set -euo pipefail
 
@@ -9,7 +9,6 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/dag-ci/common.sh
 source "${SCRIPT_DIR}/common.sh"
 
-readonly SUBDIRS=(noarch linux-64 linux-aarch64)
 readonly CHANNEL_README="${SCRIPT_DIR}/channel-readme.txt"
 readonly UPLOADS=8
 
@@ -353,6 +352,18 @@ upload_all() {
   exit 1
 }
 
+# index_channel <s3-check|s3-uri>: run this mode of `index-channel.sh` on the target.
+index_channel() {
+  RATTLER_INDEX_BIN="${rattler_index_bin}" \
+  S3_ENDPOINT_URL="${endpoint}" \
+  S3_REGION="${s3_region}" \
+  S3_ADDRESSING_STYLE="path" \
+  S3_ACCESS_KEY_ID="${access_key}" \
+  S3_SECRET_ACCESS_KEY="${secret_key}" \
+    bash "${SCRIPT_DIR}/../index-channel.sh" "$1" "${target_s3_uri}"
+}
+index_channel s3-check
+
 # An index run publishes each package of the bucket, also one of a publication that stopped. Thus each
 # source is up before the first package.
 echo "publish.sh: uploading the source of each archive"
@@ -368,18 +379,10 @@ package_count="$(wc -l < "${package_uploads}" | tr -d ' ')"
 echo "publish.sh: uploading ${package_count} verified .conda archive(s) (mode=${publish_mode})"
 upload_all "${package_uploads}"
 
-# `rattler-index` writes repodata.json before the shards, thus a run that stops there leaves old shards.
-# Each publication writes the complete index, also without a new package, to repair them.
+# `rattler-index` writes repodata.json.zst before repodata.json, thus a run that stops there leaves an old
+# repodata.json. Each publication writes the complete index, also without a new package, to repair it.
 # NEVER pass --disable-precondition-checks: each write needs the ETag that the run read.
-for subdir in "${SUBDIRS[@]}"; do
-  echo "publish.sh: indexing subdir ${subdir}"
-  S3_ENDPOINT_URL="${endpoint}" \
-  S3_REGION="${s3_region}" \
-  S3_ADDRESSING_STYLE="path" \
-  S3_ACCESS_KEY_ID="${access_key}" \
-  S3_SECRET_ACCESS_KEY="${secret_key}" \
-    "${rattler_index_bin}" s3 --target-platform "${subdir}" -- "${target_s3_uri}"
-done
+index_channel s3-uri
 
 advice=""
 echo "publish.sh: publication complete (mode=${publish_mode}, archives=${package_count})"
