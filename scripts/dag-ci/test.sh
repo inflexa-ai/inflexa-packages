@@ -2161,7 +2161,7 @@ else
   run_publish_s3_local() {
     docker run --rm \
       --network "container:${minio_cid}" \
-      -v "${SCRIPT_DIR}:/dag-ci:ro" \
+      -v "${SCRIPT_DIR}/..:/scripts:ro" \
       -v "${inflexa_catalog_linux_bin}:/usr/local/bin/inflexa-catalog:ro" \
       -v "${tmp_root}:${tmp_root}:rw" \
       -e "S3_ENDPOINT_URL=${proxy_url}" \
@@ -2170,7 +2170,7 @@ else
       -e "S3_ACCESS_KEY_ID=${TEST_ACCESS_KEY}" \
       -e "S3_SECRET_ACCESS_KEY=${publish_secret_key}" \
       "${CURL_IMAGE}" \
-      bash /dag-ci/publish.sh s3-local \
+      bash /scripts/dag-ci/publish.sh s3-local \
         "${pub_source_args[@]}" \
         --inflexa-catalog /usr/local/bin/inflexa-catalog \
         --rattler-index "${rattler_index_bin}" \
@@ -2331,9 +2331,9 @@ import json, sys
 from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
 puts = {e["path"].removeprefix(sys.argv[2]) for e in entries if e["method"] == "PUT"}
-index = {f"{s}/{f}" for s in ("noarch", "linux-64", "linux-aarch64") for f in ("repodata.json", "repodata.json.zst", "repodata_shards.msgpack.zst")}
+index = {f"{s}/{f}" for s in ("noarch", "linux-64", "linux-aarch64") for f in ("repodata.json", "repodata.json.zst")}
 # rattler-index also writes an empty object for each folder.
-assert {p for p in puts if "/shards/" not in p and not p.endswith("/")} == {"README.txt", *index}, puts
+assert {p for p in puts if not p.endswith("/")} == {"README.txt", *index}, puts
 PY
 }
 
@@ -2400,7 +2400,7 @@ from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
 puts = [e["path"] for e in entries if e["method"] == "PUT"]
 assert any(p.endswith(".source.tar.gz") for p in puts), entries
-assert not [p for p in puts if p.endswith(".conda") or "repodata" in p or "/shards/" in p], puts
+assert not [p for p in puts if p.endswith(".conda") or "repodata" in p], puts
 PY
   then
     echo "error: $1" >&2
@@ -2409,12 +2409,24 @@ PY
 }
 crash_args=(--publish-mode test-prefix --prefix ci-smoke/crash --packages-dir "${pub1_pkgs}" --manifest "${pub1_manifest_sha}:${pub1_manifest}")
 
-# A source that the store refuses stops the run before the first package.
+# A store that refuses the question about the index of the shards stops the run before its first write.
 publish_secret_key="another-secret-key"
+if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/no-answer.log" 2>&1; then
+  echo "error: a publication must know that the channel has no index of the shards" >&2; exit 1
+fi
+publish_secret_key="${TEST_SECRET_KEY}"
+grep -q "^error: the request for ci-smoke/crash/noarch/repodata_shards.msgpack.zst failed (HTTP 403)$" "${tmp_root}/no-answer.log" \
+  || { cat "${tmp_root}/no-answer.log" >&2; exit 1; }
+if grep -q '"method": "PUT"' "${proxy_log}"; then
+  echo "error: a publication wrote before it knew that the channel has no index of the shards" >&2; exit 1
+fi
+
+# A source that the store refuses stops the run before the first package.
+echo "PUT .source.tar.gz signature 99" > "${proxy_faults}"
 if run_publish_s3_local "${crash_args[@]}" >"${tmp_root}/source-403.log" 2>&1; then
   echo "error: a refused source must stop the publication" >&2; exit 1
 fi
-publish_secret_key="${TEST_SECRET_KEY}"
+rm -f -- "${proxy_faults}"
 grep -q "the upload of ci-smoke/crash/noarch/dag-mid-.*\.source\.tar\.gz failed (HTTP 403)" "${tmp_root}/source-403.log"
 grep -q "the store refused ci-smoke/crash/noarch/dag-mid-.*\.source\.tar\.gz: SignatureDoesNotMatch$" "${tmp_root}/source-403.log"
 assert_no_package_put "a package went up after a refused source"
@@ -2460,7 +2472,7 @@ import json, sys
 from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
 packages = [e["status"] for e in entries if e["path"].endswith(".conda")]
-assert packages == [403] * 3 and not [e for e in entries if "repodata" in e["path"] or "/shards/" in e["path"]], entries
+assert packages == [403] * 3 and not [e for e in entries if e["method"] != "HEAD" and "repodata" in e["path"]], entries
 PY
 
 # A stored source with other bytes stops the run, which names the object.
@@ -2497,7 +2509,7 @@ from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
 puts = Counter((e["path"].rsplit("/", 1)[1].rsplit("-", 2)[0], e["status"]) for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda"))
 assert puts == {("dag-base", 200): 1, ("dag-mid", 503): 3, ("dag-top", 200): 1, ("dag-top", 412): 1}, puts
-assert not [e for e in entries if "repodata" in e["path"] or "/shards/" in e["path"]], entries
+assert not [e for e in entries if e["method"] != "HEAD" and "repodata" in e["path"]], entries
 PY
 
 # The same publication again takes the packages that are there, and finishes.
@@ -2516,8 +2528,6 @@ indexed = {f"{s}/{f}": r["sha256"] for s in ("noarch", "linux-64", "linux-aarch6
 assert indexed == manifest and all(hashlib.sha256(get(rel)).hexdigest() == d for rel, d in manifest.items()), (indexed, manifest)
 PY
 
-# An index that stops before the shards leaves the old shards beside a new repodata.json. The next run has nothing to
-# upload, and it repairs the shards.
 native_only() {
   local dir="${tmp_root}/$1" archive
   mkdir -p "${dir}/${native_platform}"
@@ -2526,29 +2536,50 @@ native_only() {
     grep "/${archive}-" "${pub1_manifest}"
   done > "${dir}.sha256"
 }
-native_only shards-old dag-base
-native_only shards-new dag-base dag-top
-publish_shards() {
-  run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/shards --packages-dir "${tmp_root}/$1" \
+native_only index-old dag-base
+native_only index-new dag-base dag-top
+publish_native() {
+  run_publish_s3_local --publish-mode test-prefix --prefix ci-smoke/index --packages-dir "${tmp_root}/$1" \
     --manifest "$(sha256_of "${tmp_root}/$1.sha256"):${tmp_root}/$1.sha256" \
-    --channel "http://127.0.0.1:$([[ "$(uname -s)" == "Linux" ]] && echo "${minio_port}" || echo 9000)/${TEST_BUCKET}/ci-smoke/shards"
+    --channel "http://127.0.0.1:$([[ "$(uname -s)" == "Linux" ]] && echo "${minio_port}" || echo 9000)/${TEST_BUCKET}/ci-smoke/index"
 }
-shards_size() {
-  curl -sS --fail "http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/shards/${native_platform}/repodata_shards.msgpack.zst" | wc -c
+index_url="http://127.0.0.1:${minio_port}/${TEST_BUCKET}/ci-smoke/index/${native_platform}"
+indexed_count() {
+  curl -sS --fail "${index_url}/repodata.json" | jq '."packages.conda" | length'
 }
-publish_shards shards-old >"${tmp_root}/first-shards.log" 2>&1
-old_shards="$(shards_size)"
-echo "PUT ${native_platform}/repodata_shards.msgpack.zst 403 99" > "${proxy_faults}"
-if publish_shards shards-new >"${tmp_root}/old-shards.log" 2>&1; then
-  echo "error: an index without its shards must stop the publication" >&2; exit 1
+publish_native index-old >"${tmp_root}/first-index.log" 2>&1
+
+# A client takes an index of the shards that is there, and does not see a newer package. Thus a publication into such a
+# channel stops before its first write, and names the object.
+shard_index() {
+  curl -sS --fail -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "${TEST_ACCESS_KEY}:${TEST_SECRET_KEY}" "$@" \
+    "${index_url}/repodata_shards.msgpack.zst"
+}
+shard_index -X PUT --data-binary "an old index"
+: > "${proxy_log}"
+if publish_native index-new >"${tmp_root}/shard-index.log" 2>&1; then
+  echo "error: a channel with an index of the shards must stop the publication" >&2; exit 1
+fi
+grep -q "^error: the channel has an index of the shards: ci-smoke/index/${native_platform}/repodata_shards.msgpack.zst$" "${tmp_root}/shard-index.log" \
+  || { cat "${tmp_root}/shard-index.log" >&2; exit 1; }
+if grep -q '"method": "PUT"' "${proxy_log}"; then
+  echo "error: a publication wrote into a channel with an index of the shards" >&2; exit 1
+fi
+shard_index -X DELETE
+
+# After the deletion, the same publication continues. Its index stops before `repodata.json`, which leaves the old one
+# beside a new `repodata.json.zst`. The next run changes no package, and it writes the two.
+echo "PUT ${native_platform}/repodata.json 403 99" > "${proxy_faults}"
+if publish_native index-new >"${tmp_root}/old-index.log" 2>&1; then
+  echo "error: an index without its \`repodata.json\` must stop the publication" >&2; exit 1
 fi
 rm -f -- "${proxy_faults}"
-grep -q '"Re-run failed jobs" of the workflow run' "${tmp_root}/old-shards.log"
-[[ "$(shards_size)" -eq "${old_shards}" ]]
-publish_shards shards-new >"${tmp_root}/new-shards.log" 2>&1
-grep -q "uploading 0 verified .conda archive" "${tmp_root}/new-shards.log"
-# The index of the shards has a SHA-256 for each package, which no compression makes smaller.
-[[ "$(shards_size)" -ge "$((old_shards + 32))" ]]
+grep -q '"Re-run failed jobs" of the workflow run' "${tmp_root}/old-index.log"
+grep -q "uploading 1 verified .conda archive" "${tmp_root}/old-index.log"
+[[ "$(indexed_count)" -eq 1 ]]
+publish_native index-new >"${tmp_root}/new-index.log" 2>&1
+grep -q "/dag-top-.*\.conda is in the channel already$" "${tmp_root}/new-index.log"
+[[ "$(indexed_count)" -eq 2 ]]
 
 # A new build after a stopped run meets a package with other bytes. It stops before it sends each of its other packages,
 # and it does not advise to run it again. The files with the credentials are private.
@@ -3083,6 +3114,18 @@ if bash "${SCRIPT_DIR}/smoke-install.sh" "http://127.0.0.1:${put200_port}/chan" 
   exit 1
 fi
 grep -q "returned HTTP 200" "${tmp_root}/put200b.err"
+
+# A channel with an index of the shards MUST fail: a client does not see a newer package there.
+echo "an old index" > "${put200_dir}/chan/linux-64/repodata_shards.msgpack.zst"
+for shard_url in "http://127.0.0.1:${put200_port}/chan" "file://${put200_dir}/chan"; do
+  if bash "${SCRIPT_DIR}/smoke-install.sh" "${shard_url}" \
+    --local-http --platform "${native_platform}" \
+    --inflexa-catalog-bin "${inflexa_catalog_bin}" --retry-seconds 1 2>"${tmp_root}/smoke-shards.err"; then
+    echo "error: smoke-install.sh accepted an index of the shards in ${shard_url}" >&2
+    exit 1
+  fi
+  grep -q "linux-64/repodata_shards.msgpack.zst returned HTTP 200 (expected 404)\|/linux-64 has an index of the shards" "${tmp_root}/smoke-shards.err"
+done
 kill "${put200_srv_pid}" 2>/dev/null || true
 wait "${put200_srv_pid}" 2>/dev/null || true
 put200_srv_pid=""

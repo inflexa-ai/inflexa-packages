@@ -5,15 +5,16 @@ Fronts a real local MinIO instance and enforces invariants strictly harder than
 S3/R2 (never looser):
   1. Path-style addressing only (`/<bucket>/...`); rejects virtual-host Host headers.
   2. Every `.conda` and `.source.tar.gz` `PUT` MUST carry `If-None-Match: *` (atomic write-once).
-  3. Every repodata or CEP-16 shard `PUT` (`repodata.json`, `repodata.json.zst`,
-     `repodata_shards.msgpack.zst`, `shards/*.msgpack.zst`) MUST carry either
+  3. Every repodata `PUT` (`repodata.json`, `repodata.json.zst`) MUST carry either
      `If-None-Match: *` or a single strong quoted ETag in `If-Match` (`^"[^"]+"$`).
+     A `PUT` of a CEP-16 shard or of the index of the shards is refused.
   4. Records every request (accepted or rejected) as JSONL to `--log-file`.
 
 A line `<method> <path suffix> <fault> <count>` of `--faults-file` gives a fault to the first
 `<count>` requests that match it. The fault is an HTTP status, which the store does not see,
 `reset`: the store gets the request, and the client gets no answer, `cut`: the client gets half of
-the body, or `<n>s`: the store gets the request after <n> seconds.
+the body, `signature`: the store gets a wrong signature, or `<n>s`: the store gets the request after <n>
+seconds.
 """
 
 from __future__ import annotations
@@ -35,8 +36,8 @@ from pathlib import Path
 REPODATA_BASENAMES = {
     "repodata.json",
     "repodata.json.zst",
-    "repodata_shards.msgpack.zst",
 }
+SHARD_RE = re.compile(r"/(noarch|linux-64|linux-aarch64)/shards/")
 STRONG_ETAG_RE = re.compile(r'^"[^"]+"$')
 
 
@@ -62,9 +63,9 @@ def check_strict_rules(
         if base.endswith((".conda", ".source.tar.gz")):
             if (if_none_match or "").strip() != "*":
                 return f"missing required If-None-Match: * on write-once PUT ({path_only})"
-        elif base in REPODATA_BASENAMES or (
-            "/shards/" in path_only and base.endswith(".msgpack.zst")
-        ):
+        elif base == "repodata_shards.msgpack.zst" or SHARD_RE.search(path_only):
+            return f"the channel has no shards ({path_only})"
+        elif base in REPODATA_BASENAMES:
             has_inm = (if_none_match or "").strip() == "*"
             im_val = (if_match or "").strip()
             # Reject wildcard `If-Match: *`, weak `W/"..."`, and multi-ETag lists; require
@@ -183,6 +184,10 @@ def make_handler(
                     if kl in ("connection", "transfer-encoding", "proxy-connection"):
                         continue
                     forward_headers[k] = v
+                if fault == "signature":
+                    forward_headers["Authorization"] = re.sub(
+                        r"Signature=\w+", "Signature=" + "0" * 64, forward_headers["Authorization"]
+                    )
                 if body or self.command in ("PUT", "POST"):
                     forward_headers["Content-Length"] = str(len(body))
                 conn.request(self.command, self.path, body=body, headers=forward_headers)
