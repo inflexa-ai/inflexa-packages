@@ -256,6 +256,38 @@ fn audited(path: &Path, packages: &serde_json::Value) -> Program {
     Program::Binary(path.to_path_buf())
 }
 
+/// `cargo tree` marks a second place of a crate with `(*)`, with color codes if the color is on. The
+/// test runs itself again to set the variable, because a process cannot safely change its own.
+#[tokio::test]
+async fn a_crate_in_two_places_is_read_with_the_color_on() {
+    if std::env::var("CARGO_TERM_COLOR").as_deref() != Ok("always") {
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "a_crate_in_two_places_is_read_with_the_color_on"])
+            .env("CARGO_TERM_COLOR", "always")
+            .output()
+            .expect("test binary");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let text = license("the authors");
+    let files = [("LICENSE", text.as_str())];
+    // `cargo tree` marks only a repeated crate that has a dependency.
+    let needs = |name: &str| format!("{MIT}[dependencies]\n{name} = \"1\"\n");
+    fixture.add_crate("leaf", "1.0.0", MIT, &files);
+    fixture.add_crate("shared", "1.0.0", &needs("leaf"), &files);
+    fixture.add_crate("user", "1.0.0", &needs("shared"), &files);
+    fixture.lock("shared = \"1\"\nuser = \"1\"\n");
+
+    let out = fixture.run_app(&[LINUX]).await.expect("license texts");
+
+    assert!(out.contains("shared 1.0.0, MIT\n"), "{out}");
+}
+
 /// Scenario: The crates of our program are in the file for each target.
 #[tokio::test]
 async fn the_file_has_the_crates_of_each_target() {

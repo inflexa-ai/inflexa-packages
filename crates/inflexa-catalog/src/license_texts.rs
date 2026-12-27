@@ -173,7 +173,8 @@ fn package_crates(source: &Path, name: &str, targets: &[String]) -> Result<Progr
     let mut root = None;
     for target in targets {
         let output = Command::new("cargo")
-            .args(["tree", "--locked", "--edges", "normal", "--prefix", "none"])
+            .args(["tree", "--color", "never", "--locked", "--edges", "normal"])
+            .args(["--prefix", "none"])
             .args(["--format", "{p}", "--package", name, "--target", target])
             .current_dir(source)
             .output()
