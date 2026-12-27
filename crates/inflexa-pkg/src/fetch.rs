@@ -25,6 +25,7 @@ use crate::lockfile::{
 };
 use crate::materialize::resolve_target_platform;
 use crate::output::{ErrorReport, Report, serialize_path};
+use crate::retry::{Retry, Transient};
 use crate::sbom::pypi::redact_url_for_error;
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
@@ -86,6 +87,7 @@ impl Report for FetchSummary {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum ArchiveSource<'a> {
     Http {
         client: &'a reqwest::Client,
@@ -102,6 +104,31 @@ pub async fn copy_verified(
     expected: &Sha256Hash,
     dir: &Path,
 ) -> Result<NamedTempFile> {
+    try_copy_verified(source, label, expected, dir)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+struct CopyFailure {
+    error: PkgError,
+    transient: Option<Box<Transient>>,
+}
+
+impl From<PkgError> for CopyFailure {
+    fn from(error: PkgError) -> Self {
+        Self {
+            error,
+            transient: None,
+        }
+    }
+}
+
+async fn try_copy_verified(
+    source: ArchiveSource<'_>,
+    label: &str,
+    expected: &Sha256Hash,
+    dir: &Path,
+) -> std::result::Result<NamedTempFile, CopyFailure> {
     let mut tmp = tempfile::Builder::new()
         .prefix(".fetch-")
         .tempfile_in(dir)
@@ -132,10 +159,9 @@ pub async fn copy_verified(
                 source,
             };
             if !fs::metadata(path).map_err(failed)?.is_file() {
-                return Err(PkgError::Fetch(format!(
-                    "`{}` is not a regular file",
-                    path.display()
-                )));
+                return Err(
+                    PkgError::Fetch(format!("`{}` is not a regular file", path.display())).into(),
+                );
             }
             let mut file = fs::File::open(path).map_err(failed)?;
             let mut buf = vec![0; COPY_CHUNK_BYTES];
@@ -148,18 +174,28 @@ pub async fn copy_verified(
             }
         }
         ArchiveSource::Http { client, url } => {
-            let failed = |err: reqwest::Error| PkgError::Network {
-                target: label.to_string(),
-                detail: format_error_chain(&err.without_url()),
+            let network = |detail, transient: Option<Transient>| CopyFailure {
+                error: PkgError::Network {
+                    target: label.to_string(),
+                    detail,
+                },
+                transient: transient.map(Box::new),
+            };
+            let failed = |err: reqwest::Error| {
+                let transient = Transient::of_error(&err);
+                network(format_error_chain(&err.without_url()), transient)
             };
             let mut response = client.get(url).send().await.map_err(failed)?;
             if response.status() != reqwest::StatusCode::OK {
-                return Err(PkgError::Network {
-                    target: label.to_string(),
-                    detail: format!("unexpected HTTP status {}", response.status()),
-                });
+                return Err(network(
+                    format!("unexpected HTTP status {}", response.status()),
+                    Transient::of_response(&response),
+                ));
             }
-            while let Some(chunk) = response.chunk().await.map_err(failed)? {
+            loop {
+                let chunk = response.chunk().await;
+                let chunk = chunk.map_err(|err| failed(err.with_url(response.url().clone())))?;
+                let Some(chunk) = chunk else { break };
                 write(&chunk)?;
             }
         }
@@ -170,7 +206,8 @@ pub async fn copy_verified(
             "sha256 mismatch for `{label}`: expected {}, got {}",
             sha256_hex(expected),
             sha256_hex(&actual)
-        )));
+        ))
+        .into());
     }
     #[cfg(unix)]
     {
@@ -272,7 +309,23 @@ async fn fetch_archive(
             url: archive.url.as_str(),
         }
     };
-    let tmp = copy_verified(source, &label, &archive.sha256, dir).await?;
+    let mut retry = Retry::default();
+    let tmp = loop {
+        match try_copy_verified(source, &label, &archive.sha256, dir).await {
+            Ok(tmp) => break tmp,
+            Err(CopyFailure {
+                transient: Some(transient),
+                ..
+            }) => retry
+                .wait(*transient)
+                .await
+                .map_err(|gave_up| PkgError::Network {
+                    target: label.clone(),
+                    detail: gave_up.to_string(),
+                })?,
+            Err(CopyFailure { error, .. }) => return Err(error),
+        }
+    };
     let dest = dir.join(&archive.file_name);
     let io_error = |source| PkgError::Io {
         path: dest.display().to_string(),

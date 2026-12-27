@@ -17,8 +17,10 @@ use rattler_repodata_gateway::{
 };
 use rattler_solve::resolvo::Solver;
 use rattler_solve::{ChannelPriority, RepoDataIter, SolveError, SolverImpl, SolverTask};
+use reqwest_middleware::ClientBuilder;
 
 use crate::error::{PkgError, Result, format_error_chain};
+use crate::retry::RetryRequests;
 use crate::solve::explain::{
     Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict, limit_error,
     settle, unexplained_conflict,
@@ -103,7 +105,9 @@ pub fn build_gateway(cache_dir: &Path) -> Result<Gateway> {
             detail: err.to_string(),
         })?;
     Ok(Gateway::builder()
-        .with_client(LazyClient::from(http_client))
+        .with_client(LazyClient::from(
+            ClientBuilder::new(http_client).with(RetryRequests).build(),
+        ))
         .with_cache_dir(cache_dir.join("repodata"))
         .with_max_concurrent_requests(MAX_CONCURRENT_REQUESTS)
         .with_max_concurrent_io(MAX_CONCURRENT_IO)

@@ -12,10 +12,11 @@ mod random;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use common::{write_executable, write_file};
@@ -266,6 +267,15 @@ impl World {
         world.script(
             "inflexa-r-recipes",
             r#"printf '%s\n' "$@" > "$root/generate.args"
+if [ -e "$root/generate.waits" ]; then
+  cat "$root/generate.waits" >&2
+  n=0
+  until [ -e "$root/generate.seen" ]; do
+    n=$((n + 1))
+    [ $n -lt 100 ] || { echo "no person saw the line" >&2; exit 1; }
+    sleep 0.1
+  done
+fi
 if [ -e "$root/generate.fails" ]; then cat "$root/generate.fails" >&2; exit 4; fi
 while [ "$1" != --out ]; do shift; done
 for name in $(cat "$root/recipes"); do
@@ -501,16 +511,21 @@ done
     }
 
     fn step_in(&self, step: &str, args: &[OsString], variables: &[(&str, &str)]) -> JsonRun {
+        run_json_in(&format!("install {step}"), args, |command| {
+            self.set_up(command);
+            command.envs(variables.iter().copied());
+        })
+    }
+
+    fn set_up(&self, command: &mut Command) {
         let path = std::env::join_paths(std::iter::once(self.path("bin")).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .expect("PATH");
-        run_json_in(&format!("install {step}"), args, |command| {
-            command.env("PATH", path).env("TMPDIR", self.path("tmp"));
-            command
-                .env_remove("CPU_COUNT")
-                .envs(variables.iter().copied());
-        })
+        command
+            .env("PATH", path)
+            .env("TMPDIR", self.path("tmp"))
+            .env_remove("CPU_COUNT");
     }
 
     fn dir_args(&self, id: &str) -> Vec<OsString> {
@@ -536,11 +551,15 @@ done
     }
 
     fn plan(&self, id: &str, requests: &[&str]) -> JsonRun {
+        self.step("plan", &self.plan_args(id, requests))
+    }
+
+    fn plan_args(&self, id: &str, requests: &[&str]) -> Vec<OsString> {
         let mut args = self.solve_args(id);
         args.extend(["--platform".into(), PLATFORM.into()]);
         args.extend(["--r-lock".into(), self.path("r-lock.json").into()]);
         args.extend(requests.iter().map(OsString::from));
-        self.step("plan", &args)
+        args
     }
 
     fn build(&self, id: &str) -> JsonRun {
@@ -1271,6 +1290,43 @@ fn scenario_a_build_fails_with_one_job() {
         assert_eq!(jobs, expected);
     }
     assert!(names(&world.install_dir("one").join("build/out")).is_empty());
+}
+
+#[test]
+fn a_wait_of_the_recipe_generator_shows_at_once() {
+    let world = World::new(&base(), &[]);
+    let wait = "example.org answered 429 Too Many Requests. Another attempt comes in about 12 s";
+    write_file(&world.path("generate.waits"), format!("{wait}\n"));
+    write_file(
+        &world.path("generate.fails"),
+        "the index\ndoes not answer\n",
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"));
+    command
+        .args(["install", "plan"])
+        .args(world.plan_args("one", &["--cran", "demo"]))
+        .stderr(Stdio::piped());
+    world.set_up(&mut command);
+    let mut plan = command.spawn().expect("run plan");
+    let mut lines = BufReader::new(plan.stderr.take().expect("stderr")).lines();
+    assert_eq!(lines.next().expect("a line").expect("read stderr"), wait);
+    write_file(&world.path("generate.seen"), "");
+    let rest: Vec<String> = lines.map(|line| line.expect("read stderr")).collect();
+    let rest = rest.join("\n");
+    assert_eq!(plan.wait().expect("wait for plan").code(), Some(4));
+    assert!(rest.contains("the index\ndoes not answer"), "{rest}");
+    assert!(!rest.contains("Another attempt"), "{rest}");
+}
+
+#[test]
+fn a_recipe_generator_with_much_text_does_not_block() {
+    let world = World::new(&base(), &[]);
+    let text = format!("{}\nthe index does not answer\n", "x".repeat(3 << 20));
+    write_file(&world.path("generate.fails"), text);
+    let run = world.plan("one", &["--cran", "demo"]);
+    let message = refused(&run, 4);
+    assert!(message.ends_with("x\nthe index does not answer"));
+    assert!(message.len() < (1 << 20) + 100, "{}", message.len());
 }
 
 #[test]

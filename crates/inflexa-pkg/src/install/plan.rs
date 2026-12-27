@@ -27,6 +27,7 @@ use crate::lockfile::{
 };
 use crate::output::Report;
 use crate::project::{ProjectFile, RequestPlace, Section};
+use crate::retry::relay_waits;
 use crate::solve::{HostSolveInput, HostSolver, SolveConflict, SolveRequest, solve_project};
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
@@ -764,18 +765,22 @@ async fn run_generator(
             args.push(format!("{flag}={name}").into());
         }
     }
-    let output = Command::new(RECIPE_GENERATOR)
+    let io_error = |source| PkgError::Io {
+        path: RECIPE_GENERATOR.to_string(),
+        source,
+    };
+    let mut generator = Command::new(RECIPE_GENERATOR)
         .args(&args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|source| PkgError::Io {
-            path: RECIPE_GENERATOR.to_string(),
-            source,
-        })?;
+        .spawn()
+        .map_err(io_error)?;
+    let stderr = generator.stderr.take().expect("stderr is piped");
+    let (output, detail) =
+        tokio::try_join!(generator.wait_with_output(), relay_waits(stderr)).map_err(io_error)?;
     if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(match output.status.code().map(u8::try_from) {
             Some(Ok(EXIT_USAGE)) => PkgError::Usage(detail),
             Some(Ok(EXIT_NETWORK)) => PkgError::Network {
