@@ -406,6 +406,51 @@ scripts/acceptance/run.sh --channel https://packages.inflexa.dev --out ~/accepta
 
 To add a library test, write `scripts/acceptance/tests/<library>.py` or `<library>.R`. A test must fail when the function of the library fails: do not catch its error, and do not skip a check without a failure. The last line of its output is the result, and `run-tests.py` gives the three forms.
 
+### Publish the packages that passed the tests
+
+No build gives the same bytes two times. Thus do not start `packages.yml` with `publish_mode=production` after a test publication: it builds other files. `promote.yml` publishes the files of the test prefix. It builds nothing.
+
+1. Publish into the test prefix with `packages.yml`.
+2. Get the sha256 of the packages of the prefix, and the sha256 of its sources:
+   - The run that fills a new prefix computes them before the upload. Its log has `EFFECTIVE_MANIFEST_SHA256` in the job `smoke-live`, and `SOURCES_MANIFEST_SHA256` in the job `publish`.
+   - A later run into the same prefix has only the values of its new packages. Then `scripts/dag-ci/channel-manifest.sh https://packages.inflexa.dev/<test prefix> | sha256sum` gives the value of the packages. `promote.yml` with `0` as the value of the sources stops before its first write, and the error gives the value.
+3. Make sure that the acceptance suite passed on the test prefix after step 1, and that no later run published into the prefix. `packages.yml` starts the suite, and the workflow `Acceptance` starts it by hand. `promote.yml` does not examine this.
+4. Start `promote.yml` on `main` with the test prefix, the two values, and `target=production`. For a trial, give a new test prefix as the target.
+
+If a run stops, start `promote.yml` again with the same values. It publishes the same files, and continues after the objects that are there. If a run published into the test prefix after the stop, the old values are not correct, and `promote.yml` stops before its first write. Then start at step 2.
+
+If the step `Compare the public index with the tested packages` fails, the packages are public, but the acceptance suite did not start. A line with `>` names a package that is public and that the test prefix does not have. Do not delete it, because a person can have it. Find the run that published it, and start the workflow `Acceptance` by hand on the target. Each later promotion stops at this step too.
+
+Publish the next packages into the same test prefix, and do not delete it. `packages.yml` builds only the packages that are absent there. A new prefix gets a new build of each package, and `promote.yml` refuses it, because production has these packages with other bytes.
+
+### Remove a package from the test prefix
+
+`promote.yml` publishes each package of the test prefix. If one is defective, remove it before the promotion.
+
+1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before step 5.
+2. Look for the package in the production channel ("Before you delete a package"). If an index of production names it, do not remove it from the test prefix: a corrected package needs a new version. If no index names it, but a stopped promotion left `<subdir>/<file>.conda` in the bucket, delete it there too, then its `.source.tar.gz`.
+3. Correct the recipe on `main`.
+4. Delete `<test prefix>/<subdir>/<file>.conda` in the bucket, then its `.source.tar.gz`. Do this for each platform. Then purge the URL of each deleted object in the cache of Cloudflare. Without this, the public address can give the old files for hours, and the corrected package has the same file name.
+5. Dispatch `packages.yml` into the test prefix. When this run is at its end, dispatch it again. The plan reads `repodata.json` and not the bucket. Thus the first run does not build a package that this index still names, and the second run builds it.
+
+Each of the two runs uses the builders, and builds each other package that is absent in the test prefix.
+
+### Before you delete a package
+
+A person can have each package that an index of the channel names. A deletion breaks each lock file with this package. The channel has two indexes for each subdir, `repodata.json` and `repodata.json.zst`. Clients read `repodata.json.zst`, and a run that stopped can leave the two different. **Delete a package only when neither of them names it.**
+
+Wait two minutes after the end of the last run, because the public address can give an index that is 60 seconds old. Then use the key of the object in the bucket:
+
+```bash
+key='<key>'
+url="https://packages.inflexa.dev/${key%/*}"
+file="${key##*/}"
+curl -fsS "${url}/repodata.json" | jq --arg file "${file}" '[.. | objects | has($file)] | any'
+curl -fsS "${url}/repodata.json.zst" | zstd -dc | jq --arg file "${file}" '[.. | objects | has($file)] | any'
+```
+
+First use the key of a package that the index has: each command must print `true`. A wrong key prints `false` too. Then each command must print `false` for the package. If one prints `true`, or prints no value, do not delete the package. The only exception is a defective package of a test prefix, with the steps above.
+
 ### Find the source of a package
 
 The channel gives the source of each package next to the package. In the URL, replace `.conda` with `.source.tar.gz`. `<channel>/README.txt` gives the same rule to a person who has no copy of this repository.
@@ -418,14 +463,18 @@ The channel gives the source of each package next to the package. In the URL, re
 
 This can occur only after a run that stopped before the end of its index, when a new run builds the packages again. A new build has other bytes. "Re-run failed jobs" of the stopped run has the same bytes, thus use it when its artifacts are there (1 day).
 
-If the object is a package, `<key>.conda`, its source is in the channel too:
+If the channel is a test prefix, and production has no packages yet, use a new test prefix. Delete nothing.
 
-- For production, dispatch `.github/workflows/channel-index.yml`. Then each package of the bucket is in the index, from each run that stopped. Dispatch the publication again. It builds only the packages that are absent.
-- For a test publication, use a new test prefix.
+If the object is a package, `<key>.conda`, its source is in the channel too. Do these steps:
+
+1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before the last step.
+2. Look for the package in the two indexes of the channel ("Before you delete a package"). If one of them names it, a person can have the package. Do not delete it. The publication needs the files of the run that published it, or a new version of the package.
+3. If neither of them names it, no person can have the package. Delete `<key>.conda` in the bucket, then `<key>.source.tar.gz`.
+4. The error names only the first objects, and a stopped run can leave many. Do steps 2 and 3 for each `.conda` object of the channel in the bucket that is in neither index. If only one index of production names a package, dispatch `channel-index.yml` now, and not before: it makes each package of the bucket public. Then start the publication again.
 
 If the object is a source, `<key>.source.tar.gz`, then the pinned commit of the package changed but its version did not, or an update of the `tar` or `zlib-rs` crate changed the archive of a git source. Do these steps:
 
-1. Make sure that no run of `packages.yml` publishes. Start no publication before the last step.
+1. Make sure that no run of `packages.yml` or `promote.yml` publishes. Start no publication before the last step.
 2. Look for the object `<key>.conda` in the bucket itself. Use the complete key, with the test prefix.
 3. If the package is there, do not change its source. Do the steps for a package.
 4. If the package is not there, no person can have it. Delete `<key>.source.tar.gz` in the bucket. Then dispatch the publication again.

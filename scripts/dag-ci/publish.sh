@@ -337,7 +337,7 @@ user = "${curl_user//\"/\\\"}"
 EOF
 
 advice="error: the publication is not complete. Run the same publication again: \"Re-run failed jobs\" of the workflow run
-takes the same packages, and continues after the objects that are there. A new run builds other bytes. Before it, see
+takes the same packages, and continues after the objects that are there. A new run of packages.yml builds other bytes. Before it, see
 'The channel has other bytes' in README.md."
 
 # upload_all <list>: upload each object of the list, also after a failed upload. Then stop if one failed.
