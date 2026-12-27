@@ -278,8 +278,8 @@ Defines `inflexa-pkg install` and `scripts/project-install.sh`, which install pa
 - **THEN** `activate` exits `1`, and the project has the same generations as before
 
 #### Scenario: Two installs from one generation
-- **WHEN** two installs are planned and checked, and then the two run `activate`
-- **THEN** the first one makes the new generation, and the second one exits `1`, changes no generation, and says that the install must run again
+- **WHEN** two installs that request different packages are planned and checked, and then the two run `activate`
+- **THEN** the first one makes the new generation, and the second one exits `1` with the class `project-changed`, changes no generation, and says that the install must run again. The same requests with a new id then succeed, and the project has the packages of the two installs
 
 #### Scenario: A check with a warning
 - **WHEN** the result of `check` passed with a warning

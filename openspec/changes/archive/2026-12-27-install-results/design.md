@@ -29,7 +29,7 @@
 ## Limits of the facts
 
 - The entry of a GitHub package has the version, not the commit. Two commits with one version give the same `value`. A caller sees the difference in `request` only when it names the commit, because a branch can move, and `changed` of `activated` names the other archive.
-- `project-changed` says that the active generation is not the one that `plan` read, thus a new run is correct. This is also true for an `activate` that runs again after its own rename, for example after a loss of power between the rename and the end. The new run then makes one more generation with the same requests. When the install had a `--remove`, the new `plan` stops with exit code `2`, because the request left already. The same is true when another install removed the request.
+- `project-changed` says that the active generation is not the one that `plan` read, thus a new run is correct. This is also true for an `activate` that runs again after its own rename, for example after a loss of power between the rename and the end. The new run then makes one more generation with the same requests. When the install had a `--remove`, the new `plan` can stop with exit code `2`, because the request left already. The same is true when another install removed the request. It does not stop when the active generation has a request in this place again, for example after `--remove dep --conda 'dep >=2'`.
 
 ## Responsibility map
 
@@ -54,7 +54,7 @@ The paths are in `crates/inflexa-pkg/src/`, and the tests in `crates/inflexa-pkg
 | R4 | `replaces` is the value of the active generation for the same place, or null. The same name in another section or environment is no replacement | `install/plan.rs` (`of_active`) | `scenario_a_request_replaces_an_earlier_one`, `a_request_for_another_section_replaces_nothing`, `another_source_of_an_r_package_replaces_the_earlier_request`, `a_pypi_request_and_a_tool_replace_the_earlier_ones`, and `World::plan` compares each successful plan with the active generation | K3 |
 | R5 | `plan` changes no generation, thus a caller can stop after it | `install/plan.rs` (`plan`) | `scenario_each_other_step_leaves_the_list_of_generations` | |
 | R6 | Each stop because of another generation has the class `project-changed`, and no other failure has it | `output.rs` (`ErrorReport::from`), `install/activate.rs` | `scenario_two_installs_from_one_generation`, `the_rename_refuses_a_generation_that_another_install_made`, and the class `io` in the test of a result that is not for these bytes | 121-2 |
-| R7 | After `project-changed`, the same requests with a new id succeed, and the packages of the two installs are there | `install/activate.rs` (`activate`) | `scenario_two_installs_from_one_generation` | |
+| R7 | After `project-changed`, the same new requests with a new id succeed, and the packages of the two installs are there. A `--remove` can find no request any more (see the limits) | `install/activate.rs` (`activate`) | `scenario_two_installs_from_one_generation` | |
 | R8 | The lock of an install does not change: only results change | the order of the solves in `install/plan.rs` | the existing tests of the locks | |
 
 Copies: `requests` is only in the result. `plan.json` does not have it, thus no later step can disagree with it.
