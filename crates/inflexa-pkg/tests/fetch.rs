@@ -1,84 +1,19 @@
+mod http;
 mod json;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
+use http::Server;
 use json::{JsonRun, run_json};
 use rattler_digest::{Sha256, compute_bytes_digest};
 use tempfile::TempDir;
 
 const PLATFORM: &str = "linux-64";
-
-/// An HTTP server that gives one body for each path and HTTP 404 for each other path, and keeps
-/// the head of each request.
-struct Server {
-    origin: String,
-    requests: Arc<Mutex<Vec<String>>>,
-}
-
-impl Server {
-    fn start(routes: &[(&str, &[u8])]) -> Self {
-        let routes: BTreeMap<String, Vec<u8>> = routes
-            .iter()
-            .map(|(path, body)| (path.to_string(), body.to_vec()))
-            .collect();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let origin = format!("http://{}", listener.local_addr().expect("local addr"));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&requests);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                // `fetch` drops its other downloads after the first failure, thus a client can leave
-                // before the end of its answer. The server must stay for the next request.
-                Self::answer(stream.expect("accept"), &routes, &log).ok();
-            }
-        });
-        Self { origin, requests }
-    }
-
-    fn answer(
-        mut stream: TcpStream,
-        routes: &BTreeMap<String, Vec<u8>>,
-        log: &Mutex<Vec<String>>,
-    ) -> io::Result<()> {
-        let mut head = Vec::new();
-        let mut byte = [0];
-        while !head.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte)?;
-            head.push(byte[0]);
-        }
-        let head = String::from_utf8(head).expect("request head is UTF-8");
-        let path = head.split(' ').nth(1).unwrap_or_default().to_string();
-        log.lock().expect("log").push(head);
-        let (status, body) = match routes.get(&path) {
-            Some(body) => ("200 OK", body.as_slice()),
-            None => ("404 Not Found", b"".as_slice()),
-        };
-        let header = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes())?;
-        stream.write_all(body)
-    }
-
-    fn paths(&self) -> Vec<String> {
-        let mut paths: Vec<String> = self
-            .requests
-            .lock()
-            .expect("log")
-            .iter()
-            .map(|head| head.split(' ').nth(1).unwrap_or_default().to_string())
-            .collect();
-        paths.sort();
-        paths
-    }
-}
 
 #[derive(Clone)]
 struct Locked {
@@ -379,6 +314,7 @@ fn scenario_a_failed_download_leaves_no_file() {
             message.contains(file) && message.contains(expected),
             "{message}"
         );
+        assert_eq!(server.count(&format!("/{file}")), 1, "{file}");
     }
 }
 

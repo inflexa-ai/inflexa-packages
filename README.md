@@ -105,7 +105,7 @@ cargo run --locked -p inflexa-pkg -- solve \
   --output project.lock
 ```
 
-Pass `--config channels.toml` to configure channels or set `[default].r2_channel = "https://packages.inflexa.dev"`. If the configuration omits `r2_channel` or sets an empty value, `solve` skips the R2 channel. If an R2 channel returns HTTP 404 for a subdir, `solve` uses an empty subdir. Run `inflexa-pkg --help` to list the documented exit codes.
+Pass `--config channels.toml` to configure channels or set `[default].r2_channel = "https://packages.inflexa.dev"`. If the configuration omits `r2_channel` or sets an empty value, `solve` skips the R2 channel. If an R2 channel returns HTTP 404 for a subdir, `solve` uses an empty subdir. Run `inflexa-pkg --help` to list the documented exit codes. If a channel, a package index, or a server of an archive in the lock answers `408`, `429`, or a `5xx`, or if a connection ends, `solve`, `install`, and `fetch` send the request up to 3 more times. They wait as `Retry-After` asks, and a line on stderr names the host and the pause. When it asks for more than 60 seconds, the command stops with exit code `4`. The downloads from CRAN, Bioconductor, and GitHub for a new recipe have no other attempt.
 
 A conflict exits with code `3` and gives the chain of the requests that cannot solve together. When `solve` knows a way out, the last line starts with `hint:`. The line names the request and the section of `project.toml` for it, for example `[tools.dependencies]` for a command-line tool. A hint is never false, because `solve` ran it with the request in that section. The other requests of the project can still conflict.
 

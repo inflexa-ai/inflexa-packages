@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2161,7 +2161,9 @@ conda_channels = ["{cf_url}", "{bio_url}"]
         .arg(&out_err)
         .args(["--cache-dir"])
         .arg(tmp.path().join("cache-err"))
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("run solve with 500 R2 channel");
 
     // With `--json` and credentials in the R2 URL, the error result names the channel by its
@@ -2188,6 +2190,7 @@ conda_channels = ["{cf_url}", "{bio_url}"]
         &out_err,
         &tmp.path().join("cache-err-secret"),
     );
+    let out = out.wait_with_output().expect("solve with 500 R2 channel");
     err_server.abort();
     assert_eq!(run.code, i32::from(EXIT_NETWORK), "stderr: {}", run.stderr);
     assert_eq!(run.doc["outcome"], "error");
@@ -2197,11 +2200,12 @@ conda_channels = ["{cf_url}", "{bio_url}"]
         target.contains(&err_r2_addr.to_string()),
         "target: {target}"
     );
-    assert_eq!(
-        run.doc["error"]["message"]
-            .as_str()
-            .map(|m| format!("{m}\n")),
-        Some(run.stderr.clone())
+    // The lines before it say that another attempt comes.
+    let message = run.doc["error"]["message"].as_str().expect("message");
+    assert!(
+        run.stderr.ends_with(&format!("{message}\n")),
+        "stderr: {}",
+        run.stderr
     );
     let doc = run.doc.to_string();
     assert!(

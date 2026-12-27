@@ -10,8 +10,8 @@ use tokio::sync::Semaphore;
 use url::Url;
 use uv_cache::Cache;
 use uv_client::{
-    AuthIntegration, BaseClientBuilder, MetadataFormat, OwnedArchive, RegistryClient,
-    RegistryClientBuilder,
+    AuthIntegration, BaseClientBuilder, ExtraMiddleware, MetadataFormat, OwnedArchive,
+    RegistryClient, RegistryClientBuilder,
 };
 use uv_configuration::{
     BuildKind, BuildOptions, BuildOutput, Constraints, DependencyModifiers, NoBinary, NoBuild,
@@ -55,6 +55,7 @@ use crate::lockfile::{
     DEFAULT_GLIBC_VERSION, DEFAULT_OSX_VERSION, build_uv_platform_tags, parse_major_minor_version,
     strip_url_credentials,
 };
+use crate::retry::RetryRequests;
 use crate::solve::explain::{
     Explanation, Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict,
     settle, unexplained_conflict,
@@ -156,7 +157,8 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         // Disable ambient credential probing (~/.netrc, UV_CREDENTIALS_DIR, HF_TOKEN, cloud signers).
-        .auth_integration(AuthIntegration::NoAuthMiddleware);
+        .auth_integration(AuthIntegration::NoAuthMiddleware)
+        .extra_middleware(ExtraMiddleware(vec![Arc::new(RetryRequests)]));
     let client = RegistryClientBuilder::new(base_client, cache.clone())
         .index_locations(locations.clone())
         .build()

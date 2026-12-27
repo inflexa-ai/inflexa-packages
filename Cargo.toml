@@ -28,6 +28,7 @@ fs-err = "3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
+http = "1"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "fuel", "serde"] }
 jsonschema = { version = "=0.63.2", default-features = false }
@@ -46,7 +47,10 @@ rattler_repodata_gateway = { version = "=0.39.1", default-features = false, feat
 rattler_solve = { version = "=15.0.0", default-features = false, features = ["resolvo"] }
 reflink-copy = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+reqwest-middleware = { package = "astral-reqwest-middleware", version = "0.5" }
+reqwest-retry = { package = "astral-reqwest-retry", version = "0.9", default-features = false }
 regex = "1"
+rmp-serde = "1"
 schemars = "=1.2.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
