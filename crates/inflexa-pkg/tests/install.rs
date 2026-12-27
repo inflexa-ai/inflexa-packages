@@ -282,7 +282,7 @@ for name in $(cat "$root/recipes"); do
   mkdir -p "$2/$name"
   echo recipe > "$2/$name/recipe.yaml"
 done
-cat "$root/report.json"
+cat "$root/answer.json"
 "#,
         );
         world.script(
@@ -551,7 +551,11 @@ done
     }
 
     fn plan(&self, id: &str, requests: &[&str]) -> JsonRun {
-        self.step("plan", &self.plan_args(id, requests))
+        let run = self.step("plan", &self.plan_args(id, requests));
+        if run.code == 0 {
+            self.assert_requests(id, requests, &run.doc);
+        }
+        run
     }
 
     fn plan_args(&self, id: &str, requests: &[&str]) -> Vec<OsString> {
@@ -559,7 +563,62 @@ done
         args.extend(["--platform".into(), PLATFORM.into()]);
         args.extend(["--r-lock".into(), self.path("r-lock.json").into()]);
         args.extend(requests.iter().map(OsString::from));
+        self.answer(requests);
         args
+    }
+
+    /// Give each root of the report the text of its request, as `generate` does. A `request` of the
+    /// report stays. When no name agrees, the root gets the first text of its flag that is left.
+    fn answer(&self, requests: &[&str]) {
+        let Ok(text) = fs::read_to_string(self.path("report.json")) else {
+            return;
+        };
+        let mut report: Value = serde_json::from_str(&text).expect("parse report");
+        let mut texts = r_requests(requests);
+        let packages = report["packages"].as_array_mut().expect("packages");
+        for by_name in [true, false] {
+            for package in packages.iter_mut().filter(|of| of.get("request").is_none()) {
+                let name = package["name"].as_str().expect("name").to_string();
+                let found = texts.iter().position(|(flag, text)| {
+                    let own = text.split('@').next().and_then(|of| of.split('/').nth(1));
+                    let own = format!("r-{}", own.unwrap_or(text).to_lowercase());
+                    package["root"] == *flag && (!by_name || own == name)
+                });
+                if let Some(found) = found {
+                    package["request"] = json!(texts.remove(found).1);
+                }
+            }
+        }
+        write_file(&self.path("answer.json"), report.to_string());
+    }
+
+    /// Each request of the command line has one entry, and the entry is in the new `project.toml`.
+    fn assert_requests(&self, id: &str, requests: &[&str], plan: &Value) {
+        let entries = plan["requests"].as_array().expect("requests");
+        let found: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|of| (text_of(of, "flag"), text_of(of, "request")))
+            .collect();
+        let expected: Vec<(&str, &str)> = ["conda", "pypi", "tool", "cran", "bioc", "github"]
+            .into_iter()
+            .flat_map(|flag| of_flag(requests, flag).map(move |text| (flag, text)))
+            .collect();
+        assert_eq!(found, expected, "{plan}");
+        let project = self.project_file(&format!(".install-{id}/gen"));
+        let active = plan["generation"].as_u64().expect("generation") - 1;
+        let active = (active > 0).then(|| self.project_file(&format!("gen-{active}")));
+        for entry in entries {
+            assert_eq!(
+                entry["replaces"].as_str().map(ToString::to_string),
+                active.as_ref().and_then(|of| request_at(of, entry)),
+                "{entry}"
+            );
+            assert_eq!(
+                Some(text_of(entry, "value").to_string()),
+                request_at(&project, entry),
+                "{entry}"
+            );
+        }
     }
 
     fn build(&self, id: &str) -> JsonRun {
@@ -780,6 +839,64 @@ done
     fn project_file(&self, path: &str) -> toml::Value {
         toml::from_str(&self.text(&format!("project/{path}/project.toml"))).expect("project.toml")
     }
+}
+
+fn text_of<'a>(entry: &'a Value, field: &str) -> &'a str {
+    entry[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} of {entry}"))
+}
+
+/// The texts of `--<flag>`.
+fn of_flag<'a>(requests: &[&'a str], flag: &str) -> impl Iterator<Item = &'a str> {
+    let flag = format!("--{flag}");
+    let pairs = requests.iter().zip(requests.iter().skip(1));
+    let texts: Vec<&str> = pairs
+        .filter(|(of, _)| **of == flag)
+        .map(|(_, text)| *text)
+        .collect();
+    texts.into_iter()
+}
+
+/// The flag and the text of each request for an R package.
+fn r_requests<'a>(requests: &[&'a str]) -> Vec<(&'static str, &'a str)> {
+    ["cran", "bioc", "github"]
+        .into_iter()
+        .flat_map(|flag| of_flag(requests, flag).map(move |text| (flag, text)))
+        .collect()
+}
+
+/// The request of `project.toml` at the place of an entry, as the text of a command line.
+fn request_at(project: &toml::Value, entry: &Value) -> Option<String> {
+    let table = match text_of(entry, "environment") {
+        "default" => project,
+        "tools" => {
+            assert_eq!(entry["section"], "tool");
+            project.get("tools")?
+        }
+        name => project.get("envs")?.get(name)?,
+    };
+    let name = text_of(entry, "name");
+    let (section, space) = match text_of(entry, "section") {
+        "pypi" => ("pypi-dependencies", ""),
+        _ => ("dependencies", " "),
+    };
+    let request = json!(table.get(section)?.get(name)?);
+    let version = request.as_str().or(request["version"].as_str())?;
+    let extras: Vec<&str> = request["extras"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let extras = match extras[..] {
+        [] => String::new(),
+        _ => format!("[{}]", extras.join(",")),
+    };
+    Some(match version {
+        "*" => format!("{name}{extras}"),
+        version => format!("{name}{extras}{space}{version}"),
+    })
 }
 
 fn passed(run: JsonRun) -> JsonRun {
@@ -3641,7 +3758,7 @@ fn a_build_that_cannot_work_is_refused_before_a_solve_with_the_builds() {
   mkdir "$root/$name"
   ln -s "$root/$name" "$root/project/.install-one/$name"
 done
-cat "$root/report.json"
+cat "$root/answer.json"
 "#,
     );
     let plan = world.plan("one", &["--cran", "demo"]);
@@ -3939,6 +4056,247 @@ fn scenario_two_installs_from_one_generation() {
     assert_eq!(
         names(&world.path("project/gen-2/custom-pkgs/default")),
         ["extra-1.0-0.conda", "other-1.0-0.conda"]
+    );
+}
+
+/// The entry without the facts that `assert_requests` compares for each plan.
+fn places(plan: &JsonRun) -> Vec<[Value; 5]> {
+    let entries = plan.doc["requests"].as_array().expect("requests");
+    entries
+        .iter()
+        .map(|of| {
+            ["environment", "section", "name", "value", "replaces"].map(|key| of[key].clone())
+        })
+        .collect()
+}
+
+#[test]
+fn scenario_each_kind_of_request() {
+    let mut packages = base();
+    packages.push(python());
+    let (world, routes) = world_with_index(&packages, &[pkg("extra", "1.0")]);
+    publish_wheels(&routes, "demo-pkg", &["1.0"], &[]);
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    world.builds(
+        &[
+            ("r-bio", "3.0", "noarch", json!("bioc")),
+            ("r-demo", "0.1", "noarch", json!("github")),
+            ("r-lme", "2.0", "noarch", json!("cran")),
+        ],
+        &[
+            pkg("r-bio", "3.0"),
+            pkg("r-demo", "0.1"),
+            pkg("r-lme", "2.0"),
+        ],
+    );
+    let requests = [
+        "--github",
+        "me/Demo@abc",
+        "--bioc",
+        "Bio",
+        "--cran",
+        "lme",
+        "--tool",
+        "SeqKit >=2",
+        "--pypi",
+        "Demo_Pkg[Fast_Mode]>=1",
+        "--conda",
+        " Extra>=1 ",
+    ];
+    let plan = passed(world.plan("one", &requests));
+    assert_eq!(
+        plan.doc["requests"][0],
+        json!({
+            "flag": "conda", "request": " Extra>=1 ", "environment": "default", "section": "conda",
+            "name": "extra", "value": "extra >=1", "replaces": null
+        })
+    );
+    let pypi = "demo-pkg[fast-mode]>=1";
+    assert_eq!(
+        places(&plan)[1..],
+        [
+            ["default", "pypi", "demo-pkg", pypi].map(Value::from),
+            ["tools", "tool", "seqkit", "seqkit >=2"].map(Value::from),
+            ["default", "conda", "r-lme", "r-lme >=2.0"].map(Value::from),
+            ["default", "conda", "r-bio", "r-bio >=3.0"].map(Value::from),
+            ["default", "conda", "r-demo", "r-demo ==0.1"].map(Value::from),
+        ]
+        .map(|[environment, section, name, value]| [
+            environment,
+            section,
+            name,
+            value,
+            Value::Null
+        ])
+    );
+    assert!(
+        plan.stderr
+            .contains("`--github me/Demo@abc` is `r-demo ==0.1` of `default`"),
+        "{}",
+        plan.stderr
+    );
+
+    let requests = ["--env", "legacy", "--conda", "extra", "--pypi", "demo-pkg"];
+    let plan = passed(world.plan("two", &requests));
+    assert_eq!(
+        places(&plan),
+        [
+            [
+                json!("legacy"),
+                json!("conda"),
+                json!("extra"),
+                json!("extra"),
+                Value::Null
+            ],
+            [
+                json!("legacy"),
+                json!("pypi"),
+                json!("demo-pkg"),
+                json!("demo-pkg"),
+                Value::Null
+            ],
+        ]
+    );
+}
+
+#[test]
+fn scenario_two_repositories() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[
+            ("r-apple", "1.0", "noarch", json!("github")),
+            ("r-pear", "2.0", "noarch", json!("github")),
+        ],
+        &[pkg("r-apple", "1.0"), pkg("r-pear", "2.0")],
+    );
+    world.set_report("r-apple", "request", json!("me/second"));
+    world.set_report("r-pear", "request", json!("me/first"));
+    let requests = ["--github", "me/first", "--github", "me/second"];
+    let plan = passed(world.plan("one", &requests));
+    let names: Vec<Value> = places(&plan)
+        .into_iter()
+        .map(|[_, _, name, ..]| name)
+        .collect();
+    assert_eq!(names, ["r-pear", "r-apple"]);
+}
+
+#[test]
+fn scenario_a_report_that_does_not_name_each_request() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[("r-demo", "1.0", "noarch", json!("cran"))],
+        &[pkg("r-demo", "1.0")],
+    );
+    for (request, fragment) in [
+        (Value::Null, "no request for `r-demo`"),
+        (json!("other"), "`--cran demo`"),
+    ] {
+        world.set_report("r-demo", "request", request);
+        let run = world.plan("one", &["--cran", "demo"]);
+        assert!(refused(&run, 1).contains(fragment), "{}", run.doc);
+        assert_eq!(names(&world.path("project")), [] as [&str; 0]);
+    }
+
+    let two = [
+        ("r-demo", "1.0", "noarch", json!("cran")),
+        ("r-more", "1.0", "noarch", json!("cran")),
+    ];
+    world.builds(&two, &[pkg("r-demo", "1.0"), pkg("r-more", "1.0")]);
+    world.set_report("r-demo", "request", json!("demo"));
+    for (request, fragment) in [
+        (json!("other"), "`r-more` for no request"),
+        (json!("demo"), "`r-demo` and `r-more` for one request"),
+    ] {
+        world.set_report("r-more", "request", request);
+        let run = world.plan("one", &["--cran", "demo"]);
+        assert!(refused(&run, 1).contains(fragment), "{}", run.doc);
+        assert_eq!(names(&world.path("project")), [] as [&str; 0]);
+    }
+
+    // The report of an older generator.
+    for name in ["r-demo", "r-more"] {
+        world.set_report(name, "request", Value::Null);
+    }
+    let run = world.plan("one", &["--cran", "demo", "--cran", "more"]);
+    let message = refused(&run, 1);
+    assert!(message.contains("no request for `r-demo`"), "{message}");
+    assert!(
+        message.contains("the two programs of one release"),
+        "{message}"
+    );
+}
+
+#[test]
+fn scenario_a_request_replaces_an_earlier_one() {
+    let world = World::new(&base(), &[pkg("dep", "1.0"), pkg("dep", "2.0")]);
+    world.install("one", &["--conda", "dep >=1"]);
+    world.install("legacy", &["--env", "legacy", "--conda", "dep <2"]);
+    let before = names(&world.path("project"));
+    let replaces = |id: &str, requests: &[&str]| {
+        let plan = passed(world.plan(id, requests));
+        fs::remove_dir_all(world.install_dir(id)).expect("stop the install");
+        assert_eq!(names(&world.path("project")), before);
+        plan.doc["requests"][0]["replaces"].clone()
+    };
+    assert_eq!(replaces("other", &["--conda", "dep >=2"]), "dep >=1");
+    assert_eq!(replaces("equal", &["--conda", "dep >=1"]), "dep >=1");
+    let of_legacy = ["--env", "legacy", "--conda", "dep"];
+    assert_eq!(replaces("legacy", &of_legacy), "dep <2");
+    let of_new = ["--env", "new", "--conda", "dep"];
+    assert_eq!(replaces("new", &of_new), Value::Null);
+    let after_removal = ["--remove", "dep", "--conda", "dep >=2"];
+    assert_eq!(replaces("removal", &after_removal), "dep >=1");
+}
+
+#[test]
+fn a_request_for_another_section_replaces_nothing() {
+    let mut packages = base();
+    packages.push(python());
+    let demo = pkg("demo-pkg", "1.0").pypi_name("demo-pkg");
+    let (world, routes) = world_with_index(&packages, &[demo]);
+    publish_wheels(&routes, "demo-pkg", &["1.0"], &[]);
+    world.install("one", &["--conda", "demo-pkg"]);
+    let requests = ["--remove", "demo-pkg", "--pypi", "demo-pkg"];
+    let plan = passed(world.plan("two", &requests));
+    assert_eq!(plan.doc["requests"][0]["replaces"], Value::Null);
+}
+
+#[test]
+fn a_pypi_request_and_a_tool_replace_the_earlier_ones() {
+    let mut packages = base();
+    packages.push(python());
+    let (world, routes) = world_with_index(&packages, &[pkg("both", "1.0")]);
+    publish_wheels(&routes, "demo-pkg", &["1.0"], &[]);
+    world.publish("tools", &pkg("both", "1.0").program(STARTS));
+    let requests = ["--pypi", "demo-pkg[fast]>=1", "--tool", "both >=1"];
+    world.install("one", &requests);
+    let requests = ["--conda", "both", "--pypi", "Demo_Pkg", "--tool", "both"];
+    let plan = passed(world.plan("two", &requests));
+    let replaces = places(&plan).into_iter().map(|[.., replaces]| replaces);
+    assert_eq!(
+        replaces.collect::<Vec<_>>(),
+        [Value::Null, json!("demo-pkg[fast]>=1"), json!("both >=1")]
+    );
+}
+
+#[test]
+fn another_source_of_an_r_package_replaces_the_earlier_request() {
+    let world = World::new(&base(), &[]);
+    let builds = |version: &str, root: &str| {
+        world.builds(
+            &[("r-demo", version, "noarch", json!(root))],
+            &[pkg("r-demo", version)],
+        );
+    };
+    builds("1.0", "cran");
+    world.install("one", &["--cran", "demo"]);
+    builds("1.1", "github");
+    let plan = passed(world.plan("two", &["--github", "me/demo"]));
+    assert_eq!(plan.doc["requests"][0]["replaces"], "r-demo >=1.0");
+    assert!(
+        plan.stderr.contains("in place of `r-demo >=1.0`"),
+        "{}",
+        plan.stderr
     );
 }
 
