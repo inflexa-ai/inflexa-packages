@@ -36,6 +36,7 @@ use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, conda_root, holders, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
+use crate::solve::hint::with_holder;
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver};
 use crate::solve::openblas::check_openblas;
 use crate::solve::pypi::{
@@ -373,7 +374,8 @@ impl ProjectSolver<'_> {
                     conda_changes: conda_changes.as_ref(),
                     may_drop,
                 })
-                .await?
+                .await
+                .map_err(|err| with_holder(err, requested_pypi, &conda_out.records))?
             };
             let replaced = conda_changes
                 .as_ref()

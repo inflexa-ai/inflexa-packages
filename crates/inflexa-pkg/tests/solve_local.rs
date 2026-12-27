@@ -4970,6 +4970,100 @@ async fn regression_mdvtools_resolve_without_mdvtools_changes_nothing_else() {
     assert_eq!(fx.downloads.load(Ordering::SeqCst), 0);
 }
 
+/// Scenario: The reason names the package of the platform that fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_reason_names_the_conda_package_of_the_failed_platform() {
+    let tmp = TempDir::new().expect("tempdir");
+    let forge = tmp.path().join("conda-forge");
+    let versions = [("linux-64", "2.0.0"), ("linux-aarch64", "1.0.0")];
+    let mut channel = vec![("noarch", vec![])];
+    let (mut env, mut packages) = (String::new(), String::new());
+    let url = file_channel_url(&forge);
+    let url = url.trim_end_matches('/');
+    for (subdir, lib) in versions {
+        let package = |name, version, depends| CondaPkgSpec {
+            name,
+            version,
+            build: "h0_0",
+            subdir,
+            depends,
+        };
+        channel.push((
+            subdir,
+            vec![
+                package("python", "3.12.16", vec![]),
+                package("conda-lib", lib, vec!["python"]),
+            ],
+        ));
+        env.push_str(&format!(
+            "      {subdir}:\n      - conda: {url}/{subdir}/python-3.12.16-h0_0.conda\n      - conda: {url}/{subdir}/conda-lib-{lib}-h0_0.conda\n"
+        ));
+        packages.push_str(&format!(
+            "- conda: {url}/{subdir}/python-3.12.16-h0_0.conda\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n- conda: {url}/{subdir}/conda-lib-{lib}-h0_0.conda\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n  depends:\n  - python\n  purls:\n  - pkg:pypi/lib\n"
+        ));
+    }
+    write_conda_channel(&forge, &channel);
+    let wheels = BTreeMap::from([(
+        "lib",
+        vec![PypiWheelEntry {
+            filename: "lib-2.0.0-py3-none-any.whl".to_string(),
+            metadata: wheel_metadata("lib", "2.0.0", &[]),
+            is_wheel: true,
+        }],
+    )]);
+    let (address, _, server) = start_mock_http_server(build_pep503_routes(wheels)).await;
+    let index = format!("http://{address}/simple");
+    let base_lock = tmp.path().join("pixi.lock");
+    fs::write(
+        &base_lock,
+        format!(
+            "version: 7\nplatforms:\n- name: linux-64\n- name: linux-aarch64\nenvironments:\n  default:\n    channels:\n    - url: {url}/\n    indexes:\n    - {index}\n    packages:\n{env}packages:\n{packages}"
+        ),
+    )
+    .expect("write base lock");
+    let config = tmp.path().join("channels.toml");
+    fs::write(
+        &config,
+        format!(
+            "[default]\nconda_channels = [\"{url}\"]\npypi_indexes = [\"{index}\"]\n\n[tools]\nconda_channels = [\"{url}\"]\n"
+        ),
+    )
+    .expect("write config");
+    let project = tmp.path().join("project.toml");
+    fs::write(&project, "[pypi-dependencies]\nlib = \">=2\"\n").expect("write project");
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["solve", "--json", "--base-lock"])
+        .arg(&base_lock)
+        .arg("--project")
+        .arg(&project)
+        .arg("--config")
+        .arg(&config)
+        .arg("--output")
+        .arg(tmp.path().join("project.lock"))
+        .arg("--cache-dir")
+        .arg(tmp.path().join("cache"))
+        .output()
+        .expect("run solve");
+    server.abort();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_CONFLICT)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let conflict = &doc["conflict"];
+    assert_eq!(conflict["root"]["platform"], "linux-aarch64");
+    let reason = conflict["reason"].as_str().expect("reason");
+    assert_eq!(
+        reason.lines().last(),
+        Some(
+            "The environment has the conda package `conda-lib` 1.0.0, and no wheel replaces a conda package."
+        ),
+        "{reason}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_a_conflict_names_the_way_out() {
     let tmp = TempDir::new().expect("tempdir");
@@ -5432,6 +5526,34 @@ packages:
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    // Scenario: The reason names the conda package that holds the version.
+    for (manifest, holder) in [
+        ("numpy = '>=2.5'", Some("`numpy` 2.1.0")),
+        ("lib = '>=3'", Some("`conda-lib` 1.0.0")),
+        ("only-source = '*'", None),
+        // The conda request moves `numpy` away from the version of the base.
+        (
+            "numpy = '<2.2'\n[dependencies]\nnumpy = '>=2.3'",
+            Some("`numpy` 2.4.0"),
+        ),
+        // The conda solve fails, and it knows nothing about wheels.
+        ("core = '>=99'\n[dependencies]\ncore = '>=99'", None),
+        ("numpy = '>=99'\n[dependencies]\nnumpy = '>=99'", None),
+    ] {
+        let run = solve(&format!("[pypi-dependencies]\n{manifest}"));
+        assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{manifest}");
+        let reason = run.doc["conflict"]["reason"].as_str().expect("reason");
+        let note = reason
+            .lines()
+            .last()
+            .filter(|line| line.contains("no wheel replaces"));
+        let expected = holder.map(|package| {
+            format!(
+                "The environment has the conda package {package}, and no wheel replaces a conda package."
+            )
+        });
+        assert_eq!(note, expected.as_deref(), "{manifest}: {reason}");
+    }
     server.abort();
 }
 

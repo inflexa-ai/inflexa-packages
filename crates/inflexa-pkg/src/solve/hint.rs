@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use rattler_conda_types::{MatchSpec, PackageName};
+use pep508_rs::VersionOrUrl;
+use rattler_conda_types::{MatchSpec, PackageName, RepoDataRecord};
 
 use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
@@ -33,6 +34,37 @@ fn with_request(section: &[MatchSpec], request: &Requirement) -> Option<Vec<Matc
         .iter()
         .all(|spec| requests.contains(spec))
         .then_some(requests)
+}
+
+/// Names the package of `conda` that holds the version of the one PyPI request of a conflict. `conda`
+/// has the packages that this PyPI solve got.
+pub(super) fn with_holder(
+    err: PkgError,
+    pypi: &[pep508_rs::Requirement],
+    conda: &[RepoDataRecord],
+) -> PkgError {
+    let PkgError::Conflict(mut conflict) = err else {
+        return err;
+    };
+    if let [request] = conflict.chain.as_slice()
+        && let Some(req) = pypi.iter().find(|req| Requirement::pypi(req) == *request)
+        && let Some(VersionOrUrl::VersionSpecifier(wanted)) = &req.version_or_url
+        && let Some(record) = conda.iter().find(|record| gives_package(record, req))
+        && let version = record.package_record.version.to_string()
+        && version.parse().is_ok_and(|held| !wanted.contains(&held))
+    {
+        conflict.reason.push_str(&format!(
+            "\nThe environment has the conda package `{}` {version}, and no wheel replaces a conda package.",
+            record.package_record.name.as_source()
+        ));
+    }
+    PkgError::Conflict(conflict)
+}
+
+fn gives_package(record: &RepoDataRecord, req: &pep508_rs::Requirement) -> bool {
+    pypi_names(record)
+        .iter()
+        .any(|name| name.as_ref() == req.name.as_ref())
 }
 
 /// A hint is never false, because `solve` ran it: each hint names a request and a section, and
@@ -136,15 +168,10 @@ impl ProjectSolver<'_> {
         conda: &[MatchSpec],
         pypi: &[pep508_rs::Requirement],
     ) -> Option<String> {
-        let gives_package = |record: &rattler_conda_types::RepoDataRecord| {
-            pypi_names(record)
-                .iter()
-                .any(|name| name.as_ref() == req.name.as_ref())
-        };
         let provider = self.targets.iter().find_map(|target| {
             let (base, _) =
                 extract_env_records(self.base_lock, "default", target.data.subdir).ok()?;
-            base.into_iter().find(gives_package)
+            base.into_iter().find(|record| gives_package(record, req))
         });
         let is_in_base = provider.is_some();
         let name = match provider {
@@ -171,7 +198,7 @@ impl ProjectSolver<'_> {
             packages
                 .conda
                 .iter()
-                .any(|record| record.package_record.name == name && gives_package(record))
+                .any(|record| record.package_record.name == name && gives_package(record, req))
         });
         // An equal name does not prove an equal project, thus the text does not say that it gives `req`.
         let gives = if is_in_base {
