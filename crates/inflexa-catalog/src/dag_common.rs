@@ -89,6 +89,7 @@ pub struct ParsedRecipeHeader {
     pub version_key: Version,
     pub noarch: bool,
     pub deps: BTreeSet<String>,
+    pub run_constraints: Vec<String>,
     pub context: BTreeMap<String, String>,
 }
 
@@ -199,6 +200,17 @@ pub fn parse_recipe_header(
         }
     };
 
+    let mut run_constraints = Vec::new();
+    if let Some(raw) = doc_map
+        .get("requirements")
+        .and_then(|requirements| requirements.get("run_constraints"))
+    {
+        collect_req_strings(raw, &mut run_constraints);
+    }
+    for spec in &mut run_constraints {
+        *spec = substitute_recipe_context(spec, &context);
+    }
+
     // Keep self-dependencies so topological sort fails closed on self-cycles (KF26).
     let deps = extract_dep_names(
         doc_map.get(yaml_serde::Value::String("requirements".to_string())),
@@ -211,6 +223,7 @@ pub fn parse_recipe_header(
         version_key,
         noarch: is_noarch,
         deps,
+        run_constraints,
         context,
     })
 }

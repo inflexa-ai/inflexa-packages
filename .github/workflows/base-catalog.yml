@@ -121,6 +121,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: The base has the R packages of r-lock.json
+        # The provisioner image of this commit has this r-lock.json, and an install of an R package
+        # stops when the base has another version. A pull request can change r-lock.json before the
+        # channel has the packages, thus only this job looks.
+        run: |
+          set -euo pipefail
+          jq -r '.packages[] | "r-\(.name | ascii_downcase) ==\(.version | gsub("-"; "_"))"' r-lock.json |
+            LC_ALL=C sort >"${RUNNER_TEMP}/r-lock.rows"
+          sed -n 's/^"\(r-[^"]*\)" = { version = "\([^"]*\)".*/\1 \2/p' pixi.toml |
+            LC_ALL=C sort >"${RUNNER_TEMP}/pixi.rows"
+          test -s "${RUNNER_TEMP}/r-lock.rows"
+          diff "${RUNNER_TEMP}/r-lock.rows" "${RUNNER_TEMP}/pixi.rows"
+
       - name: Report the disks
         run: |
           set -euo pipefail
@@ -128,7 +141,7 @@ jobs:
           root="$(docker info --format '{{.DockerRootDir}}')"
           echo "docker root: ${root}"
           # The staging tree of the real catalog is about 15 GB and each image
-          # about 5 GB: the build stops here, not after an hour. The images go
+          # about 6 GB: the build stops here, not after an hour. The images go
           # to the workspace, which can be another file system.
           headroom=$((40 * 1024 * 1024 * 1024))
           free="$(df --output=avail -B1 "${root}" | tail -n 1 | tr -d ' ')"
@@ -137,7 +150,7 @@ jobs:
             echo "::error::the docker root lacks the headroom for the catalog build"
             exit 1
           fi
-          images=$((12 * 1024 * 1024 * 1024))
+          images=$((14 * 1024 * 1024 * 1024))
           free="$(df --output=avail -B1 . | tail -n 1 | tr -d ' ')"
           echo "free under the workspace: ${free} bytes, needed: ${images} bytes"
           if [[ "${free}" -lt "${images}" ]]; then

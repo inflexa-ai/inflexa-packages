@@ -2,8 +2,9 @@
 #
 # Edit this file directly (or use `pixi add` / `pixi update`), then run
 # `pixi lock` before opening or updating a pull request.
-# Upstream R build inputs live in `r-sources.toml`; R `.conda` entries join
-# this manifest in #7 once `https://packages.inflexa.dev` exists.
+# Upstream R build inputs live in `r-sources.toml`. The packages of our channel
+# are at the end of this file: after the publication of a new version, run
+# `inflexa-catalog channel-packages`, then `pixi lock`.
 
 [workspace]
 name = "inflexa-catalog"
@@ -111,6 +112,10 @@ xgboost = { version = "*", build = "cpu_*" }
 
 # Python analysis packages resolved from PyPI (or satisfied by `conda-forge`
 # when pulled transitively by `[dependencies]`) into `/opt/env`.
+# A Python package with no wheel gets a recipe in `python-recipes/`.
+[pypi-options]
+no-build = true
+
 [pypi-dependencies]
 # Core scientific / storage layer
 numpy = "*"
@@ -147,7 +152,9 @@ lifelines = "*"
 scikit-posthocs = "*"
 # The Linux wheels of `torch` on PyPI require CUDA. The CPU build of conda-forge requires
 # `openblas` with OpenMP, and a BLAS call in R then crashes each fork of `parallel::mclapply`.
-torch = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
+# Pin torch <2.16: 2.16.0 has no `torch.jit.script`, which `pyro-ppl` 1.9.1 calls at its import.
+# The recipe of `cell2location` holds `pyro-ppl` below 1.9.2, because it imports `deep_getattr`.
+torch = { version = "<2.16", index = "https://download.pytorch.org/whl/cpu" }
 # These two link the libraries of `torch`. Without a row here, a user package that needs one gets
 # its CUDA wheel from PyPI, and the import fails.
 torchvision = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
@@ -155,7 +162,6 @@ torchaudio = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
 shap = "*"
 optuna = "*"
 networkx = "*"
-PyWGCNA = "*"
 
 # Single-cell
 # Cap anndata <0.13.3: 0.13.3.post0 removed H5Group/ZarrGroup used by cellrank 2.3.2.
@@ -179,9 +185,6 @@ scanorama = "*"
 celltypist = "*"
 symphonypy = "*"
 cellrank = ">=2"
-# Pin pyro-ppl <1.9.2: 1.9.2 removed deep_getattr imported by cell2location 0.1.5.
-pyro-ppl = "<1.9.2"
-cell2location = "*"
 rpds-py = "*"
 scglue = "*"
 
@@ -203,7 +206,6 @@ cyvcf2 = "*"
 pyfaidx = "*"
 pyranges = "*"
 pybedtools = "*"
-pyBigWig = "*"
 pysam = "*"
 # siRNA seed-match analysis in Python matching SeedMatchR core paths.
 seedmatch = ">=0.1,<0.2"
@@ -223,7 +225,6 @@ biom-format = "*"
 
 # 3D genomics
 cooler = "*"
-cooltools = "*"
 bioframe = "*"
 
 # Cheminformatics
@@ -301,7 +302,7 @@ rattler-build = "*"
 uv = "*"
 
 [environments]
-default = { solve-group = "default" }
+default = { features = ["inflexa"], solve-group = "default" }
 build = { features = ["build"], no-default-feature = true, solve-group = "default" }
 tools = { features = ["tools"], no-default-feature = true }
 
@@ -310,3 +311,803 @@ tools = { features = ["tools"], no-default-feature = true }
 [workspace.conda-pypi-map.conda-forge]
 mapping-mode = "overlay"
 mapping = { tbb = "tbb", tcm = "tcmlib" }
+
+# The packages of our channel. `inflexa-catalog channel-packages` writes each line from here to the end.
+[feature.inflexa]
+channels = ["https://packages.inflexa.dev", "conda-forge"]
+
+[feature.inflexa.dependencies]
+"airr" = { version = "==2.0.0", channel = "https://packages.inflexa.dev" }
+"cell2location" = { version = "==0.1.5", channel = "https://packages.inflexa.dev" }
+"cooltools" = { version = "==0.7.1", channel = "https://packages.inflexa.dev" }
+"csscompressor" = { version = "==0.9.5", channel = "https://packages.inflexa.dev" }
+"macs3" = { version = "==3.0.5", channel = "https://packages.inflexa.dev" }
+"ncls" = { version = "==0.0.71", channel = "https://packages.inflexa.dev" }
+"pybigwig" = { version = "==0.3.30", channel = "https://packages.inflexa.dev" }
+"pywgcna" = { version = "==2.2.1", channel = "https://packages.inflexa.dev" }
+"r-abind" = { version = "==1.4_8", channel = "https://packages.inflexa.dev" }
+"r-ade4" = { version = "==1.7_24", channel = "https://packages.inflexa.dev" }
+"r-affy" = { version = "==1.92.0", channel = "https://packages.inflexa.dev" }
+"r-affyio" = { version = "==1.84.0", channel = "https://packages.inflexa.dev" }
+"r-aisdk" = { version = "==1.4.12", channel = "https://packages.inflexa.dev" }
+"r-aldex2" = { version = "==1.46.0", channel = "https://packages.inflexa.dev" }
+"r-all" = { version = "==1.56.0", channel = "https://packages.inflexa.dev" }
+"r-alluvial" = { version = "==0.1_2", channel = "https://packages.inflexa.dev" }
+"r-amap" = { version = "==0.8_20", channel = "https://packages.inflexa.dev" }
+"r-ancombc" = { version = "==2.16.0", channel = "https://packages.inflexa.dev" }
+"r-annotate" = { version = "==1.92.0", channel = "https://packages.inflexa.dev" }
+"r-annotationdbi" = { version = "==1.76.1", channel = "https://packages.inflexa.dev" }
+"r-annotationfilter" = { version = "==1.38.0", channel = "https://packages.inflexa.dev" }
+"r-annotationhub" = { version = "==4.4.1", channel = "https://packages.inflexa.dev" }
+"r-annotatr" = { version = "==1.40.0", channel = "https://packages.inflexa.dev" }
+"r-aod" = { version = "==1.3.3", channel = "https://packages.inflexa.dev" }
+"r-ape" = { version = "==5.8_1", channel = "https://packages.inflexa.dev" }
+"r-apeglm" = { version = "==1.36.0", channel = "https://packages.inflexa.dev" }
+"r-aplot" = { version = "==0.3.2", channel = "https://packages.inflexa.dev" }
+"r-argparse" = { version = "==2.3.3", channel = "https://packages.inflexa.dev" }
+"r-armadillo4r" = { version = "==15.8.0", channel = "https://packages.inflexa.dev" }
+"r-arrangements" = { version = "==1.1.10", channel = "https://packages.inflexa.dev" }
+"r-arrow" = { version = "==26.0.1.1", channel = "https://packages.inflexa.dev" }
+"r-ashr" = { version = "==2.2_63", channel = "https://packages.inflexa.dev" }
+"r-askpass" = { version = "==1.2.1", channel = "https://packages.inflexa.dev" }
+"r-assertthat" = { version = "==0.2.1", channel = "https://packages.inflexa.dev" }
+"r-assorthead" = { version = "==1.8.0", channel = "https://packages.inflexa.dev" }
+"r-azimuth" = { version = "==0.5.1", channel = "https://packages.inflexa.dev" }
+"r-babelgene" = { version = "==22.9", channel = "https://packages.inflexa.dev" }
+"r-backports" = { version = "==1.5.1", channel = "https://packages.inflexa.dev" }
+"r-base64" = { version = "==2.0.2", channel = "https://packages.inflexa.dev" }
+"r-base64enc" = { version = "==0.1_6", channel = "https://packages.inflexa.dev" }
+"r-basilisk" = { version = "==1.26.0", channel = "https://packages.inflexa.dev" }
+"r-batchelor" = { version = "==1.30.0", channel = "https://packages.inflexa.dev" }
+"r-bayesprism" = { version = "==2.2.3", channel = "https://packages.inflexa.dev" }
+"r-bayesspace" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-bbmle" = { version = "==1.0.26", channel = "https://packages.inflexa.dev" }
+"r-bdsmatrix" = { version = "==1.3_7", channel = "https://packages.inflexa.dev" }
+"r-beachmat" = { version = "==2.30.0", channel = "https://packages.inflexa.dev" }
+"r-beanplot" = { version = "==1.3.1", channel = "https://packages.inflexa.dev" }
+"r-beeswarm" = { version = "==0.4.0", channel = "https://packages.inflexa.dev" }
+"r-bh" = { version = "==1.90.0_1", channel = "https://packages.inflexa.dev" }
+"r-biasedurn" = { version = "==2.0.12", channel = "https://packages.inflexa.dev" }
+"r-bigdatastatmeth" = { version = "==2.0.6", channel = "https://packages.inflexa.dev" }
+"r-biglm" = { version = "==0.9_3", channel = "https://packages.inflexa.dev" }
+"r-binom" = { version = "==1.1_2", channel = "https://packages.inflexa.dev" }
+"r-biobase" = { version = "==2.74.1", channel = "https://packages.inflexa.dev" }
+"r-biocbaseutils" = { version = "==1.16.0", channel = "https://packages.inflexa.dev" }
+"r-biocfilecache" = { version = "==3.4.0", channel = "https://packages.inflexa.dev" }
+"r-biocgenerics" = { version = "==0.60.1", channel = "https://packages.inflexa.dev" }
+"r-biocio" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-biocmake" = { version = "==1.6.0", channel = "https://packages.inflexa.dev" }
+"r-biocmanager" = { version = "==1.30.28", channel = "https://packages.inflexa.dev" }
+"r-biocneighbors" = { version = "==2.8.0", channel = "https://packages.inflexa.dev" }
+"r-biocparallel" = { version = "==1.48.1", channel = "https://packages.inflexa.dev" }
+"r-biocsingular" = { version = "==1.30.0", channel = "https://packages.inflexa.dev" }
+"r-biocversion" = { version = "==3.24.0", channel = "https://packages.inflexa.dev" }
+"r-biomart" = { version = "==2.70.7", channel = "https://packages.inflexa.dev" }
+"r-biomformat" = { version = "==1.42.0", channel = "https://packages.inflexa.dev" }
+"r-biostrings" = { version = "==2.82.0", channel = "https://packages.inflexa.dev" }
+"r-biovizbase" = { version = "==1.62.0", channel = "https://packages.inflexa.dev" }
+"r-bit" = { version = "==4.6.0", channel = "https://packages.inflexa.dev" }
+"r-bit64" = { version = "==4.8.6", channel = "https://packages.inflexa.dev" }
+"r-bitops" = { version = "==1.1_0", channel = "https://packages.inflexa.dev" }
+"r-blob" = { version = "==1.3.0", channel = "https://packages.inflexa.dev" }
+"r-bluster" = { version = "==1.24.1", channel = "https://packages.inflexa.dev" }
+"r-boot" = { version = "==1.3_32", channel = "https://packages.inflexa.dev" }
+"r-broom" = { version = "==1.0.13", channel = "https://packages.inflexa.dev" }
+"r-bsgenome" = { version = "==1.82.0", channel = "https://packages.inflexa.dev" }
+"r-bsgenome.hsapiens.ucsc.hg38" = { version = "==1.4.5", channel = "https://packages.inflexa.dev" }
+"r-bslib" = { version = "==0.12.0", channel = "https://packages.inflexa.dev" }
+"r-bsseq" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
+"r-bumphunter" = { version = "==1.56.0", channel = "https://packages.inflexa.dev" }
+"r-cachem" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
+"r-callr" = { version = "==3.8.0", channel = "https://packages.inflexa.dev" }
+"r-camera" = { version = "==1.70.0", channel = "https://packages.inflexa.dev" }
+"r-car" = { version = "==3.1_5", channel = "https://packages.inflexa.dev" }
+"r-cardata" = { version = "==3.0_6", channel = "https://packages.inflexa.dev" }
+"r-carnival" = { version = "==2.24.0", channel = "https://packages.inflexa.dev" }
+"r-carrier" = { version = "==0.4.0", channel = "https://packages.inflexa.dev" }
+"r-catalyst" = { version = "==1.38.0", channel = "https://packages.inflexa.dev" }
+"r-catools" = { version = "==1.18.5", channel = "https://packages.inflexa.dev" }
+"r-cellranger" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
+"r-champ" = { version = "==2.44.0", channel = "https://packages.inflexa.dev" }
+"r-champdata" = { version = "==2.46.0", channel = "https://packages.inflexa.dev" }
+"r-charport" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
+"r-checkmate" = { version = "==2.3.4", channel = "https://packages.inflexa.dev" }
+"r-chemometrics" = { version = "==1.4.4", channel = "https://packages.inflexa.dev" }
+"r-chromatograms" = { version = "==1.4.1", channel = "https://packages.inflexa.dev" }
+"r-cigarillo" = { version = "==1.4.0", channel = "https://packages.inflexa.dev" }
+"r-circlize" = { version = "==0.4.18", channel = "https://packages.inflexa.dev" }
+"r-class" = { version = "==7.3_24", channel = "https://packages.inflexa.dev" }
+"r-cli" = { version = "==3.6.6", channel = "https://packages.inflexa.dev" }
+"r-clipr" = { version = "==0.8.1", channel = "https://packages.inflexa.dev" }
+"r-clisymbols" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-clue" = { version = "==0.3_69", channel = "https://packages.inflexa.dev" }
+"r-cluster" = { version = "==2.1.8.3", channel = "https://packages.inflexa.dev" }
+"r-clusterprofiler" = { version = "==4.22.1", channel = "https://packages.inflexa.dev" }
+"r-cmprsk" = { version = "==2.2_12", channel = "https://packages.inflexa.dev" }
+"r-coda" = { version = "==0.19_4.1", channel = "https://packages.inflexa.dev" }
+"r-codetools" = { version = "==0.2_20", channel = "https://packages.inflexa.dev" }
+"r-coin" = { version = "==1.4_6", channel = "https://packages.inflexa.dev" }
+"r-colorramps" = { version = "==2.3.4", channel = "https://packages.inflexa.dev" }
+"r-colorspace" = { version = "==2.1_4", channel = "https://packages.inflexa.dev" }
+"r-combinat" = { version = "==0.0_9", channel = "https://packages.inflexa.dev" }
+"r-commonmark" = { version = "==2.0.0", channel = "https://packages.inflexa.dev" }
+"r-complexheatmap" = { version = "==2.30.0", channel = "https://packages.inflexa.dev" }
+"r-complexupset" = { version = "==1.3.3", channel = "https://packages.inflexa.dev" }
+"r-compquadform" = { version = "==1.4.4", channel = "https://packages.inflexa.dev" }
+"r-consensusclusterplus" = { version = "==1.78.0", channel = "https://packages.inflexa.dev" }
+"r-copykat" = { version = "==1.2.5", channel = "https://packages.inflexa.dev" }
+"r-corpcor" = { version = "==1.6.10", channel = "https://packages.inflexa.dev" }
+"r-corrplot" = { version = "==0.95", channel = "https://packages.inflexa.dev" }
+"r-cosmosr" = { version = "==1.22.0", channel = "https://packages.inflexa.dev" }
+"r-cowplot" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-cplm" = { version = "==0.7_12.1", channel = "https://packages.inflexa.dev" }
+"r-cpp11" = { version = "==0.5.5", channel = "https://packages.inflexa.dev" }
+"r-cpp4r" = { version = "==1.3.2", channel = "https://packages.inflexa.dev" }
+"r-crayon" = { version = "==1.5.3", channel = "https://packages.inflexa.dev" }
+"r-crosstalk" = { version = "==1.2.2", channel = "https://packages.inflexa.dev" }
+"r-curl" = { version = "==8.3.0", channel = "https://packages.inflexa.dev" }
+"r-cycombine" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
+"r-cytolib" = { version = "==2.26.0", channel = "https://packages.inflexa.dev" }
+"r-cytonorm" = { version = "==2.0.13", channel = "https://packages.inflexa.dev" }
+"r-dada2" = { version = "==1.42.0", channel = "https://packages.inflexa.dev" }
+"r-data.table" = { version = "==1.18.6.1", channel = "https://packages.inflexa.dev" }
+"r-dbi" = { version = "==1.4.0", channel = "https://packages.inflexa.dev" }
+"r-dbplyr" = { version = "==2.6.1", channel = "https://packages.inflexa.dev" }
+"r-decipher" = { version = "==3.10.0", channel = "https://packages.inflexa.dev" }
+"r-decontam" = { version = "==1.34.0", channel = "https://packages.inflexa.dev" }
+"r-decoupler" = { version = "==2.20.0", channel = "https://packages.inflexa.dev" }
+"r-delayedarray" = { version = "==0.40.0", channel = "https://packages.inflexa.dev" }
+"r-delayedmatrixstats" = { version = "==1.36.0", channel = "https://packages.inflexa.dev" }
+"r-deldir" = { version = "==2.0_4", channel = "https://packages.inflexa.dev" }
+"r-dendextend" = { version = "==1.19.1", channel = "https://packages.inflexa.dev" }
+"r-deoptimr" = { version = "==1.2_2", channel = "https://packages.inflexa.dev" }
+"r-dep" = { version = "==1.32.0", channel = "https://packages.inflexa.dev" }
+"r-deriv" = { version = "==4.3.6", channel = "https://packages.inflexa.dev" }
+"r-desctools" = { version = "==0.99.60", channel = "https://packages.inflexa.dev" }
+"r-deseq2" = { version = "==1.54.2", channel = "https://packages.inflexa.dev" }
+"r-desolve" = { version = "==1.42", channel = "https://packages.inflexa.dev" }
+"r-diagram" = { version = "==1.6.5", channel = "https://packages.inflexa.dev" }
+"r-dichromat" = { version = "==2.0_1", channel = "https://packages.inflexa.dev" }
+"r-diffbind" = { version = "==3.24.0", channel = "https://packages.inflexa.dev" }
+"r-diffcyt" = { version = "==1.34.0", channel = "https://packages.inflexa.dev" }
+"r-digest" = { version = "==0.6.39", channel = "https://packages.inflexa.dev" }
+"r-dir.expiry" = { version = "==1.22.0", channel = "https://packages.inflexa.dev" }
+"r-directlabels" = { version = "==2026.8.27", channel = "https://packages.inflexa.dev" }
+"r-dirichletmultinomial" = { version = "==1.56.0", channel = "https://packages.inflexa.dev" }
+"r-dirichletreg" = { version = "==0.7_4", channel = "https://packages.inflexa.dev" }
+"r-dlm" = { version = "==1.1_6.1", channel = "https://packages.inflexa.dev" }
+"r-dmrcate" = { version = "==3.10.0", channel = "https://packages.inflexa.dev" }
+"r-dmrseq" = { version = "==1.34.0", channel = "https://packages.inflexa.dev" }
+"r-dnacopy" = { version = "==1.88.0", channel = "https://packages.inflexa.dev" }
+"r-doby" = { version = "==4.7.2", channel = "https://packages.inflexa.dev" }
+"r-doparallel" = { version = "==1.0.17", channel = "https://packages.inflexa.dev" }
+"r-dorng" = { version = "==1.8.6.3", channel = "https://packages.inflexa.dev" }
+"r-dose" = { version = "==4.8.0", channel = "https://packages.inflexa.dev" }
+"r-dotcall64" = { version = "==1.2", channel = "https://packages.inflexa.dev" }
+"r-dparser" = { version = "==1.3.1_14", channel = "https://packages.inflexa.dev" }
+"r-dplyr" = { version = "==1.2.1", channel = "https://packages.inflexa.dev" }
+"r-dqrng" = { version = "==0.4.1", channel = "https://packages.inflexa.dev" }
+"r-drc" = { version = "==4.0_0", channel = "https://packages.inflexa.dev" }
+"r-dss" = { version = "==2.62.0", channel = "https://packages.inflexa.dev" }
+"r-dt" = { version = "==0.34.0", channel = "https://packages.inflexa.dev" }
+"r-duckdb" = { version = "==2.0.1", channel = "https://packages.inflexa.dev" }
+"r-dynamictreecut" = { version = "==1.63_1", channel = "https://packages.inflexa.dev" }
+"r-e1071" = { version = "==1.7_17", channel = "https://packages.inflexa.dev" }
+"r-edger" = { version = "==5.0.1", channel = "https://packages.inflexa.dev" }
+"r-ellipse" = { version = "==0.5.0", channel = "https://packages.inflexa.dev" }
+"r-emdbook" = { version = "==1.3.14", channel = "https://packages.inflexa.dev" }
+"r-emdist" = { version = "==0.3_3", channel = "https://packages.inflexa.dev" }
+"r-energy" = { version = "==1.7_12", channel = "https://packages.inflexa.dev" }
+"r-enhancedvolcano" = { version = "==1.32.0", channel = "https://packages.inflexa.dev" }
+"r-enrichit" = { version = "==0.2.8", channel = "https://packages.inflexa.dev" }
+"r-enrichplot" = { version = "==2.0.2", channel = "https://packages.inflexa.dev" }
+"r-ensdb.hsapiens.v86" = { version = "==2.99.0", channel = "https://packages.inflexa.dev" }
+"r-ensdb.mmusculus.v79" = { version = "==2.99.0", channel = "https://packages.inflexa.dev" }
+"r-ensembldb" = { version = "==2.38.0", channel = "https://packages.inflexa.dev" }
+"r-envstats" = { version = "==4.0.1", channel = "https://packages.inflexa.dev" }
+"r-epidish" = { version = "==2.30.0", channel = "https://packages.inflexa.dev" }
+"r-etrunct" = { version = "==0.1", channel = "https://packages.inflexa.dev" }
+"r-evaluate" = { version = "==1.0.5", channel = "https://packages.inflexa.dev" }
+"r-exact" = { version = "==3.3", channel = "https://packages.inflexa.dev" }
+"r-exactranktests" = { version = "==0.8_37", channel = "https://packages.inflexa.dev" }
+"r-experimenthub" = { version = "==3.4.0", channel = "https://packages.inflexa.dev" }
+"r-expm" = { version = "==1.0_1", channel = "https://packages.inflexa.dev" }
+"r-exposition" = { version = "==2.11.0", channel = "https://packages.inflexa.dev" }
+"r-fancova" = { version = "==0.6_1", channel = "https://packages.inflexa.dev" }
+"r-farver" = { version = "==2.1.2", channel = "https://packages.inflexa.dev" }
+"r-fastcluster" = { version = "==1.3.0", channel = "https://packages.inflexa.dev" }
+"r-fastdummies" = { version = "==1.7.6", channel = "https://packages.inflexa.dev" }
+"r-fastica" = { version = "==1.2_8", channel = "https://packages.inflexa.dev" }
+"r-fastmap" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-fastmatch" = { version = "==1.1_8", channel = "https://packages.inflexa.dev" }
+"r-fdb.infiniummethylation.hg19" = { version = "==2.2.0", channel = "https://packages.inflexa.dev" }
+"r-fdrtool" = { version = "==1.2.18", channel = "https://packages.inflexa.dev" }
+"r-fgsea" = { version = "==1.40.0", channel = "https://packages.inflexa.dev" }
+"r-fields" = { version = "==18.0", channel = "https://packages.inflexa.dev" }
+"r-filelock" = { version = "==1.0.3", channel = "https://packages.inflexa.dev" }
+"r-findpython" = { version = "==1.0.9", channel = "https://packages.inflexa.dev" }
+"r-fitdistrplus" = { version = "==1.2_6", channel = "https://packages.inflexa.dev" }
+"r-flowcore" = { version = "==2.26.0", channel = "https://packages.inflexa.dev" }
+"r-flowsom" = { version = "==2.22.0", channel = "https://packages.inflexa.dev" }
+"r-fnn" = { version = "==1.1.4.1", channel = "https://packages.inflexa.dev" }
+"r-fontawesome" = { version = "==0.5.3", channel = "https://packages.inflexa.dev" }
+"r-fontbitstreamvera" = { version = "==0.1.1", channel = "https://packages.inflexa.dev" }
+"r-fontliberation" = { version = "==0.1.0", channel = "https://packages.inflexa.dev" }
+"r-fontquiver" = { version = "==0.2.1", channel = "https://packages.inflexa.dev" }
+"r-forcats" = { version = "==1.0.1", channel = "https://packages.inflexa.dev" }
+"r-foreach" = { version = "==1.5.2", channel = "https://packages.inflexa.dev" }
+"r-forecast" = { version = "==9.1.0", channel = "https://packages.inflexa.dev" }
+"r-foreign" = { version = "==0.8_92", channel = "https://packages.inflexa.dev" }
+"r-formatr" = { version = "==1.14", channel = "https://packages.inflexa.dev" }
+"r-formula" = { version = "==1.2_6", channel = "https://packages.inflexa.dev" }
+"r-fracdiff" = { version = "==1.5_4", channel = "https://packages.inflexa.dev" }
+"r-fs" = { version = "==2.1.0", channel = "https://packages.inflexa.dev" }
+"r-futile.logger" = { version = "==1.4.9", channel = "https://packages.inflexa.dev" }
+"r-futile.options" = { version = "==1.0.1", channel = "https://packages.inflexa.dev" }
+"r-future" = { version = "==1.83.0", channel = "https://packages.inflexa.dev" }
+"r-future.apply" = { version = "==1.21.0", channel = "https://packages.inflexa.dev" }
+"r-gargle" = { version = "==1.7.0", channel = "https://packages.inflexa.dev" }
+"r-gdtools" = { version = "==0.6.1", channel = "https://packages.inflexa.dev" }
+"r-genefilter" = { version = "==1.96.0", channel = "https://packages.inflexa.dev" }
+"r-genelendatabase" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
+"r-generics" = { version = "==0.1.4", channel = "https://packages.inflexa.dev" }
+"r-genie3" = { version = "==1.36.0", channel = "https://packages.inflexa.dev" }
+"r-genomeinfodb" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
+"r-genomicalignments" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
+"r-genomicfeatures" = { version = "==1.66.0", channel = "https://packages.inflexa.dev" }
+"r-genomicranges" = { version = "==1.66.0", channel = "https://packages.inflexa.dev" }
+"r-geoquery" = { version = "==2.82.0", channel = "https://packages.inflexa.dev" }
+"r-getoptlong" = { version = "==1.1.1", channel = "https://packages.inflexa.dev" }
+"r-ggbeeswarm" = { version = "==0.7.3", channel = "https://packages.inflexa.dev" }
+"r-ggforce" = { version = "==0.6.0", channel = "https://packages.inflexa.dev" }
+"r-ggfun" = { version = "==0.2.3", channel = "https://packages.inflexa.dev" }
+"r-ggiraph" = { version = "==0.9.9", channel = "https://packages.inflexa.dev" }
+"r-ggnewscale" = { version = "==0.5.2", channel = "https://packages.inflexa.dev" }
+"r-ggplot2" = { version = "==4.0.5", channel = "https://packages.inflexa.dev" }
+"r-ggplotify" = { version = "==0.1.4", channel = "https://packages.inflexa.dev" }
+"r-ggpubr" = { version = "==1.0.0", channel = "https://packages.inflexa.dev" }
+"r-ggraph" = { version = "==2.2.2", channel = "https://packages.inflexa.dev" }
+"r-ggrepel" = { version = "==0.9.8", channel = "https://packages.inflexa.dev" }
+"r-ggridges" = { version = "==0.5.7", channel = "https://packages.inflexa.dev" }
+"r-ggsci" = { version = "==5.2.0", channel = "https://packages.inflexa.dev" }
+"r-ggsignif" = { version = "==0.6.4", channel = "https://packages.inflexa.dev" }
+"r-ggtangle" = { version = "==0.1.7", channel = "https://packages.inflexa.dev" }
+"r-ggtext" = { version = "==0.2.0", channel = "https://packages.inflexa.dev" }
+"r-ggtibble" = { version = "==1.0.4", channel = "https://packages.inflexa.dev" }
+"r-ggtree" = { version = "==4.4.0", channel = "https://packages.inflexa.dev" }
+"r-gld" = { version = "==2.6.8", channel = "https://packages.inflexa.dev" }
+"r-glmgampoi" = { version = "==1.26.0", channel = "https://packages.inflexa.dev" }
+"r-glmmtmb" = { version = "==1.1.15.2", channel = "https://packages.inflexa.dev" }
+"r-glmnet" = { version = "==5.2", channel = "https://packages.inflexa.dev" }
+"r-globaloptions" = { version = "==0.1.4", channel = "https://packages.inflexa.dev" }
+"r-globals" = { version = "==0.21.0", channel = "https://packages.inflexa.dev" }
+"r-globaltest" = { version = "==5.68.0", channel = "https://packages.inflexa.dev" }
+"r-glue" = { version = "==1.8.1", channel = "https://packages.inflexa.dev" }
+"r-gmm" = { version = "==1.9_1", channel = "https://packages.inflexa.dev" }
+"r-gmp" = { version = "==0.7_5.1", channel = "https://packages.inflexa.dev" }
+"r-go.db" = { version = "==3.24.0", channel = "https://packages.inflexa.dev" }
+"r-googledrive" = { version = "==2.2.0", channel = "https://packages.inflexa.dev" }
+"r-googlesheets4" = { version = "==1.1.3", channel = "https://packages.inflexa.dev" }
+"r-gosemsim" = { version = "==2.40.0", channel = "https://packages.inflexa.dev" }
+"r-goseq" = { version = "==1.66.0", channel = "https://packages.inflexa.dev" }
+"r-gparotation" = { version = "==2026.8_2", channel = "https://packages.inflexa.dev" }
+"r-gplots" = { version = "==3.3.0", channel = "https://packages.inflexa.dev" }
+"r-graph" = { version = "==1.92.0", channel = "https://packages.inflexa.dev" }
+"r-graphlayouts" = { version = "==1.3.1", channel = "https://packages.inflexa.dev" }
+"r-greylistchip" = { version = "==1.46.0", channel = "https://packages.inflexa.dev" }
+"r-gridbase" = { version = "==0.4_7", channel = "https://packages.inflexa.dev" }
+"r-gridextra" = { version = "==2.3.1", channel = "https://packages.inflexa.dev" }
+"r-gridgraphics" = { version = "==0.5_1", channel = "https://packages.inflexa.dev" }
+"r-gridtext" = { version = "==0.1.6", channel = "https://packages.inflexa.dev" }
+"r-gseabase" = { version = "==1.75.0", channel = "https://packages.inflexa.dev" }
+"r-gsl" = { version = "==2.1_9", channel = "https://packages.inflexa.dev" }
+"r-gson" = { version = "==0.2.2", channel = "https://packages.inflexa.dev" }
+"r-gsva" = { version = "==3.0.11", channel = "https://packages.inflexa.dev" }
+"r-gtable" = { version = "==0.3.6", channel = "https://packages.inflexa.dev" }
+"r-gtools" = { version = "==3.9.5", channel = "https://packages.inflexa.dev" }
+"r-gviz" = { version = "==1.58.0", channel = "https://packages.inflexa.dev" }
+"r-h5mread" = { version = "==1.6.0", channel = "https://packages.inflexa.dev" }
+"r-hahmmr" = { version = "==1.0.0", channel = "https://packages.inflexa.dev" }
+"r-hash" = { version = "==2.2.6.4", channel = "https://packages.inflexa.dev" }
+"r-haven" = { version = "==2.6.1", channel = "https://packages.inflexa.dev" }
+"r-hdf5array" = { version = "==1.42.2", channel = "https://packages.inflexa.dev" }
+"r-hdf5r" = { version = "==1.3.16", channel = "https://packages.inflexa.dev" }
+"r-hdo.db" = { version = "==1.0.0", channel = "https://packages.inflexa.dev" }
+"r-here" = { version = "==1.0.2", channel = "https://packages.inflexa.dev" }
+"r-hiddenmarkov" = { version = "==1.8_14", channel = "https://packages.inflexa.dev" }
+"r-highr" = { version = "==0.12", channel = "https://packages.inflexa.dev" }
+"r-hmisc" = { version = "==5.3_2", channel = "https://packages.inflexa.dev" }
+"r-hms" = { version = "==1.1.4", channel = "https://packages.inflexa.dev" }
+"r-htmltable" = { version = "==2.5.0", channel = "https://packages.inflexa.dev" }
+"r-htmltools" = { version = "==0.5.9", channel = "https://packages.inflexa.dev" }
+"r-htmlwidgets" = { version = "==1.6.4", channel = "https://packages.inflexa.dev" }
+"r-httpuv" = { version = "==1.6.17", channel = "https://packages.inflexa.dev" }
+"r-httr" = { version = "==1.4.9", channel = "https://packages.inflexa.dev" }
+"r-httr2" = { version = "==1.3.0", channel = "https://packages.inflexa.dev" }
+"r-hwriter" = { version = "==1.3.2.1", channel = "https://packages.inflexa.dev" }
+"r-ica" = { version = "==1.0_3", channel = "https://packages.inflexa.dev" }
+"r-ids" = { version = "==1.0.1", channel = "https://packages.inflexa.dev" }
+"r-ieugwasr" = { version = "==1.2.1", channel = "https://packages.inflexa.dev" }
+"r-igraph" = { version = "==2.3.4", channel = "https://packages.inflexa.dev" }
+"r-illumina450probevariants.db" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
+"r-illuminahumanmethylation450kanno.ilmn12.hg19" = { version = "==0.6.1", channel = "https://packages.inflexa.dev" }
+"r-illuminahumanmethylation450kmanifest" = { version = "==0.4.0", channel = "https://packages.inflexa.dev" }
+"r-illuminahumanmethylationepicanno.ilm10b4.hg19" = { version = "==0.6.0", channel = "https://packages.inflexa.dev" }
+"r-illuminahumanmethylationepicmanifest" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
+"r-illuminahumanmethylationepicv2anno.20a1.hg38" = { version = "==1.0.1", channel = "https://packages.inflexa.dev" }
+"r-illuminahumanmethylationepicv2manifest" = { version = "==1.0.1", channel = "https://packages.inflexa.dev" }
+"r-illuminaio" = { version = "==0.56.0", channel = "https://packages.inflexa.dev" }
+"r-impute" = { version = "==1.88.0", channel = "https://packages.inflexa.dev" }
+"r-imputelcmd" = { version = "==2.1", channel = "https://packages.inflexa.dev" }
+"r-infercnv" = { version = "==1.30.0", channel = "https://packages.inflexa.dev" }
+"r-inline" = { version = "==0.3.21", channel = "https://packages.inflexa.dev" }
+"r-interp" = { version = "==1.1_6", channel = "https://packages.inflexa.dev" }
+"r-invgamma" = { version = "==1.2", channel = "https://packages.inflexa.dev" }
+"r-iranges" = { version = "==2.48.0", channel = "https://packages.inflexa.dev" }
+"r-irlba" = { version = "==2.4.1", channel = "https://packages.inflexa.dev" }
+"r-isoband" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
+"r-isva" = { version = "==1.10", channel = "https://packages.inflexa.dev" }
+"r-iterators" = { version = "==1.0.14", channel = "https://packages.inflexa.dev" }
+"r-iterpc" = { version = "==0.4.2", channel = "https://packages.inflexa.dev" }
+"r-jade" = { version = "==2.0_4", channel = "https://packages.inflexa.dev" }
+"r-janeaustenr" = { version = "==1.0.0", channel = "https://packages.inflexa.dev" }
+"r-jaspar2020" = { version = "==0.99.10", channel = "https://packages.inflexa.dev" }
+"r-jpeg" = { version = "==0.1_12", channel = "https://packages.inflexa.dev" }
+"r-jquerylib" = { version = "==0.1.4", channel = "https://packages.inflexa.dev" }
+"r-jsonlite" = { version = "==2.1.0", channel = "https://packages.inflexa.dev" }
+"r-keggrest" = { version = "==1.54.0", channel = "https://packages.inflexa.dev" }
+"r-kernlab" = { version = "==0.9_33", channel = "https://packages.inflexa.dev" }
+"r-kernsmooth" = { version = "==2.23_27", channel = "https://packages.inflexa.dev" }
+"r-knitr" = { version = "==1.52", channel = "https://packages.inflexa.dev" }
+"r-kohonen" = { version = "==3.0.13", channel = "https://packages.inflexa.dev" }
+"r-l0learn" = { version = "==2.1.0", channel = "https://packages.inflexa.dev" }
+"r-labeling" = { version = "==0.4.3", channel = "https://packages.inflexa.dev" }
+"r-lambda.r" = { version = "==1.2.6", channel = "https://packages.inflexa.dev" }
+"r-lars" = { version = "==1.3", channel = "https://packages.inflexa.dev" }
+"r-later" = { version = "==1.4.8", channel = "https://packages.inflexa.dev" }
+"r-lattice" = { version = "==0.23_1", channel = "https://packages.inflexa.dev" }
+"r-latticeextra" = { version = "==0.6_31", channel = "https://packages.inflexa.dev" }
+"r-lava" = { version = "==1.12", channel = "https://packages.inflexa.dev" }
+"r-lazyeval" = { version = "==0.2.3", channel = "https://packages.inflexa.dev" }
+"r-lbfgsb3c" = { version = "==2026_3.5", channel = "https://packages.inflexa.dev" }
+"r-libcoin" = { version = "==1.0_13", channel = "https://packages.inflexa.dev" }
+"r-lifecycle" = { version = "==1.0.5", channel = "https://packages.inflexa.dev" }
+"r-limma" = { version = "==4.0.1", channel = "https://packages.inflexa.dev" }
+"r-listenv" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-litedown" = { version = "==1.1", channel = "https://packages.inflexa.dev" }
+"r-lme4" = { version = "==2.1_0", channel = "https://packages.inflexa.dev" }
+"r-lmertest" = { version = "==3.2_1", channel = "https://packages.inflexa.dev" }
+"r-lmom" = { version = "==3.3", channel = "https://packages.inflexa.dev" }
+"r-lmtest" = { version = "==0.9_40", channel = "https://packages.inflexa.dev" }
+"r-lobstr" = { version = "==1.2.2", channel = "https://packages.inflexa.dev" }
+"r-locfdr" = { version = "==1.1_8", channel = "https://packages.inflexa.dev" }
+"r-locfit" = { version = "==1.5_9.12", channel = "https://packages.inflexa.dev" }
+"r-logger" = { version = "==0.4.3", channel = "https://packages.inflexa.dev" }
+"r-logging" = { version = "==0.10_111", channel = "https://packages.inflexa.dev" }
+"r-lotri" = { version = "==1.0.5", channel = "https://packages.inflexa.dev" }
+"r-lpsolve" = { version = "==5.6.23", channel = "https://packages.inflexa.dev" }
+"r-lumi" = { version = "==2.66.0", channel = "https://packages.inflexa.dev" }
+"r-maaslin2" = { version = "==1.28.0", channel = "https://packages.inflexa.dev" }
+"r-magick" = { version = "==2.9.1", channel = "https://packages.inflexa.dev" }
+"r-magrittr" = { version = "==2.0.5", channel = "https://packages.inflexa.dev" }
+"r-maldiquant" = { version = "==1.22.3", channel = "https://packages.inflexa.dev" }
+"r-mapproj" = { version = "==1.2.12", channel = "https://packages.inflexa.dev" }
+"r-maps" = { version = "==3.4.4", channel = "https://packages.inflexa.dev" }
+"r-markdown" = { version = "==2.1", channel = "https://packages.inflexa.dev" }
+"r-marquee" = { version = "==1.4.1", channel = "https://packages.inflexa.dev" }
+"r-marray" = { version = "==1.92.0", channel = "https://packages.inflexa.dev" }
+"r-mass" = { version = "==7.3_66", channel = "https://packages.inflexa.dev" }
+"r-massspecwavelet" = { version = "==1.80.0", channel = "https://packages.inflexa.dev" }
+"r-mathjaxr" = { version = "==2.0_0", channel = "https://packages.inflexa.dev" }
+"r-matrix" = { version = "==1.7_8", channel = "https://packages.inflexa.dev" }
+"r-matrixgenerics" = { version = "==1.26.0", channel = "https://packages.inflexa.dev" }
+"r-matrixmodels" = { version = "==0.5_4", channel = "https://packages.inflexa.dev" }
+"r-matrixstats" = { version = "==1.6.0", channel = "https://packages.inflexa.dev" }
+"r-matter" = { version = "==2.16.0", channel = "https://packages.inflexa.dev" }
+"r-maxlik" = { version = "==1.6_10", channel = "https://packages.inflexa.dev" }
+"r-maxstat" = { version = "==0.7_26", channel = "https://packages.inflexa.dev" }
+"r-mclust" = { version = "==6.1.4", channel = "https://packages.inflexa.dev" }
+"r-mcmc" = { version = "==0.9_8", channel = "https://packages.inflexa.dev" }
+"r-mcmcpack" = { version = "==1.7_2", channel = "https://packages.inflexa.dev" }
+"r-mcpcounter" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-memoise" = { version = "==2.0.1", channel = "https://packages.inflexa.dev" }
+"r-memuse" = { version = "==4.2_3", channel = "https://packages.inflexa.dev" }
+"r-mendelianrandomization" = { version = "==0.10.0", channel = "https://packages.inflexa.dev" }
+"r-metabocoreutils" = { version = "==1.22.0", channel = "https://packages.inflexa.dev" }
+"r-metadat" = { version = "==1.6_0", channel = "https://packages.inflexa.dev" }
+"r-metafor" = { version = "==5.2_1", channel = "https://packages.inflexa.dev" }
+"r-metagenomeseq" = { version = "==1.56.0", channel = "https://packages.inflexa.dev" }
+"r-metapod" = { version = "==1.22.0", channel = "https://packages.inflexa.dev" }
+"r-methylclock" = { version = "==2.0.0", channel = "https://packages.inflexa.dev" }
+"r-methylumi" = { version = "==2.60.0", channel = "https://packages.inflexa.dev" }
+"r-mets" = { version = "==1.3.12", channel = "https://packages.inflexa.dev" }
+"r-mgcv" = { version = "==1.9_5", channel = "https://packages.inflexa.dev" }
+"r-mia" = { version = "==1.22.1", channel = "https://packages.inflexa.dev" }
+"r-miaviz" = { version = "==1.22.0", channel = "https://packages.inflexa.dev" }
+"r-microbenchmark" = { version = "==1.5.0", channel = "https://packages.inflexa.dev" }
+"r-mime" = { version = "==0.13", channel = "https://packages.inflexa.dev" }
+"r-minfi" = { version = "==1.60.0", channel = "https://packages.inflexa.dev" }
+"r-minpack.lm" = { version = "==1.3_1", channel = "https://packages.inflexa.dev" }
+"r-minqa" = { version = "==1.2.8", channel = "https://packages.inflexa.dev" }
+"r-mirai" = { version = "==2.7.4", channel = "https://packages.inflexa.dev" }
+"r-misctools" = { version = "==0.6_30", channel = "https://packages.inflexa.dev" }
+"r-missmethyl" = { version = "==1.48.0", channel = "https://packages.inflexa.dev" }
+"r-mixomics" = { version = "==6.38.0", channel = "https://packages.inflexa.dev" }
+"r-mixsqp" = { version = "==0.3_54", channel = "https://packages.inflexa.dev" }
+"r-mixtools" = { version = "==2.0.0.1", channel = "https://packages.inflexa.dev" }
+"r-mmcpcounter" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
+"r-mnormt" = { version = "==2.1.2", channel = "https://packages.inflexa.dev" }
+"r-modelr" = { version = "==0.1.11", channel = "https://packages.inflexa.dev" }
+"r-modeltools" = { version = "==0.2_25", channel = "https://packages.inflexa.dev" }
+"r-mrgsolve" = { version = "==2.0.1", channel = "https://packages.inflexa.dev" }
+"r-mrmix" = { version = "==0.1.0", channel = "https://packages.inflexa.dev" }
+"r-mrpresso" = { version = "==1.0", channel = "https://packages.inflexa.dev" }
+"r-mscoreutils" = { version = "==1.26.0", channel = "https://packages.inflexa.dev" }
+"r-msexperiment" = { version = "==1.16.1", channel = "https://packages.inflexa.dev" }
+"r-msfeatures" = { version = "==1.22.0", channel = "https://packages.inflexa.dev" }
+"r-msnbase" = { version = "==2.40.0", channel = "https://packages.inflexa.dev" }
+"r-msstats" = { version = "==4.22.0", channel = "https://packages.inflexa.dev" }
+"r-msstatsconvert" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-msstatstmt" = { version = "==2.22.0", channel = "https://packages.inflexa.dev" }
+"r-multcomp" = { version = "==1.4_32", channel = "https://packages.inflexa.dev" }
+"r-multiassayexperiment" = { version = "==1.40.1", channel = "https://packages.inflexa.dev" }
+"r-multtest" = { version = "==2.70.0", channel = "https://packages.inflexa.dev" }
+"r-mvtnorm" = { version = "==1.5_0", channel = "https://packages.inflexa.dev" }
+"r-mzid" = { version = "==1.52.0", channel = "https://packages.inflexa.dev" }
+"r-mzr" = { version = "==2.48.0", channel = "https://packages.inflexa.dev" }
+"r-n1qn1" = { version = "==6.0.1_14", channel = "https://packages.inflexa.dev" }
+"r-nada" = { version = "==1.6_1.2", channel = "https://packages.inflexa.dev" }
+"r-nanonext" = { version = "==1.10.4", channel = "https://packages.inflexa.dev" }
+"r-ncdf4" = { version = "==1.24", channel = "https://packages.inflexa.dev" }
+"r-nleqslv" = { version = "==3.4.0", channel = "https://packages.inflexa.dev" }
+"r-nlme" = { version = "==3.1_173", channel = "https://packages.inflexa.dev" }
+"r-nlmixr2" = { version = "==7.0.1", channel = "https://packages.inflexa.dev" }
+"r-nlmixr2data" = { version = "==2.0.10", channel = "https://packages.inflexa.dev" }
+"r-nlmixr2est" = { version = "==7.2.1", channel = "https://packages.inflexa.dev" }
+"r-nlmixr2extra" = { version = "==5.2.1", channel = "https://packages.inflexa.dev" }
+"r-nlmixr2plot" = { version = "==5.2.1", channel = "https://packages.inflexa.dev" }
+"r-nlmixr2save" = { version = "==0.2.1", channel = "https://packages.inflexa.dev" }
+"r-nloptr" = { version = "==2.2.1", channel = "https://packages.inflexa.dev" }
+"r-nlp" = { version = "==0.3_3", channel = "https://packages.inflexa.dev" }
+"r-nmf" = { version = "==0.28", channel = "https://packages.inflexa.dev" }
+"r-nnet" = { version = "==7.3_21", channel = "https://packages.inflexa.dev" }
+"r-nnls" = { version = "==1.6", channel = "https://packages.inflexa.dev" }
+"r-nor1mix" = { version = "==1.3_3", channel = "https://packages.inflexa.dev" }
+"r-norm" = { version = "==1.0_11.1", channel = "https://packages.inflexa.dev" }
+"r-nortest" = { version = "==1.0_4", channel = "https://packages.inflexa.dev" }
+"r-numbat" = { version = "==1.5.2", channel = "https://packages.inflexa.dev" }
+"r-numderiv" = { version = "==2016.8_1.1", channel = "https://packages.inflexa.dev" }
+"r-olinkanalyze" = { version = "==5.1.0", channel = "https://packages.inflexa.dev" }
+"r-ontologyindex" = { version = "==2.12", channel = "https://packages.inflexa.dev" }
+"r-openssl" = { version = "==3.0.0", channel = "https://packages.inflexa.dev" }
+"r-openxlsx2" = { version = "==1.32", channel = "https://packages.inflexa.dev" }
+"r-optimalcutpoints" = { version = "==1.1_5", channel = "https://packages.inflexa.dev" }
+"r-optparse" = { version = "==1.9.1", channel = "https://packages.inflexa.dev" }
+"r-org.bt.eg.db" = { version = "==3.24.6", channel = "https://packages.inflexa.dev" }
+"r-org.cf.eg.db" = { version = "==3.24.6", channel = "https://packages.inflexa.dev" }
+"r-org.dr.eg.db" = { version = "==3.24.6", channel = "https://packages.inflexa.dev" }
+"r-org.hs.eg.db" = { version = "==3.24.6", channel = "https://packages.inflexa.dev" }
+"r-org.mm.eg.db" = { version = "==3.24.6", channel = "https://packages.inflexa.dev" }
+"r-org.rn.eg.db" = { version = "==3.24.6", channel = "https://packages.inflexa.dev" }
+"r-otel" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
+"r-otelsdk" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
+"r-outliers" = { version = "==0.15", channel = "https://packages.inflexa.dev" }
+"r-pals" = { version = "==1.10", channel = "https://packages.inflexa.dev" }
+"r-pander" = { version = "==0.6.6", channel = "https://packages.inflexa.dev" }
+"r-paralleldist" = { version = "==0.2.7", channel = "https://packages.inflexa.dev" }
+"r-parallelly" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
+"r-patchwork" = { version = "==1.3.2", channel = "https://packages.inflexa.dev" }
+"r-pbapply" = { version = "==1.7_5", channel = "https://packages.inflexa.dev" }
+"r-pbkrtest" = { version = "==0.5.5", channel = "https://packages.inflexa.dev" }
+"r-pcamethods" = { version = "==2.6.0", channel = "https://packages.inflexa.dev" }
+"r-pcapp" = { version = "==2.0_7", channel = "https://packages.inflexa.dev" }
+"r-pec" = { version = "==2025.06.24", channel = "https://packages.inflexa.dev" }
+"r-permute" = { version = "==0.10_1", channel = "https://packages.inflexa.dev" }
+"r-phangorn" = { version = "==2.12.1", channel = "https://packages.inflexa.dev" }
+"r-pheatmap" = { version = "==1.0.13", channel = "https://packages.inflexa.dev" }
+"r-phyclust" = { version = "==0.1_34", channel = "https://packages.inflexa.dev" }
+"r-phyloseq" = { version = "==1.58.0", channel = "https://packages.inflexa.dev" }
+"r-pillar" = { version = "==1.11.1", channel = "https://packages.inflexa.dev" }
+"r-pinfsc50" = { version = "==1.3.0", channel = "https://packages.inflexa.dev" }
+"r-pixmap" = { version = "==0.4_14", channel = "https://packages.inflexa.dev" }
+"r-pkgconfig" = { version = "==2.0.3", channel = "https://packages.inflexa.dev" }
+"r-pkpdsim" = { version = "==1.5.0", channel = "https://packages.inflexa.dev" }
+"r-pksensi" = { version = "==1.2.3", channel = "https://packages.inflexa.dev" }
+"r-plotly" = { version = "==4.12.1", channel = "https://packages.inflexa.dev" }
+"r-plotrix" = { version = "==3.8_16", channel = "https://packages.inflexa.dev" }
+"r-pls" = { version = "==2.9_0", channel = "https://packages.inflexa.dev" }
+"r-plyr" = { version = "==1.8.9", channel = "https://packages.inflexa.dev" }
+"r-png" = { version = "==0.1_9", channel = "https://packages.inflexa.dev" }
+"r-polspline" = { version = "==1.1.25", channel = "https://packages.inflexa.dev" }
+"r-polyclip" = { version = "==1.10_7", channel = "https://packages.inflexa.dev" }
+"r-polynom" = { version = "==1.4_1", channel = "https://packages.inflexa.dev" }
+"r-pracma" = { version = "==2.4.6", channel = "https://packages.inflexa.dev" }
+"r-precisesums" = { version = "==0.7", channel = "https://packages.inflexa.dev" }
+"r-preprocesscore" = { version = "==1.76.0", channel = "https://packages.inflexa.dev" }
+"r-presto" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
+"r-prettydoc" = { version = "==0.4.1", channel = "https://packages.inflexa.dev" }
+"r-prettygraphs" = { version = "==2.2.0", channel = "https://packages.inflexa.dev" }
+"r-prettyunits" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-proc" = { version = "==1.19.1", channel = "https://packages.inflexa.dev" }
+"r-processx" = { version = "==3.10.0", channel = "https://packages.inflexa.dev" }
+"r-prodlim" = { version = "==2026.03.11", channel = "https://packages.inflexa.dev" }
+"r-progress" = { version = "==1.2.3", channel = "https://packages.inflexa.dev" }
+"r-progressr" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-projectils" = { version = "==3.7.0", channel = "https://packages.inflexa.dev" }
+"r-promises" = { version = "==1.5.0", channel = "https://packages.inflexa.dev" }
+"r-protgenerics" = { version = "==1.46.0", channel = "https://packages.inflexa.dev" }
+"r-proxy" = { version = "==0.4_29", channel = "https://packages.inflexa.dev" }
+"r-ps" = { version = "==1.9.3", channel = "https://packages.inflexa.dev" }
+"r-pscl" = { version = "==1.5.9", channel = "https://packages.inflexa.dev" }
+"r-psmatch" = { version = "==1.18.0", channel = "https://packages.inflexa.dev" }
+"r-psych" = { version = "==2.6.9", channel = "https://packages.inflexa.dev" }
+"r-ptmods" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-publish" = { version = "==2025.07.24", channel = "https://packages.inflexa.dev" }
+"r-purrr" = { version = "==1.3.0", channel = "https://packages.inflexa.dev" }
+"r-pwalign" = { version = "==1.10.0", channel = "https://packages.inflexa.dev" }
+"r-qfeatures" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-qs2" = { version = "==0.5.0", channel = "https://packages.inflexa.dev" }
+"r-quadprog" = { version = "==1.5_8", channel = "https://packages.inflexa.dev" }
+"r-quantreg" = { version = "==6.1", channel = "https://packages.inflexa.dev" }
+"r-qvalue" = { version = "==2.46.0", channel = "https://packages.inflexa.dev" }
+"r-r.methodss3" = { version = "==1.8.2", channel = "https://packages.inflexa.dev" }
+"r-r.oo" = { version = "==1.27.1", channel = "https://packages.inflexa.dev" }
+"r-r.utils" = { version = "==2.13.0", channel = "https://packages.inflexa.dev" }
+"r-r6" = { version = "==2.6.1", channel = "https://packages.inflexa.dev" }
+"r-radialmr" = { version = "==1.2.5", channel = "https://packages.inflexa.dev" }
+"r-randtoolbox" = { version = "==2.0.5", channel = "https://packages.inflexa.dev" }
+"r-ranger" = { version = "==0.18.0", channel = "https://packages.inflexa.dev" }
+"r-rann" = { version = "==2.6.3", channel = "https://packages.inflexa.dev" }
+"r-rappdirs" = { version = "==0.3.4", channel = "https://packages.inflexa.dev" }
+"r-rarpack" = { version = "==0.11_0", channel = "https://packages.inflexa.dev" }
+"r-rbgl" = { version = "==1.90.0", channel = "https://packages.inflexa.dev" }
+"r-rbibutils" = { version = "==2.4.1", channel = "https://packages.inflexa.dev" }
+"r-rcolorbrewer" = { version = "==1.1_3", channel = "https://packages.inflexa.dev" }
+"r-rcpp" = { version = "==1.1.2", channel = "https://packages.inflexa.dev" }
+"r-rcppannoy" = { version = "==0.0.23", channel = "https://packages.inflexa.dev" }
+"r-rcpparmadillo" = { version = "==15.8.1_1", channel = "https://packages.inflexa.dev" }
+"r-rcppdist" = { version = "==0.1.1.1", channel = "https://packages.inflexa.dev" }
+"r-rcppeigen" = { version = "==0.5.0.1_1", channel = "https://packages.inflexa.dev" }
+"r-rcpphnsw" = { version = "==0.7.0", channel = "https://packages.inflexa.dev" }
+"r-rcppml" = { version = "==0.3.7.1", channel = "https://packages.inflexa.dev" }
+"r-rcppnumerical" = { version = "==0.7_0", channel = "https://packages.inflexa.dev" }
+"r-rcppparallel" = { version = "==6.2.2", channel = "https://packages.inflexa.dev" }
+"r-rcppprogress" = { version = "==0.4.2", channel = "https://packages.inflexa.dev" }
+"r-rcpproll" = { version = "==0.4.0", channel = "https://packages.inflexa.dev" }
+"r-rcppthread" = { version = "==2.4.0", channel = "https://packages.inflexa.dev" }
+"r-rcpptoml" = { version = "==0.2.3", channel = "https://packages.inflexa.dev" }
+"r-rcpptrust" = { version = "==0.2.2", channel = "https://packages.inflexa.dev" }
+"r-rcurl" = { version = "==1.98_1.20", channel = "https://packages.inflexa.dev" }
+"r-rdpack" = { version = "==2.6.6", channel = "https://packages.inflexa.dev" }
+"r-readr" = { version = "==2.2.0", channel = "https://packages.inflexa.dev" }
+"r-readxl" = { version = "==1.6.0", channel = "https://packages.inflexa.dev" }
+"r-reformulas" = { version = "==0.4.4", channel = "https://packages.inflexa.dev" }
+"r-regioner" = { version = "==1.46.0", channel = "https://packages.inflexa.dev" }
+"r-registry" = { version = "==0.5_1", channel = "https://packages.inflexa.dev" }
+"r-remacor" = { version = "==0.0.20", channel = "https://packages.inflexa.dev" }
+"r-rematch" = { version = "==2.0.0", channel = "https://packages.inflexa.dev" }
+"r-rematch2" = { version = "==2.1.2", channel = "https://packages.inflexa.dev" }
+"r-rentrez" = { version = "==1.3.0", channel = "https://packages.inflexa.dev" }
+"r-reshape" = { version = "==0.8.10", channel = "https://packages.inflexa.dev" }
+"r-reshape2" = { version = "==1.4.5", channel = "https://packages.inflexa.dev" }
+"r-residualmatrix" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-restfulr" = { version = "==0.0.17", channel = "https://packages.inflexa.dev" }
+"r-reticulate" = { version = "==1.48.0", channel = "https://packages.inflexa.dev" }
+"r-rex" = { version = "==1.2.2", channel = "https://packages.inflexa.dev" }
+"r-rfast" = { version = "==2.1.5.2", channel = "https://packages.inflexa.dev" }
+"r-rgl" = { version = "==1.3.36", channel = "https://packages.inflexa.dev" }
+"r-rhdf5" = { version = "==2.58.1", channel = "https://packages.inflexa.dev" }
+"r-rhdf5filters" = { version = "==1.26.0", channel = "https://packages.inflexa.dev" }
+"r-rhdf5lib" = { version = "==2.2.0", channel = "https://packages.inflexa.dev" }
+"r-rhpcblasctl" = { version = "==0.23_42", channel = "https://packages.inflexa.dev" }
+"r-rhtslib" = { version = "==3.10.0", channel = "https://packages.inflexa.dev" }
+"r-riskregression" = { version = "==2026.12.19", channel = "https://packages.inflexa.dev" }
+"r-rjags" = { version = "==5_6", channel = "https://packages.inflexa.dev" }
+"r-rjson" = { version = "==0.2.23", channel = "https://packages.inflexa.dev" }
+"r-rlang" = { version = "==1.3.0", channel = "https://packages.inflexa.dev" }
+"r-rmarkdown" = { version = "==2.33", channel = "https://packages.inflexa.dev" }
+"r-rms" = { version = "==8.3_0", channel = "https://packages.inflexa.dev" }
+"r-rngtools" = { version = "==1.5.2", channel = "https://packages.inflexa.dev" }
+"r-rngwell" = { version = "==0.10_10", channel = "https://packages.inflexa.dev" }
+"r-robustbase" = { version = "==0.99_7", channel = "https://packages.inflexa.dev" }
+"r-roc" = { version = "==1.90.0", channel = "https://packages.inflexa.dev" }
+"r-rootsolve" = { version = "==1.8.2.4", channel = "https://packages.inflexa.dev" }
+"r-roptim" = { version = "==0.1.7", channel = "https://packages.inflexa.dev" }
+"r-rpart" = { version = "==4.1.27", channel = "https://packages.inflexa.dev" }
+"r-rpmm" = { version = "==1.25", channel = "https://packages.inflexa.dev" }
+"r-rprojroot" = { version = "==2.1.2", channel = "https://packages.inflexa.dev" }
+"r-rprotobuflib" = { version = "==2.26.0", channel = "https://packages.inflexa.dev" }
+"r-rrvgo" = { version = "==1.26.0", channel = "https://packages.inflexa.dev" }
+"r-rsamtools" = { version = "==2.30.1", channel = "https://packages.inflexa.dev" }
+"r-rspectra" = { version = "==0.16_2", channel = "https://packages.inflexa.dev" }
+"r-rsqlite" = { version = "==3.54.1", channel = "https://packages.inflexa.dev" }
+"r-rstatix" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
+"r-rstudioapi" = { version = "==0.19.0", channel = "https://packages.inflexa.dev" }
+"r-rsvd" = { version = "==2.0.0", channel = "https://packages.inflexa.dev" }
+"r-rtmb" = { version = "==3.0", channel = "https://packages.inflexa.dev" }
+"r-rtracklayer" = { version = "==1.74.1", channel = "https://packages.inflexa.dev" }
+"r-rtsne" = { version = "==0.17", channel = "https://packages.inflexa.dev" }
+"r-ruv" = { version = "==0.9.7.2", channel = "https://packages.inflexa.dev" }
+"r-rxode2" = { version = "==5.1.8", channel = "https://packages.inflexa.dev" }
+"r-rxode2lincmt" = { version = "==0.1.0", channel = "https://packages.inflexa.dev" }
+"r-rxode2ll" = { version = "==2.0.18", channel = "https://packages.inflexa.dev" }
+"r-s4arrays" = { version = "==1.14.3", channel = "https://packages.inflexa.dev" }
+"r-s4vectors" = { version = "==0.52.1", channel = "https://packages.inflexa.dev" }
+"r-s7" = { version = "==1.0.1", channel = "https://packages.inflexa.dev" }
+"r-sandwich" = { version = "==3.1_3", channel = "https://packages.inflexa.dev" }
+"r-sass" = { version = "==0.5.0", channel = "https://packages.inflexa.dev" }
+"r-scaledmatrix" = { version = "==1.22.0", channel = "https://packages.inflexa.dev" }
+"r-scales" = { version = "==1.4.0", channel = "https://packages.inflexa.dev" }
+"r-scater" = { version = "==1.42.0", channel = "https://packages.inflexa.dev" }
+"r-scattermore" = { version = "==1.2", channel = "https://packages.inflexa.dev" }
+"r-scatterpie" = { version = "==0.2.6", channel = "https://packages.inflexa.dev" }
+"r-scgate" = { version = "==1.8.0", channel = "https://packages.inflexa.dev" }
+"r-scistreer" = { version = "==1.2.1", channel = "https://packages.inflexa.dev" }
+"r-scran" = { version = "==1.42.0", channel = "https://packages.inflexa.dev" }
+"r-scrime" = { version = "==1.3.7", channel = "https://packages.inflexa.dev" }
+"r-sctransform" = { version = "==0.4.3", channel = "https://packages.inflexa.dev" }
+"r-scuttle" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-segmented" = { version = "==2.3_0", channel = "https://packages.inflexa.dev" }
+"r-seqinfo" = { version = "==1.4.0", channel = "https://packages.inflexa.dev" }
+"r-seqlogo" = { version = "==1.80.0", channel = "https://packages.inflexa.dev" }
+"r-seurat" = { version = "==6.0.1", channel = "https://packages.inflexa.dev" }
+"r-seuratdata" = { version = "==0.2.2.9002", channel = "https://packages.inflexa.dev" }
+"r-seuratdisk" = { version = "==0.0.0.9021", channel = "https://packages.inflexa.dev" }
+"r-seuratobject" = { version = "==5.4.0", channel = "https://packages.inflexa.dev" }
+"r-shape" = { version = "==1.4.6.1", channel = "https://packages.inflexa.dev" }
+"r-shiny" = { version = "==1.16.1", channel = "https://packages.inflexa.dev" }
+"r-shinybs" = { version = "==0.65.0", channel = "https://packages.inflexa.dev" }
+"r-shinydashboard" = { version = "==0.7.3", channel = "https://packages.inflexa.dev" }
+"r-shinyjs" = { version = "==2.1.1", channel = "https://packages.inflexa.dev" }
+"r-shinythemes" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
+"r-shortread" = { version = "==1.72.1", channel = "https://packages.inflexa.dev" }
+"r-siggenes" = { version = "==1.88.0", channel = "https://packages.inflexa.dev" }
+"r-signac" = { version = "==1.16.0", channel = "https://packages.inflexa.dev" }
+"r-singlecellexperiment" = { version = "==1.36.0", channel = "https://packages.inflexa.dev" }
+"r-singscore" = { version = "==1.34.0", channel = "https://packages.inflexa.dev" }
+"r-sitmo" = { version = "==2.0.2", channel = "https://packages.inflexa.dev" }
+"r-slam" = { version = "==0.1_58", channel = "https://packages.inflexa.dev" }
+"r-smartsva" = { version = "==0.1.3", channel = "https://packages.inflexa.dev" }
+"r-snftool" = { version = "==2.3.1", channel = "https://packages.inflexa.dev" }
+"r-snow" = { version = "==0.4_4", channel = "https://packages.inflexa.dev" }
+"r-snowballc" = { version = "==0.7.1", channel = "https://packages.inflexa.dev" }
+"r-snowfall" = { version = "==1.84_6.3", channel = "https://packages.inflexa.dev" }
+"r-som" = { version = "==0.3_5.2", channel = "https://packages.inflexa.dev" }
+"r-somadataio" = { version = "==6.6.1", channel = "https://packages.inflexa.dev" }
+"r-soupx" = { version = "==1.6.2", channel = "https://packages.inflexa.dev" }
+"r-sourcetools" = { version = "==0.1.7_2", channel = "https://packages.inflexa.dev" }
+"r-sp" = { version = "==2.2_4", channel = "https://packages.inflexa.dev" }
+"r-spacexr" = { version = "==2.2.1", channel = "https://packages.inflexa.dev" }
+"r-spam" = { version = "==2.11_4", channel = "https://packages.inflexa.dev" }
+"r-sparsearray" = { version = "==1.14.0", channel = "https://packages.inflexa.dev" }
+"r-sparsem" = { version = "==1.84_2", channel = "https://packages.inflexa.dev" }
+"r-sparsematrixstats" = { version = "==1.26.0", channel = "https://packages.inflexa.dev" }
+"r-spatialexperiment" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-spectra" = { version = "==1.24.1", channel = "https://packages.inflexa.dev" }
+"r-squarem" = { version = "==2026.1", channel = "https://packages.inflexa.dev" }
+"r-stacas" = { version = "==2.4.1", channel = "https://packages.inflexa.dev" }
+"r-stanheaders" = { version = "==2.39.2", channel = "https://packages.inflexa.dev" }
+"r-statmod" = { version = "==1.5.3", channel = "https://packages.inflexa.dev" }
+"r-stringi" = { version = "==1.8.9", channel = "https://packages.inflexa.dev" }
+"r-stringr" = { version = "==1.6.0", channel = "https://packages.inflexa.dev" }
+"r-summarizedexperiment" = { version = "==1.44.0", channel = "https://packages.inflexa.dev" }
+"r-survival" = { version = "==3.8_13", channel = "https://packages.inflexa.dev" }
+"r-survminer" = { version = "==0.5.2", channel = "https://packages.inflexa.dev" }
+"r-sva" = { version = "==3.62.1", channel = "https://packages.inflexa.dev" }
+"r-symengine" = { version = "==0.2.14", channel = "https://packages.inflexa.dev" }
+"r-sys" = { version = "==3.4.3", channel = "https://packages.inflexa.dev" }
+"r-systemfonts" = { version = "==1.3.6", channel = "https://packages.inflexa.dev" }
+"r-systempiper" = { version = "==2.20.0", channel = "https://packages.inflexa.dev" }
+"r-textshaping" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
+"r-tfbstools" = { version = "==1.52.0", channel = "https://packages.inflexa.dev" }
+"r-tfmpvalue" = { version = "==1.0.0", channel = "https://packages.inflexa.dev" }
+"r-th.data" = { version = "==1.1_5", channel = "https://packages.inflexa.dev" }
+"r-tibble" = { version = "==3.3.1", channel = "https://packages.inflexa.dev" }
+"r-tidydr" = { version = "==0.0.7", channel = "https://packages.inflexa.dev" }
+"r-tidygraph" = { version = "==1.3.1", channel = "https://packages.inflexa.dev" }
+"r-tidyr" = { version = "==1.3.2", channel = "https://packages.inflexa.dev" }
+"r-tidyselect" = { version = "==1.2.1", channel = "https://packages.inflexa.dev" }
+"r-tidytext" = { version = "==0.4.3", channel = "https://packages.inflexa.dev" }
+"r-tidytree" = { version = "==0.5.0", channel = "https://packages.inflexa.dev" }
+"r-timedate" = { version = "==4052.112", channel = "https://packages.inflexa.dev" }
+"r-timereg" = { version = "==2.0.7", channel = "https://packages.inflexa.dev" }
+"r-timeroc" = { version = "==0.4.1", channel = "https://packages.inflexa.dev" }
+"r-tinytable" = { version = "==0.20.0", channel = "https://packages.inflexa.dev" }
+"r-tinytex" = { version = "==0.62", channel = "https://packages.inflexa.dev" }
+"r-tm" = { version = "==0.7_21", channel = "https://packages.inflexa.dev" }
+"r-tmb" = { version = "==1.9.27", channel = "https://packages.inflexa.dev" }
+"r-tmvtnorm" = { version = "==1.7", channel = "https://packages.inflexa.dev" }
+"r-tokenizers" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
+"r-transport" = { version = "==0.15_4", channel = "https://packages.inflexa.dev" }
+"r-treeio" = { version = "==1.38.0", channel = "https://packages.inflexa.dev" }
+"r-treelayout" = { version = "==0.1.2", channel = "https://packages.inflexa.dev" }
+"r-treemap" = { version = "==2.4_4", channel = "https://packages.inflexa.dev" }
+"r-treesummarizedexperiment" = { version = "==2.22.0", channel = "https://packages.inflexa.dev" }
+"r-truncnorm" = { version = "==1.0_9", channel = "https://packages.inflexa.dev" }
+"r-tweedie" = { version = "==3.3.2", channel = "https://packages.inflexa.dev" }
+"r-tweenr" = { version = "==2.0.3", channel = "https://packages.inflexa.dev" }
+"r-twosamplemr" = { version = "==0.7.10", channel = "https://packages.inflexa.dev" }
+"r-txdb.hsapiens.ucsc.hg19.knowngene" = { version = "==3.24.0", channel = "https://packages.inflexa.dev" }
+"r-txdbmaker" = { version = "==1.9.0", channel = "https://packages.inflexa.dev" }
+"r-tximport" = { version = "==1.42.0", channel = "https://packages.inflexa.dev" }
+"r-tzdb" = { version = "==0.5.0", channel = "https://packages.inflexa.dev" }
+"r-ucell" = { version = "==2.18.0", channel = "https://packages.inflexa.dev" }
+"r-ucsc.utils" = { version = "==1.10.1", channel = "https://packages.inflexa.dev" }
+"r-umap" = { version = "==0.2.10.0", channel = "https://packages.inflexa.dev" }
+"r-urca" = { version = "==1.3_4", channel = "https://packages.inflexa.dev" }
+"r-utf8" = { version = "==1.2.6", channel = "https://packages.inflexa.dev" }
+"r-uuid" = { version = "==1.2_2", channel = "https://packages.inflexa.dev" }
+"r-uwot" = { version = "==0.2.5", channel = "https://packages.inflexa.dev" }
+"r-variancepartition" = { version = "==1.44.0", channel = "https://packages.inflexa.dev" }
+"r-variantannotation" = { version = "==1.60.1", channel = "https://packages.inflexa.dev" }
+"r-vcfr" = { version = "==1.16.0", channel = "https://packages.inflexa.dev" }
+"r-vctrs" = { version = "==0.7.4", channel = "https://packages.inflexa.dev" }
+"r-vegan" = { version = "==2.7_8", channel = "https://packages.inflexa.dev" }
+"r-vipor" = { version = "==0.4.7", channel = "https://packages.inflexa.dev" }
+"r-viridis" = { version = "==0.6.5", channel = "https://packages.inflexa.dev" }
+"r-viridislite" = { version = "==0.4.3", channel = "https://packages.inflexa.dev" }
+"r-visnetwork" = { version = "==2.1.4", channel = "https://packages.inflexa.dev" }
+"r-vroom" = { version = "==1.7.1", channel = "https://packages.inflexa.dev" }
+"r-vsn" = { version = "==3.82.0", channel = "https://packages.inflexa.dev" }
+"r-watcher" = { version = "==0.2.3", channel = "https://packages.inflexa.dev" }
+"r-watermelon" = { version = "==2.20.0", channel = "https://packages.inflexa.dev" }
+"r-wgcna" = { version = "==1.74", channel = "https://packages.inflexa.dev" }
+"r-withr" = { version = "==3.0.3", channel = "https://packages.inflexa.dev" }
+"r-wordcloud" = { version = "==2.6", channel = "https://packages.inflexa.dev" }
+"r-wrench" = { version = "==1.32.0", channel = "https://packages.inflexa.dev" }
+"r-xcell" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
+"r-xcell2" = { version = "==1.2.3", channel = "https://packages.inflexa.dev" }
+"r-xcms" = { version = "==4.12.0", channel = "https://packages.inflexa.dev" }
+"r-xfun" = { version = "==0.64", channel = "https://packages.inflexa.dev" }
+"r-xgboost" = { version = "==3.2.1.1", channel = "https://packages.inflexa.dev" }
+"r-xgxr" = { version = "==1.1.6", channel = "https://packages.inflexa.dev" }
+"r-xml" = { version = "==3.99_0.25", channel = "https://packages.inflexa.dev" }
+"r-xml2" = { version = "==1.6.0", channel = "https://packages.inflexa.dev" }
+"r-xtable" = { version = "==1.8_8", channel = "https://packages.inflexa.dev" }
+"r-xvector" = { version = "==0.54.0", channel = "https://packages.inflexa.dev" }
+"r-yaml" = { version = "==2.3.12", channel = "https://packages.inflexa.dev" }
+"r-yulab.utils" = { version = "==0.2.7", channel = "https://packages.inflexa.dev" }
+"r-zcompositions" = { version = "==1.6.2", channel = "https://packages.inflexa.dev" }
+"r-zellkonverter" = { version = "==1.24.0", channel = "https://packages.inflexa.dev" }
+"r-zigg" = { version = "==0.0.2", channel = "https://packages.inflexa.dev" }
+"r-zip" = { version = "==3.0.2", channel = "https://packages.inflexa.dev" }
+"r-zoo" = { version = "==1.9_1", channel = "https://packages.inflexa.dev" }
+"rpy2-rinterface" = { version = "==3.6.7", channel = "https://packages.inflexa.dev" }
+"sorted_nearest" = { version = "==0.0.42", channel = "https://packages.inflexa.dev" }
+
+# The Python requirements that the packages above do not have as conda packages.
+[feature.inflexa.pypi-dependencies]
+"anndata" = ">=0.10,>=0.10.8"
+"bioframe" = ">=0.4.1"
+"biomart" = ">=0.9.2"
+"cooler" = ">=0.9.1"
+"cython" = "*"
+"gseapy" = ">=1.1.3"
+"multiprocess" = "*"
+"opencv-python" = "*"
+"pyro-ppl" = "<1.9.2,>=1.8.0"
+"reactome2py" = ">=3.0.0"
+"rsrc" = ">=0.1.3"
+"scanpy" = "*"
+"scikit-image" = "*"
+"scvi-tools" = ">=1.3.0"
+"seaborn" = ">=0.11.2"
+"setuptools" = ">=2.0,>=67.4.0"
+"torch" = ">=1.9.0"
+"yamlordereddictloader" = ">=0.4.0"
+
+# Without these names, pixi takes the same packages from PyPI too.
+[workspace.conda-pypi-map."https://packages.inflexa.dev"]
+mapping-mode = "replace"
+
+[workspace.conda-pypi-map."https://packages.inflexa.dev".mapping]
+"airr" = "airr"
+"cell2location" = "cell2location"
+"cooltools" = "cooltools"
+"csscompressor" = "csscompressor"
+"macs3" = "macs3"
+"ncls" = "ncls"
+"pybigwig" = "pybigwig"
+"pywgcna" = "pywgcna"
+"rpy2-rinterface" = "rpy2-rinterface"
+"sorted_nearest" = "sorted-nearest"

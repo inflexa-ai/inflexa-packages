@@ -8,7 +8,7 @@ use inflexa_catalog::lock::{R2_CHANNEL_URL, verify_lock_file, verify_lock_str};
 use inflexa_catalog::r_sources::{
     MAX_R_SOURCES_BYTES, validate_r_sources_file, validate_r_sources_str,
 };
-use inflexa_pkg::exceptions::{Check, Exception, read_exceptions};
+use inflexa_pkg::exceptions::{Exception, read_exceptions};
 use inflexa_pkg::materialize::{DEFAULT_ENV_PREFIX, TOOLS_ENV_PREFIX};
 use rattler_lock::LockFile;
 use tempfile::TempDir;
@@ -103,8 +103,7 @@ packages:
 }
 
 /// The reason why a row of `check-exceptions.toml` is refused: the lock does not have its package at
-/// its platform, or we build the package. We compile the libraries of a wheel from a source archive,
-/// thus such a wheel has no row of `elf-audit`. Its other files are the ones of its authors.
+/// its platform, or we build the package.
 fn exception_problem(lock: &LockFile, row: &Exception) -> Option<String> {
     let environment = match row.prefix.to_str() {
         Some(DEFAULT_ENV_PREFIX) => "default",
@@ -132,13 +131,7 @@ fn exception_problem(lock: &LockFile, row: &Exception) -> Option<String> {
     if conda.is_empty() && pypi.is_empty() {
         return Some("the lock does not have the package".to_string());
     }
-    let ours = conda
-        .iter()
-        .find(|url| url.starts_with(R2_CHANNEL_URL))
-        .or_else(|| {
-            pypi.iter()
-                .find(|url| row.check == Check::ElfAudit && !url.ends_with(".whl"))
-        });
+    let ours = conda.iter().find(|url| url.starts_with(R2_CHANNEL_URL));
     ours.map(|url| format!("we build the package (`{url}`), thus its failure needs a fix"))
 }
 
@@ -284,40 +277,28 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
 fn scenario_an_exception_needs_an_upstream_package_of_the_lock_at_its_platform() {
     let tmp = TempDir::new().expect("tempdir");
     let rows_path = tmp.path().join("check-exceptions.toml");
-    let sdist = "https://files.pythonhosted.org/packages/eb/69/ncls-0.0.71.tar.gz";
     let ours = format!("{R2_CHANNEL_URL}/linux-64/r-foo-1.0-0.conda");
     // A PyPI package can have the name of our conda package.
     let same_name = "https://files.pythonhosted.org/packages/aa/bb/r_foo-1.0-py3-none-any.whl";
     let numpy = "        - pypi: https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl\n";
     let lock = minimal_valid_lock().replacen(
         numpy,
-        &format!(
-            "        - conda: {ours}\n{numpy}        - pypi: {sdist}\n        - pypi: {same_name}\n"
-        ),
+        &format!("        - conda: {ours}\n{numpy}        - pypi: {same_name}\n"),
         1,
     ) + &format!(
-        "  - conda: {ours}\n    sha256: \"{VALID_SHA256}\"\n  - pypi: {sdist}\n    name: ncls\n    version: \"0.0.71\"\n    sha256: \"{VALID_SHA256}\"\n  - pypi: {same_name}\n    name: r-foo\n    version: \"1.0\"\n    sha256: \"{VALID_SHA256}\"\n"
+        "  - conda: {ours}\n    sha256: \"{VALID_SHA256}\"\n  - pypi: {same_name}\n    name: r-foo\n    version: \"1.0\"\n    sha256: \"{VALID_SHA256}\"\n"
     );
     verify_lock_str(&lock).expect("the lock of the test is valid");
     let lock = LockFile::from_str_with_base_directory(&lock, None).expect("parse the lock");
 
-    let problem_of = |check: &str, file: &str, platform: &str, prefix: &str, package: &str| {
+    let problem = |platform: &str, prefix: &str, package: &str| {
         let row = format!(
-            "[[exception]]\ncheck = \"{check}\"\nplatform = \"{platform}\"\nprefix = \"{prefix}\"\npackage = \"{package}\"\nfile = \"{file}\"\nfailure = \"f\"\nreason = \"r\"\n"
+            "[[exception]]\ncheck = \"elf-audit\"\nplatform = \"{platform}\"\nprefix = \"{prefix}\"\npackage = \"{package}\"\nfile = \"lib/x.so\"\nfailure = \"f\"\nreason = \"r\"\n"
         );
         fs::write(&rows_path, row).expect("write the row");
         let rows = read_exceptions(&rows_path).expect("the row is valid");
         exception_problem(&lock, &rows[0]).unwrap_or_default()
     };
-    let problem = |platform: &str, prefix: &str, package: &str| {
-        problem_of("elf-audit", "lib/x.so", platform, prefix, package)
-    };
-    assert_eq!(
-        problem_of("load-check", "bin/x", "linux-64", "/opt/env", "ncls"),
-        ""
-    );
-    let found = problem_of("load-check", "bin/x", "linux-64", "/opt/env", "r-foo");
-    assert!(found.contains(&ours), "{found}");
     for (platform, prefix, package) in [
         ("linux-64", "/opt/env", "python"),
         ("linux-aarch64", "/opt/env", "numpy"),
@@ -345,7 +326,6 @@ fn scenario_an_exception_needs_an_upstream_package_of_the_lock_at_its_platform()
             "is not a prefix of the catalog",
         ),
         ("linux-64", "/opt/env", "r-foo", ours.as_str()),
-        ("linux-64", "/opt/env", "ncls", sdist),
     ] {
         let found = problem(platform, prefix, package);
         assert!(found.contains(expected), "{package}: {found}");
@@ -905,6 +885,29 @@ fn scenario_lock_enforces_bounded_url_host_allowlist() {
         ),
         "got: {err}"
     );
+}
+
+#[test]
+fn scenario_lock_rejects_a_source_archive_of_pypi() {
+    let wheel = "https://files.pythonhosted.org/packages/99/61/numpy-2.5.5-cp312-cp312-manylinux_2_28_x86_64.whl";
+    for file in ["numpy-2.5.5.tar.gz", "numpy-2.5.5.zip"] {
+        let source = format!("https://files.pythonhosted.org/packages/99/61/{file}");
+        let lock = minimal_valid_lock();
+        let in_no_environment = format!(
+            "{}\n  - pypi: {source}\n    name: numpy\n    version: 2.5.5\n    sha256: {}\n",
+            lock.trim_end(),
+            "a".repeat(64)
+        );
+        for lock in [lock.replace(wheel, &source), in_no_environment] {
+            let err = verify_lock_str(&lock).expect_err("a source archive must fail");
+            assert_eq!(
+                err.to_string().matches("which is not a wheel").count(),
+                1,
+                "got: {err}"
+            );
+            assert!(err.to_string().contains(&source), "got: {err}");
+        }
+    }
 }
 
 #[test]
@@ -2146,47 +2149,18 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
         "scikit-survival",
     ];
 
-    let expected_part2_x64 = [
-        "airr",
-        "cell2location",
-        "cooltools",
-        "csscompressor",
-        "macs3",
-        "pywgcna",
-        "rpy2-rinterface",
-    ];
-    let expected_part2_arm64 = [
-        "airr",
-        "cell2location",
-        "cooltools",
-        "csscompressor",
-        "ncls",
-        "pybigwig",
-        "pywgcna",
-        "rpy2-rinterface",
-        "sorted-nearest",
-    ];
-
-    for (plat_name, expected_sdists) in [
-        ("linux-64", expected_part2_x64.as_slice()),
-        ("linux-aarch64", expected_part2_arm64.as_slice()),
-    ] {
+    for plat_name in ["linux-64", "linux-aarch64"] {
         let conda_names: std::collections::BTreeSet<String> = default_env
             .conda_packages_by_platform()
             .find(|(p, _)| p.name().to_string() == plat_name)
             .expect("platform in default conda packages")
             .1
-            .map(|pkg| {
-                assert!(
-                    pkg.location()
-                        .as_str()
-                        .starts_with("https://conda.anaconda.org/conda-forge/"),
-                    "unexpected channel for {}: {}",
-                    pkg.name().as_normalized(),
-                    pkg.location()
-                );
-                pkg.name().as_normalized().to_owned()
+            .filter(|pkg| {
+                pkg.location()
+                    .as_str()
+                    .starts_with("https://conda.anaconda.org/conda-forge/")
             })
+            .map(|pkg| pkg.name().as_normalized().to_owned())
             .collect();
 
         for name in expected_conda_replacements {
@@ -2197,8 +2171,6 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
         }
 
         let mut pypi_versions = std::collections::BTreeMap::new();
-        let mut non_wheels = Vec::new();
-        let mut zopfli_is_wheel = false;
 
         let (_, pypi_pkgs) = default_env
             .pypi_packages_by_platform()
@@ -2208,24 +2180,17 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
         for pkg in pypi_pkgs {
             let name = pkg.name().to_string();
             let version = pkg.version().expect("pypi package version").to_string();
-            let loc = pkg.location().inner().as_str();
-            if name == "zopfli" && loc.ends_with(".whl") {
-                zopfli_is_wheel = true;
-            }
-            if !loc.ends_with(".whl") {
-                non_wheels.push(name.clone());
-            }
             pypi_versions.insert(name, version);
         }
 
-        non_wheels.sort();
-        assert_eq!(
-            non_wheels, expected_sdists,
-            "default ({plat_name}) non-wheel PyPI records must match documented Part 2 list"
+        assert!(
+            pypi_versions.contains_key("zopfli"),
+            "default ({plat_name}) must lock `zopfli` for fonttools[woff]"
         );
         assert!(
-            zopfli_is_wheel,
-            "default ({plat_name}) must lock `zopfli` as a PyPI wheel for fonttools[woff]"
+            parse_major_minor_patch(&pypi_versions["pyro-ppl"]) >= (1, 9, 2)
+                || parse_major_minor_patch(&pypi_versions["torch"]) < (2, 16, 0),
+            "default ({plat_name}): pyro-ppl before 1.9.2 calls `torch.jit.script`, which torch 2.16.0 does not have"
         );
 
         let spatialdata = pypi_versions

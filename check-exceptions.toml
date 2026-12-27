@@ -4,8 +4,7 @@
 # with `--exceptions`. A failure without a row fails the check, and a row without its failure fails it too,
 # except a row of `load-check` for the time limit (`process timed out after 30s`), because the time depends on
 # the machine.
-# A package of our channel never has a row: correct the package. A wheel that we build from an unchanged
-# source archive can have a row of `load-check`, but not of `elf-audit`, because we compile its libraries.
+# A package of our channel never has a row: correct the package.
 # `failure` is a copy of the `detail` that the check prints with `--json`. Of the frames of a Python traceback,
 # only the file of the last frame counts. The rows are for the user of the `runtime` image (uid 1000).
 
@@ -412,66 +411,6 @@ reason = "A backend for notebooks. It needs `matplotlib`, which it does not decl
 check = "load-check"
 platform = "linux-64"
 prefix = "/opt/env"
-package = "ncls"
-file = "lib/python3.12/site-packages/examples/test_all_overlaps_both.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/numpy/__init__.py"
-AttributeError: module 'numpy' has no attribute 'int'.
-`np.int` was a deprecated alias for the builtin `int`. To avoid this error in existing code, use `int` by itself. Doing this will not modify any behavior and is safe. When replacing `np.int`, you may wish to use e.g. `np.int64` or `np.int32` to specify the precision. If you wish to review your current use, check the release note link for additional information.
-The aliases was originally deprecated in NumPy 1.20; for more details and guidance see the original release note at:
-    https://numpy.org/devdocs/release/1.20.0-notes.html#deprecations'''
-reason = "An example script that the wheel installs by mistake. It uses `np.int`, which NumPy removed."
-
-[[exception]]
-check = "load-check"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "ncls"
-file = "lib/python3.12/site-packages/examples/test_all_overlaps_both.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/numpy/__init__.py"
-AttributeError: module 'numpy' has no attribute 'int'.
-`np.int` was a deprecated alias for the builtin `int`. To avoid this error in existing code, use `int` by itself. Doing this will not modify any behavior and is safe. When replacing `np.int`, you may wish to use e.g. `np.int64` or `np.int32` to specify the precision. If you wish to review your current use, check the release note link for additional information.
-The aliases was originally deprecated in NumPy 1.20; for more details and guidance see the original release note at:
-    https://numpy.org/devdocs/release/1.20.0-notes.html#deprecations'''
-reason = "An example script that the wheel installs by mistake. It uses `np.int`, which NumPy removed."
-
-[[exception]]
-check = "load-check"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "ncls"
-file = "lib/python3.12/site-packages/examples/test_find_overlap_list.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/numpy/__init__.py"
-AttributeError: module 'numpy' has no attribute 'int'.
-`np.int` was a deprecated alias for the builtin `int`. To avoid this error in existing code, use `int` by itself. Doing this will not modify any behavior and is safe. When replacing `np.int`, you may wish to use e.g. `np.int64` or `np.int32` to specify the precision. If you wish to review your current use, check the release note link for additional information.
-The aliases was originally deprecated in NumPy 1.20; for more details and guidance see the original release note at:
-    https://numpy.org/devdocs/release/1.20.0-notes.html#deprecations'''
-reason = "An example script that the wheel installs by mistake. It uses `np.int`, which NumPy removed."
-
-[[exception]]
-check = "load-check"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "ncls"
-file = "lib/python3.12/site-packages/examples/test_find_overlap_list.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/numpy/__init__.py"
-AttributeError: module 'numpy' has no attribute 'int'.
-`np.int` was a deprecated alias for the builtin `int`. To avoid this error in existing code, use `int` by itself. Doing this will not modify any behavior and is safe. When replacing `np.int`, you may wish to use e.g. `np.int64` or `np.int32` to specify the precision. If you wish to review your current use, check the release note link for additional information.
-The aliases was originally deprecated in NumPy 1.20; for more details and guidance see the original release note at:
-    https://numpy.org/devdocs/release/1.20.0-notes.html#deprecations'''
-reason = "An example script that the wheel installs by mistake. It uses `np.int`, which NumPy removed."
-
-[[exception]]
-check = "load-check"
-platform = "linux-64"
-prefix = "/opt/env"
 package = "orc"
 file = "bin/timezone-dump"
 failure = '''
@@ -573,51 +512,3 @@ exited with status 1: Traceback (most recent call last):
   File "/opt/env/lib/python3.12/site-packages/book/make_book.py"
 FileNotFoundError: [Errno 2] No such file or directory: 'creating.Rmd''''
 reason = "A script of the handbook of `pyranges`, which the wheel installs by mistake."
-
-[[exception]]
-check = "load-check"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "sorted-nearest"
-file = "lib/python3.12/site-packages/examples/test.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/examples/test.py"
-ImportError: cannot import name 'find_clusters64' from 'sorted_nearest.src.sorted_nearest' (/opt/env/lib/python3.12/site-packages/sorted_nearest/src/sorted_nearest.cpython-312-aarch64-linux-gnu.so)'''
-reason = "An example script that the wheel installs by mistake. It uses a function that `sorted-nearest` does not have."
-
-[[exception]]
-check = "load-check"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "sorted-nearest"
-file = "lib/python3.12/site-packages/examples/test.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/examples/test.py"
-ImportError: cannot import name 'find_clusters64' from 'sorted_nearest.src.sorted_nearest' (/opt/env/lib/python3.12/site-packages/sorted_nearest/src/sorted_nearest.cpython-312-x86_64-linux-gnu.so)'''
-reason = "An example script that the wheel installs by mistake. It uses a function that `sorted-nearest` does not have."
-
-[[exception]]
-check = "load-check"
-platform = "linux-aarch64"
-prefix = "/opt/env"
-package = "sorted-nearest"
-file = "lib/python3.12/site-packages/examples/test_sorted_nearest.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/examples/test_sorted_nearest.py"
-ImportError: cannot import name 'nearest' from 'sorted_nearest.src.sorted_nearest' (/opt/env/lib/python3.12/site-packages/sorted_nearest/src/sorted_nearest.cpython-312-aarch64-linux-gnu.so)'''
-reason = "An example script that the wheel installs by mistake. It uses a function that `sorted-nearest` does not have."
-
-[[exception]]
-check = "load-check"
-platform = "linux-64"
-prefix = "/opt/env"
-package = "sorted-nearest"
-file = "lib/python3.12/site-packages/examples/test_sorted_nearest.py"
-failure = '''
-exited with status 1: Traceback (most recent call last):
-  File "/opt/env/lib/python3.12/site-packages/examples/test_sorted_nearest.py"
-ImportError: cannot import name 'nearest' from 'sorted_nearest.src.sorted_nearest' (/opt/env/lib/python3.12/site-packages/sorted_nearest/src/sorted_nearest.cpython-312-x86_64-linux-gnu.so)'''
-reason = "An example script that the wheel installs by mistake. It uses a function that `sorted-nearest` does not have."

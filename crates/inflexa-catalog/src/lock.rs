@@ -109,6 +109,14 @@ pub fn verify_lock_str(lock_yaml: &str) -> Result<()> {
                 "packages section has disallowed PyPI URL {raw_pypi:?}"
             ));
         }
+        // The build of the image refuses each such record, also one that no environment names.
+        if let Some(raw_pypi) = &entry.pypi
+            && !raw_pypi.ends_with(".whl")
+        {
+            errors.insert(format!(
+                "packages section has {raw_pypi:?}, which is not a wheel: give the package a recipe in `python-recipes/`"
+            ));
+        }
     }
 
     for (env_name, env) in lock.environments() {
@@ -267,7 +275,6 @@ pub fn gate_requirements(lock_path: &Path, platform: &str, local_channel: &Path)
     let wheels: BTreeMap<PypiName, _> = records
         .pypi
         .iter()
-        .filter(|package| package.location().inner().as_str().ends_with(".whl"))
         .filter_map(|package| Some((pypi_name(package.name().as_ref())?, package)))
         .collect();
     let mut conda = BTreeMap::new();
@@ -323,45 +330,6 @@ pub fn gate_requirements(lock_path: &Path, platform: &str, local_channel: &Path)
         toml.push_str("\n[pypi-options]\nno-build = true\n");
     }
     Ok(toml)
-}
-
-/// The rows of `check-exceptions.toml` for the package gate, without the rows of each PyPI package of the
-/// lock that a package of the channel `local_channel` replaces: such a row is for the files of the PyPI
-/// package. Each other row of a package that we build stays, because `inflexa-pkg` refuses it.
-pub fn gate_exceptions(
-    exceptions: &Path,
-    lock_path: &Path,
-    platform: &str,
-    local_channel: &Path,
-) -> Result<String> {
-    let subdir = parse_supported_platform(platform)
-        .map_err(|err| CatalogError::Lock(format!("unsupported platform: {err}")))?;
-    let records = require_env_records(&read_lockfile(lock_path)?, RUNTIME_ENV, subdir)?;
-    let in_lock: BTreeSet<PypiName> = records
-        .pypi
-        .iter()
-        .filter_map(|package| pypi_name(package.name().as_ref()))
-        .collect();
-    let replaced: BTreeSet<PypiName> = channel_records(local_channel, platform)?
-        .iter()
-        .filter_map(|record| pypi_name(record.name.as_normalized()))
-        .filter(|name| in_lock.contains(name))
-        .collect();
-    let invalid =
-        |why: String| CatalogError::Lock(format!("invalid {}: {why}", exceptions.display()));
-    let mut doc: toml::Table = toml::from_str(&read_file_bounded(exceptions, MAX_LOCK_BYTES)?)
-        .map_err(|err| invalid(err.to_string()))?;
-    if let Some(rows) = doc.get_mut("exception") {
-        rows.as_array_mut()
-            .ok_or_else(|| invalid("`exception` is not a list".to_string()))?
-            .retain(|row| {
-                row.get("package")
-                    .and_then(toml::Value::as_str)
-                    .and_then(pypi_name)
-                    .is_none_or(|name| !replaced.contains(&name))
-            });
-    }
-    toml::to_string(&doc).map_err(|err| invalid(err.to_string()))
 }
 
 fn channel_records(channel: &Path, platform: &str) -> Result<Vec<PackageRecord>> {

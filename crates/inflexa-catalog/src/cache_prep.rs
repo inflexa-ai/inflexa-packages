@@ -12,9 +12,6 @@ use inflexa_pkg::materialize::conda::{
     CondaIndexExpectation, CondaPackageDir, CondaReadOptions, read_conda_info_file_bounded_opt,
     read_conda_package_dir,
 };
-use inflexa_pkg::materialize::pypi::{
-    WheelEnvTarget, WheelFilenameTarget, validate_wheel_filename,
-};
 use inflexa_pkg::rendered::{RENDERED_RECIPE, parse_rendered};
 use rattler_conda_types::package::PathType;
 use rattler_conda_types::{Subdir, Version};
@@ -47,20 +44,6 @@ use crate::{CatalogError, Result, read_file_bounded};
 const HTTP_DOWNLOAD_TIMEOUT_SECS: u64 = 60;
 const DOWNLOAD_WORKERS: usize = 8;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_GLIBC_VERSION: (u16, u16) = (2, 28);
-
-fn archive_ext(filename: &str) -> Result<&'static str> {
-    for ext in [
-        ".conda", ".tar.bz2", ".tar.gz", ".tgz", ".tar.xz", ".whl", ".zip",
-    ] {
-        if filename.ends_with(ext) {
-            return Ok(ext);
-        }
-    }
-    Err(CatalogError::Dag(format!(
-        "unsupported archive filename extension: {filename:?}"
-    )))
-}
 
 fn safe_mapped_path(root: &Path, rel_str: &str) -> Result<PathBuf> {
     if rel_str.is_empty() || rel_str.contains('\0') || rel_str.contains('\\') {
@@ -1704,20 +1687,6 @@ pub fn check_build_complete(
 // `fetch-cache` (C288 + C293 + C294 + C295: archive-only, ZERO `built-wheels/`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SdistBuildEntry {
-    pub env: String,
-    pub c_pref: String,
-    pub name: String,
-    pub version: String,
-    pub filename: String,
-    pub sdist_store: String,
-    pub sdist_sha256: String,
-    pub sdist_rel: String,
-    pub py_ver: Option<(u8, u8)>,
-    pub glibc: (u16, u16),
-}
-
 fn resolve_path_before_create(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -1764,29 +1733,6 @@ fn resolve_path_before_create(path: &Path) -> Result<PathBuf> {
         resolved.push(part);
     }
     Ok(resolved)
-}
-
-fn container_prefix_for_env(env_name: &str) -> String {
-    match env_name {
-        "default" => "/opt/env".to_string(),
-        "tools" => "/opt/tools".to_string(),
-        other => format!("/opt/{other}"),
-    }
-}
-
-fn parse_virtual_glibc(virtual_packages: &[String]) -> (u16, u16) {
-    for spec in virtual_packages {
-        if let Some(rest) = spec.strip_prefix("__glibc=") {
-            let ver = rest.split('=').next().unwrap_or(rest).trim();
-            let mut parts = ver.split('.');
-            if let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next())
-                && let (Ok(maj), Ok(min)) = (maj_s.parse::<u16>(), min_s.parse::<u16>())
-            {
-                return (maj, min);
-            }
-        }
-    }
-    DEFAULT_GLIBC_VERSION
 }
 
 fn index_built_conda_dirs(built_dirs: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
@@ -1909,7 +1855,7 @@ impl BuiltChannelMatcher {
 /// Download & SHA-256-verify upstream locked conda/PyPI archives into persistent
 /// `<cache-dir>/{conda,pypi}/` and stage local or handed-off built `.conda` archives strictly into
 /// ephemeral `<run-archives-dir>/{conda,pypi}/` (outputs NEVER touch `--cache-dir`, `C295`/`CF44`/
-/// `CF47`/`C301` Point 2), and plan fresh sdist builds.
+/// `CF47`/`C301` Point 2).
 #[allow(
     clippy::too_many_arguments,
     reason = "CLI subcommand options map directly to fetch_locked_archives"
@@ -1923,10 +1869,7 @@ pub async fn fetch_locked_archives(
     local_channel_maps: &[(String, PathBuf)],
     built_packages_dirs: &[PathBuf],
     built_channels: &[String],
-    sdist_plan_out: Option<&Path>,
-    sdist_rows_out: Option<&Path>,
-    conda_lock_dir: Option<&Path>,
-) -> Result<(usize, usize, Vec<SdistBuildEntry>)> {
+) -> Result<(usize, usize)> {
     if !is_valid_platform(platform) {
         return Err(CatalogError::Dag(format!(
             "unsupported platform: {platform:?}"
@@ -1961,12 +1904,8 @@ pub async fn fetch_locked_archives(
         ))
     })?;
 
-    let mut env_conda_urls: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut env_pypi_urls: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut env_py_ver: BTreeMap<String, Option<(u8, u8)>> = BTreeMap::new();
-    let mut env_glibc: BTreeMap<String, (u16, u16)> = BTreeMap::new();
     let mut all_conda: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
-    let mut all_pypi: BTreeMap<String, (String, &'static str, String, String)> = BTreeMap::new();
+    let mut all_pypi: BTreeMap<String, String> = BTreeMap::new();
 
     for env_name in environments {
         let env = lock.environment(env_name).ok_or_else(|| {
@@ -1985,13 +1924,6 @@ pub async fn fetch_locked_archives(
                 ))
             })?;
 
-        let glibc = parse_virtual_glibc(plat.virtual_packages());
-        env_glibc.insert(env_name.clone(), glibc);
-
-        let mut c_urls = Vec::new();
-        let mut p_urls = Vec::new();
-        let mut py_ver: Option<(u8, u8)> = None;
-
         if let Some(conda_pkgs) = env.conda_packages(plat) {
             for pkg in conda_pkgs {
                 let CondaPackageData::Binary(bin) = pkg else {
@@ -2004,22 +1936,14 @@ pub async fn fetch_locked_archives(
                     CatalogError::Dag(format!("locked conda record missing valid sha256: {url}"))
                 })?;
                 let fname = url_filename(&url)?;
-                let ext = archive_ext(&fname)?;
-                if ext != ".conda" && ext != ".tar.bz2" {
+                let Some(ext) = [".conda", ".tar.bz2"]
+                    .into_iter()
+                    .find(|ext| fname.ends_with(ext))
+                else {
                     return Err(CatalogError::Dag(format!(
                         "unsupported conda archive extension: {fname:?}"
                     )));
-                }
-                if bin.package_record.name.as_normalized() == "python" {
-                    let ver_s = bin.package_record.version.to_string();
-                    let mut segs = ver_s.split('.');
-                    if let (Some(maj_s), Some(min_s)) = (segs.next(), segs.next())
-                        && let (Ok(maj), Ok(min)) = (maj_s.parse::<u8>(), min_s.parse::<u8>())
-                    {
-                        py_ver = Some((maj, min));
-                    }
-                }
-                c_urls.push(url.clone());
+                };
                 all_conda.insert(url, (sha, ext));
             }
         }
@@ -2040,28 +1964,14 @@ pub async fn fetch_locked_archives(
                     .ok_or_else(|| {
                         CatalogError::Dag(format!("locked PyPI record missing valid sha256: {url}"))
                     })?;
-                let name = dist.name.as_ref().to_string();
-                let version = dist.version.to_string();
-                if name.is_empty() || version.is_empty() {
+                if !url_filename(&url)?.ends_with(".whl") {
                     return Err(CatalogError::Dag(format!(
-                        "locked PyPI record missing name/version: {url}"
+                        "the PyPI record {url} is not a wheel"
                     )));
                 }
-                let fname = url_filename(&url)?;
-                let ext = archive_ext(&fname)?;
-                if !matches!(ext, ".whl" | ".tar.gz" | ".tgz" | ".zip") {
-                    return Err(CatalogError::Dag(format!(
-                        "unsupported PyPI archive extension: {fname:?}"
-                    )));
-                }
-                p_urls.push(url.clone());
-                all_pypi.insert(url, (sha, ext, name, version));
+                all_pypi.insert(url, sha);
             }
         }
-
-        env_conda_urls.insert(env_name.clone(), c_urls);
-        env_pypi_urls.insert(env_name.clone(), p_urls);
-        env_py_ver.insert(env_name.clone(), py_ver);
     }
 
     let conda_store = cache_dir.join("conda");
@@ -2113,14 +2023,14 @@ pub async fn fetch_locked_archives(
         };
         fetch_tasks.push((urls, sha.clone(), target_store, *ext));
     }
-    for (url, (sha, ext, _, _)) in &all_pypi {
+    for (url, sha) in &all_pypi {
         let is_http = url.starts_with("http://") || url.starts_with("https://");
         let target_store = if is_http {
             pypi_store.clone()
         } else {
             run_pypi_store.clone()
         };
-        fetch_tasks.push((vec![url.clone()], sha.clone(), target_store, *ext));
+        fetch_tasks.push((vec![url.clone()], sha.clone(), target_store, ".whl"));
     }
 
     if !fetch_tasks.is_empty() {
@@ -2157,324 +2067,7 @@ pub async fn fetch_locked_archives(
         }
     }
 
-    // C295: Schedule EVERY locked PyPI sdist for fresh compilation in a throwaway `provisioner`
-    // container (ZERO persistent `built-wheels/` output cache).
-    let mut sdist_builds = Vec::new();
-    let mut envs_needing_conda_lock = BTreeSet::new();
-    for env_name in environments {
-        let py_ver = env_py_ver.get(env_name).copied().flatten();
-        let glibc = env_glibc
-            .get(env_name)
-            .copied()
-            .unwrap_or(DEFAULT_GLIBC_VERSION);
-        let mut sorted_p_urls = env_pypi_urls.get(env_name).cloned().unwrap_or_default();
-        sorted_p_urls.sort();
-        for url in sorted_p_urls {
-            let (sha, ext, name, version) = &all_pypi[&url];
-            if *ext == ".whl" {
-                continue;
-            }
-            let fname = url_filename(&url)?;
-            let is_http = url.starts_with("http://") || url.starts_with("https://");
-            let sdist_store = if is_http {
-                "cache".to_string()
-            } else {
-                "run-archives".to_string()
-            };
-            envs_needing_conda_lock.insert(env_name.clone());
-            sdist_builds.push(SdistBuildEntry {
-                env: env_name.clone(),
-                c_pref: container_prefix_for_env(env_name),
-                name: name.clone(),
-                version: version.clone(),
-                filename: fname,
-                sdist_store,
-                sdist_sha256: sha.clone(),
-                sdist_rel: format!("pypi/{sha}{ext}"),
-                py_ver,
-                glibc,
-            });
-        }
-    }
-
-    if !sdist_builds.is_empty() {
-        let Some(c_lock_dir) = conda_lock_dir else {
-            let names: Vec<String> = sdist_builds
-                .iter()
-                .map(|s| format!("{}:{}=={}", s.env, s.name, s.version))
-                .collect();
-            return Err(CatalogError::Dag(format!(
-                "PyPI sdists require --conda-lock-dir: {}",
-                names.join(", ")
-            )));
-        };
-        create_dir_all_with_mode(c_lock_dir, 0o755)?;
-        let raw_doc: yaml_serde::Value = yaml_serde::from_str(&lock_raw)
-            .map_err(|err| CatalogError::Dag(format!("invalid lockfile YAML: {err}")))?;
-        let Some(raw_map) = raw_doc.as_mapping() else {
-            return Err(CatalogError::Dag(
-                "lockfile root is not a YAML mapping".to_string(),
-            ));
-        };
-        let envs_map = raw_map
-            .get(yaml_serde::Value::String("environments".to_string()))
-            .and_then(yaml_serde::Value::as_mapping);
-        let raw_pkgs = raw_map
-            .get(yaml_serde::Value::String("packages".to_string()))
-            .and_then(yaml_serde::Value::as_sequence);
-
-        for env_name in &envs_needing_conda_lock {
-            let c_urls = env_conda_urls.get(env_name).cloned().unwrap_or_default();
-            let c_url_set: BTreeSet<&str> = c_urls.iter().map(String::as_str).collect();
-            let mut out_doc = yaml_serde::Mapping::new();
-            if let Some(ver) = raw_map.get(yaml_serde::Value::String("version".to_string())) {
-                out_doc.insert(
-                    yaml_serde::Value::String("version".to_string()),
-                    ver.clone(),
-                );
-            }
-            if let Some(plats) = raw_map.get(yaml_serde::Value::String("platforms".to_string())) {
-                out_doc.insert(
-                    yaml_serde::Value::String("platforms".to_string()),
-                    plats.clone(),
-                );
-            }
-            let env_raw_map = envs_map
-                .and_then(|m| m.get(yaml_serde::Value::String(env_name.clone())))
-                .and_then(yaml_serde::Value::as_mapping);
-            let channels_val = env_raw_map
-                .and_then(|em| em.get(yaml_serde::Value::String("channels".to_string())))
-                .cloned()
-                .unwrap_or_else(|| yaml_serde::Value::Sequence(Vec::new()));
-
-            let mut env_entry = yaml_serde::Mapping::new();
-            env_entry.insert(
-                yaml_serde::Value::String("channels".to_string()),
-                channels_val,
-            );
-            let mut env_pkgs_by_plat = yaml_serde::Mapping::new();
-            // Preserve the exact raw YAML `conda:` strings (e.g. `file:///...` vs bare path) so
-            // `environments.<env>.packages.<platform>` and `packages:` stay 1-to-1 after round-trip.
-            let plat_list: Vec<yaml_serde::Value> = env_raw_map
-                .and_then(|em| em.get(yaml_serde::Value::String("packages".to_string())))
-                .and_then(yaml_serde::Value::as_mapping)
-                .and_then(|pm| pm.get(yaml_serde::Value::String(platform.to_string())))
-                .and_then(yaml_serde::Value::as_sequence)
-                .map(|seq| {
-                    seq.iter()
-                        .filter(|item| {
-                            item.as_mapping().is_some_and(|m| {
-                                m.contains_key(yaml_serde::Value::String("conda".to_string()))
-                            })
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            let raw_url_set: BTreeSet<String> = plat_list
-                .iter()
-                .filter_map(|item| {
-                    item.as_mapping()
-                        .and_then(|m| m.get(yaml_serde::Value::String("conda".to_string())))
-                        .and_then(yaml_serde::Value::as_str)
-                        .map(|s| s.trim().to_string())
-                })
-                .collect();
-            env_pkgs_by_plat.insert(
-                yaml_serde::Value::String(platform.to_string()),
-                yaml_serde::Value::Sequence(plat_list),
-            );
-            env_entry.insert(
-                yaml_serde::Value::String("packages".to_string()),
-                yaml_serde::Value::Mapping(env_pkgs_by_plat),
-            );
-            let mut out_envs = yaml_serde::Mapping::new();
-            out_envs.insert(
-                yaml_serde::Value::String(env_name.clone()),
-                yaml_serde::Value::Mapping(env_entry),
-            );
-            out_doc.insert(
-                yaml_serde::Value::String("environments".to_string()),
-                yaml_serde::Value::Mapping(out_envs),
-            );
-
-            let filtered_pkgs: Vec<yaml_serde::Value> = raw_pkgs
-                .into_iter()
-                .flatten()
-                .filter(|rec| {
-                    rec.as_mapping()
-                        .and_then(|m| m.get(yaml_serde::Value::String("conda".to_string())))
-                        .and_then(yaml_serde::Value::as_str)
-                        .is_some_and(|u| {
-                            let trimmed = u.trim();
-                            raw_url_set.contains(trimmed)
-                                || c_url_set.contains(trimmed)
-                                || trimmed
-                                    .strip_prefix("file://")
-                                    .is_some_and(|p| c_url_set.contains(p))
-                        })
-                })
-                .cloned()
-                .collect();
-            out_doc.insert(
-                yaml_serde::Value::String("packages".to_string()),
-                yaml_serde::Value::Sequence(filtered_pkgs),
-            );
-
-            let serialized =
-                yaml_serde::to_string(&yaml_serde::Value::Mapping(out_doc)).map_err(|err| {
-                    CatalogError::Dag(format!("failed serializing conda-only lockfile: {err}"))
-                })?;
-            // Validate round-trip through `rattler_lock::LockFile`.
-            let _ = LockFile::from_str_with_base_directory(&serialized, None).map_err(|err| {
-                CatalogError::Dag(format!(
-                    "generated conda-only-{env_name}.lock failed rattler_lock check: {err}"
-                ))
-            })?;
-            let lock_out = c_lock_dir.join(format!("conda-only-{env_name}.lock"));
-            fs::write(&lock_out, serialized).map_err(|source| CatalogError::Io {
-                path: lock_out.display().to_string(),
-                source,
-            })?;
-            set_mode_0644(&lock_out)?;
-        }
-    }
-
-    if let Some(plan_out) = sdist_plan_out {
-        let json = serde_json::to_string_pretty(&sdist_builds)
-            .map_err(|err| CatalogError::Dag(format!("failed serializing sdist plan: {err}")))?;
-        fs::write(plan_out, format!("{json}\n")).map_err(|source| CatalogError::Io {
-            path: plan_out.display().to_string(),
-            source,
-        })?;
-        set_mode_0644(plan_out)?;
-    }
-
-    if let Some(rows_out) = sdist_rows_out {
-        let mut tsv = String::new();
-        for b in &sdist_builds {
-            // KF46: Emit explicit "-" sentinel when Python version is absent so bash
-            // `IFS=$'\t' read` never collapses consecutive tab delimiters.
-            let pv = match b.py_ver {
-                Some((maj, min)) => format!("{maj}.{min}"),
-                None => "-".to_string(),
-            };
-            tsv.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}.{}\n",
-                b.env,
-                b.c_pref,
-                b.name,
-                b.version,
-                b.sdist_store,
-                b.sdist_rel,
-                b.sdist_sha256,
-                pv,
-                b.glibc.0,
-                b.glibc.1
-            ));
-        }
-        fs::write(rows_out, tsv).map_err(|source| CatalogError::Io {
-            path: rows_out.display().to_string(),
-            source,
-        })?;
-        set_mode_0644(rows_out)?;
-    }
-
-    Ok((all_conda.len(), all_pypi.len(), sdist_builds))
-}
-
-// ---------------------------------------------------------------------------
-// `verify-built-wheel` (KF36, C305 Point 1 via `inflexa_pkg::materialize::pypi`, ZERO `built-wheels/` cache)
-// ---------------------------------------------------------------------------
-
-pub fn verify_built_wheel(
-    out_dir: &Path,
-    expected_name: &str,
-    expected_version: &str,
-    platform: &str,
-    python_version: Option<(u8, u8)>,
-    glibc: (u16, u16),
-) -> Result<PathBuf> {
-    if !is_valid_platform(platform) {
-        return Err(CatalogError::Dag(format!(
-            "unsupported platform: {platform:?}"
-        )));
-    }
-    let meta = fs::symlink_metadata(out_dir).map_err(|_| {
-        CatalogError::Dag(format!(
-            "missing sdist output directory for {expected_name}=={expected_version}: {}",
-            out_dir.display()
-        ))
-    })?;
-    if !meta.file_type().is_dir() {
-        return Err(CatalogError::Dag(format!(
-            "sdist output path is not a directory: {}",
-            out_dir.display()
-        )));
-    }
-
-    let mut entries = Vec::new();
-    let mut whls = Vec::new();
-    for entry in fs::read_dir(out_dir).map_err(|source| CatalogError::Io {
-        path: out_dir.display().to_string(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| CatalogError::Io {
-            path: out_dir.display().to_string(),
-            source,
-        })?;
-        let path = entry.path();
-        let name_s = entry.file_name().to_string_lossy().into_owned();
-        entries.push(name_s.clone());
-        if name_s.ends_with(".whl") {
-            whls.push(path);
-        }
-    }
-    entries.sort();
-    whls.sort();
-
-    if whls.len() != 1 {
-        return Err(CatalogError::Dag(format!(
-            "sdist build for {expected_name}=={expected_version} must emit exactly 1 regular .whl file, found {entries:?}"
-        )));
-    }
-    let whl = &whls[0];
-    let wmeta = fs::symlink_metadata(whl).map_err(|source| CatalogError::Io {
-        path: whl.display().to_string(),
-        source,
-    })?;
-    if !wmeta.file_type().is_file() {
-        return Err(CatalogError::Dag(format!(
-            "emitted wheel {} is not a regular file",
-            whl.display()
-        )));
-    }
-    let filename = whl
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CatalogError::Dag("wheel filename is not UTF-8".to_string()))?;
-    if !is_safe_filename(filename) {
-        return Err(CatalogError::Dag(format!(
-            "unsafe wheel filename: {filename:?}"
-        )));
-    }
-
-    let target_subdir = Subdir::from_str(platform)
-        .map_err(|err| CatalogError::Dag(format!("invalid platform {platform:?}: {err}")))?;
-    let env_target = match python_version {
-        Some(py_ver) => Some(WheelEnvTarget::from_versions(target_subdir, py_ver, glibc)?),
-        None => None,
-    };
-    let target = match env_target.as_ref() {
-        Some(et) => WheelFilenameTarget::Env(et),
-        None => WheelFilenameTarget::Platform(target_subdir),
-    };
-    let _ = validate_wheel_filename(filename, Some((expected_name, expected_version)), target)?;
-
-    fs::canonicalize(whl).map_err(|source| CatalogError::Io {
-        path: whl.display().to_string(),
-        source,
-    })
+    Ok((all_conda.len(), all_pypi.len()))
 }
 
 // ---------------------------------------------------------------------------

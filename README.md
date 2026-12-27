@@ -13,7 +13,7 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
 - `python-recipes/`: one recipe for each Python package that has no Linux wheel and no usable conda-forge package.
-- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
+- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), the packages of our channel in `pixi.toml` (`channel-packages`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `warm/`: one script `<package>.py` for each package whose first calls the base catalog image must prove. The script makes the calls of a first analysis, and the image holds the Numba and Matplotlib caches that they make.
@@ -168,7 +168,7 @@ cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --pkg-cache /pk
 cargo run --locked -p inflexa-pkg -- load-check --prefix /opt/env --pkg-cache /pkg-cache
 ```
 
-`check-exceptions.toml` holds the failures of the two checks in the packages of `pixi.lock` that a person examined and accepted. Give the file with `--exceptions` to both commands. Run them as the user of the `runtime` image (uid 1000), because a search path below `/root` fails only for a user that cannot read `/root`. Each row is for one failure of one file on one platform. A failure without a row fails the check. A row without its failure also fails the check, thus an old row cannot stay in the file. When the check prints such a row, delete it or correct it. A row of `load-check` for the time limit (`process timed out after 30s`) does not need its failure, because the time depends on the machine. To write a row, copy the `detail` of the failure from the JSON result into `failure`. A package of our channel never has a row, because we can correct the package. A wheel that we build from a source archive that we did not change can have a row of `load-check`, but not of `elf-audit`:
+`check-exceptions.toml` holds the failures of the two checks in the packages of `pixi.lock` that a person examined and accepted. Give the file with `--exceptions` to both commands. Run them as the user of the `runtime` image (uid 1000), because a search path below `/root` fails only for a user that cannot read `/root`. Each row is for one failure of one file on one platform. A failure without a row fails the check. A row without its failure also fails the check, thus an old row cannot stay in the file. When the check prints such a row, delete it or correct it. A row of `load-check` for the time limit (`process timed out after 30s`) does not need its failure, because the time depends on the machine. To write a row, copy the `detail` of the failure from the JSON result into `failure`. A package of our channel never has a row, because we can correct the package:
 
 ```bash
 cargo run --locked -p inflexa-pkg -- elf-audit --prefix /opt/env --prefix /opt/tools --exceptions check-exceptions.toml
@@ -246,7 +246,7 @@ A Python package gets a recipe in `python-recipes/<name>/recipe.yaml` only when 
 - The source is the `.tar.gz` archive of PyPI, because the channel publishes it next to the package.
 - The recipe is not `noarch`. The package is for the Python version of the catalog.
 - `run` names a requirement that the catalog takes from `conda-forge`, or a requirement that only this package needs and `conda-forge` has.
-- `run_constraints` names a requirement that the catalog takes as a wheel. A conda package cannot depend on a wheel, and `pixi` does not read the Python requirements of a conda package. Thus `[pypi-dependencies]` of `pixi.toml` must also name it. The package gate installs these wheels with their versions in `pixi.lock`, and imports the package.
+- `run_constraints` names a requirement that the catalog takes as a wheel. A conda package cannot depend on a wheel, and `pixi` does not read the Python requirements of a conda package. Thus `inflexa-catalog channel-packages` writes each bound into `pixi.toml`, and `pixi lock` obeys it. The package gate installs these wheels with their versions in `pixi.lock`, and imports the package.
 - The build script makes a wheel first, and installs it by its name. Without this step, `pip` writes the path of the build machine into the package.
 - `license_file` names each license text of the code in the package. If the archive has none, put the text next to the recipe.
 - If the archive installs a `tests` or an `examples` directory next to the package, delete the directory in the build script. Two packages with the same file cannot be in one environment.
@@ -262,7 +262,15 @@ pixi lock
 cargo run -p inflexa-catalog -- check-lock --path pixi.lock
 ```
 
-On macOS, run `pixi lock` inside the Linux `pixi` container so PyPI source distributions resolve against Linux platforms. Run it on the file system of the container: the `default` environment holds `kernel-headers`, which has file names that differ only in case, and a macOS bind mount does not keep them apart.
+The packages of our channel are in the block at the end of `pixi.toml`. After the publication of a new version, write the block again before `pixi lock`. Do not edit the block by hand:
+
+```bash
+cargo run -p inflexa-catalog -- channel-packages
+```
+
+Between the change of `r-lock.json` and the publication, do not write the block, because `pixi lock` cannot find a version that is not public.
+
+On macOS, run `pixi lock` inside the Linux `pixi` container. Run it on the file system of the container: the `default` environment holds `kernel-headers`, which has file names that differ only in case, and a macOS bind mount does not keep them apart.
 
 ```bash
 docker run --rm -v "$PWD:/src:ro" \
@@ -388,7 +396,7 @@ scripts/dag-ci/test.sh \
 - `inflexa-catalog dag-plan` compares generated recipes against target channel repodata only, places `noarch` on `linux-64` only, and fails on cycles or lockfile mismatches. `packages.yml` runs `generate` with `--channel`, thus a published package gets no recipe. `--r-lock r-lock.json` gives `dag-plan` the dependencies of these packages for the build order, and `dag-plan` fails when the channel does not have one of them.
 - `scripts/dag-ci/precheck.sh` solves each planned recipe on `linux-64` and `linux-aarch64` without a compiler, and reports each failure in one run.
 - `scripts/dag-ci/build.sh` compiles absent recipes in topological waves inside one ephemeral `provisioner` container per recipe with a read-only archive cache. It validates outputs through `inflexa-pkg extract` and reports a reproducibility finding without overwrite when an archive already exists with a different `sha256`. `linux-aarch64` does a SHA-256 check of each `noarch` handoff archive before it builds.
-- `scripts/dag-ci/gate.sh` builds PyPI sdists fresh in throwaway `provisioner` containers and unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `load-check`, and `compare-ldd.py` inside offline `runtime`. The two checks accept only the rows of `--exceptions`, and one run shows the failures of all checks. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.
+- `scripts/dag-ci/gate.sh` unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `load-check`, and `compare-ldd.py` inside offline `runtime`. The two checks accept only the rows of `--exceptions`, and one run shows the failures of all checks. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.
 - `inflexa-catalog check-build-paths` is a check of `gate.sh packages`. It reads the compiled R objects of each built package, and fails when an object holds a path of the build machine. It does not run in a user install (`inflexa-pkg install`).
 - `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes, and stops when a package has no source. Then it writes the source of each package and `README.txt`, after them the packages, and at the end the index with ETag-locked `rattler-index s3`. It refuses a channel that has an index of the shards. It writes each source and each package one time and makes three attempts. If a run stops, start the same run again with "Re-run failed jobs" in one day. It continues after the objects that are there. With `--publish-mode dry-run` it needs no credentials, and prints each object that a publication writes.
 - `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of the index and of anonymous write rejection, and runs anonymous `pixi install` for the exact new build.

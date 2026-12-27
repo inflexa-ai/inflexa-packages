@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -10,8 +10,9 @@ use inflexa_catalog::build_paths::check_build_paths;
 use inflexa_catalog::cache_prep::{
     check_build_complete, check_built_environments, check_gate_json, check_local_lock,
     check_smoke_lock, collect_wave, fetch_locked_archives, find_built_conda,
-    prepare_recipes_with_r_source_cache, skipped_recipes, verify_built_conda, verify_built_wheel,
+    prepare_recipes_with_r_source_cache, skipped_recipes, verify_built_conda,
 };
+use inflexa_catalog::channel_packages::write_channel_packages;
 use inflexa_catalog::conda_names::{PARSELMOUTH, write_conda_names};
 use inflexa_catalog::dag_common::{
     build_http_client, normalize_channel_url, sanitize_branch_slug, set_mode_0644,
@@ -25,7 +26,7 @@ use inflexa_catalog::license_texts::{
     CRATES_IO, LicenseTextsInput, Program, installed_rust, license_texts,
 };
 use inflexa_catalog::lock::{
-    gate_exceptions, gate_requirements, verify_lock_file, write_lock_channel,
+    R2_CHANNEL_URL, gate_requirements, verify_lock_file, write_lock_channel,
 };
 use inflexa_catalog::manifest::{
     format_specs_for_platform, select_smoke_target, verify_manifests, write_manifest,
@@ -85,6 +86,10 @@ struct CheckRSourcesArgs {
     lock: PathBuf,
 }
 
+/// `channel-packages` works on the files of the repository, in the current directory.
+#[derive(Parser)]
+struct ChannelPackagesArgs {}
+
 #[derive(Parser)]
 struct ValidatePrefixArgs {
     prefix: String,
@@ -139,18 +144,6 @@ struct LockChannelArgs {
 
 #[derive(Parser)]
 struct GateRequirementsArgs {
-    #[arg(long)]
-    lock: PathBuf,
-    #[arg(long)]
-    platform: String,
-    #[arg(long)]
-    local_channel: PathBuf,
-}
-
-#[derive(Parser)]
-struct GateExceptionsArgs {
-    #[arg(long)]
-    exceptions: PathBuf,
     #[arg(long)]
     lock: PathBuf,
     #[arg(long)]
@@ -431,28 +424,6 @@ struct FetchCacheArgs {
     built_packages_dirs: Vec<PathBuf>,
     #[arg(long = "built-channel")]
     built_channels: Vec<String>,
-    #[arg(long)]
-    sdist_plan_out: Option<PathBuf>,
-    #[arg(long)]
-    sdist_rows_out: Option<PathBuf>,
-    #[arg(long)]
-    conda_lock_dir: Option<PathBuf>,
-}
-
-#[derive(Parser)]
-struct VerifyBuiltWheelArgs {
-    #[arg(long)]
-    out_dir: PathBuf,
-    #[arg(long)]
-    name: String,
-    #[arg(long)]
-    version: String,
-    #[arg(long)]
-    platform: String,
-    #[arg(long)]
-    python_version: Option<String>,
-    #[arg(long, default_value = "2.28")]
-    glibc: String,
 }
 
 #[derive(Parser)]
@@ -553,36 +524,6 @@ fn parse_map_arg(raw: &str) -> Result<(String, PathBuf)> {
     }
     let resolved = fs::canonicalize(h_dir).unwrap_or_else(|_| PathBuf::from(h_dir));
     Ok((c_pref.to_string(), resolved))
-}
-
-fn parse_pair_u8(raw: &str) -> Result<(u8, u8)> {
-    let Some((a, b)) = raw.split_once('.') else {
-        return Err(CatalogError::Usage(format!(
-            "expected <major>.<minor>, got {raw:?}"
-        )));
-    };
-    let maj = a
-        .parse::<u8>()
-        .map_err(|_| CatalogError::Usage(format!("invalid major version in {raw:?}")))?;
-    let min = b
-        .parse::<u8>()
-        .map_err(|_| CatalogError::Usage(format!("invalid minor version in {raw:?}")))?;
-    Ok((maj, min))
-}
-
-fn parse_pair_u16(raw: &str) -> Result<(u16, u16)> {
-    let Some((a, b)) = raw.split_once('.') else {
-        return Err(CatalogError::Usage(format!(
-            "expected <major>.<minor>, got {raw:?}"
-        )));
-    };
-    let maj = a
-        .parse::<u16>()
-        .map_err(|_| CatalogError::Usage(format!("invalid major version in {raw:?}")))?;
-    let min = b
-        .parse::<u16>()
-        .map_err(|_| CatalogError::Usage(format!("invalid minor version in {raw:?}")))?;
-    Ok((maj, min))
 }
 
 fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
@@ -687,16 +628,6 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             print!(
                 "{}",
                 gate_requirements(&a.lock, &a.platform, &a.local_channel)?
-            );
-            Ok(())
-        }
-        "gate-exceptions" => {
-            let Some(a) = parse_sub_args::<GateExceptionsArgs>(&cmd, args.collect())? else {
-                return Ok(());
-            };
-            print!(
-                "{}",
-                gate_exceptions(&a.exceptions, &a.lock, &a.platform, &a.local_channel)?
             );
             Ok(())
         }
@@ -1029,7 +960,7 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                 maps.push(parse_map_arg(raw)?);
             }
             run_async(async move {
-                let (c_n, p_n, sdists) = fetch_locked_archives(
+                let (c_n, p_n) = fetch_locked_archives(
                     &a.lock,
                     &a.cache_dir,
                     &a.run_archives_dir,
@@ -1038,33 +969,15 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                     &maps,
                     &a.built_packages_dirs,
                     &a.built_channels,
-                    a.sdist_plan_out.as_deref(),
-                    a.sdist_rows_out.as_deref(),
-                    a.conda_lock_dir.as_deref(),
                 )
                 .await?;
                 println!(
-                    "fetched/verified {c_n} conda, {p_n} pypi archives into {} ({} sdist build(s) queued, {})",
+                    "fetched/verified {c_n} conda, {p_n} pypi archives into {} ({})",
                     a.cache_dir.display(),
-                    sdists.len(),
                     a.platform
                 );
                 Ok(())
             })
-        }
-        "verify-built-wheel" => {
-            let Some(a) = parse_sub_args::<VerifyBuiltWheelArgs>(&cmd, args.collect())? else {
-                return Ok(());
-            };
-            let py_ver = match a.python_version.as_deref() {
-                Some(s) if !s.is_empty() => Some(parse_pair_u8(s)?),
-                _ => None,
-            };
-            let glibc = parse_pair_u16(&a.glibc)?;
-            let whl_path =
-                verify_built_wheel(&a.out_dir, &a.name, &a.version, &a.platform, py_ver, glibc)?;
-            println!("{}", whl_path.display());
-            Ok(())
         }
         "check-local-lock" => {
             let Some(a) = parse_sub_args::<CheckLocalLockArgs>(&cmd, args.collect())? else {
@@ -1120,6 +1033,19 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             Err(CatalogError::Usage(
                 "check-repodata requires (--subdir & --path) or (--dir & --expected)".to_string(),
             ))
+        }
+        "channel-packages" => {
+            if parse_sub_args::<ChannelPackagesArgs>(&cmd, args.collect())?.is_none() {
+                return Ok(());
+            }
+            let count = write_channel_packages(
+                Path::new("pixi.toml"),
+                Path::new("r-lock.json"),
+                Path::new("python-recipes"),
+                R2_CHANNEL_URL,
+            )?;
+            println!("{count} packages of {R2_CHANNEL_URL}");
+            Ok(())
         }
         "check-gate-json" => {
             let Some(a) = parse_sub_args::<CheckGateJsonArgs>(&cmd, args.collect())? else {
@@ -1184,6 +1110,7 @@ fn usage() -> String {
 Usage:
   inflexa-catalog check-r-sources [--path r-sources.toml] [--lock r-lock.json]
   inflexa-catalog check-lock [--path pixi.lock]
+  inflexa-catalog channel-packages
   inflexa-catalog validate-prefix <prefix>
   inflexa-catalog branch-slug <ref>
   inflexa-catalog validate-smoke-url [--local-http] [--no-check-exists] <url>
@@ -1191,7 +1118,6 @@ Usage:
   inflexa-catalog dag-plan --recipes-dir <dir> --channel <url> --out-dir <dir> [--lock <path>] [--r-lock <path>]
   inflexa-catalog lock-channel --lock <path> --platform <plat> --out-dir <dir>
   inflexa-catalog gate-requirements --lock <path> --platform <plat> --local-channel <dir>
-  inflexa-catalog gate-exceptions --exceptions <path> --lock <path> --platform <plat> --local-channel <dir>
   inflexa-catalog build-channels --recipes-dir <dir> --lock <path> --platform <plat> --own-channel <url>... --lock-channel <url> --lock-channel-dir <dir> --out <path>
   inflexa-catalog precheck --plan-dir <dir> --lock <path> --channel <url> --rattler-build <bin> --work-dir <abs-dir> --failures-out <path>
   inflexa-catalog output-keys --rendered <render.json|rendered_recipe.yaml> --recipes-dir <dir> --image <image@digest> --target-platform <plat> --noarch-build-platform <plat> --jobs <n> --build-script <path>...
@@ -1207,8 +1133,7 @@ Usage:
   inflexa-catalog fetch-recipe-sources --recipes-dir <dir>... --pins <path> --out-dir <new-dir>
   inflexa-catalog license-texts --source <dir> (--package <name> --target <triple>... | --binary <elf>) [--texts <dir>] --out <path>
   inflexa-catalog write-manifest --packages-dir <dir> --out <path> --subdir <sd>...
-  inflexa-catalog fetch-cache --lock <path> --cache-dir <dir> --run-archives-dir <dir> --platform <plat> --env <name>... [--local-channel-map <c=h>...] [--built-packages-dir <dir>... --built-channel <url>...] [--sdist-plan-out <path>] [--sdist-rows-out <path>] [--conda-lock-dir <dir>]
-  inflexa-catalog verify-built-wheel --out-dir <dir> --name <n> --version <v> --platform <plat> [--python-version <maj.min>] [--glibc <maj.min>]
+  inflexa-catalog fetch-cache --lock <path> --cache-dir <dir> --run-archives-dir <dir> --platform <plat> --env <name>... [--local-channel-map <c=h>...] [--built-packages-dir <dir>... --built-channel <url>...]
   inflexa-catalog check-local-lock --lock <path> --specs <path> --platform <plat> --local-channel <dir>
   inflexa-catalog check-smoke-lock --lock <path> --mode <mode> --channel <url> [--local-dir <dir>] --platform <plat> [--rel <sd/fn>] [--expected-sha256 <sha>]
   inflexa-catalog select-smoke-target --platform <plat> --expected-out <path> --target-out <path> [--manifest <path>...] [--expect-archive <sd/fn>...]

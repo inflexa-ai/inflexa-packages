@@ -290,15 +290,27 @@ fn the_base_takes_each_r_package_of_the_lock_from_the_channel() {
     let lock: Value = serde_json::from_str(&lock).expect("JSON");
     let packages = lock["packages"].as_array().expect("packages");
     assert!(!packages.is_empty());
+    let doc: toml::Value = toml::from_str(&manifest).expect("TOML");
+    let feature = &doc["feature"]["inflexa"];
+    assert_eq!(
+        feature["channels"],
+        toml::Value::from(vec!["https://channel.example", "conda-forge"])
+    );
+    let rows = feature["dependencies"].as_table().expect("dependencies");
+    assert_eq!(rows.len(), packages.len());
     for package in packages {
         let name = package["name"].as_str().expect("name").to_lowercase();
         let version = package["version"].as_str().expect("version");
-        let row = format!(
-            "\"r-{name}\" = {{ version = \"=={}\", channel = \"https://channel.example\" }}\n",
-            version.replace('-', "_")
+        let row = &rows[&format!("r-{name}")];
+        let version = format!("=={}", version.replace('-', "_"));
+        assert_eq!(row["version"].as_str(), Some(&*version), "{name}");
+        assert_eq!(
+            row["channel"].as_str(),
+            Some("https://channel.example"),
+            "{name}"
         );
-        assert_eq!(manifest.matches(&row).count(), 1, "{row}");
     }
+    assert!(!manifest.contains("packages.inflexa.dev"), "{manifest}");
     // `numpy` comes from conda. It makes pixi write the PyPI names of the conda packages.
     let pypi: Vec<_> = manifest.split("pypi-dependencies]\n").skip(1).collect();
     assert_eq!(pypi.len(), 1, "{manifest}");
