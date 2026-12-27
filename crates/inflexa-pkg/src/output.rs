@@ -83,6 +83,8 @@ pub enum ErrorClass {
     Usage,
     Io,
     Network,
+    /// `install activate` found another active generation than `plan` did.
+    ProjectChanged,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -95,9 +97,10 @@ pub struct ErrorReport {
 
 impl From<&PkgError> for ErrorReport {
     fn from(err: &PkgError) -> Self {
-        let class = match err.code() {
-            EXIT_USAGE | EXIT_NOT_IMPLEMENTED => ErrorClass::Usage,
-            EXIT_NETWORK => ErrorClass::Network,
+        let class = match (err, err.code()) {
+            (PkgError::ProjectChanged, _) => ErrorClass::ProjectChanged,
+            (_, EXIT_USAGE | EXIT_NOT_IMPLEMENTED) => ErrorClass::Usage,
+            (_, EXIT_NETWORK) => ErrorClass::Network,
             _ => ErrorClass::Io,
         };
         Self {

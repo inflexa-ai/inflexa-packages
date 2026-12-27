@@ -75,9 +75,8 @@ struct CheckResult {
 /// the same generation, because the first one already made a folder with that name.
 pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> {
     let plan = Plan::read(dir)?;
-    let active = active_generation(&dir.project)?;
-    if active + 1 != plan.generation {
-        return Err(other_install(active));
+    if active_generation(&dir.project)? + 1 != plan.generation {
+        return Err(PkgError::ProjectChanged);
     }
     let result: CheckResult = read_json(check_file)?;
     let generation = dir.generation();
@@ -102,7 +101,7 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
         sync(folder)?;
     }
     let path = dir.project.join(generation_name(plan.generation));
-    make_active(&generation, &path, plan.generation)?;
+    make_active(&generation, &path)?;
     // The generation is active from here on, thus no failure is a failure of the install.
     if let Err(err) = sync(&dir.project) {
         eprintln!("warning: a loss of power can remove the new generation: {err}");
@@ -120,13 +119,13 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
 }
 
 /// The rename fails when another install made `path`, because a generation is never empty.
-fn make_active(generation: &Path, path: &Path, number: u64) -> Result<()> {
+fn make_active(generation: &Path, path: &Path) -> Result<()> {
     fs::rename(generation, path).map_err(|source| {
         if matches!(
             source.kind(),
             ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
         ) {
-            other_install(number)
+            PkgError::ProjectChanged
         } else {
             PkgError::Io {
                 path: path.display().to_string(),
@@ -134,12 +133,6 @@ fn make_active(generation: &Path, path: &Path, number: u64) -> Result<()> {
             }
         }
     })
-}
-
-fn other_install(active: u64) -> PkgError {
-    PkgError::Install(format!(
-        "another install changed the project, and generation {active} is active: run this install again"
-    ))
 }
 
 fn sync(path: &Path) -> Result<()> {
@@ -155,6 +148,7 @@ fn sync(path: &Path) -> Result<()> {
 #[expect(clippy::expect_used, reason = "test code")]
 mod tests {
     use super::*;
+    use crate::output::{ErrorClass, ErrorReport};
 
     #[test]
     fn the_rename_refuses_a_generation_that_another_install_made() {
@@ -167,8 +161,12 @@ mod tests {
         };
         let winner = of("gen-1", "winner");
         let second = of("second", "second");
-        let err = make_active(&second, &winner, 1).expect_err("the second install");
-        assert!(err.to_string().contains("run this install again"), "{err}");
+        let err = make_active(&second, &winner).expect_err("the second install");
+        assert_eq!(
+            err.to_string(),
+            "the project changed after `plan`: run this install again"
+        );
+        assert_eq!(ErrorReport::from(&err).class, ErrorClass::ProjectChanged);
         for (folder, content) in [(winner, "winner"), (second, "second")] {
             let found = fs::read_to_string(folder.join("project.toml")).expect("read file");
             assert_eq!(found, content);
