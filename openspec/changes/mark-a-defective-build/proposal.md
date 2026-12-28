@@ -14,5 +14,5 @@ A correction goes beside the old build. A project that has the old build keeps i
 
 ## Impact
 
-- Specs: `dag-ci-r2-publish`, `r2-channel-index`.
+- Specs: `dag-ci-r2-publish`, `public-channel-index`.
 - Not in this change: the solver of `inflexa-pkg` that obeys the mark, and the check of a changed recipe with the same number.

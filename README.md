@@ -418,7 +418,7 @@ scripts/dag-ci/test.sh \
 - `scripts/dag-ci/build.sh` compiles absent recipes in topological waves inside one ephemeral `provisioner` container per recipe with a read-only archive cache. It validates outputs through `inflexa-pkg extract` and reports a reproducibility finding without overwrite when an archive already exists with a different `sha256`. `linux-aarch64` does a SHA-256 check of each `noarch` handoff archive before it builds.
 - `scripts/dag-ci/gate.sh` unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `load-check`, and `compare-ldd.py` inside offline `runtime`. The two checks accept only the rows of `--exceptions`, and one run shows the failures of all checks. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.
 - `inflexa-catalog check-build-paths` is a check of `gate.sh packages`. It reads the compiled R objects of each built package, and fails when an object holds a path of the build machine. It does not run in a user install (`inflexa-pkg install`).
-- `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes, and stops when a package has no source. Then it writes the source of each package and `README.txt`, after them the packages, and at the end the index with ETag-locked `rattler-index s3`. It refuses a channel that has an index of the shards. It writes each source and each package one time and makes three attempts. If a run stops, start the same run again with "Re-run failed jobs" in one day. It continues after the objects that are there. With `--publish-mode dry-run` it needs no credentials, and prints each object that a publication writes.
+- `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes, and stops when a package has no source. Then it writes the source of each package and `README.txt`, after them the packages, and at the end the index with ETag-locked `rattler-index s3`. It refuses a channel that has an index of the shards. It writes each source and each package one time and makes three attempts. If a run stops, start the same run again with "Re-run failed jobs" in one day. It continues after the objects that are there. With `--publish-mode dry-run` it needs no credentials, and prints each source, the note, and each package that a publication writes. After the index, it adds the new marks of `--corrections` ("The mark of a defective build").
 - `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of the index and of anonymous write rejection, and runs anonymous `pixi install` for the exact new build.
 
 `.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `sources`, `precheck`, `build-amd64`, `build-arm64` or `build-arm64-now`, `passed-gates`, `catalog-gate-amd64`, `catalog-gate-arm64`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), `smoke-live`, and `acceptance`. A `dry-run` dispatch runs `publish-dry-run` in place of `publish`. When the plan has a new `noarch` package, `build-arm64` waits for `build-amd64`. When it has none, `build-arm64-now` builds `linux-aarch64` at the same time as `build-amd64`. A catalog gate does not do its checks again when a dispatch passed the full gate with the same inputs in the last 30 days, and its summary names that run. `r-sources.toml`, `r-lock.json`, and the documents are not inputs of the gate. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary. A failed package gate also does not stop a `dry-run` dispatch: the job uploads its packages and then fails, and the later jobs run.
@@ -442,13 +442,13 @@ No build gives the same bytes two times. Thus do not start `packages.yml` with `
 1. Publish into the test prefix with `packages.yml`.
 2. Get the sha256 of the packages of the prefix, and the sha256 of its sources:
    - The run that fills a new prefix computes them before the upload. Its log has `EFFECTIVE_MANIFEST_SHA256` in the job `smoke-live`, and `SOURCES_MANIFEST_SHA256` in the job `publish`.
-   - A later run into the same prefix has only the values of its new packages. Then `scripts/dag-ci/channel-manifest.sh https://packages.inflexa.dev/<test prefix> | sha256sum` gives the value of the packages. `promote.yml` with `0` as the value of the sources stops before its first write, and the error gives the value.
+   - A later run into the same prefix has only the values of its new packages. Wait two minutes after its end, because the public index can be 60 seconds old. Then `scripts/dag-ci/channel-manifest.sh https://packages.inflexa.dev/<test prefix> | sha256sum` gives the value of the packages. `promote.yml` with `0` as the value of the sources stops before its first write, and the error gives the value.
 3. Make sure that the acceptance suite passed on the test prefix after step 1, and that no later run published into the prefix. `packages.yml` starts the suite, and the workflow `Acceptance` starts it by hand. `promote.yml` does not examine this.
 4. Start `promote.yml` on `main` with the test prefix, the two values, and `target=production`. For a trial, give a new test prefix as the target.
 
 If a run stops, start `promote.yml` again with the same values. It publishes the same files, and continues after the objects that are there. If a run published into the test prefix after the stop, the old values are not correct, and `promote.yml` stops before its first write. Then start at step 2.
 
-If the step `Compare the public index with the tested packages` fails, the packages are public, but the acceptance suite did not start. A line with `>` names a package that is public and that the test prefix does not have. Do not delete it, because a person can have it. Find the run that published it, and start the workflow `Acceptance` by hand on the target. Each later promotion stops at this step too.
+If the step `Compare the public index with the tested packages` fails, the packages are public, but the acceptance suite did not start. A line with `>` names a package that is public and that the test prefix does not have. Do not delete it, because a person can have it. Find the run that published it, and start the workflow `Acceptance` by hand on the target. Each later promotion stops at this step too. The exception is an older build of a correction with `defective = true`: its mark is absent, because its row was not on `main`. Go back to the version of the row on `main`, with its row, and start `promote.yml` again with the same values.
 
 Publish the next packages into the same test prefix, and do not delete it. `packages.yml` builds only the packages that are absent there. A new prefix gets a new build of each package, and `promote.yml` refuses it, because production has these packages with other bytes.
 
@@ -456,7 +456,7 @@ Publish the next packages into the same test prefix, and do not delete it. `pack
 
 A public file never changes, and nobody deletes it. A correction with the same upstream version is a new file with a higher build number, beside the old one. A solve without a base image and without a lock file takes the highest build number, if its dependencies solve. A lock file that has the old build installs the old build.
 
-1. Correct the recipe, for example with a patch in `override_for` of `inflexa-r-recipes`. The source archive must stay the same, because `promote.sh` takes one source for one name and version. For a package of a git repository, an update of the `tar` or `zlib-rs` crate changes this archive too. Then `promote.sh` stops, also for a new commit with the same version. Remove the correction from the test prefix ("Remove a package from the test prefix"). Then build it with the versions of these crates that made the first archive, or wait for a new version of the package.
+1. Correct the recipe, for example with a patch in `override_for` of `inflexa-r-recipes`. The source archive must stay the same, because `promote.sh` takes one source for one name and version. For a package of a git repository, an update of the `tar` or `zlib-rs` crate changes this archive too. Then `promote.sh` stops, also for a new commit with the same version. Remove the correction from the test prefix ("Remove a package from the test prefix"). Then build it with the versions of these crates that made the first archive, or wait for a new version of the package. Do not wait for one after the publication of a correction with `defective = true`: the older build has its mark already ("Remove a package from the test prefix").
 2. Add a row to `corrections.toml`, or raise the number of its row:
 
    ```toml
@@ -466,10 +466,13 @@ A public file never changes, and nobody deletes it. A correction with the same u
    build = 1
    reason = "example() stopped with an error on linux-64"
    dependents = ["r-other"]
+   defective = true
    ```
 
+   With `defective = true`, each older build of this version gets a mark in the channel ("The mark of a defective build"). Leave it out when the old build is usable. `reason` is one line of 500 characters at most, and each user can read it.
+
 3. For a package of `python-recipes/`, write the same number into `number` of its `recipe.yaml`.
-4. Run `cargo run --locked -p inflexa-catalog -- check-corrections`. If other R packages compile the code of this package (`LinkingTo`), the command names them, because each of them has a copy of the old code. Name in `dependents` the ones that must build again, and add a row for each one, or raise the number of its row. If the others can stay, tell the reason in `reason`, and leave them out. `dependents = []` means that none builds again. Do this again for each later correction, because the command does not know the numbers of the channel. The command also does not see a package that keeps an object of this package from its own installation, for example a class or a function.
+4. Run `cargo run --locked -p inflexa-catalog -- check-corrections`. If other R packages compile the code of this package (`LinkingTo`), the command names them, because each of them has a copy of the old code. Name in `dependents` the ones that must build again, and add a row for each one, or raise the number of its row. If the others can stay, tell the reason in `reason`, and leave them out. `dependents = []` means that none builds again. Do this again for each later correction, because the command does not know the numbers of the channel. The command also does not see a package that keeps an object of this package from its own installation, for example a class or a function. A package of `dependents` has a copy of the defect: if its older build is not usable, its own row needs `defective = true` too.
 5. After the merge, publish into the same test prefix, and promote it ("Publish the packages that passed the tests"). `packages.yml` builds only the packages with a new number.
 6. Take the correction into the base image: update `pixi.lock` with `pixi update <name> <name>`, with each package that got a new number, also the ones of `dependents`. `pixi lock` keeps the old builds, and `pixi update` keeps the old build of each package that it does not name. On macOS, use the container of "Update the catalog and lockfile".
 
@@ -477,15 +480,24 @@ When the package gets a new version, delete its row, and its name in `dependents
 
 Do not lower a number that is public, and do not delete its row. The next run of `packages.yml` then stops, because the channel has a higher number. The base image and the lock file of a project keep the build that they have, until a new base image or a new solve replaces it.
 
+### The mark of a defective build
+
+The publication of a correction with `defective = true` names each older build of this version in `removed` of the index. It writes the reason beside the archive: in the URL, replace `.conda` with `.defective.txt`. No solve of pixi, rattler, or `inflexa-pkg` takes a marked build from the channel, also when the correction cannot install. conda and mamba do not read `removed`, but they prefer the higher build number. The archive stays, thus a lock file that names it still installs it.
+
+An old build gets the mark only when the index has the correction for each of its platforms. A `noarch` correction is for all platforms. Thus `promote.yml` marks the old build in production at the time when the correction goes there. It uses `corrections.toml` of `main`, and a new version of the package deletes the row. Thus promote the correction before the package gets a new version.
+
+A mark does not go away, also without its row. If a mark is false, publish one more correction. The first publication with a mark for a subdir takes longer, because `rattler-index` reads each archive of the subdir again.
+
 ### Remove a package from the test prefix
 
 `promote.yml` publishes each package of the test prefix. If one is defective, remove it before the promotion.
 
-1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before step 5.
+1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before step 6.
 2. Look for the package in the production channel ("Before you delete a package"). If an index of production names it, do not remove it from the test prefix: the corrected package needs a new build number ("Correct a public package"). If no index names it, but a stopped promotion left `<subdir>/<file>.conda` in the bucket, delete it there too, then its `.source.tar.gz`.
 3. Correct the recipe on `main`.
 4. Delete `<test prefix>/<subdir>/<file>.conda` in the bucket, then its `.source.tar.gz`. Do this for each platform. Then purge the URL of each deleted object in the cache of Cloudflare. Without this, the public address can give the old files for hours, and the corrected package has the same file name.
-5. Dispatch `packages.yml` into the test prefix. When this run is at its end, dispatch it again. The plan reads `repodata.json` and not the bucket. Thus the first run does not build a package that this index still names, and the second run builds it.
+5. If the package is a correction with `defective = true`, its older builds have a mark in the test prefix, and this mark stays. Thus keep the row, and publish the correction again with the same number before the next promotion and before a new version of the package. Without it, the test prefix has no usable build of this version, and each later promotion stops at its last step.
+6. Dispatch `packages.yml` into the test prefix. When this run is at its end, dispatch it again. The plan reads `repodata.json` and not the bucket. Thus the first run does not build a package that this index still names, and the second run builds it.
 
 Each of the two runs uses the builders, and builds each other package that is absent in the test prefix.
 
@@ -499,8 +511,9 @@ Wait two minutes after the end of the last run, because the public address can g
 key='<key>'
 url="https://packages.inflexa.dev/${key%/*}"
 file="${key##*/}"
-curl -fsS "${url}/repodata.json" | jq --arg file "${file}" '[.. | objects | has($file)] | any'
-curl -fsS "${url}/repodata.json.zst" | zstd -dc | jq --arg file "${file}" '[.. | objects | has($file)] | any'
+named='[.. | (objects | has($file)), (strings | . == $file)] | any'
+curl -fsS "${url}/repodata.json" | jq --arg file "${file}" "${named}"
+curl -fsS "${url}/repodata.json.zst" | zstd -dc | jq --arg file "${file}" "${named}"
 ```
 
 First use the key of a package that the index has: each command must print `true`. A wrong key prints `false` too. Then each command must print `false` for the package. If one prints `true`, or prints no value, do not delete the package. The only exception is a defective package of a test prefix, with the steps above.
@@ -524,7 +537,7 @@ If the object is a package, `<key>.conda`, its source is in the channel too. Do 
 1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before the last step.
 2. Look for the package in the two indexes of the channel ("Before you delete a package"). If one of them names it, a person can have the package. Do not delete it. The publication needs the files of the run that published it, a new build number ("Correct a public package"), or a new version of the package.
 3. If neither of them names it, no person can have the package. Delete `<key>.conda` in the bucket, then `<key>.source.tar.gz`.
-4. The error names only the first objects, and a stopped run can leave many. Do steps 2 and 3 for each `.conda` object of the channel in the bucket that is in neither index. If only one index of production names a package, dispatch `channel-index.yml` now, and not before: it makes each package of the bucket public. Then start the publication again.
+4. The error names only the first objects, and a stopped run can leave many. Do steps 2 and 3 for each `.conda` object of the channel in the bucket that is in neither index. `noarch/patches/inflexa.conda` is no package: do not delete it. If only one index of production names a package, dispatch `channel-index.yml` now, and not before: it makes each package of the bucket public. Then start the publication again.
 
 If the object is a source, `<key>.source.tar.gz`, then the pinned commit of the package changed but its version did not, or an update of the `tar` or `zlib-rs` crate changed the archive of a git source. Do these steps:
 
@@ -539,6 +552,23 @@ The index of the channel has no shards (CEP-16), and `rattler-index` does not de
 
 1. Delete each object that the error names in the bucket. Do not delete `repodata.json` or `repodata.json.zst`. A client then takes `repodata.json.zst`. The files in `<subdir>/shards/` can stay, because no client reads them without that object.
 2. Start "Re-run failed jobs" of the workflow run. The packages of a publication are there for one day. After that day, dispatch the publication again.
+
+### The patch of the index is absent
+
+`noarch/patches/inflexa.conda` has the complete list of the marks, and `rattler-index` deletes each mark when it runs without this file. Thus `publish.sh` and `index-channel.sh` stop before their first write when an index has a mark and the channel does not have the file. This occurs only when a person deleted it.
+
+1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before step 3. Wait two minutes after the end of the last run, because the public address can give an index that is 60 seconds old. A patch from an old index has no new marks, and the next index run deletes them.
+2. Make the file again from the marks of the index. For a test prefix, add it to `channel`:
+
+   ```bash
+   channel=https://packages.inflexa.dev
+   for subdir in noarch linux-64 linux-aarch64; do
+     curl -fsS --create-dirs -o "index/${subdir}/repodata.json" "${channel}/${subdir}/repodata.json"
+   done
+   cargo run --locked -p inflexa-catalog -- mark-defects --index-dir index --corrections /dev/null --out marks
+   ```
+
+3. Write `marks/noarch/patches/inflexa.conda` into the bucket as `noarch/patches/inflexa.conda`, after the test prefix if there is one. Then start "Re-run failed jobs" of the workflow run.
 
 ## Contribute
 
