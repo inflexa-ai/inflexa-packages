@@ -194,14 +194,18 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 
 - **A fake must be stricter than the service, never looser.** The fake of the AWS CLI in `scripts/base-catalog/test.sh` gave the stored checksum of an object without `--checksum-mode ENABLED`, where S3 gives none. The first publication on the real bucket would have stopped after the image upload, and that version would have been blocked. When a fake stands in for a service, read the contract of the service, and make the fake refuse what the service refuses.
 
+### Public logs
+
+- **The text of an AWS error names the account, the role, and the bucket.** The logs of this repository are public, and GitHub masks only the complete value of a secret. Thus `scripts/base-catalog/publish.sh` prints the operation and the error code only. The unique id of a role (`AROA...`) is also an internal name, because IAM gives the ARN for it. `aws-actions/configure-aws-credentials` prints this id, also with `mask-aws-account-id`.
+
 ### Existing format readers
 
 - **Find the reader by its verb and call it.** Before you write a reader for a format that this repository already reads (`pixi.lock`, `.conda` or `.whl` archive, ELF, or package path), find the reader by its verb and call it. Extend it where it lives, with its tests. Never copy it.
 
 ### Acceptance of the published artifacts
 
-- **`scripts/acceptance/run.sh`** takes a channel by its URL and the images of `scripts/project-install/images.sh`, and no output of a commit. `.github/workflows/acceptance.yml` starts it by hand and after a publication. It is no gate of a pull request.
-- **One directory decides what the suite reads.** `--base` gives the mounted base catalog image. Without it, `base.sh` makes a directory with the same layout from the channel. This directory has no PyPI package, thus an absent Python library is a `WAITS` row, and the first line of the summary names the number of them. With `--base`, an absent library fails the run, and the suite only solves the packages of the channel.
+- **`scripts/acceptance/run.sh`** takes a channel by its URL and the images of `scripts/project-install/images.sh`, and no output of a commit. `.github/workflows/acceptance.yml` starts it by hand, after a publication of packages, and after a publication of the base catalog image. It is no gate of a pull request.
+- **One directory decides what the suite reads.** `--base` gives the mounted base catalog image. Without it, `base.sh` makes a directory with the same layout from the channel. This directory has no PyPI package, thus an absent Python library is a `WAITS` row, and the first line of the summary names the number of them. With `--base`, an absent library fails the run, and the suite only solves the packages of the channel. `base-catalog.yml` gives the image as an artifact with its SHA-256, thus the job that runs the code of all packages has no role.
 - **Two pairs of image pins.** The pins of `scripts/dag-ci/common.sh` are an input of each package build, and a change of them builds all packages again. The pins of `scripts/project-install/images.sh` are the images of a user install. Move the two together after each change of `r-lock.json`, because the provisioner has its own copy of this lock, and an install stops when a version in it is not the one of the base. Move the pins of `images.sh` also when an install needs a newer `inflexa-pkg`, and after a change of `check-exceptions.toml`, because the images have a copy of this file for the packages of `pixi.lock`.
 
 ### Checks of a built image
