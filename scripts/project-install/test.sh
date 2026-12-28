@@ -206,7 +206,7 @@ use() {
 # and else it is a part of the one line that gives the reason for the complete environment.
 decided_by() {
   local lines
-  # The pinned images of an acceptance run can be from a release without `layer`.
+  # The base of an acceptance run has other packages, thus other lines give the reason.
   [[ -z "${given_base}" ]] || return 0
   lines="$(grep "makes the complete environment" "${tmp}/install.log" || :)"
   if [[ -z "$1" ]]; then
