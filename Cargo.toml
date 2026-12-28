@@ -75,7 +75,7 @@ uv-extract = "=0.0.107"
 uv-git = "=0.0.107"
 uv-install-wheel = "=0.0.107"
 uv-normalize = "=0.0.107"
-uv-pep440 = "=0.0.107"
+uv-pep440 = { version = "=0.0.107", features = ["version-ranges"] }
 uv-pep508 = "=0.0.107"
 uv-platform-tags = "=0.0.107"
 uv-preview = "=0.0.107"
@@ -86,6 +86,8 @@ uv-resolver-types = "=0.0.107"
 uv-static = "=0.0.107"
 uv-types = "=0.0.107"
 uv-workspace = "=0.0.107"
+# The type of the ranges of `uv-pep440`, in the version that it has.
+version-ranges = { package = "astral-version-ranges", version = "=0.2.3" }
 zstd = "0.14"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

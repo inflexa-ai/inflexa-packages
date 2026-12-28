@@ -248,7 +248,7 @@ pub(super) fn environments_to_check(
         };
         let base = packages_of(&base);
         let base_names = names_of(&base);
-        let packages = packages_to_check(&environment, &base, &base_names);
+        let packages = packages_to_check(&environment, &base);
         let requests = requests_of(&project, name);
         // The active generation passed its check with these packages. A new request can name one
         // that gave only a warning.
@@ -616,11 +616,7 @@ fn names_of(packages: &[Package]) -> HashSet<String> {
     names.cloned().collect()
 }
 
-fn packages_to_check(
-    environment: &InstalledEnv,
-    base: &[Package],
-    base_names: &HashSet<String>,
-) -> Packages {
+fn packages_to_check(environment: &InstalledEnv, base: &[Package]) -> Packages {
     let in_base: HashSet<Sha256Hash> = base.iter().filter_map(|package| package.sha256).collect();
     let packages = packages_of(environment);
     let is_new = |package: &Package| {
@@ -628,12 +624,17 @@ fn packages_to_check(
             .sha256
             .is_none_or(|sha256| !in_base.contains(&sha256))
     };
-    let moved: HashSet<String> = packages
+    let new_names: HashSet<&String> = packages
         .iter()
-        .filter(|package| {
-            is_new(package) && package.names.iter().any(|name| base_names.contains(name))
-        })
-        .flat_map(|package| package.names.clone())
+        .filter(|package| is_new(package))
+        .flat_map(|package| &package.names)
+        .collect();
+    // A package requires another one by the name in the base, and a wheel can have another name than
+    // the conda package that it replaces.
+    let moved: HashSet<&String> = base
+        .iter()
+        .filter(|package| package.names.iter().any(|name| new_names.contains(name)))
+        .flat_map(|package| &package.names)
         .collect();
     packages
         .iter()

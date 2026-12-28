@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use pep440_rs::VersionSpecifiers;
 use pep508_rs::VersionOrUrl;
 use rattler_conda_types::{MatchSpec, PackageName, RepoDataRecord};
 
@@ -10,6 +9,7 @@ use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
 use crate::project::parse_conda_specs;
 use crate::solve::ProjectSolver;
+use crate::solve::gives_way::in_pep440;
 use crate::solve::pypi::{depends_on_python, pypi_names};
 use crate::solve::result::{Ecosystem, Requirement, RequirementSource, SolveConflict, section};
 
@@ -36,31 +36,6 @@ fn with_request(section: &[MatchSpec], request: &Requirement) -> Option<Vec<Matc
         .iter()
         .all(|spec| requests.contains(spec))
         .then_some(requests)
-}
-
-/// Names the package of `conda` that holds the version of the one PyPI request of a conflict. `conda`
-/// has the packages that this PyPI solve got.
-pub(super) fn with_holder(
-    err: PkgError,
-    pypi: &[pep508_rs::Requirement],
-    conda: &[RepoDataRecord],
-) -> PkgError {
-    let PkgError::Conflict(mut conflict) = err else {
-        return err;
-    };
-    if let [request] = conflict.chain.as_slice()
-        && let Some(req) = pypi.iter().find(|req| Requirement::pypi(req) == *request)
-        && let Some(VersionOrUrl::VersionSpecifier(wanted)) = &req.version_or_url
-        && let Some(record) = conda.iter().find(|record| gives_package(record, req))
-        && let version = record.package_record.version.to_string()
-        && version.parse().is_ok_and(|held| !wanted.contains(&held))
-    {
-        conflict.reason.push_str(&format!(
-            "\nThe environment has the conda package `{}` {version}, and no wheel replaces a conda package.",
-            record.package_record.name.as_source()
-        ));
-    }
-    PkgError::Conflict(conflict)
 }
 
 fn gives_package(record: &RepoDataRecord, req: &pep508_rs::Requirement) -> bool {
@@ -191,10 +166,7 @@ impl ProjectSolver<'_> {
         let version_or_url = if specifier == "*" {
             None
         } else {
-            // Conda writes `1.2.*` with no operator.
-            let version = VersionSpecifiers::from_str(&specifier)
-                .or_else(|_| VersionSpecifiers::from_str(&format!("=={specifier}")));
-            Some(VersionOrUrl::VersionSpecifier(version.ok()?))
+            Some(VersionOrUrl::VersionSpecifier(in_pep440(&specifier)?))
         };
         let request = pep508_rs::Requirement {
             name: name.clone(),

@@ -6403,6 +6403,40 @@ fn a_wheel_of_the_base_comes_back() {
     );
 }
 
+#[test]
+fn an_install_replaces_a_conda_package_with_a_wheel_and_gives_it_back() {
+    // `matplotlib-base` of conda gives the Python package `matplotlib`.
+    for conda_name in ["lib", "lib-base"] {
+        let lib = pkg(conda_name, "2.0").pypi_name("lib").depends(&["python"]);
+        let user = pkg("user", "1.0").depends(&["python", &format!("{conda_name} >=1.0")]);
+        let (world, routes) = world_with_index(&[python(), lib, user], &[]);
+        publish_wheels(&routes, "lib", &["1.0"], &[]);
+        let check = world.install("one", &["--pypi", "lib<2"]);
+        assert_eq!(
+            default_archives(&world, "gen-1"),
+            ["lib-1.0-py3-none-any.whl"]
+        );
+        // `user` gets the wheel, thus it must load again.
+        assert_eq!(
+            check.doc["environments"][0]["packages"],
+            json!(["lib", "user"]),
+            "{conda_name}"
+        );
+        let run = activated(&world, "two", &["--remove", "lib"]);
+        assert_eq!(default_archives(&world, "gen-2"), Vec::<String>::new());
+        let removed = &run.doc["removed"][0];
+        assert_eq!(
+            (
+                &removed["package"]["version"],
+                &removed["package"]["section"],
+                &removed["is_of_base"]
+            ),
+            (&json!("2.0"), &json!("conda"), &json!(true)),
+            "{conda_name}"
+        );
+    }
+}
+
 /// `libblas` stands between a request that stays and the package with two builds, as in conda-forge.
 fn blas_packages() -> Vec<Pkg> {
     vec![

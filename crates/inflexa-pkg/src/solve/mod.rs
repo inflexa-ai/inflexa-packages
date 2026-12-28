@@ -2,6 +2,7 @@ mod conda;
 mod explain;
 #[cfg(test)]
 mod explain_random;
+mod gives_way;
 mod hint;
 mod host;
 mod openblas;
@@ -36,7 +37,6 @@ use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, conda_root, holders, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
-use crate::solve::hint::with_holder;
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver};
 use crate::solve::openblas::check_openblas;
 use crate::solve::pypi::{
@@ -349,6 +349,7 @@ impl ProjectSolver<'_> {
             {
                 PypiSolveOutput {
                     packages: base_pypi.clone(),
+                    replaced: Vec::new(),
                     dropped: Vec::new(),
                     moved: Vec::new(),
                     solves: 0,
@@ -365,6 +366,8 @@ impl ProjectSolver<'_> {
                     indexes: &self.config.default.pypi_indexes,
                     base_indexes: &base_indexes,
                     conda_records: &conda_out.records,
+                    conda_requests: requested_conda,
+                    base_conda: &base_conda,
                     base_packages: &base_pypi,
                     previous_packages: previous_pypi,
                     has_base_python: python_minor(&conda_out.records)
@@ -374,13 +377,21 @@ impl ProjectSolver<'_> {
                     conda_changes: conda_changes.as_ref(),
                     may_drop,
                 })
-                .await
-                .map_err(|err| with_holder(err, requested_pypi, &conda_out.records))?
+                .await?
             };
             let replaced = conda_changes
                 .as_ref()
                 .map(|changes| changes.moves(&pypi_out.packages))
                 .unwrap_or_default();
+            let is_replaced = |name: &str| {
+                let mut names = pypi_out.replaced.iter();
+                names.any(|of| of.as_normalized() == name)
+            };
+            // The move to the wheel names the version of the base too.
+            conda_out.moved.retain(|moved| !is_replaced(&moved.name));
+            conda_out
+                .records
+                .retain(|record| !is_replaced(record.package_record.name.as_normalized()));
             if let Some(changes) = &mut changes {
                 changes.dropped.extend(conda_out.dropped);
                 changes.dropped.extend(pypi_out.dropped);

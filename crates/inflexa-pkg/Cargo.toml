@@ -67,6 +67,7 @@ uv-resolver-types.workspace = true
 uv-static.workspace = true
 uv-types.workspace = true
 uv-workspace.workspace = true
+version-ranges.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
