@@ -3,7 +3,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use rattler_conda_types::version_spec::{EqualityOperator, LogicalOperator};
-use rattler_conda_types::{MatchSpec, Subdir, Version, VersionSpec};
+use rattler_conda_types::{
+    MatchSpec, PackageName, Subdir, Version, VersionSpec, VersionWithSource,
+};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Serialize;
 
@@ -160,7 +162,7 @@ pub struct SolveConflict {
     #[serde(serialize_with = "serialize_redacted")]
     pub reason: String,
     #[schemars(required, schema_with = "nullable::<Suggestion>")]
-    suggestion: Option<Suggestion>,
+    pub(super) suggestion: Option<Suggestion>,
     #[schemars(required, schema_with = "nullable::<String>")]
     pub(crate) hint: Option<String>,
     /// The request gives a Python package, thus `tools` is not a way out.
@@ -169,6 +171,13 @@ pub struct SolveConflict {
     /// The PyPI name of the one conda request of a conflict that keeps the R packages of the base.
     #[serde(skip)]
     pub(crate) wheel: Option<pep508_rs::PackageName>,
+    /// The packages, and their versions, whose defective builds can be the cause.
+    #[serde(skip)]
+    pub(crate) defective: Vec<(PackageName, VersionWithSource)>,
+    /// The requests cause this conflict, but the project has a defective build too. It can stop the
+    /// environment also without these requests.
+    #[serde(skip)]
+    pub(crate) has_defect_beside: bool,
 }
 
 // `schemars` drops `null` from a required `Option`, but a field of this schema is always present
@@ -221,6 +230,8 @@ impl SolveConflict {
             hint: None,
             is_library: false,
             wheel: None,
+            defective: Vec::new(),
+            has_defect_beside: false,
         }
     }
 
@@ -363,6 +374,50 @@ impl fmt::Display for Moved {
     }
 }
 
+/// A package of the project whose archive the Inflexa channel marks as defective.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Corrected {
+    pub name: String,
+    pub environment: String,
+    pub platform: String,
+    /// The URL of the defective archive.
+    pub from: String,
+    /// The URL of the archive that takes its place.
+    pub to: String,
+    /// The text of the channel about the defect, when the channel gave it.
+    #[schemars(required, schema_with = "nullable::<String>")]
+    pub reason: Option<String>,
+}
+
+impl fmt::Display for Corrected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "corrected `{}` in `{}` ({}): {} -> {}: {}",
+            self.name,
+            self.environment,
+            self.platform,
+            file_name(&self.from),
+            file_name(&self.to),
+            defect(&self.from, self.reason.as_deref()),
+        )
+    }
+}
+
+fn file_name(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or(url)
+}
+
+/// The sentence for a defective archive.
+pub(crate) fn defect(url: &str, reason: Option<&str>) -> String {
+    let archive = file_name(url);
+    let text = format!("the Inflexa channel marks `{archive}` as defective");
+    match reason {
+        Some(reason) => format!("{text} ({reason})"),
+        None => text,
+    }
+}
+
 /// The suggestion of a move and its pin. `MoveAdvice::new` is the only constructor, thus
 /// `suggestion` is `pin-base` exactly when `pin` is not null.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -393,6 +448,7 @@ pub struct SolveSummary {
     pub envs: BTreeMap<String, String>,
     pub dropped: Vec<Dropped>,
     pub moved: Vec<Moved>,
+    pub corrected: Vec<Corrected>,
 }
 
 impl Report for SolveSummary {
@@ -413,6 +469,9 @@ impl Report for SolveSummary {
         }
         for moved in &self.moved {
             out.push_str(&format!("{moved}\n"));
+        }
+        for corrected in &self.corrected {
+            out.push_str(&format!("{corrected}\n"));
         }
         out.push_str(&format!("solved lockfile: {}\n", self.lock));
         for (name, path) in &self.envs {

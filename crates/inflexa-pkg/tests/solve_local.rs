@@ -129,7 +129,10 @@ async fn start_mock_http_server(
                 let raw_path = parts.next().unwrap_or("/");
                 let path = raw_path.split('?').next().unwrap_or(raw_path);
 
-                if path.ends_with(".whl") || path.ends_with(".tar.gz") {
+                if [".whl", ".tar.gz", ".defective.txt"]
+                    .iter()
+                    .any(|suffix| path.ends_with(suffix))
+                {
                     state.archive_downloads.fetch_add(1, Ordering::SeqCst);
                 }
 
@@ -6206,12 +6209,14 @@ async fn scenario_the_hint_names_the_python_package_of_the_record_that_conda_tak
     );
 }
 
-/// A base with `lib` 1 and 21 R packages that need `lib <3`.
+/// More R packages than a solve drops.
+const R_NAMES: [&str; 21] = [
+    "r-a", "r-b", "r-c", "r-d", "r-e", "r-f", "r-g", "r-h", "r-i", "r-j", "r-k", "r-l", "r-m",
+    "r-n", "r-o", "r-p", "r-q", "r-r", "r-s", "r-t", "r-u",
+];
+
+/// A base with `lib` 1 and `R_NAMES`, which need `lib <3`.
 async fn drops_project() -> LocalProject {
-    const NAMES: [&str; 21] = [
-        "r-a", "r-b", "r-c", "r-d", "r-e", "r-f", "r-g", "r-h", "r-i", "r-j", "r-k", "r-l", "r-m",
-        "r-n", "r-o", "r-p", "r-q", "r-r", "r-s", "r-t", "r-u",
-    ];
     let mut channel: Vec<CondaRow> = vec![
         ("python", "3.12.16", "h0_0", vec![]),
         ("r-base", "4.6.2", "h0_0", vec![]),
@@ -6232,7 +6237,7 @@ async fn drops_project() -> LocalProject {
         ("new-core", "2.0.0", "h0_0", vec!["core >=2"]),
         ("broken", "1.0.0", "h0_0", vec![]),
     ];
-    channel.extend(NAMES.map(|name| (name, "1.0.0", "h0_0", vec!["r-base ==4.6.2", "lib <3"])));
+    channel.extend(R_NAMES.map(|name| (name, "1.0.0", "h0_0", vec!["r-base ==4.6.2", "lib <3"])));
     let mut base = vec![
         ("aaa", "1.0.0", "h0_0"),
         ("core", "1.0.0", "h0_0"),
@@ -6240,7 +6245,7 @@ async fn drops_project() -> LocalProject {
         ("python", "3.12.16", "h0_0"),
         ("r-base", "4.6.2", "h0_0"),
     ];
-    base.extend(NAMES.map(|name| (name, "1.0.0", "h0_0")));
+    base.extend(R_NAMES.map(|name| (name, "1.0.0", "h0_0")));
     LocalProject::new(
         &channel,
         &[("new-lib", "1.0.0", &[])],
@@ -7422,4 +7427,1157 @@ async fn a_package_that_conda_also_moves_has_one_entry() {
     );
     let conda = conda_versions_in_lock(&project.lock(), "default");
     assert!(conda.contains_key("picker") && !conda.contains_key("numexpr"));
+}
+
+/// The files of our channel, and the count of the requests for the text of a defect.
+struct OwnChannel {
+    project: LocalProject,
+    url: String,
+    texts_read: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for OwnChannel {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+const DEFECT: &str = "the threads do not start";
+
+/// Our channel has `rows`, the build of a row is `h0_<number>`, and its index names the archives of
+/// `defective`. The base has `base`, and conda-forge has nothing.
+async fn own_channel(
+    rows: &[CondaRow],
+    base: &[(&str, &str, &str)],
+    defective: &[&str],
+) -> OwnChannel {
+    own_channel_and_index(rows, &[], base, &[], defective).await
+}
+
+async fn own_channel_and_index(
+    rows: &[CondaRow],
+    index: &[WheelRow<'_>],
+    base: &[(&str, &str, &str)],
+    base_wheels: &[(&str, &str)],
+    defective: &[&str],
+) -> OwnChannel {
+    let project = LocalProject::new(rows, index, base, base_wheels, |repodata| {
+        for record in repodata["packages.conda"]
+            .as_object_mut()
+            .expect("records")
+            .values_mut()
+        {
+            let build = record["build"].as_str().expect("build");
+            let number = build.trim_start_matches("h0_").parse::<u64>();
+            record["build_number"] = json!(number.expect("a build number"));
+        }
+        repodata["removed"] = json!(defective);
+    })
+    .await;
+    let dir = project.tmp.path().join("conda-forge");
+    let mut routes = RouteMap::new();
+    for subdir in ["linux-64", "noarch"] {
+        let index = fs::read(dir.join(subdir).join("repodata.json")).expect("read repodata.json");
+        let json = "application/json".to_string();
+        routes.insert(format!("/own/{subdir}/repodata.json"), (200, json, index));
+    }
+    for archive in defective {
+        let stem = archive.trim_end_matches(".conda");
+        let text = format!("{DEFECT}\n").into_bytes();
+        routes.insert(
+            format!("/own/linux-64/{stem}.defective.txt"),
+            (200, "text/plain".to_string(), text),
+        );
+    }
+    let (address, texts_read, server) = start_mock_http_server(routes).await;
+    let url = format!("http://{address}/own/");
+    let forge = file_channel_url(&dir);
+    let empty = project.tmp.path().join("empty");
+    write_conda_channel(&empty, &[("linux-64", vec![]), ("noarch", vec![])]);
+    let edit = |file: &str, change: &dyn Fn(String) -> String| {
+        let path = project.tmp.path().join(file);
+        let text = fs::read_to_string(&path).expect("read");
+        fs::write(&path, change(text)).expect("write");
+    };
+    edit("pixi.lock", &|text| text.replace(&forge, &url));
+    edit("channels.toml", &|text| {
+        let empty = file_channel_url(&empty);
+        text.replace(&forge, &empty).replace(
+            "[default]\n",
+            &format!("[default]\nr2_channel = \"{url}\"\n"),
+        )
+    });
+    OwnChannel {
+        project,
+        url,
+        texts_read,
+        server,
+    }
+}
+
+impl OwnChannel {
+    /// Changes the text of a file of the project.
+    fn edit(&self, file: &str, change: impl FnOnce(String) -> String) {
+        let path = self.project.tmp.path().join(file);
+        let text = fs::read_to_string(&path).expect("read");
+        fs::write(&path, change(text)).expect("write");
+    }
+
+    fn corrected(&self, name: &str, from: &str, to: &str) -> Value {
+        let url = |archive: &str| format!("{}linux-64/{archive}.conda", self.url);
+        json!({
+            "name": name,
+            "environment": "default",
+            "platform": "linux-64",
+            "from": url(from),
+            "to": url(to),
+            "reason": DEFECT,
+        })
+    }
+
+    /// Solves with success, and gives the result and the archives of the lock.
+    fn solved(&self, manifest: &str) -> (Value, Vec<String>) {
+        let run = self.project.solve(manifest);
+        assert_eq!(run.code, i32::from(EXIT_OK), "{} {}", run.doc, run.stderr);
+        (run.doc, self.archives())
+    }
+
+    fn archives(&self) -> Vec<String> {
+        let lock = LockFile::from_path(&self.project.lock()).expect("read project.lock");
+        let environment = lock.environment("default").expect("default");
+        let platform = environment.platforms().next().expect("a platform");
+        let packages = environment.packages(platform).expect("packages");
+        let mut archives: Vec<String> = packages
+            .map(|package| {
+                let location = package.location().to_string();
+                let archive = location.rsplit('/').next().expect("a file name");
+                archive.trim_end_matches(".conda").to_string()
+            })
+            .collect();
+        archives.sort();
+        archives
+    }
+
+    fn refused(&self, manifest: &str) -> Value {
+        let run = self.project.solve(manifest);
+        assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.doc);
+        run.doc["conflict"].clone()
+    }
+
+    async fn solve_after(
+        &self,
+        manifest: &str,
+        installed: &[&str],
+    ) -> inflexa_pkg::solve::SolveSummary {
+        let solved = self.try_solve_after(manifest, installed).await;
+        solved.expect("the project solves")
+    }
+
+    async fn try_solve_after(
+        &self,
+        manifest: &str,
+        installed: &[&str],
+    ) -> inflexa_pkg::error::Result<inflexa_pkg::solve::SolveSummary> {
+        self.solve_with(manifest, installed, None).await
+    }
+
+    /// Solves with the archives `installed` of an earlier install. `r-foo` is at `built` when the project
+    /// built it.
+    async fn solve_with(
+        &self,
+        manifest: &str,
+        installed: &[&str],
+        built: Option<&Url>,
+    ) -> inflexa_pkg::error::Result<inflexa_pkg::solve::SolveSummary> {
+        let path = |name: &str| self.project.tmp.path().join(name);
+        fs::write(path("project.toml"), manifest).expect("write project.toml");
+        let index = path("conda-forge/linux-64/repodata.json");
+        let own = rattler_conda_types::Channel::from_url(Url::parse(&self.url).expect("URL"));
+        let records = RepoData::from_path(&index)
+            .expect("read repodata.json")
+            .into_repo_data_records(&own);
+        let conda = records.into_iter().filter(|record| {
+            let archive = record.identifier.to_file_name();
+            installed.contains(&archive.trim_end_matches(".conda"))
+        });
+        let mut conda: Vec<_> = conda.collect();
+        assert_eq!(conda.len(), installed.len());
+        if let Some(built) = built {
+            for record in &mut conda {
+                if record.package_record.name.as_normalized() == "r-foo" {
+                    record.url = built.join(&record.identifier.to_file_name()).expect("URL");
+                    record.channel = None;
+                }
+            }
+        }
+        let environments = vec![inflexa_pkg::solve::InstalledEnv {
+            environment: "default".to_string(),
+            platform: rattler_conda_types::Subdir::Linux64,
+            conda,
+            pypi: Vec::new(),
+        }];
+        inflexa_pkg::solve::solve_project(inflexa_pkg::solve::SolveRequest {
+            base_lock_path: path("pixi.lock"),
+            output_lock_path: self.project.lock(),
+            envs_dir: path("envs"),
+            config: inflexa_pkg::config::ChannelConfig::from_file(&path("channels.toml"))
+                .expect("channels.toml"),
+            manifest: inflexa_pkg::project::ProjectManifest::from_file(&path("project.toml"))
+                .expect("project.toml"),
+            platforms: None,
+            cache_dir: Some(path("cache")),
+            installed: inflexa_pkg::solve::InstalledProject {
+                environments: environments.clone(),
+                active: environments,
+                ..Default::default()
+            },
+            solves_for_holders: inflexa_pkg::solve::MAX_SOLVES_FOR_HOLDERS,
+        })
+        .await
+    }
+}
+
+/// The base has `r-foo` 1.0 and `r-user`, which needs it. The channel has a correction of `r-foo`.
+fn foo_rows() -> Vec<CondaRow> {
+    vec![
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec![]),
+        ("r-foo", "2.0", "h0_0", vec![]),
+        ("r-user", "1.0", "h0_0", vec!["r-foo"]),
+        ("other", "1.0", "h0_0", vec![]),
+    ]
+}
+
+const FOO_BASE: [(&str, &str, &str); 2] = [("r-foo", "1.0", "h0_0"), ("r-user", "1.0", "h0_0")];
+const FOO_0: &str = "r-foo-1.0-h0_0.conda";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_base_has_a_defective_build() {
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[FOO_0]).await;
+    let corrected = channel.corrected("r-foo", "r-foo-1.0-h0_0", "r-foo-1.0-h0_1");
+    let locked = ["r-foo-1.0-h0_1", "r-user-1.0-h0_0"];
+    let with_other = [&["other-1.0-h0_0"], &locked[..]].concat();
+    for (manifest, expected) in [
+        ("", &locked[..]),
+        ("[dependencies]\nother = '*'", &with_other[..]),
+        ("[dependencies]\nr-foo = '*'", &locked[..]),
+    ] {
+        let (doc, archives) = channel.solved(manifest);
+        assert_eq!(archives, expected, "{manifest}");
+        assert_eq!(doc["corrected"], json!([corrected]), "{manifest}");
+        assert_eq!((&doc["moved"], &doc["dropped"]), (&json!([]), &json!([])));
+    }
+}
+
+/// A lockfile has no credential, and the index gives the URLs of the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_with_a_credential_marks_a_build() {
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[FOO_0]).await;
+    let config = channel.project.tmp.path().join("channels.toml");
+    let text = fs::read_to_string(&config).expect("read channels.toml");
+    let text = text.replace(
+        "r2_channel = \"http://",
+        "r2_channel = \"http://alice:s3cret@",
+    );
+    fs::write(&config, text).expect("write channels.toml");
+    let (doc, archives) = channel.solved("");
+    assert_eq!(archives, ["r-foo-1.0-h0_1", "r-user-1.0-h0_0"]);
+    let corrected = channel.corrected("r-foo", "r-foo-1.0-h0_0", "r-foo-1.0-h0_1");
+    assert_eq!(doc["corrected"], json!([corrected]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_named_environment_has_a_defective_build() {
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[FOO_0]).await;
+    let (doc, _) = channel.solved("[envs.x.dependencies]\nother = '*'");
+    let environments: Vec<&str> = doc["corrected"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|of| text(&of["environment"]))
+        .collect();
+    assert_eq!(environments, ["default", "x"]);
+    assert_eq!(channel.texts_read.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_project_has_an_earlier_install() {
+    let foo_1 = "r-foo-1.0-h0_1";
+    // The base has the correction, and only the project has the defective build.
+    let corrected_base = [("r-foo", "1.0", "h0_1"), ("r-user", "1.0", "h0_0")];
+    let channel = own_channel(&foo_rows(), &corrected_base, &[FOO_0]).await;
+    let solved = channel.solve_after("", &["r-foo-1.0-h0_0"]).await;
+    assert_eq!(channel.archives(), [foo_1, "r-user-1.0-h0_0"]);
+    assert_eq!(solved.corrected.len(), 1, "{:?}", solved.corrected);
+
+    // The base has the defective build, and the project has the correction.
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[FOO_0]).await;
+    let solved = channel.solve_after("", &[foo_1]).await;
+    assert_eq!(channel.archives(), [foo_1, "r-user-1.0-h0_0"]);
+    assert!(solved.corrected.is_empty(), "{:?}", solved.corrected);
+
+    // The base does not have the package, or it has an older version. A new version is no correction,
+    // and the newest correction counts.
+    let mut rows = foo_rows();
+    rows.push(("r-foo", "1.0", "h0_2", vec![]));
+    rows.push(("r-foo", "0.9", "h0_0", vec![]));
+    let request = "[dependencies]\nr-foo = '>=0.9'";
+    let channel = own_channel(&rows, &[("other", "1.0", "h0_0")], &[FOO_0]).await;
+    let solved = channel.solve_after(request, &["r-foo-1.0-h0_0"]).await;
+    assert_eq!(channel.archives(), ["other-1.0-h0_0", "r-foo-1.0-h0_2"]);
+    assert_eq!(solved.corrected.len(), 1, "{:?}", solved.corrected);
+    let request = "[dependencies]\nr-foo = '>0.9'";
+    let channel = own_channel(&rows, &[("r-foo", "0.9", "h0_0")], &[FOO_0]).await;
+    channel.solve_after(request, &["r-foo-1.0-h0_0"]).await;
+    assert_eq!(channel.archives(), ["r-foo-1.0-h0_2"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_no_mark_gives_no_request_for_a_text() {
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[]).await;
+    let (doc, archives) = channel.solved("[dependencies]\nother = '*'");
+    assert_eq!(
+        archives,
+        ["other-1.0-h0_0", "r-foo-1.0-h0_0", "r-user-1.0-h0_0"]
+    );
+    assert_eq!(doc["corrected"], json!([]));
+    assert_eq!(channel.texts_read.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_another_channel_names_a_build_of_the_base() {
+    let project = LocalProject::new(&foo_rows(), &[], &FOO_BASE, &[], |repodata| {
+        repodata["packages.conda"]["r-foo-1.0-h0_1.conda"]["build_number"] = json!(1);
+        repodata["removed"] = json!([FOO_0]);
+    })
+    .await;
+    let own = project.tmp.path().join("own");
+    write_conda_channel(&own, &[("linux-64", vec![]), ("noarch", vec![])]);
+    let config = project.tmp.path().join("channels.toml");
+    let with_own = format!("[default]\nr2_channel = \"{}\"", file_channel_url(&own));
+    let text = fs::read_to_string(&config).expect("read channels.toml");
+    fs::write(&config, text.replace("[default]", &with_own)).expect("write channels.toml");
+    let run = project.solve("[dependencies]\nother = '*'");
+    assert_eq!(run.doc["corrected"], json!([]), "{}", run.doc);
+    let lock = fs::read_to_string(project.lock()).expect("read project.lock");
+    assert!(lock.contains(FOO_0), "{lock}");
+}
+
+/// The correction of `r-foo` needs a package that no channel has.
+fn broken_rows() -> Vec<CondaRow> {
+    let mut rows = foo_rows();
+    rows[1].3.push("absent");
+    rows
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_correction_cannot_install() {
+    let last_line = format!(
+        "the Inflexa channel marks `{FOO_0}` as defective ({DEFECT}), and the project does not solve without it. A newer base can solve this."
+    );
+    let hint = |section: &str| {
+        json!(format!(
+            "another version of the defective package solves: request `r-foo ==2.0` in `{section}`"
+        ))
+    };
+    let channel = own_channel(&broken_rows(), &FOO_BASE, &[FOO_0]).await;
+    for (manifest, chain) in [
+        ("", json!([requirement("r-foo", "==1.0", "base.lock")])),
+        (
+            "[dependencies]\nother = '*'",
+            json!([requirement("r-foo", "==1.0", "base.lock")]),
+        ),
+        (
+            "[dependencies]\nr-foo = '==1.0'",
+            json!([requirement("r-foo", "==1.0", "project")]),
+        ),
+    ] {
+        let conflict = channel.refused(manifest);
+        let reason = text(&conflict["reason"]);
+        assert_eq!(reason.lines().last(), Some(last_line.as_str()), "{reason}");
+        assert!(reason.contains("absent"), "{reason}");
+        assert_eq!(conflict["chain"], chain, "{manifest}");
+        assert_eq!(conflict["hint"], hint("[dependencies]"), "{manifest}");
+    }
+    // The request that the message names.
+    let (doc, archives) = channel.solved("[dependencies]\nr-foo = '==2.0'");
+    assert_eq!(archives, ["r-foo-2.0-h0_0", "r-user-1.0-h0_0"]);
+    assert_eq!(
+        doc["corrected"],
+        json!([channel.corrected("r-foo", "r-foo-1.0-h0_0", "r-foo-2.0-h0_0")])
+    );
+
+    // Each environment starts from the base, and one install changes one environment.
+    let conflict = channel.refused("[envs.x.dependencies]\nother = '*'");
+    assert_eq!(conflict["hint"], json!(null));
+    let in_default = "[dependencies]\nr-foo = '==2.0'\n[envs.x.dependencies]\n";
+    let conflict = channel.refused(&format!("{in_default}other = '*'"));
+    assert_eq!(conflict["hint"], hint("[envs.x.dependencies]"));
+    channel.solved(&format!("{in_default}other = '*'\nr-foo = '==2.0'"));
+}
+
+/// Without another version of `r-foo`, the solve drops it and each package that needs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_no_package_of_the_base_leaves_for_a_defect() {
+    let mut rows = broken_rows();
+    rows.remove(2);
+    // This correction installs, thus the message does not name it.
+    rows.push(("other", "1.0", "h0_1", vec![]));
+    let base = [&FOO_BASE[..], &[("other", "1.0", "h0_0")]].concat();
+    let channel = own_channel(&rows, &base, &["other-1.0-h0_0.conda", FOO_0]).await;
+    for manifest in ["", "[dependencies]\nother = '*'"] {
+        let conflict = channel.refused(manifest);
+        assert_eq!(
+            conflict["chain"],
+            json!([requirement("r-foo", "*", "base.lock")])
+        );
+        let reason = text(&conflict["reason"]);
+        assert!(
+            reason.contains(FOO_0) && !reason.contains("other-1.0"),
+            "{reason}"
+        );
+    }
+}
+
+/// The correction is there, but a package of the base cannot live with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_package_of_the_base_excludes_the_correction() {
+    let mut rows = foo_rows();
+    rows[1].3.push("lib >=2");
+    rows[3].3.push("lib <2");
+    rows.push(("lib", "1.0", "h0_0", vec![]));
+    rows.push(("lib", "2.0", "h0_0", vec![]));
+    let base = [&FOO_BASE[..], &[("lib", "1.0", "h0_0")]].concat();
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let conflict = channel.refused("");
+    assert!(conflict["chain"].as_array().expect("a list").len() > 1);
+    assert_eq!(conflict["suggestion"], json!(null));
+    let reason = text(&conflict["reason"]);
+    assert!(
+        reason.contains(FOO_0) && reason.contains(DEFECT),
+        "{reason}"
+    );
+}
+
+/// A move of another package is no loss: the report names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_correction_moves_a_package_of_the_base() {
+    let mut rows = foo_rows();
+    rows[1].3.push("lib >=2");
+    rows.push(("lib", "1.0", "h0_0", vec![]));
+    rows.push(("lib", "2.0", "h0_0", vec![]));
+    let base = [&FOO_BASE[..], &[("lib", "1.0", "h0_0")]].concat();
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let (doc, archives) = channel.solved("");
+    assert_eq!(
+        archives,
+        ["lib-2.0-h0_0", "r-foo-1.0-h0_1", "r-user-1.0-h0_0"]
+    );
+    assert_eq!(names_of(&doc, "moved"), ["lib"]);
+    assert_eq!(names_of(&doc, "corrected"), ["r-foo"]);
+}
+
+/// The request drops `r-user` with the defective build too, thus the defect is not the cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_and_not_the_defect_drops_a_package() {
+    let mut rows = foo_rows();
+    rows[3].3.push("lib <2");
+    rows.push(("lib", "1.0", "h0_0", vec![]));
+    rows.push(("lib", "2.0", "h0_0", vec![]));
+    let base = [&FOO_BASE[..], &[("lib", "1.0", "h0_0")]].concat();
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let (doc, archives) = channel.solved("[dependencies]\nlib = '>=2'");
+    assert_eq!(archives, ["lib-2.0-h0_0", "r-foo-1.0-h0_1"]);
+    assert_eq!(names_of(&doc, "dropped"), ["r-user"]);
+    assert_eq!(names_of(&doc, "corrected"), ["r-foo"]);
+
+    let conflict = channel.refused("[dependencies]\nnothing = '*'");
+    assert!(
+        !text(&conflict["reason"]).contains("defective"),
+        "{conflict}"
+    );
+}
+
+/// As `scenario_the_correction_moves_a_package_of_the_base`, beside a request that drops a package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_drops_a_package_and_the_correction_moves_another_one() {
+    let mut rows = foo_rows();
+    rows[1].3.push("dep >=2");
+    rows[3].3.push("lib <2");
+    for name in ["lib", "dep"] {
+        rows.push((name, "1.0", "h0_0", vec![]));
+        rows.push((name, "2.0", "h0_0", vec![]));
+    }
+    let of_base = [("dep", "1.0", "h0_0"), ("lib", "1.0", "h0_0")];
+    let base = [&FOO_BASE[..], &of_base].concat();
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let (doc, archives) = channel.solved("[dependencies]\nlib = '>=2'");
+    assert_eq!(archives, ["dep-2.0-h0_0", "lib-2.0-h0_0", "r-foo-1.0-h0_1"]);
+    assert_eq!(names_of(&doc, "dropped"), ["r-user"]);
+    assert_eq!(names_of(&doc, "moved"), ["dep", "lib"]);
+}
+
+/// A correction that was built for a newer R, on an old base. `r-user` has a build for the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correction_does_not_move_r() {
+    let rows = [
+        ("r-base", "4.5", "h0_0", vec![]),
+        ("r-base", "4.6", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_0", vec!["r-base 4.5.*"]),
+        ("r-foo", "1.0", "h0_1", vec!["r-base 4.6.*"]),
+        ("r-user", "1.0", "h0_0", vec!["r-base", "r-foo"]),
+    ];
+    let base = [&FOO_BASE[..], &[("r-base", "4.5", "h0_0")]].concat();
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let conflict = channel.refused("");
+    let reason = text(&conflict["reason"]);
+    assert!(
+        reason.contains("r-base") && reason.contains(FOO_0),
+        "{reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wheel_takes_the_place_of_a_defective_package() {
+    let rows = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("free", "1.0", "h0_0", vec!["python"]),
+        ("free", "1.0", "h0_1", vec!["python"]),
+    ];
+    let base = [("python", "3.12.16", "h0_0"), ("free", "1.0", "h0_0")];
+    let index: [WheelRow<'_>; 1] = [("free", "2.0", &[])];
+    let channel = own_channel_and_index(&rows, &index, &base, &[], &["free-1.0-h0_0.conda"]).await;
+    let (doc, _) = channel.solved("[pypi-dependencies]\nfree = '==2.0'");
+    assert_eq!(names_of(&doc, "moved"), ["free"]);
+    assert_eq!(doc["corrected"], json!([]));
+}
+
+/// The correction needs a version of `numpy` that a wheel of the base excludes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_no_wheel_of_the_base_leaves_for_a_defect() {
+    let rows = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("numpy", "1.0", "h0_0", vec!["python"]),
+        ("numpy", "2.0", "h0_0", vec!["python"]),
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec!["numpy >=2"]),
+    ];
+    let base = [
+        ("python", "3.12.16", "h0_0"),
+        ("numpy", "1.0", "h0_0"),
+        ("r-foo", "1.0", "h0_0"),
+    ];
+    let index: [WheelRow<'_>; 1] = [("wheel-user", "1.0", &["numpy <2"])];
+    let wheels = [("wheel-user", "1.0")];
+    let channel = own_channel_and_index(&rows, &index, &base, &wheels, &[FOO_0]).await;
+    for manifest in ["", "[pypi-dependencies]\nwheel-user = '==1.0'"] {
+        let conflict = channel.refused(manifest);
+        assert_eq!(conflict["root"]["ecosystem"], "pypi", "{manifest}");
+        let reason = text(&conflict["reason"]);
+        assert!(
+            reason.contains("wheel-user") && reason.contains(FOO_0) && reason.contains(DEFECT),
+            "{reason}"
+        );
+    }
+
+    // This request excludes the wheel with the defective build too.
+    let (doc, _) = channel.solved("[dependencies]\nnumpy = '>=2'");
+    assert_eq!(names_of(&doc, "dropped"), ["wheel-user"]);
+    assert_eq!(names_of(&doc, "corrected"), ["r-foo"]);
+}
+
+/// Each request moves `r-foo` with the defective archive too. The correction of `r-foo` can stay in the
+/// version of the base only when another package leaves it, thus it is not the solution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_moves_a_defective_package() {
+    let rows = [
+        ("libx", "1.0", "h0_0", vec![]),
+        ("libx", "2.0", "h0_0", vec![]),
+        ("new", "1.0", "h0_0", vec!["libx >=2"]),
+        ("r-base", "4.5", "h0_0", vec![]),
+        ("r-base", "4.6", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_0", vec!["libx <2"]),
+        ("r-foo", "1.0", "h0_1", vec!["r-base >=4.6", "libx >=2"]),
+        ("r-foo", "2.0", "h0_0", vec![]),
+        ("r-user", "1.0", "h0_0", vec!["r-foo"]),
+    ];
+    let base = [
+        ("libx", "1.0", "h0_0"),
+        ("r-base", "4.5", "h0_0"),
+        ("r-foo", "1.0", "h0_0"),
+        ("r-user", "1.0", "h0_0"),
+    ];
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let (_, archives) = channel.solved("[dependencies]\nnew = '*'");
+    assert_eq!(
+        archives,
+        [
+            "libx-2.0-h0_0",
+            "new-1.0-h0_0",
+            "r-base-4.5-h0_0",
+            "r-foo-2.0-h0_0",
+            "r-user-1.0-h0_0"
+        ]
+    );
+}
+
+/// The names of the two libraries come before and after `r-foo` in the order of the solver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_moves_a_defective_package_and_a_wheel_of_the_base_stays() {
+    for (library, old, new) in [
+        ("numpy", "numpy <2", "numpy >=2"),
+        ("zpy", "zpy <2", "zpy >=2"),
+    ] {
+        let rows = [
+            ("libx", "1.0", "h0_0", vec![]),
+            ("libx", "2.0", "h0_0", vec![]),
+            ("new", "1.0", "h0_0", vec!["libx >=2"]),
+            (library, "1.0", "h0_0", vec!["python"]),
+            (library, "2.0", "h0_0", vec!["python"]),
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("r-foo", "1.0", "h0_0", vec!["libx <2"]),
+            ("r-foo", "1.0", "h0_1", vec![new, "libx >=2"]),
+            ("r-foo", "2.0", "h0_0", vec![]),
+        ];
+        let base = [
+            ("libx", "1.0", "h0_0"),
+            (library, "1.0", "h0_0"),
+            ("python", "3.12.16", "h0_0"),
+            ("r-foo", "1.0", "h0_0"),
+        ];
+        let index: [WheelRow<'_>; 1] = [("wheel-user", "1.0", &[old])];
+        let wheels = [("wheel-user", "1.0")];
+        let channel = own_channel_and_index(&rows, &index, &base, &wheels, &[FOO_0]).await;
+        let (doc, archives) = channel.solved("[dependencies]\nnew = '*'");
+        assert!(archives.contains(&"r-foo-2.0-h0_0".to_string()));
+        assert!(archives.contains(&format!("{library}-1.0-h0_0")));
+        assert_eq!(doc["dropped"], json!([]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_moves_one_defective_package_and_its_correction_needs_another_one() {
+    let rows = [
+        ("r-bar", "1.0", "h0_0", vec![]),
+        ("r-bar", "3.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_0", vec!["r-bar <3"]),
+        ("r-foo", "1.0", "h0_1", vec!["r-qux ==3.0"]),
+        ("r-foo", "2.0", "h0_0", vec![]),
+        ("r-qux", "1.0", "h0_0", vec![]),
+        ("r-qux", "1.0", "h0_1", vec![]),
+        ("r-qux", "3.0", "h0_0", vec![]),
+    ];
+    let base = [
+        ("r-bar", "1.0", "h0_0"),
+        ("r-foo", "1.0", "h0_0"),
+        ("r-qux", "1.0", "h0_0"),
+    ];
+    let channel = own_channel(&rows, &base, &[FOO_0, "r-qux-1.0-h0_0.conda"]).await;
+    let (_, archives) = channel.solved("[dependencies]\nr-bar = '==3.0'");
+    assert_eq!(
+        archives,
+        ["r-bar-3.0-h0_0", "r-foo-2.0-h0_0", "r-qux-1.0-h0_1"]
+    );
+}
+
+/// The correction needs `lib >=2`, and `new` excludes it. The base has the defective build, and the project
+/// has the correction from an earlier install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_excludes_the_correction_that_the_project_has() {
+    let mut rows = vec![
+        ("lib", "1.0", "h0_0", vec![]),
+        ("lib", "2.0", "h0_0", vec![]),
+        ("new", "1.0", "h0_0", vec!["lib <2"]),
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec!["lib >=2"]),
+        ("r-user", "1.0", "h0_0", vec!["r-foo"]),
+    ];
+    let base = [
+        ("lib", "1.0", "h0_0"),
+        ("r-foo", "1.0", "h0_0"),
+        ("r-user", "1.0", "h0_0"),
+    ];
+    let manifest = "[dependencies]\nnew = '*'";
+    for has_another_version in [false, true] {
+        if has_another_version {
+            rows.push(("r-foo", "2.0", "h0_0", vec![]));
+        }
+        let channel = own_channel(&rows, &base, &[FOO_0]).await;
+        for installed in [&[][..], &["r-foo-1.0-h0_1", "lib-2.0-h0_0"]] {
+            match channel.try_solve_after(manifest, installed).await {
+                Err(inflexa_pkg::error::PkgError::Conflict(conflict)) => {
+                    assert!(conflict.reason.contains(FOO_0), "{}", conflict.reason);
+                }
+                other => panic!("{installed:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// The project built its own `r-foo` in the version of the base. The defect of the base is not the cause
+/// when a request excludes this build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_excludes_a_package_that_the_project_built() {
+    let rows = [
+        ("lib", "1.0", "h0_0", vec![]),
+        ("lib", "2.0", "h0_0", vec![]),
+        ("new", "1.0", "h0_0", vec!["lib <2"]),
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec!["lib >=2"]),
+        ("r-foo", "2.0", "h0_0", vec![]),
+    ];
+    let base = [("lib", "1.0", "h0_0"), ("r-foo", "1.0", "h0_0")];
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let built = ["r-foo-1.0-h0_1", "lib-2.0-h0_0"];
+    let place = Url::parse("file:///project/custom-pkgs/default/").expect("URL");
+    let solved = channel
+        .solve_with("[dependencies]\nnew = '*'", &built, Some(&place))
+        .await;
+    assert!(solved.is_ok(), "{solved:?}");
+    assert_eq!(
+        channel.archives(),
+        ["lib-1.0-h0_0", "new-1.0-h0_0", "r-foo-2.0-h0_0"]
+    );
+}
+
+const PYTHON_BASE: [(&str, &str, &str); 4] = [
+    ("numpy", "1.0", "h0_0"),
+    ("python", "3.12.16", "h0_0"),
+    ("r-foo", "1.0", "h0_0"),
+    ("r-user", "1.0", "h0_0"),
+];
+
+/// `r-foo` needs `numpy` of conda, thus the wheel cannot take its place. Without `r-foo` it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_solves_only_without_the_defective_package() {
+    let rows = [
+        ("numpy", "1.0", "h0_0", vec!["python"]),
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_0", vec!["numpy"]),
+        ("r-foo", "1.0", "h0_1", vec!["numpy", "absent"]),
+        ("r-user", "1.0", "h0_0", vec!["r-foo"]),
+    ];
+    let index: [WheelRow<'_>; 1] = [("numpy", "2.5", &[])];
+    let request = "[pypi-dependencies]\nnumpy = '==2.5'";
+    let channel = own_channel_and_index(&rows, &index, &PYTHON_BASE, &[], &[]).await;
+    channel.refused(request);
+    let channel = own_channel_and_index(&rows, &index, &PYTHON_BASE, &[], &[FOO_0]).await;
+    let conflict = channel.refused(request);
+    assert!(text(&conflict["reason"]).contains(FOO_0), "{conflict}");
+}
+
+/// The wheel needs `numpy >=2`, which only the correction brings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_solves_only_with_the_correction() {
+    let rows = [
+        ("numpy", "1.0", "h0_0", vec!["python"]),
+        ("numpy", "2.0", "h0_0", vec!["python"]),
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_0", vec!["numpy"]),
+        ("r-foo", "1.0", "h0_1", vec!["numpy >=2"]),
+        ("r-foo", "2.0", "h0_0", vec!["numpy"]),
+        ("r-user", "1.0", "h0_0", vec!["r-foo"]),
+    ];
+    let index: [WheelRow<'_>; 1] = [("pnew", "1.0", &["numpy >=2"])];
+    let channel = own_channel_and_index(&rows, &index, &PYTHON_BASE, &[], &[FOO_0]).await;
+    let (doc, archives) = channel.solved("[pypi-dependencies]\npnew = '*'");
+    assert_eq!(
+        archives,
+        [
+            "numpy-2.0-h0_0",
+            "pnew-1.0-py3-none-any.whl",
+            "python-3.12.16-h0_0",
+            "r-foo-1.0-h0_1",
+            "r-user-1.0-h0_0"
+        ]
+    );
+    assert_eq!(names_of(&doc, "corrected"), ["r-foo"]);
+}
+
+/// The project and the base have the same defective archive, and it counts one time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_project_has_the_defective_build_of_the_base() {
+    let channel = own_channel(&broken_rows(), &FOO_BASE, &[FOO_0]).await;
+    let Err(inflexa_pkg::error::PkgError::Conflict(conflict)) =
+        channel.try_solve_after("", &["r-foo-1.0-h0_0"]).await
+    else {
+        panic!("the correction cannot install");
+    };
+    let conflict = serde_json::to_value(conflict).expect("a conflict is JSON");
+    assert_eq!(text(&conflict["reason"]).matches(FOO_0).count(), 1);
+    assert_eq!(
+        conflict["hint"],
+        "another version of the defective package solves: request `r-foo ==2.0` in `[dependencies]`"
+    );
+}
+
+/// Without `new`, the defect still stops the solve of `default`, thus another place for it is no way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hint_for_another_place_needs_a_project_that_solves_without_the_request() {
+    for (correction, hint) in [
+        (vec!["absent"], json!(null)),
+        (
+            vec![],
+            json!("`new` solves in `tools`: request it in `[tools.dependencies]`"),
+        ),
+    ] {
+        let rows = [
+            ("new", "1.0", "h0_0", vec!["gone"]),
+            ("r-foo", "1.0", "h0_0", vec![]),
+            ("r-foo", "1.0", "h0_1", correction),
+        ];
+        let base = [("r-foo", "1.0", "h0_0")];
+        let channel = own_channel(&rows, &base, &[FOO_0]).await;
+        let new = CondaPkgSpec {
+            name: "new",
+            version: "1.0",
+            build: "h0_0",
+            subdir: "linux-64",
+            depends: Vec::new(),
+        };
+        let of_tools = channel.project.tmp.path().join("forge-of-tools");
+        write_conda_channel(&of_tools, &[("linux-64", vec![new]), ("noarch", vec![])]);
+        channel.edit("channels.toml", |text| {
+            let (default, tools) = text.split_once("[tools]").expect("a section");
+            let line = tools
+                .lines()
+                .find(|line| line.starts_with("conda_channels"));
+            let of_tools = format!("conda_channels = [\"{}\"]", file_channel_url(&of_tools));
+            let tools = tools.replace(line.expect("channels"), &of_tools);
+            format!("{default}[tools]{tools}")
+        });
+        let conflict = channel.refused("[dependencies]\nnew = '*'");
+        assert_eq!(conflict["hint"], hint, "{conflict}");
+    }
+}
+
+/// `new` solves in `tools`, but the defect stops the solve of `default` there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_corrections_of_two_packages_cannot_install() {
+    let mut rows = broken_rows();
+    rows.extend([
+        ("r-qux", "1.0", "h0_0", vec![]),
+        ("r-qux", "1.0", "h0_1", vec!["absent"]),
+        ("new", "1.0", "h0_0", vec!["r-foo ==1.0", "r-qux ==1.0"]),
+    ]);
+    let base = [("r-foo", "1.0", "h0_0"), ("r-qux", "1.0", "h0_0")];
+    let channel = own_channel(&rows, &base, &[FOO_0, "r-qux-1.0-h0_0.conda"]).await;
+    let new = CondaPkgSpec {
+        name: "new",
+        version: "1.0",
+        build: "h0_0",
+        subdir: "linux-64",
+        depends: Vec::new(),
+    };
+    let of_tools = channel.project.tmp.path().join("empty");
+    write_conda_channel(&of_tools, &[("linux-64", vec![new])]);
+    let conflict = channel.refused("[dependencies]\nnew = '*'");
+    let reason = text(&conflict["reason"]);
+    assert!(
+        reason.contains(FOO_0) && reason.contains("r-qux-1.0-h0_0.conda"),
+        "{reason}"
+    );
+    assert_eq!(conflict["hint"], json!(null), "{conflict}");
+
+    // Only the correction of `r-foo` cannot install, thus another version of it solves.
+    rows.retain(|row| (row.0, row.2) != ("r-qux", "h0_1"));
+    rows.push(("r-qux", "1.0", "h0_1", vec![]));
+    let channel = own_channel(&rows, &base, &[FOO_0, "r-qux-1.0-h0_0.conda"]).await;
+    let conflict = channel.refused("[dependencies]\nr-foo = '==1.0'");
+    assert!(text(&conflict["reason"]).contains("r-qux-1.0-h0_0.conda"));
+    assert_eq!(conflict["hint"], json!(null), "{conflict}");
+}
+
+/// The new version of `r-foo` does not take the correction of `r-bar` with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_moves_one_defective_package_and_the_other_one_keeps_its_version() {
+    let rows = [
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec![]),
+        ("r-foo", "2.0", "h0_0", vec![]),
+        ("r-bar", "1.0", "h0_0", vec![]),
+        ("r-bar", "1.0", "h0_1", vec!["lib >=2"]),
+        ("r-bar", "2.0", "h0_0", vec![]),
+        ("lib", "1.0", "h0_0", vec![]),
+        ("lib", "2.0", "h0_0", vec![]),
+    ];
+    let base = [
+        ("r-foo", "1.0", "h0_0"),
+        ("r-bar", "1.0", "h0_0"),
+        ("lib", "1.0", "h0_0"),
+    ];
+    let channel = own_channel(&rows, &base, &[FOO_0, "r-bar-1.0-h0_0.conda"]).await;
+    let (_, archives) = channel.solved("[dependencies]\nr-foo = '==2.0'");
+    assert_eq!(
+        archives,
+        ["lib-2.0-h0_0", "r-bar-1.0-h0_1", "r-foo-2.0-h0_0"]
+    );
+}
+
+/// The request moves `r-foo` with the defective archives and without them, thus no version of it is the
+/// one of the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_corrections_change_the_version_of_a_request() {
+    let base = [
+        ("r-foo", "1.0", "h0_0"),
+        ("r-bar", "1.0", "h0_0"),
+        ("lib", "1.0", "h0_0"),
+    ];
+    for (need_of_bar, need_of_foo_3, expected) in [
+        (
+            "r-foo <3",
+            vec![],
+            ["lib-1.0-h0_0", "r-bar-1.0-h0_1", "r-foo-2.0-h0_0"],
+        ),
+        (
+            "lib >=2",
+            vec!["lib >=2"],
+            ["lib-2.0-h0_0", "r-bar-1.0-h0_1", "r-foo-3.0-h0_0"],
+        ),
+    ] {
+        let rows = [
+            ("r-foo", "1.0", "h0_0", vec![]),
+            ("r-foo", "1.0", "h0_1", vec![]),
+            ("r-foo", "2.0", "h0_0", vec![]),
+            ("r-foo", "3.0", "h0_0", need_of_foo_3),
+            ("r-bar", "1.0", "h0_0", vec![]),
+            ("r-bar", "1.0", "h0_1", vec![need_of_bar]),
+            ("lib", "1.0", "h0_0", vec![]),
+            ("lib", "2.0", "h0_0", vec![]),
+        ];
+        let channel = own_channel(&rows, &base, &[FOO_0, "r-bar-1.0-h0_0.conda"]).await;
+        let (doc, archives) = channel.solved("[dependencies]\nr-foo = '>=2'");
+        assert_eq!(archives, expected, "{need_of_bar}");
+        let corrected = doc["corrected"].as_array().expect("a list").iter();
+        let corrected: Vec<&Value> = corrected.map(|of| &of["name"]).collect();
+        assert_eq!(corrected, ["r-bar", "r-foo"], "{need_of_bar}");
+    }
+}
+
+/// The solve of the correction fails, and does not drop the packages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defect_that_drops_many_r_packages_has_no_suggestion() {
+    let mut rows: Vec<CondaRow> = vec![
+        ("r-base", "4.6.2", "h0_0", vec![]),
+        ("r-base", "4.7.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec!["r-base >=4.7"]),
+    ];
+    rows.extend(R_NAMES.map(|name| (name, "1.0", "h0_0", vec!["r-base", "r-foo"])));
+    rows.push(("r-z", "1.0", "h0_0", vec!["r-base <4.7"]));
+    let mut base = vec![
+        ("r-base", "4.6.2", "h0_0"),
+        ("r-foo", "1.0", "h0_0"),
+        ("r-z", "1.0", "h0_0"),
+    ];
+    base.extend(R_NAMES.map(|name| (name, "1.0", "h0_0")));
+    let channel = own_channel(&rows, &base, &[FOO_0]).await;
+    let conflict = channel.refused("");
+    let reason = text(&conflict["reason"]);
+    assert!(reason.contains("drops at most 20 R packages"), "{reason}");
+    assert!(reason.contains(DEFECT), "{reason}");
+    assert_eq!(conflict["suggestion"], json!(null), "{conflict}");
+}
+
+/// The base has 0.9, and the project has the defective build of 1.0. The base has no defect, thus the
+/// defect stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_version_of_the_project_is_defective() {
+    let base = [("r-foo", "0.9", "h0_0"), ("lib", "1.0", "h0_0")];
+    for (need, expected) in [
+        ("absent", ["lib-1.0-h0_0", "r-foo-1.1-h0_0"]),
+        ("lib >=2", ["lib-1.0-h0_0", "r-foo-1.1-h0_0"]),
+    ] {
+        let rows = [
+            ("r-foo", "0.9", "h0_0", vec![]),
+            ("r-foo", "1.0", "h0_0", vec![]),
+            ("r-foo", "1.0", "h0_1", vec![need]),
+            ("r-foo", "1.1", "h0_0", vec![]),
+            ("lib", "1.0", "h0_0", vec![]),
+            ("lib", "2.0", "h0_0", vec![]),
+        ];
+        let channel = own_channel(&rows, &base, &[FOO_0]).await;
+        let request = "[dependencies]\nr-foo = '>=1.0'";
+        let solved = channel.solve_after(request, &["r-foo-1.0-h0_0"]).await;
+        assert_eq!(channel.archives(), expected, "{need}");
+        assert_eq!(solved.corrected.len(), 1, "{:?}", solved.corrected);
+    }
+}
+
+/// The defect of `r-foo` is not the one of the base. Its version of the base excludes the correction of
+/// `r-bar`, which is of the base and stays first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defect_of_the_base_comes_before_one_of_the_project() {
+    let rows = [
+        ("r-foo", "0.9", "h0_0", vec!["lib <2"]),
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec![]),
+        ("r-bar", "1.0", "h0_0", vec![]),
+        ("r-bar", "1.0", "h0_1", vec!["lib >=2"]),
+        ("r-bar", "2.0", "h0_0", vec![]),
+        ("lib", "1.0", "h0_0", vec![]),
+        ("lib", "2.0", "h0_0", vec![]),
+    ];
+    let base = [
+        ("r-foo", "0.9", "h0_0"),
+        ("r-bar", "1.0", "h0_0"),
+        ("lib", "1.0", "h0_0"),
+    ];
+    let channel = own_channel(&rows, &base, &[FOO_0, "r-bar-1.0-h0_0.conda"]).await;
+    channel.solve_after("", &["r-foo-1.0-h0_0"]).await;
+    assert_eq!(
+        channel.archives(),
+        ["lib-2.0-h0_0", "r-bar-1.0-h0_1", "r-foo-1.0-h0_1"]
+    );
+}
+
+/// The index of another channel can give any URL as the place of its archives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_channel_with_the_urls_of_our_channel_marks_nothing() {
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[]).await;
+    channel.edit("empty/linux-64/repodata.json", |index| {
+        let mut index: Value = serde_json::from_str(&index).expect("parse repodata.json");
+        index["info"]["base_url"] = json!(format!("{}linux-64/", channel.url));
+        index["removed"] = json!([FOO_0]);
+        index.to_string()
+    });
+    let (doc, archives) = channel.solved("");
+    assert_eq!(archives, ["r-foo-1.0-h0_0", "r-user-1.0-h0_0"]);
+    assert_eq!(doc["corrected"], json!([]));
+}
+
+/// Our channel as files. `edit` changes its index, and `archives` is the place of its archives.
+fn as_files(channel: &OwnChannel, archives: Option<&str>, edit: impl FnOnce(&mut Value)) {
+    let own = channel.project.tmp.path().join("own/linux-64");
+    fs::create_dir_all(&own).expect("create own");
+    let index = channel
+        .project
+        .tmp
+        .path()
+        .join("conda-forge/linux-64/repodata.json");
+    let index = fs::read_to_string(index).expect("read repodata.json");
+    let mut index: Value = serde_json::from_str(&index).expect("parse repodata.json");
+    edit(&mut index);
+    fs::write(own.join("repodata.json"), index.to_string()).expect("write repodata.json");
+    let own = file_channel_url(&channel.project.tmp.path().join("own"));
+    channel.edit("channels.toml", |text| text.replace(&channel.url, &own));
+    let archives = archives.unwrap_or(&own);
+    channel.edit("pixi.lock", |text| text.replace(&channel.url, archives));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_our_channel_has_no_noarch_packages() {
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[FOO_0]).await;
+    as_files(&channel, None, |_| ());
+    let (doc, archives) = channel.solved("");
+    assert_eq!(archives, ["r-foo-1.0-h0_1", "r-user-1.0-h0_0"]);
+    assert_eq!(names_of(&doc, "corrected"), ["r-foo"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn our_channel_with_its_archives_at_another_place_marks_a_build() {
+    let channel = own_channel(&foo_rows(), &FOO_BASE, &[FOO_0]).await;
+    let noarch = channel.project.tmp.path().join("own");
+    write_conda_channel(&noarch, &[("noarch", vec![])]);
+    as_files(&channel, Some("http://archives.invalid/"), |index| {
+        index["info"]["base_url"] = json!("http://archives.invalid/linux-64/");
+    });
+    let (doc, archives) = channel.solved("");
+    assert_eq!(archives, ["r-foo-1.0-h0_1", "r-user-1.0-h0_0"]);
+    assert_eq!(names_of(&doc, "corrected"), ["r-foo"]);
+}
+
+/// The search for the request that holds `lib` down does not see the defective 3.0 of the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reason_of_a_move_does_not_count_a_defective_build() {
+    let rows = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("lib", "2.0", "h0_0", vec!["python"]),
+        ("lib", "3.0", "h0_0", vec!["python"]),
+        ("flow", "1.0", "h0_0", vec!["lib"]),
+        ("other", "1.0", "h0_0", vec![]),
+    ];
+    let base = [("python", "3.12.16", "h0_0")];
+    let index: [WheelRow<'_>; 1] = [("lib", "3.0", &[])];
+    let wheels = [("lib", "3.0")];
+    let defective = ["lib-3.0-h0_0.conda"];
+    let channel = own_channel_and_index(&rows, &index, &base, &wheels, &defective).await;
+    let requests = "[dependencies]\nflow = '*'\nother = '*'";
+    let solved = channel.solve_after(requests, &["lib-3.0-h0_0"]).await;
+    let moved = serde_json::to_value(&solved.moved).expect("moved");
+    assert_eq!(moved.as_array().map(Vec::len), Some(1), "{moved}");
+    let lib = &moved[0];
+    assert_eq!(
+        (&lib["name"], &lib["to"], &lib["needed_by"]),
+        (
+            &json!("lib"),
+            &json!("2.0"),
+            &json!([requirement("flow", "*", "project")])
+        )
+    );
+    let reason = text(&lib["reason"]);
+    let excluded = "No candidates were found for lib >=3.0";
+    assert!(reason.contains(excluded), "{reason}");
+}
+
+/// The correction cannot install, but the request takes the wheel and not the conda package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wheel_takes_the_place_of_a_package_whose_correction_cannot_install() {
+    let rows = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("free", "1.0", "h0_0", vec!["python"]),
+        ("free", "1.0", "h0_1", vec!["python", "absent"]),
+    ];
+    let base = [("python", "3.12.16", "h0_0"), ("free", "1.0", "h0_0")];
+    let index: [WheelRow<'_>; 1] = [("free", "1.0", &[])];
+    let channel = own_channel_and_index(&rows, &index, &base, &[], &["free-1.0-h0_0.conda"]).await;
+    channel.refused("");
+    let (_, archives) = channel.solved("[pypi-dependencies]\nfree = '==1.0'");
+    assert_eq!(
+        archives,
+        ["free-1.0-py3-none-any.whl", "python-3.12.16-h0_0"]
+    );
+}
+
+/// The correction needs `lib` of conda, and the base has the wheel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_correction_replaces_a_wheel_of_the_base() {
+    let rows = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("lib", "1.0", "h0_0", vec!["python"]),
+        ("r-foo", "1.0", "h0_0", vec![]),
+        ("r-foo", "1.0", "h0_1", vec!["lib"]),
+    ];
+    let base = [("python", "3.12.16", "h0_0"), ("r-foo", "1.0", "h0_0")];
+    let index: [WheelRow<'_>; 1] = [("lib", "1.0", &[])];
+    let channel = own_channel_and_index(&rows, &index, &base, &[("lib", "1.0")], &[FOO_0]).await;
+    let (doc, archives) = channel.solved("");
+    assert_eq!(
+        archives,
+        ["lib-1.0-h0_0", "python-3.12.16-h0_0", "r-foo-1.0-h0_1"]
+    );
+    assert_eq!(names_of(&doc, "corrected"), ["r-foo"]);
+}
+
+/// The other version of `r-foo` on `linux-aarch64` is not the one on `linux-64`, thus no request solves
+/// on the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hint_names_a_version_that_solves_on_each_platform() {
+    let channel = own_channel(&broken_rows(), &FOO_BASE, &[FOO_0]).await;
+    as_files(&channel, None, |_| ());
+    let platforms = "platforms = ['linux-64', 'linux-aarch64']";
+    for (version, has_hint) in [("2.0", true), ("3.0", false)] {
+        let foo = CondaPkgSpec {
+            name: "r-foo",
+            version,
+            build: "h0_0",
+            subdir: "linux-aarch64",
+            depends: vec![],
+        };
+        let own = channel.project.tmp.path().join("own");
+        write_conda_channel(&own, &[("linux-aarch64", vec![foo])]);
+        let conflict = channel.refused(platforms);
+        assert_eq!(conflict["hint"].is_string(), has_hint, "{conflict}");
+    }
 }

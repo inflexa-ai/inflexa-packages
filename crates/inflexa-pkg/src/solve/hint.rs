@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use pep508_rs::VersionOrUrl;
-use rattler_conda_types::{MatchSpec, PackageName, RepoDataRecord};
+use rattler_conda_types::{MatchSpec, PackageName, RepoDataRecord, VersionWithSource};
 
 use crate::config::is_forbidden_tools_r_package;
 use crate::error::PkgError;
@@ -71,6 +71,16 @@ impl ProjectSolver<'_> {
         conda: &[MatchSpec],
         pypi: &[pep508_rs::Requirement],
     ) -> Option<String> {
+        match conflict.defective.as_slice() {
+            [] => {}
+            [(name, version)] => {
+                return self
+                    .version_hint(env_name, name, version, conda, pypi)
+                    .await;
+            }
+            // One request changes one package.
+            [_, _, ..] => return None,
+        }
         let mut chain: Vec<&Requirement> = conflict
             .chain
             .iter()
@@ -93,7 +103,12 @@ impl ProjectSolver<'_> {
                         self.pypi_section_hint(env_name, wheel, spec, conda, pypi)
                             .await
                     }
-                    None => self.tools_hint(spec).await,
+                    None => {
+                        let hint = self.tools_hint(spec).await?;
+                        self.solves_without(conflict, env_name, request, conda, pypi)
+                            .await
+                            .then_some(hint)
+                    }
                 }
             }
             (Ecosystem::Pypi, [request]) => {
@@ -113,7 +128,11 @@ impl ProjectSolver<'_> {
                             self.env("<name>", &[], &[req], true, None).await
                         }
                     };
-                    if trial.is_ok() {
+                    if trial.is_ok()
+                        && self
+                            .solves_without(conflict, env_name, request, conda, pypi)
+                            .await
+                    {
                         return Some(format!(
                             "`{}` solves alone: request it in an environment of its own, `{}`",
                             request.text(),
@@ -124,6 +143,75 @@ impl ProjectSolver<'_> {
                 None
             }
         }
+    }
+
+    /// Whether the environment solves without `request`, which a hint moves to another place. Only a
+    /// defective build can stop it then.
+    async fn solves_without(
+        &self,
+        conflict: &SolveConflict,
+        env_name: &str,
+        request: &Requirement,
+        conda: &[MatchSpec],
+        pypi: &[pep508_rs::Requirement],
+    ) -> bool {
+        if !conflict.has_defect_beside {
+            return true;
+        }
+        let is_conda = conflict.root.ecosystem == Ecosystem::Conda;
+        let conda = conda.iter();
+        let conda = conda.filter(|spec| !is_conda || Requirement::conda(spec) != *request);
+        let pypi = pypi.iter();
+        let pypi = pypi.filter(|req| is_conda || Requirement::pypi(req) != *request);
+        let (conda, pypi): (Vec<_>, Vec<_>) = (conda.cloned().collect(), pypi.cloned().collect());
+        self.env(env_name, &conda, &pypi, true, None).await.is_ok()
+    }
+
+    /// The hint for a defective build whose correction cannot install: a request for another version of
+    /// the package.
+    async fn version_hint(
+        &self,
+        env_name: &str,
+        name: &PackageName,
+        version: &VersionWithSource,
+        conda: &[MatchSpec],
+        pypi: &[pep508_rs::Requirement],
+    ) -> Option<String> {
+        // Each environment starts from the base, one install changes one environment, and only the
+        // environments before this one solved.
+        let last = self.manifest.envs.keys().next_back();
+        if last.map_or("default", String::as_str) != env_name {
+            return None;
+        }
+        let other_names = conda
+            .iter()
+            .filter(|spec| spec.name.as_exact() != Some(name));
+        let other_names: Vec<MatchSpec> = other_names.cloned().collect();
+        let request = |specifier: String| Requirement {
+            name: name.as_source().to_string(),
+            specifier,
+            source: RequirementSource::Project,
+            exact_pin: false,
+        };
+        let requested = with_request(&other_names, &request(format!("!={version}")))?;
+        let solved = self
+            .env(env_name, &requested, pypi, false, None)
+            .await
+            .ok()?;
+        let mut versions = solved.values().map(|packages| {
+            let mut records = packages.conda.iter().map(|record| &record.package_record);
+            let found = records.find(|package| package.name == *name);
+            found.map(|package| &package.version)
+        });
+        let found = versions.next()??;
+        // One request must solve on each platform.
+        versions.all(|other| other == Some(found)).then(|| {
+            format!(
+                "another version of the defective package solves: request `{}` in `{}`",
+                request(format!("=={found}")).text(),
+                section(env_name, Ecosystem::Conda)
+            )
+        })
     }
 
     async fn tools_hint(&self, spec: &MatchSpec) -> Option<String> {

@@ -387,8 +387,10 @@ async fn solve_removals(
         return Ok(None);
     }
     let err = match solve_what_stays(request, base_lock, &plan, &project).await {
+        // A new request can move the defective package, thus the solve with the requests decides.
+        Err(PkgError::Conflict(conflict)) if !conflict.defective.is_empty() => return Ok(None),
         // A new release can refuse an old request before the solve.
-        Err(err @ (PkgError::Conflict(_) | PkgError::Project(_))) => err,
+        Err(err @ (PkgError::Project(_) | PkgError::Conflict(_))) => err,
         solved => return solved.map(|()| None),
     };
     let old = project.requests().into_iter().map(|(place, _)| place);

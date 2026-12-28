@@ -1973,6 +1973,328 @@ fn a_package_of_the_inflexa_channel_can_fail_only_when_the_base_has_it() {
     assert_eq!(failed_targets(&run), ["bin/r-new (package `r-new`)"]);
 }
 
+const OWN_INDEX: &str = "/own/noarch/repodata.json";
+
+/// Our channel gets the archive of `new`, with the build number `number`.
+fn add_to_own(world: &World, routes: &Routes, new: &Pkg, number: u64) {
+    let (archive, mut record) = new.write(&world.path("own"));
+    record["build_number"] = json!(number);
+    let name = new.file_name();
+    let archive = fs::read(archive).expect("read archive");
+    let mut files = routes.lock().expect("routes");
+    files.insert(format!("/own/noarch/{name}"), archive);
+    let index = files.get_mut(OWN_INDEX).expect("the index");
+    let mut changed: Value = serde_json::from_slice(index).expect("parse index");
+    changed["packages.conda"][&name] = record;
+    *index = changed.to_string().into();
+}
+
+/// A base whose `r-foo` 1.0 is the build 0 of our channel, which also has the build 1 and a version 2.0.
+/// The second value has the files of the channel.
+fn defective_world() -> (World, Routes) {
+    defective_world_with(&pkg("r-foo", "1.0").build("1").program(STARTS))
+}
+
+fn defective_world_with(correction: &Pkg) -> (World, Routes) {
+    let world = World::new(&[], &[pkg("extra", "1.0"), pkg("lib", "1.0")]);
+    let routes = Routes::default();
+    let own = format!("http://{}/own/noarch", serve(&routes));
+
+    let index = world.text("own/noarch/repodata.json").into();
+    let mut files = routes.lock().expect("routes");
+    files.insert(OWN_INDEX.to_string(), index);
+    drop(files);
+    let old = pkg("r-foo", "1.0").program(CRASHES);
+    set_own_base(&world, &own, &old);
+    add_to_own(&world, &routes, &old, 0);
+    add_to_own(&world, &routes, correction, 1);
+    add_to_own(&world, &routes, &pkg("r-foo", "2.0").program(STARTS), 0);
+
+    world.write_config(&format!(
+        "r2_channel = \"{}\"",
+        own.trim_end_matches("/noarch")
+    ));
+    (world, routes)
+}
+
+/// Make a base with `package` of our channel `own` and with `r-user`, which needs it.
+fn set_own_base(world: &World, own: &str, package: &Pkg) {
+    let user = pkg("r-user", "1.0").depends(&["r-foo"]);
+    world.set_base(&[package.clone(), user], &[pkg("base-tool", "1.0")]);
+    world.withdraw("forge", package);
+    let of_forge = world.url("forge/noarch/r-foo");
+    let lock = world.text("base/base.lock");
+    let lock = lock.replace(&of_forge, &format!("{own}/r-foo"));
+    write_file(&world.path("base/base.lock"), lock);
+}
+
+/// Our channel marks the builds of `r-foo` 1.0 with the numbers `builds`, as a publication does.
+fn mark(world: &World, routes: &Routes, builds: &[u64]) {
+    let mut files = routes.lock().expect("routes");
+    let index = files.get_mut(OWN_INDEX).expect("the index");
+    let mut marked: Value = serde_json::from_slice(index).expect("parse index");
+    let stems = builds.iter().map(|of| format!("r-foo-1.0-{of}"));
+    let stems: Vec<String> = stems.collect();
+    let names: Vec<String> = stems.iter().map(|of| format!("{of}.conda")).collect();
+    marked["removed"] = json!(names);
+    *index = marked.to_string().into();
+    for stem in stems {
+        let text = format!("/own/noarch/{stem}.defective.txt");
+        files.insert(text, b"it crashes\n".to_vec());
+    }
+    drop(files);
+    fs::remove_dir_all(world.path("cache")).expect("delete the cache");
+    fs::create_dir(world.path("cache")).expect("create the cache");
+}
+
+/// The name, the archives, and the reason of each entry.
+fn corrected(lock: &JsonRun) -> Vec<[String; 4]> {
+    let file = |url: &str| url.rsplit('/').next().unwrap_or_default().to_string();
+    let entries = lock.doc["corrected"].as_array().expect("a list").iter();
+    entries
+        .map(|of| {
+            [
+                text_of(of, "name").to_string(),
+                file(text_of(of, "from")),
+                file(text_of(of, "to")),
+                text_of(of, "reason").to_string(),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn scenario_an_install_takes_the_correction() {
+    let (world, routes) = defective_world();
+    mark(&world, &routes, &[0]);
+    let install = |id: &str, requests: &[&str]| {
+        passed(world.plan(id, requests));
+        passed(world.build(id));
+        let lock = passed(world.lock(id));
+        let check = passed(world.check(id));
+        passed(world.activate(id));
+        (lock, check)
+    };
+    let (lock, check) = install("one", &["--conda", "extra"]);
+    assert_eq!(
+        corrected(&lock),
+        [[
+            "r-foo",
+            "r-foo-1.0-0.conda",
+            "r-foo-1.0-1.conda",
+            "it crashes"
+        ]]
+    );
+    let line = "corrected `r-foo` in `default`";
+    assert!(lock.stderr.contains(line), "{}", lock.stderr);
+    assert_eq!(
+        check.doc["environments"][0]["packages"],
+        json!(["extra", "r-foo", "r-user"])
+    );
+    assert_eq!(
+        names(&world.path("project/gen-1/custom-pkgs/default")),
+        ["extra-1.0-0.conda", "r-foo-1.0-1.conda"]
+    );
+
+    // The base still has the defective build, and the project does not.
+    let (lock, _) = install("two", &["--conda", "lib"]);
+    assert_eq!(lock.doc["corrected"], json!([]));
+    assert_eq!(
+        names(&world.path("project/gen-2/custom-pkgs/default")),
+        ["extra-1.0-0.conda", "lib-1.0-0.conda", "r-foo-1.0-1.conda"]
+    );
+}
+
+/// The solve of the removals takes the correction before the solve that makes the lock.
+#[test]
+fn scenario_an_install_with_a_removal() {
+    for (request, to) in [
+        ("lib", "r-foo-1.0-1.conda"),
+        ("r-foo >=2", "r-foo-2.0-0.conda"),
+    ] {
+        let (world, routes) = defective_world();
+        world.install("one", &["--conda", "extra"]);
+        assert_eq!(
+            names(&world.path("project/gen-1/custom-pkgs/default")),
+            ["extra-1.0-0.conda"]
+        );
+        mark(&world, &routes, &[0]);
+        passed(world.plan("two", &["--remove", "extra", "--conda", request]));
+        passed(world.build("two"));
+        let lock = passed(world.lock("two"));
+        assert_eq!(
+            corrected(&lock),
+            [["r-foo", "r-foo-1.0-0.conda", to, "it crashes"]]
+        );
+    }
+}
+
+/// The removal lets go of each archive with the version of the base, thus the solve meets the defective
+/// build of the base again. The project does not have it.
+#[test]
+fn scenario_a_removal_after_the_correction() {
+    let (world, routes) = defective_world();
+    mark(&world, &routes, &[0]);
+    world.install("one", &["--conda", "extra"]);
+    passed(world.plan("two", &["--remove", "extra"]));
+    passed(world.build("two"));
+    let lock = passed(world.lock("two"));
+    assert_eq!(lock.doc["corrected"], json!([]));
+    assert_eq!(
+        names(&world.path("project/.install-two/gen/custom-pkgs/default")),
+        ["r-foo-1.0-1.conda"]
+    );
+}
+
+/// `needs-old` excludes the correction. The base still has the defective build, thus the packages of the
+/// base can stay only with it, also when the project or the solve of the removals has the correction.
+#[test]
+fn scenario_a_request_excludes_the_correction() {
+    let correction = pkg("r-foo", "1.0").build("1").depends(&["lib-c >=2"]);
+    let (world, routes) = defective_world_with(&correction.program(STARTS));
+    world.publish("forge", &pkg("lib-c", "2.0"));
+    world.publish("forge", &pkg("needs-old", "1.0").depends(&["lib-c <2"]));
+    world.publish("forge", &pkg("lib-c", "1.0"));
+    let refused = |id: &str, requests: &[&str]| {
+        let plan = world.plan(id, requests);
+        assert_eq!(plan.code, 3, "{id}: {}", plan.doc);
+        let reason = text_of(&plan.doc["conflict"], "reason");
+        assert!(
+            reason.contains("`r-foo-1.0-0.conda` as defective"),
+            "{id}: {reason}"
+        );
+    };
+    world.install("one", &["--conda", "extra"]);
+    mark(&world, &routes, &[0]);
+    refused("two", &["--conda", "needs-old"]);
+    refused("three", &["--remove", "extra", "--conda", "needs-old"]);
+    world.install("four", &["--conda", "lib"]);
+    assert!(
+        names(&world.path("project/gen-2/custom-pkgs/default"))
+            .contains(&"r-foo-1.0-1.conda".to_string())
+    );
+    refused("five", &["--conda", "needs-old"]);
+}
+
+#[test]
+fn scenario_a_correction_becomes_defective_during_an_install() {
+    let (world, routes) = defective_world();
+    world.install("one", &["--conda", "extra"]);
+    mark(&world, &routes, &[0]);
+    passed(world.plan("two", &["--remove", "extra", "--conda", "lib"]));
+    passed(world.build("two"));
+    let next = pkg("r-foo", "1.0").build("2").program(STARTS);
+    add_to_own(&world, &routes, &next, 2);
+    mark(&world, &routes, &[0, 1]);
+    let lock = passed(world.lock("two"));
+    assert_eq!(
+        corrected(&lock),
+        [[
+            "r-foo",
+            "r-foo-1.0-0.conda",
+            "r-foo-1.0-2.conda",
+            "it crashes"
+        ]]
+    );
+}
+
+/// The removal lets go of build 1, thus the solve meets build 0 of the base, which the project does not
+/// have.
+#[test]
+fn scenario_a_removal_and_a_second_defect() {
+    let (world, routes) = defective_world();
+    mark(&world, &routes, &[0]);
+    world.install("one", &["--conda", "extra"]);
+    let next = pkg("r-foo", "1.0").build("2").program(STARTS);
+    add_to_own(&world, &routes, &next, 2);
+    mark(&world, &routes, &[0, 1]);
+    passed(world.plan("two", &["--remove", "extra"]));
+    passed(world.build("two"));
+    assert_eq!(
+        corrected(&passed(world.lock("two"))),
+        [[
+            "r-foo",
+            "r-foo-1.0-1.conda",
+            "r-foo-1.0-2.conda",
+            "it crashes"
+        ]]
+    );
+}
+
+/// The project has build 0 from its old base.
+#[test]
+fn scenario_a_new_base_and_a_defect() {
+    for (marked, to) in [
+        (&[0][..], "r-foo-1.0-1.conda"),
+        (&[0, 1][..], "r-foo-1.0-2.conda"),
+    ] {
+        let (world, routes) = defective_world();
+        world.install("one", &["--conda", "extra"]);
+        let lock = world.text("base/base.lock");
+        let line = lock.lines().find(|of| of.contains("/r-foo-1.0-0.conda"));
+        let url = line
+            .and_then(|of| of.split(' ').next_back())
+            .expect("a URL");
+        let own = url.trim_end_matches("/r-foo-1.0-0.conda");
+        let first = pkg("r-foo", "1.0").build("1").program(STARTS);
+        set_own_base(&world, own, &first);
+        let next = pkg("r-foo", "1.0").build("2").program(STARTS);
+        add_to_own(&world, &routes, &next, 2);
+        mark(&world, &routes, marked);
+        passed(world.plan("two", &["--conda", "lib"]));
+        passed(world.build("two"));
+        assert_eq!(
+            corrected(&passed(world.lock("two"))),
+            [["r-foo", "r-foo-1.0-0.conda", to, "it crashes"]]
+        );
+    }
+}
+
+/// Only the active generation has the name of the defective package.
+#[test]
+fn a_new_base_without_the_defective_package() {
+    let (world, routes) = defective_world();
+    world.install("one", &["--conda", "extra"]);
+    world.set_base(&[pkg("lib", "1.0")], &[pkg("base-tool", "1.0")]);
+    mark(&world, &routes, &[0]);
+    passed(world.plan("two", &["--conda", "r-foo ==1.0"]));
+    passed(world.build("two"));
+    assert_eq!(
+        corrected(&passed(world.lock("two"))),
+        [[
+            "r-foo",
+            "r-foo-1.0-0.conda",
+            "r-foo-1.0-1.conda",
+            "it crashes"
+        ]]
+    );
+}
+
+/// The solve of the removals stops for the defect, but the solve of the complete install decides.
+#[test]
+fn scenario_a_removal_when_the_correction_cannot_install() {
+    let broken = pkg("r-foo", "1.0").build("1").depends(&["absent"]);
+    let (world, routes) = defective_world_with(&broken);
+    world.install("one", &["--conda", "extra"]);
+    mark(&world, &routes, &[0]);
+    let plan = world.plan("two", &["--remove", "extra"]);
+    assert_eq!(plan.code, 3, "{}", plan.doc);
+    let conflict = &plan.doc["conflict"];
+    assert!(text_of(conflict, "hint").contains("request `r-foo ==2.0`"));
+    let last_line = text_of(conflict, "reason").lines().last();
+    assert!(
+        last_line.is_some_and(|line| line.contains("`r-foo-1.0-0.conda` as defective")),
+        "{conflict}"
+    );
+    world.install("three", &["--remove", "extra", "--conda", "r-foo ==2.0"]);
+    let locked = world.locked("gen-2/project.lock", "default");
+    assert!(locked.contains(&"r-foo 2.0".to_string()), "{locked:?}");
+    assert!(
+        !locked.iter().any(|of| of.starts_with("extra ")),
+        "{locked:?}"
+    );
+}
+
 /// As `msgpack-python` of conda in place of the wheel `msgpack` of the base.
 #[test]
 fn a_package_with_another_conda_name_is_the_one_of_the_base() {

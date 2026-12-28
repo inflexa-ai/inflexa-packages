@@ -23,7 +23,8 @@ use crate::materialize::conda::index_custom_conda_archives;
 use crate::output::Report;
 use crate::project::ProjectFile;
 use crate::rendered::{RENDERED_RECIPE, ResolvedRecord, parse_rendered};
-use crate::solve::{Dropped, InstalledEnv, Moved, solve_project};
+use crate::solve::defective::read_reasons;
+use crate::solve::{Corrected, Dropped, InstalledEnv, InstalledProject, Moved, solve_project};
 
 #[derive(Debug, Clone)]
 pub struct LockRequest {
@@ -38,6 +39,7 @@ pub struct LockSummary {
     pub environments: Vec<FetchSummary>,
     pub moved: Vec<Moved>,
     pub dropped: Vec<Dropped>,
+    pub corrected: Vec<Corrected>,
     /// The packages that go below their version in the active generation, also to the one of the base.
     pub lowered: Vec<Lowered>,
 }
@@ -72,6 +74,9 @@ impl Report for LockSummary {
                 dropped.name, dropped.version, dropped.environment
             ));
         }
+        for corrected in &self.corrected {
+            out.push_str(&format!("{corrected}\n"));
+        }
         for lowered in &self.lowered {
             out.push_str(&format!(
                 "`{}` goes from {} to {} in `{}`: a package that was built with {} can need a new build\n",
@@ -99,16 +104,24 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let base = read_lockfile(&request.base_lock)?;
     let mut installed = Installed::read(dir, &plan, &base)?;
     installed.select(&plan, built_packages(dir, &plan, &built)?);
-    let solved = solve_project(solve_request(
+    let old = match plan.active(dir) {
+        Some(active) => read_environments(&active, plan.platform)?,
+        None => Vec::new(),
+    };
+    let mut solved = solve_project(solve_request(
         &generation,
         &request.base_lock,
         project.manifest()?,
         request.config.clone(),
         &request.cache_dir,
         plan.platform,
-        installed.for_solver(&dir.root().join("private"), plan.platform)?,
+        InstalledProject {
+            active: old.clone(),
+            ..installed.for_solver(&dir.root().join("private"), plan.platform)?
+        },
     ))
     .await?;
+    read_reasons(&mut solved.corrected).await;
 
     let mut locks = Vec::new();
     let primary = generation.join(PROJECT_LOCK);
@@ -117,13 +130,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let (base, _) = extract_env_records(&base, "default", plan.platform)?;
     refuse_other_source(&plan, &archives, &records, &base)?;
     refuse_other_version(&plan, &archives, &records)?;
-    let lowered = match plan.active(dir) {
-        Some(active) => lowered(
-            &read_environments(&active, plan.platform)?,
-            &read_environments(&generation, plan.platform)?,
-        ),
-        None => Vec::new(),
-    };
+    let lowered = lowered(&old, &read_environments(&generation, plan.platform)?);
     for (name, _) in lock.environments() {
         locks.push((name.to_string(), primary.clone()));
     }
@@ -157,6 +164,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         environments,
         moved: solved.moved,
         dropped: solved.dropped,
+        corrected: solved.corrected,
         lowered,
     })
 }

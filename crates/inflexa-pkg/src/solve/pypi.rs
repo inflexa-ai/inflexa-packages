@@ -265,11 +265,12 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
             Settled::NoSolution(err) => Err(err),
         })
     };
+    let conflict_root = || pypi_root(input.environment, input.subdir, input.requested);
     let conflict = async |items: &[RootReq]| {
         if !explains {
-            return unexplained_conflict(pypi_root(input));
+            return unexplained_conflict(conflict_root());
         }
-        let conflict = explain_conflict(pypi_root(input), &facts, &[], items, &[], |item| {
+        let conflict = explain_conflict(conflict_root(), &facts, &[], items, &[], |item| {
             requirement(item, input.requested, &base_versions)
         });
         gives_way.explain(conflict.await, input)
@@ -290,7 +291,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     };
 
     if !input.may_drop {
-        return Err(unexplained_conflict(pypi_root(input)));
+        return Err(unexplained_conflict(conflict_root()));
     }
 
     // Check whether the requested packages alone are satisfiable. If not, report Tier 4 conflict.
@@ -424,12 +425,16 @@ fn needed_by(
         .collect()
 }
 
-fn pypi_root(input: &PypiSolveInput<'_>) -> ConflictRoot {
+pub(super) fn pypi_root(
+    environment: &str,
+    subdir: Subdir,
+    requested: &[pep508_rs::Requirement],
+) -> ConflictRoot {
     ConflictRoot {
-        environment: input.environment.to_string(),
-        platform: input.subdir.to_string(),
+        environment: environment.to_string(),
+        platform: subdir.to_string(),
         ecosystem: Ecosystem::Pypi,
-        requested: input.requested.iter().map(SolveRequirement::pypi).collect(),
+        requested: requested.iter().map(SolveRequirement::pypi).collect(),
     }
 }
 

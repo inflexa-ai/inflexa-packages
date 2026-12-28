@@ -261,7 +261,9 @@ async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
         solves_for_holders: solve::MAX_SOLVES_FOR_HOLDERS,
     };
 
-    solve::solve_project(request).await
+    let mut summary = solve::solve_project(request).await?;
+    solve::defective::read_reasons(&mut summary.corrected).await;
+    Ok(summary)
 }
 
 async fn execute_fetch(args: FetchArgs) -> Result<FetchSummary> {

@@ -49,10 +49,10 @@ pub(super) struct Installed {
 }
 
 impl Installed {
-    /// What the new requests of this install start from: the active generation, or the project after
-    /// the removals.
+    /// What the new requests of this install start from: the project after the removals, or the active
+    /// generation when the install has no removal or a defect stopped the solve of the removals.
     pub(super) fn read(dir: &InstallDir, plan: &Plan, base: &LockFile) -> Result<Self> {
-        if plan.removed.is_empty() {
+        if !dir.removals().join(PROJECT_LOCK).exists() {
             return Self::of_active(dir, plan, base);
         }
         let mut environments = read_environments(&dir.removals(), plan.platform)?;
@@ -191,6 +191,7 @@ impl Installed {
             kept: self.kept.clone(),
             are_replaceable: self.are_replaceable,
             environments: self.environments.clone(),
+            active: Vec::new(),
         })
     }
 }

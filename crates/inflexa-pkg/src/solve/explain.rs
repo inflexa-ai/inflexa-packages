@@ -686,22 +686,65 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
     held: Option<&N>,
     explains: bool,
 ) -> Result<Settled<S::Output, S::Failure, N>> {
-    let settled = settle_with(facts, base, unused, None, explains).await?;
+    let settled = settle_with(facts, base, unused, &[], explains).await?;
     match (&settled, held) {
         (Settled::Solved { output, .. }, Some(held))
             if moved_in(facts.solver, output).contains(held) =>
         {
-            settle_with(facts, base, unused, Some(held), explains).await
+            settle_with(facts, base, unused, std::slice::from_ref(held), explains).await
         }
         (Settled::Solved { .. } | Settled::NoSolution(_), _) => Ok(settled),
     }
+}
+
+/// As `settle`, but the packages of a group of `first` stay before the ones of the next group and before
+/// each other package. In a group, the ones that did not move come first, thus only a package that moved
+/// costs a solve.
+pub(crate) async fn settle_first<N: Clone + Ord, S: RootSolver<N>>(
+    facts: &Facts<'_, N, S>,
+    base: &[N],
+    unused: &[N],
+    held: Option<&N>,
+    first: &[Vec<N>],
+    explains: bool,
+) -> Result<Settled<S::Output, S::Failure, N>> {
+    let mut settled = settle(facts, base, unused, held, explains).await?;
+    let mut pins: Vec<N> = held.into_iter().cloned().collect();
+    let with = |pins: &[N]| {
+        let pins = pins.iter().cloned().map(RootItem::Pinned);
+        let items = facts.with_project(unused).into_iter().chain(pins);
+        items.collect::<Vec<_>>()
+    };
+    for group in first {
+        let Settled::Solved { output, .. } = &settled else {
+            break;
+        };
+        let moved = moved_in(facts.solver, output);
+        let (to_try, stay): (Vec<N>, Vec<N>) =
+            group.iter().cloned().partition(|name| moved.contains(name));
+        // `output` has these pins.
+        pins.extend(stay);
+        if to_try.is_empty() {
+            continue;
+        }
+        // One solution with all of them answers for each part.
+        facts.fails(&with(&[&pins[..], &to_try].concat())).await?;
+        for name in to_try {
+            pins.push(name);
+            if facts.fails(&with(&pins)).await? {
+                pins.pop();
+            }
+        }
+        settled = settle_with(facts, base, unused, &pins, explains).await?;
+    }
+    Ok(settled)
 }
 
 async fn settle_with<N: Clone + Ord, S: RootSolver<N>>(
     facts: &Facts<'_, N, S>,
     base: &[N],
     unused: &[N],
-    held: Option<&N>,
+    held: &[N],
     explains: bool,
 ) -> Result<Settled<S::Output, S::Failure, N>> {
     debug_assert!(
@@ -756,8 +799,8 @@ async fn settle_with<N: Clone + Ord, S: RootSolver<N>>(
         let moves = in_base_order(base, found);
         return Ok(Settled::Solved { output, moves });
     }
-    let pin = held.cloned().map(RootItem::Pinned);
-    let pass2: Vec<RootItem<N>> = facts.with_project(unused).into_iter().chain(pin).collect();
+    let pins = held.iter().cloned().map(RootItem::Pinned);
+    let pass2: Vec<RootItem<N>> = facts.with_project(unused).into_iter().chain(pins).collect();
     let mut output = match facts.run(&pass2).await? {
         Ok(output) => output,
         Err(failure) => return Ok(Settled::NoSolution(failure)),
@@ -1301,6 +1344,33 @@ mod tests {
         let (settled, solves) = run_settle(&fake, 1, &[2]);
         assert!(moves(&settled).is_empty());
         assert_eq!(solves, 1);
+    }
+
+    /// 0 excludes 1, the request excludes 40, and the solver moves each package without a pin.
+    #[test]
+    fn a_package_of_first_that_did_not_move_costs_no_solve() {
+        let base: Vec<u32> = (0..=40).collect();
+        let fake = Fake {
+            base: &base,
+            conflicts: &[&[0, 1], &[40, 100]],
+            uv_moves: &base,
+            ..Fake::default()
+        };
+        let facts = Facts::new(&fake, 1);
+        let settled = now(settle_first(
+            &facts,
+            &base,
+            &base,
+            None,
+            &[base[1..].to_vec()],
+            false,
+        ));
+        let settled = settled.expect("settle");
+        let Settled::Solved { output, .. } = &settled else {
+            panic!("no solution");
+        };
+        assert_eq!(moved_in(&fake, output), BTreeSet::from([0, 40]));
+        assert_eq!(facts.solves(), 86);
     }
 
     #[test]
