@@ -1,7 +1,7 @@
 name: Acceptance
 
 # Takes the published packages and images as a user gets them, and proves that they work (openspec
-# spec `acceptance-suite`). It runs by hand, and `packages.yml` calls it after a publication. It is no
+# spec `acceptance-suite`). It runs by hand, and a workflow calls it after its publication. It is no
 # gate of a pull request, and it has no secret.
 on:
   workflow_dispatch:
@@ -15,6 +15,14 @@ on:
       channel:
         type: string
         required: true
+      # The SHA-256 values of the base catalog images that the calling run published. Without them, the
+      # suite makes the base from the channel.
+      base_sha256_amd64:
+        type: string
+        default: ""
+      base_sha256_arm64:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -32,14 +40,35 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
+    env:
+      BASE_SHA256: ${{ inputs[format('base_sha256_{0}', matrix.arch)] }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The place of the base catalog image: when it is published, mount it before this step, and give
-      # its directory with `--base`.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.BASE_SHA256 != ''
+        with:
+          name: base-catalog-${{ matrix.arch }}
+          path: ${{ runner.temp }}/base-catalog
+
+      # The bucket needs a role, and this job has none. `publish.sh` compared the checksum of the object
+      # with these SHA-256 values, thus the same value here means the bytes of the published image.
+      - name: Mount the base catalog image
+        if: env.BASE_SHA256 != ''
+        env:
+          IMAGE: base-catalog-${{ github.sha }}-${{ matrix.arch }}.sqfs
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/base-catalog"
+          sha256sum --check --strict <<<"${BASE_SHA256}  ${IMAGE}"
+          sudo mkdir /mnt/base-catalog
+          sudo mount -t squashfs -o loop,ro "${IMAGE}" /mnt/base-catalog
+          printf '%s\n\n' "Base catalog image: \`${IMAGE}\`, SHA-256 \`${BASE_SHA256}\`" >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Run the acceptance suite
+        id: suite
         env:
           CHANNEL: ${{ inputs.channel }}
           # Only the step of an install that writes the recipes gets it, for the rate limit of the API.
@@ -47,10 +76,11 @@ jobs:
         run: |
           set -euo pipefail
           df -h "${RUNNER_TEMP}"
-          scripts/acceptance/run.sh --channel "${CHANNEL}" --out "${RUNNER_TEMP}/acceptance"
+          scripts/acceptance/run.sh --channel "${CHANNEL}" --out "${RUNNER_TEMP}/acceptance" \
+            ${BASE_SHA256:+--base /mnt/base-catalog}
 
       - name: Write the summary
-        if: always()
+        if: always() && steps.suite.outcome != 'skipped'
         run: |
           set -euo pipefail
           df -h "${RUNNER_TEMP}"
