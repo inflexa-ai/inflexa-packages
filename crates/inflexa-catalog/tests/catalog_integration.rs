@@ -1,5 +1,6 @@
 use std::error::Error as StdError;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1774,7 +1775,6 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
     .expect("write fake bin");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
     }
 
@@ -1791,7 +1791,6 @@ esac
 "#).expect("write fake curl");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).expect("chmod curl");
     }
 
@@ -2786,7 +2785,6 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
     .expect("write fake bin");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
     }
     let pkg_dir = tmp.path().join("pkgs");
@@ -3030,4 +3028,172 @@ fn scenario_ci_rejects_yaml_and_ctypes_imports() {
         !exc_bad.status.success(),
         "lock-packages.py must still be rejected for ctypes"
     );
+}
+
+fn release_workflow() -> yaml_serde::Value {
+    let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"));
+    yaml_serde::from_str(&text.expect("read release.yml")).expect("YAML")
+}
+
+fn position_of_run(job: &yaml_serde::Value, script: &str) -> usize {
+    let steps = job["steps"].as_sequence().expect("steps");
+    steps
+        .iter()
+        .position(|step| step["run"].as_str().is_some_and(|run| run.contains(script)))
+        .unwrap_or_else(|| panic!("no step runs {script}"))
+}
+
+#[test]
+fn scenario_only_a_job_without_code_of_the_build_can_sign_a_release() {
+    let workflow = release_workflow();
+    assert_eq!(
+        workflow["permissions"],
+        yaml_serde::from_str::<yaml_serde::Value>("contents: read").expect("YAML")
+    );
+    let can_sign = |permissions: &yaml_serde::Value| {
+        permissions.is_string()
+            || ["id-token", "attestations"]
+                .iter()
+                .any(|scope| permissions[*scope].as_str() == Some("write"))
+    };
+    let text = yaml_serde::to_string(&workflow).expect("text");
+    assert!(!text.contains("continue-on-error"));
+    let mut signers = Vec::new();
+    for (name, job) in workflow["jobs"].as_mapping().expect("jobs") {
+        if can_sign(&job["permissions"]) {
+            signers.push(name.as_str().expect("name"));
+        }
+        for step in job["steps"].as_sequence().expect("steps") {
+            let Some(action) = step["uses"].as_str() else {
+                continue;
+            };
+            let (_, sha) = action.split_once('@').expect("a pin");
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{action}"
+            );
+        }
+    }
+    assert_eq!(signers, ["attest"]);
+
+    let actions: Vec<_> = workflow["jobs"]["attest"]["steps"]
+        .as_sequence()
+        .expect("steps")
+        .iter()
+        .map(|step| step["uses"].as_str().expect("an action, not a script"))
+        .map(|action| action.split('@').next().expect("name"))
+        .collect();
+    assert_eq!(actions, ["actions/download-artifact", "actions/attest"]);
+
+    let publish = &workflow["jobs"]["publish"];
+    let needs = publish["needs"].as_sequence().expect("needs");
+    assert!(needs.iter().any(|job| job.as_str() == Some("attest")));
+    // `always()` in this condition would start the job after a failed signature.
+    assert_eq!(
+        publish["if"].as_str(),
+        Some("needs.gate.outputs.release == 'true'")
+    );
+}
+
+const IDENTITY: &str = "--cert-identity https://github.com/inflexa-ai/inflexa-packages/.github/workflows/release.yml@refs/heads/main";
+
+/// Run `script` in a folder with `files` and with the shell code `gh` as the program `gh`. The result
+/// is the success of the script and each line of arguments that `gh` got.
+fn run_with_gh(flags: &[&str], script: &str, gh: &str, files: &[&str]) -> (bool, String) {
+    let bin = tempfile::tempdir().expect("tempdir");
+    let program = bin.path().join("gh");
+    let log = bin.path().join("log");
+    fs::write(&log, "").expect("log");
+    fs::write(
+        &program,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"${{GH_LOG}}\"\n{gh}\n"),
+    )
+    .expect("gh");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("mode");
+    let dir = tempfile::tempdir().expect("tempdir");
+    for file in files {
+        fs::write(dir.path().join(file), file).expect("file");
+    }
+    let path = std::env::var("PATH").expect("PATH");
+    let status = Command::new("bash")
+        .args(flags)
+        .args(["-c", script])
+        .current_dir(&dir)
+        .env("PATH", format!("{}:{path}", bin.path().display()))
+        .env("GH_LOG", &log)
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("GITHUB_SHA", "abc")
+        .status()
+        .expect("bash");
+    (status.success(), fs::read_to_string(&log).expect("log"))
+}
+
+#[test]
+fn scenario_a_failed_signature_stops_the_release() {
+    const BINARIES: [&str; 4] = [
+        "inflexa-pkg-darwin-arm64",
+        "inflexa-pkg-darwin-x64",
+        "inflexa-pkg-linux-amd64",
+        "inflexa-pkg-linux-arm64",
+    ];
+    let workflow = release_workflow();
+    let publish = &workflow["jobs"]["publish"];
+    let check = position_of_run(publish, "gh attestation verify");
+    assert!(check < position_of_run(publish, "gh release create"));
+    let step = &publish["steps"][check];
+    let keys: Vec<_> = step
+        .as_mapping()
+        .expect("step")
+        .keys()
+        .map(|key| key.as_str().expect("key"))
+        .collect();
+    assert_eq!(keys, ["name", "working-directory", "env", "run"]);
+
+    let subjects = &workflow["jobs"]["attest"]["steps"][1]["with"]["subject-path"];
+    let subjects: Vec<_> = subjects.as_str().expect("paths").lines().collect();
+    assert_eq!(subjects, BINARIES.map(|binary| format!("dist/{binary}")));
+
+    let mut files = BINARIES.to_vec();
+    files.extend(["inflexa-pkg-licenses.txt", "SHA256SUMS"]);
+    let run_with_refused = |refused: &str| {
+        let gh = format!("[ \"$3\" != '{refused}' ]");
+        run_with_gh(&["-e"], step["run"].as_str().expect("run"), &gh, &files)
+    };
+    let expected = BINARIES.map(|binary| {
+        format!("attestation verify {binary} --repo o/r {IDENTITY} --source-digest abc\n")
+    });
+    assert_eq!(run_with_refused("no file"), (true, expected.concat()));
+    for binary in BINARIES {
+        assert!(!run_with_refused(binary).0, "{binary}");
+    }
+}
+
+#[test]
+fn scenario_the_command_of_the_readme_needs_the_commit_of_the_release() {
+    let readme = fs::read_to_string(repo_root().join("README.md")).expect("README.md");
+    let part = readme
+        .split_once("\n## Examine a binary of a release\n")
+        .expect("part")
+        .1;
+    let command = part.split_once("```bash\n").expect("block").1;
+    let command = command.split_once("```\n").expect("end of the block").0;
+    let command = command.replace("version=<version>", "version=1.2.3");
+    let run = |api: &str, verify: &str| {
+        let gh = format!("if [ \"$1\" = api ]; then {api}; else {verify}; fi");
+        run_with_gh(&[], &command, &gh, &[])
+    };
+
+    let lookup =
+        "api repos/inflexa-ai/inflexa-packages/commits/tags/inflexa-pkg-v1.2.3 --jq .sha\n";
+    for no_commit in ["exit 1", "exit 0", "echo '{\"status\":\"422\"}'; exit 1"] {
+        let result = run(no_commit, "exit 0");
+        assert_eq!(result, (false, lookup.to_string()), "{no_commit}");
+    }
+    let (accepted, log) = run("echo abc", "exit 0");
+    let verify = log.strip_prefix(lookup).expect("the lookup comes first");
+    let expected = format!(
+        "attestation verify inflexa-pkg-linux-amd64 --repo inflexa-ai/inflexa-packages {IDENTITY} --source-digest abc --format json "
+    );
+    assert!(accepted && verify.starts_with(&expected), "{log}");
+    assert!(!run("echo abc", "exit 1").0);
 }

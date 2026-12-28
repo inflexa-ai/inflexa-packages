@@ -15,6 +15,7 @@ The project obeys the [Code of Conduct](./CODE_OF_CONDUCT.md) and the [governanc
 - Use [Conventional Commits](https://www.conventionalcommits.org/), for example `fix: correct a typo`.
 - Keep each pull request to one change.
 - In the description of the pull request, tell what changed and why. Link the issue that it closes.
+- If you change the pinned release of `inflexa-pkg` in `images/Dockerfile`, do the check in ["Examine a binary of a release"](./README.md#examine-a-binary-of-a-release) for each pinned binary. Put the command, its output, and the `sha256sum` of the file, which must be the `--checksum` of the pin, into the description of the pull request.
 
 ## Review
 
