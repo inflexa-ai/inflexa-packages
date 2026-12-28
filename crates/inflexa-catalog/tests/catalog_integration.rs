@@ -1237,6 +1237,7 @@ fn cli_end_to_end_success_defaults_help_and_errors() {
 
     for args in [
         vec!["check-r-sources"],
+        vec!["check-corrections"],
         vec!["check-lock"],
         vec!["check-r-sources", "--path", "r-sources.toml"],
         vec!["check-lock", "--path", "pixi.lock"],

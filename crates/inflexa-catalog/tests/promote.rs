@@ -12,7 +12,9 @@ use serde_json::json;
 use tempfile::TempDir;
 use yaml_serde::Value;
 
-const PACKAGES: [&str; 4] = [
+/// The first one is a correction of the second one.
+const PACKAGES: [&str; 5] = [
+    "linux-64/r-b-1.0-h1_1.conda",
     "linux-64/r-b-1.0-h1_0.conda",
     "linux-64/r-b-1.0.1-h1_0.conda",
     "linux-aarch64/r-b-1.0-h2_0.conda",
@@ -299,7 +301,7 @@ fn a_target_with_other_bytes_is_refused() {
     }
 }
 
-/// Scenario: The next release.
+/// Scenarios: The next release, and a correction of a package that the target has.
 #[test]
 fn a_target_with_a_part_of_the_packages_gets_the_absent_ones() {
     let channel = Channel::new();
@@ -316,9 +318,9 @@ fn a_target_with_a_part_of_the_packages_gets_the_absent_ones() {
         assert_eq!(
             lines[start + 1..lines.len() - 1],
             [
-                format!("{root}linux-64/r-b-1.0-h1_0.source.tar.gz"),
+                format!("{root}linux-64/r-b-1.0-h1_1.source.tar.gz"),
                 format!("{root}README.txt"),
-                format!("{root}linux-64/r-b-1.0-h1_0.conda"),
+                format!("{root}linux-64/r-b-1.0-h1_1.conda"),
             ]
         );
     }

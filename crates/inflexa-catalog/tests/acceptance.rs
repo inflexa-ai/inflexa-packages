@@ -322,6 +322,31 @@ fn the_base_takes_each_r_package_of_the_lock_from_the_channel() {
     assert!(pypi[0].starts_with("numpy = \"*\"\n["), "{manifest}");
 }
 
+/// The channel can have a correction of a package that `pixi.lock` names, and pixi keeps a build of the lock.
+#[test]
+fn the_base_takes_no_archive_of_the_channel_from_the_lock() {
+    let root = TempDir::new().expect("tempdir");
+    executable(&root.path().join("docker"), DOCKER_STUB);
+    let path = std::env::var("PATH").expect("PATH");
+    let output = Command::new("bash")
+        .arg(scripts().join("base.sh"))
+        .args(["--channel", "https://packages.inflexa.dev", "--lock-only"])
+        .arg("--out")
+        .arg(root.path().join("base"))
+        .env("PATH", format!("{}:{path}", root.path().display()))
+        .env("STUB_CODE", "0")
+        .env("STUB_OUT", root.path())
+        .output()
+        .expect("base.sh");
+    assert!(output.status.success(), "{output:?}");
+    let locked = fs::read_to_string(scripts().join("../../pixi.lock")).expect("pixi.lock");
+    let used = fs::read_to_string(root.path().join("base/base.lock")).expect("base.lock");
+    let ours = "      - conda: https://packages.inflexa.dev/";
+    let of_others: Vec<&str> = locked.lines().filter(|l| !l.starts_with(ours)).collect();
+    assert!(of_others.len() < locked.lines().count());
+    assert_eq!(used.lines().collect::<Vec<_>>(), of_others);
+}
+
 /// The distribution `demo-installed` is there.
 fn run_tests(tests: &[(&str, &str)], flags: &[&str]) -> (Option<i32>, BTreeMap<String, Value>) {
     let root = TempDir::new().expect("tempdir");

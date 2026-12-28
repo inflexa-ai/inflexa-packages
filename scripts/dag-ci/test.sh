@@ -2707,6 +2707,108 @@ names = {rec["name"] for rec in repodata["packages.conda"].values()}
 assert {"dag-mid", "dag-inc.pkg"}.issubset(names), f"existing package lost after incremental publish: {names}"
 PY
 
+# A correction of the public `dag-inc.pkg` 1.0.0: only it builds again, its archive goes beside the first one, a new
+# solve takes it, and a lock from before the correction still installs the first one.
+correction_channel="${minio_chan_url}"
+use_host_pixi || correction_channel="${minio_chan_url/127.0.0.1/$(container_loopback_host)}"
+# correction_pixi <project> <pixi-command>...: run pixi on the project, without an earlier cache.
+correction_pixi() {
+  local project="${tmp_root}/correction-$1"
+  shift
+  rm -rf -- "${project}/cache"
+  mkdir -p "${project}/cache/home"
+  if [[ ! -f "${project}/pixi.toml" ]]; then
+    cat > "${project}/pixi.toml" <<EOF
+[workspace]
+name = "correction"
+channels = ["${correction_channel}", "conda-forge"]
+platforms = ["${native_platform}"]
+
+[dependencies]
+"dag-inc.pkg" = "==1.0.0"
+EOF
+  fi
+  if use_host_pixi; then
+    PIXI_CACHE_DIR="${project}/cache" RATTLER_CACHE_DIR="${project}/cache" \
+      pixi "$@" --no-config --no-progress --manifest-path "${project}/pixi.toml"
+  else
+    set_docker_loopback_args
+    docker run --rm --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges \
+      "${DOCKER_LOOPBACK_ARGS[@]}" \
+      -e HOME=/work/cache/home -e PIXI_CACHE_DIR=/work/cache -e RATTLER_CACHE_DIR=/work/cache \
+      -v "${project}:/work:rw" \
+      "${DEFAULT_PIXI_IMAGE}" pixi "$@" --no-config --no-progress --manifest-path /work/pixi.toml
+  fi
+}
+correction_pixi before lock
+
+correction_recipes="${tmp_root}/correction-recipes"
+cp -R "${recipes_src}" "${correction_recipes}"
+sed -e 's/number: 0/number: 1/' -e 's/incremental-ok/corrected-ok/' \
+  "${recipes_src}/dag-inc.pkg/recipe.yaml" > "${correction_recipes}/dag-inc.pkg/recipe.yaml"
+"${inflexa_catalog_bin}" dag-plan \
+  --recipes-dir "${correction_recipes}" \
+  --channel "${minio_chan_url}" \
+  --out-dir "${tmp_root}/correction-plan"
+jq -e --arg platform "${native_platform}" \
+  '.absent_noarch == ["dag-inc.pkg"] and .skipped[$platform] == ["dag-base", "dag-top"]' "${tmp_root}/correction-plan/plan.json"
+
+correction_inc="${tmp_root}/correction-inc"
+mkdir -p "${correction_inc}"
+cp -R "${correction_recipes}/dag-inc.pkg" "${correction_inc}/"
+correction_out="${tmp_root}/correction-out"
+bash "${SCRIPT_DIR}/build.sh" \
+  --recipes-dir "$(stage_recipes "${correction_inc}")" \
+  --target-platform "${native_platform}" \
+  --noarch-build-platform "${native_platform}" \
+  --output-dir "${correction_out}" \
+  --cache-dir "${rattler_cache}" \
+  --channel "file://${build1_out}" \
+  --lock "${REPO_ROOT}/pixi.lock" \
+  --provisioner-image "${provisioner_image}" \
+  --runtime-image "${runtime_image}" \
+  --rattler-index "${rattler_index_bin}" \
+  ${gate_bin_args[@]+"${gate_bin_args[@]}"} \
+  --parallel-builds 1:2
+correction_pkgs="${tmp_root}/correction-pkgs"
+mkdir -p "${correction_pkgs}/noarch"
+cp -- "${correction_out}"/noarch/*.conda "${correction_pkgs}/noarch/"
+run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/run1 \
+  --packages-dir "${correction_pkgs}" \
+  --manifest "$(sha256_of "${correction_out}/manifest.sha256"):${correction_out}/manifest.sha256"
+
+# The index has the two archives, and the stored bytes are the ones of their builds.
+cat "${pub2_manifest}" "${correction_out}/manifest.sha256" | sort -k 2 > "${tmp_root}/correction-both.sha256"
+[[ "$(wc -l < "${tmp_root}/correction-both.sha256" | tr -d ' ')" == 2 ]]
+bash "${SCRIPT_DIR}/channel-manifest.sh" "${minio_chan_url}" | grep "/dag-inc.pkg-" | diff "${tmp_root}/correction-both.sha256" -
+while read -r sha256 archive; do
+  curl -fsS "${minio_chan_url}/${archive}" -o "${tmp_root}/correction-stored"
+  [[ "$(sha256_of "${tmp_root}/correction-stored")" == "${sha256}" ]]
+  curl -fsS "${minio_chan_url}/${archive%.conda}.source.tar.gz" | diff "${pub_sources}/dag-inc.pkg-1.0.0.source.tar.gz" -
+done < "${tmp_root}/correction-both.sha256"
+
+# correction_installed <project> <text>: the project has the build of `dag-inc.pkg` with this text.
+correction_installed() {
+  [[ "$(cat "${tmp_root}/correction-$1/.pixi/envs/default/share/dag-inc.pkg/marker.txt")" == "$2" ]]
+}
+correction_pixi before install --locked
+correction_installed before incremental-ok
+correction_pixi before update dag-inc.pkg
+correction_pixi before install --locked
+correction_installed before corrected-ok
+correction_pixi after install
+correction_installed after corrected-ok
+
+# The recipe with the first number stops the plan now.
+if "${inflexa_catalog_bin}" dag-plan --recipes-dir "${recipes_src}" --channel "${minio_chan_url}" \
+  --out-dir "${tmp_root}/lower-plan" 2>"${tmp_root}/lower-plan.err"; then
+  echo "error: dag-plan accepted a build number that goes down" >&2
+  exit 1
+fi
+grep -q "the build number of dag-inc.pkg 1.0.0 goes down: the recipe has 0, and noarch of the channel has 1" "${tmp_root}/lower-plan.err"
+
 # C295 end-to-end reproducibility test on the `.conda` path:
 # Rebuild already-published `dag-base` (`1.0.0`) with identical `(subdir, name, version, filename)`
 # but different archive bytes (`rebuilt_sha256 != published_sha256`).

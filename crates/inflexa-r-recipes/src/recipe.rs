@@ -83,7 +83,7 @@ pub struct Conditional {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Build {
-    pub number: u32,
+    pub number: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noarch: Option<String>,
     pub script: Script,

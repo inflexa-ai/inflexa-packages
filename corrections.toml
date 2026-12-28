@@ -1,0 +1,12 @@
+# The build number of each public package that needs a correction with the same upstream version.
+# "Correct a public package" in README.md gives the steps.
+#
+# [[correction]]
+# package = "r-example"
+# version = "1.2.3"
+# build = 1
+# reason = "The defect, and its correction"
+# dependents = ["r-other"]
+#
+# `dependents` is necessary when other packages compile the code of this one (LinkingTo). It names the ones that build
+# again. Each of them has a row too. `reason` tells why the others stay.

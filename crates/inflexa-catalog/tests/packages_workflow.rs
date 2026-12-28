@@ -930,15 +930,18 @@ fn the_plan_step_gives_one_channel_and_one_lock_to_the_two_commands() {
         let commands = fs::read_to_string(sandbox.temp("commands")).expect("commands");
         let temp = sandbox.temp("").display().to_string();
         let generate = format!(
-            "generate --sources r-sources.toml --lock r-lock.json --channel {channel} --out {temp}/recipes"
+            "generate --sources r-sources.toml --lock r-lock.json --channel {channel} --corrections corrections.toml --out {temp}/recipes"
         );
         let dag_plan = format!(
             "dag-plan --recipes-dir {temp}/recipes --channel {channel} --lock pixi.lock --r-lock r-lock.json --out-dir {temp}/plan"
         );
-        for command in [generate, dag_plan] {
-            let found = commands.lines().any(|line| line == command);
-            assert!(found, "{mode} {prefix}: {command}\n{commands}");
-        }
+        let commands: Vec<&str> = commands.lines().collect();
+        let at = |command: &str| {
+            let found = commands.iter().position(|line| *line == command);
+            found.unwrap_or_else(|| panic!("{mode} {prefix}: {command}\n{commands:#?}"))
+        };
+        let order = [at("check-corrections"), at(&generate), at(&dag_plan)];
+        assert!(order.is_sorted(), "{mode} {prefix}: {commands:#?}");
         let planned = fs::read_to_string(sandbox.temp("planned")).expect("planned");
         assert!(
             planned.lines().any(|name| name == "cell2location"),

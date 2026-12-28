@@ -706,6 +706,140 @@ fn the_command_takes_the_edges_of_a_published_package_from_the_lock() {
     }
 }
 
+/// Spec: "A correction of a Python package" and "A build number that goes down". The recipe of
+/// `tool` 1.0 has the build number 2.
+#[test]
+fn the_command_compares_the_build_number_of_a_recipe_with_the_channel() {
+    const X64: &str = "linux-64";
+    const ARM64: &str = "linux-aarch64";
+    type Builds<'a> = &'a [(&'a str, u64)];
+    /// The targets that build the recipe, or the error.
+    type Expected<'a> = Result<&'a [&'a str], String>;
+    let down = |subdir: &str, published: u64| {
+        format!(
+            "the build number of tool 1.0 goes down: the recipe has 2, and {subdir} of the channel has {published}"
+        )
+    };
+    let cases: &[(&str, &str, Builds<'_>, Expected<'_>)] = &[
+        ("lower", "", &[(X64, 1), (ARM64, 1)], Ok(&[X64, ARM64])),
+        ("equal", "", &[(X64, 1), (X64, 2), (ARM64, 2)], Ok(&[])),
+        ("equal-on-one", "", &[(X64, 2), (ARM64, 1)], Ok(&[ARM64])),
+        (
+            "higher-on-one",
+            "",
+            &[(X64, 1), (ARM64, 3)],
+            Err(down(ARM64, 3)),
+        ),
+        // The highest number is not the last one of the index.
+        ("highest", "", &[(X64, 10), (X64, 9)], Err(down(X64, 10))),
+        (
+            "noarch-lower",
+            "  noarch: generic\n",
+            &[("noarch", 1)],
+            Ok(&[X64]),
+        ),
+        (
+            "noarch-equal",
+            "  noarch: generic\n",
+            &[("noarch", 2)],
+            Ok(&[]),
+        ),
+        (
+            "noarch-higher",
+            "  noarch: generic\n",
+            &[("noarch", 3)],
+            Err(down("noarch", 3)),
+        ),
+        (
+            "higher-beside-an-equal-noarch",
+            "",
+            &[("noarch", 2), (ARM64, 3)],
+            Err(down(ARM64, 3)),
+        ),
+        (
+            "noarch-now",
+            "  noarch: generic\n",
+            &[("noarch", 2), (X64, 3)],
+            Err(down(X64, 3)),
+        ),
+        ("compiled-now", "", &[("noarch", 1)], Ok(&[X64, ARM64])),
+    ];
+    let tmp = TempDir::new().expect("tempdir");
+    for (case, noarch, builds, expected) in cases {
+        let dir = tmp.path().join(case);
+        let recipe =
+            format!("package:\n  name: tool\n  version: \"1.0\"\nbuild:\n  number: 2\n{noarch}");
+        write_recipe(&dir.join("recipes"), "tool", &recipe);
+        for subdir in [X64, ARM64, "noarch"] {
+            let records: serde_json::Map<String, Value> = builds
+                .iter()
+                .filter(|(of, _)| *of == subdir)
+                .map(|(_, number)| {
+                    let record = json!({
+                        "name": "tool", "version": "1.0", "build": format!("h0_{number}"),
+                        "build_number": number, "depends": [], "subdir": subdir
+                    });
+                    (format!("tool-1.0-h0_{number}.conda"), record)
+                })
+                .collect();
+            let index =
+                json!({"info": {"subdir": subdir}, "packages": {}, "packages.conda": records});
+            let subdir = dir.join("channel").join(subdir);
+            fs::create_dir_all(&subdir).expect("mkdir");
+            fs::write(subdir.join("repodata.json"), index.to_string()).expect("repodata.json");
+        }
+        let out = dir.join("plan");
+        let stderr = dag_plan_command(&dir.join("recipes"), &dir.join("channel"), None, &out);
+        match expected {
+            Ok(targets) => {
+                assert_eq!(stderr, "", "{case}");
+                for target in [X64, ARM64] {
+                    let recipe = out.join(format!("recipes-{target}/tool/recipe.yaml"));
+                    assert_eq!(
+                        recipe.exists(),
+                        targets.contains(&target),
+                        "{case}, {target}"
+                    );
+                }
+            }
+            Err(expected) => assert!(stderr.contains(expected), "{case}: {stderr}"),
+        }
+    }
+}
+
+/// Spec: "A lock with an absent build". The recipe builds the number 1.
+#[tokio::test]
+async fn a_correction_does_not_build_the_absent_build_of_the_lock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let recipes = tmp.path().join("recipes");
+    let recipe = "package:\n  name: tool\n  version: \"1.0\"\nbuild:\n  number: 1\n";
+    write_recipe(&recipes, "tool", recipe);
+    let url = format!("file://{}", tmp.path().join("channel").display());
+    for (number, expected) in [
+        (1, None),
+        (
+            0,
+            Some("linux-64/tool-1.0-h0_0.conda with the build number 0, and the recipe has 1"),
+        ),
+    ] {
+        let archive = format!("{url}/linux-64/tool-1.0-h0_{number}.conda");
+        let lock = tmp.path().join("pixi.lock");
+        let sha256 = "a".repeat(64);
+        let text = format!(
+            "version: 6\nenvironments:\n  default:\n    channels:\n    - url: {url}\n    packages:\n      linux-64:\n      - conda: {archive}\npackages:\n- conda: {archive}\n  subdir: linux-64\n  sha256: {sha256}\n"
+        );
+        fs::write(&lock, text).expect("write pixi.lock");
+        match (
+            compute_plan(&recipes, &url, Some(&lock), None).await,
+            expected,
+        ) {
+            (Ok((plan, _)), None) => assert_eq!(plan.planned_locked_archives.len(), 1),
+            (Err(err), Some(expected)) => assert!(err.to_string().contains(expected), "{err}"),
+            (result, _) => panic!("the number {number}: {:?}", result.map(|(plan, _)| plan)),
+        }
+    }
+}
+
 #[test]
 fn manifest_verification_and_c295_reproducibility_reconciliation() {
     let tmp = TempDir::new().expect("tempdir");
@@ -1040,6 +1174,36 @@ async fn prepare_recipes_verify_built_conda_c295_and_fetch_cache_archive_only() 
     assert_eq!(rf.published_sha256, published_sha);
     assert_eq!(rf.rebuilt_sha256, sha256_bytes(b"REBUILT_V8_BYTES"));
 
+    // A correction whose build string does not have its number must not become the published archive.
+    let rendered = extracted.join("info/recipe/rendered_recipe.yaml");
+    let first = fs::read_to_string(&rendered).expect("rendered recipe");
+    fs::write(&rendered, format!("{first}  build:\n    number: 1\n")).expect("write recipe");
+    // Another run published the number 1 with another build string after the plan.
+    let index = live_chan.join("linux-64/repodata.json");
+    let mut repodata: Value =
+        serde_json::from_slice(&fs::read(&index).expect("read index")).expect("parse index");
+    let archives = &mut repodata["packages.conda"];
+    archives["r-v8-8.3.0-other_1.conda"] = archives["r-v8-8.3.0-h0_0.conda"].clone();
+    archives["r-v8-8.3.0-other_1.conda"]["build"] = json!("other_1");
+    archives["r-v8-8.3.0-other_1.conda"]["build_number"] = json!(1);
+    fs::write(&index, repodata.to_string()).expect("write index");
+    let err = verify_built_conda(
+        &found_p,
+        &extracted,
+        "r-v8",
+        "8.3.0",
+        "linux-64",
+        false,
+        Some(&format!("file://{}", live_chan.display())),
+        Some(&reconcile_dir),
+    )
+    .await
+    .expect_err("the channel has the file name");
+    let expected =
+        "the channel has r-v8-8.3.0-h0_0.conda with the build number 0, and the recipe has 1";
+    assert!(err.to_string().contains(expected), "{err}");
+    fs::write(&rendered, first).expect("write recipe");
+
     // collect_wave places published artifact in intra_chan ONLY, never output_dir (never overwrites!)
     let results_dir = tmp.path().join("results");
     fs::create_dir_all(&results_dir).expect("mkdir results");
@@ -1308,6 +1472,19 @@ async fn c301_failing_first_regression_probes() {
         err_cf45_ver.to_string().contains("version"),
         "CF45 ver err: {err_cf45_ver}"
     );
+    fs::write(
+        &tampered_recipe,
+        "package:\n  name: r-zzz\n  version: \"1.0.0\"\nbuild:\n  number: 1\n",
+    )
+    .expect("another build number");
+    let err_number = check_plan_dir(
+        &cf45_out.join("plan.json"),
+        "linux-64",
+        &cf45_out.join("recipes-linux-64"),
+    )
+    .expect_err("another build number");
+    let expected = "\"r-zzz\" build number 1 does not match planned 0";
+    assert!(err_number.to_string().contains(expected), "{err_number}");
     // Flipped subdir (compiled -> noarch) must fail.
     fs::write(
         &tampered_recipe,

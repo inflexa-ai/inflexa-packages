@@ -1208,6 +1208,17 @@ pub async fn verify_built_conda(
         if let Some(repodata) = fetch_subdir_repodata(&client, &norm_chan, expected_subdir).await? {
             let mut live = crate::repodata::LiveChannelIndex::default();
             index_subdir_repodata(&mut live, expected_subdir, &repodata)?;
+            let mut archives = repodata.packages.iter().chain(&repodata.conda_packages);
+            let published = archives.find(|(name, _)| name.to_file_name() == filename);
+            // Without this stop, the published archive takes the place of the correction.
+            if let Some((_, published)) = published
+                && published.build_number != r_hdr.build_number
+            {
+                return Err(CatalogError::Dag(format!(
+                    "the channel has {filename} with the build number {}, and the recipe has {}. Its build string must have the number",
+                    published.build_number, r_hdr.build_number
+                )));
+            }
             match reconcile_archive_against_published(
                 expected_subdir,
                 &filename,

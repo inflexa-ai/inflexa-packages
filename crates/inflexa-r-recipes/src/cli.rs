@@ -79,6 +79,10 @@ pub struct GenerateArgs {
     #[arg(long)]
     pub channel: Option<String>,
 
+    /// `corrections.toml`, the build number of each corrected package
+    #[arg(long)]
+    pub corrections: Option<PathBuf>,
+
     /// The directory that receives `r-<name>/recipe.yaml`
     #[arg(long, default_value = "recipes")]
     pub out: PathBuf,
@@ -136,6 +140,7 @@ async fn execute_generate(args: GenerateArgs) -> Result<GenerateReport> {
         bioc_roots: args.bioc,
         github_roots: args.github,
         channel: args.channel,
+        corrections_path: args.corrections,
         out_dir: args.out,
     })?;
     generate(&request, &HttpFetch::new()?).await

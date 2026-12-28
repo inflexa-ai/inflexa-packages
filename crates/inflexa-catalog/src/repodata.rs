@@ -27,16 +27,19 @@ pub struct LiveArchiveRecord {
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveChannelIndex {
-    pub versions: BTreeMap<String, BTreeMap<String, BTreeSet<Version>>>,
+    /// The highest build number of each version, by subdir and name.
+    pub versions: BTreeMap<String, BTreeMap<String, BTreeMap<Version, u64>>>,
     pub files: BTreeMap<String, BTreeMap<String, LiveArchiveRecord>>,
 }
 
 impl LiveChannelIndex {
     pub fn has(&self, subdir: &str, name: &str, version: &Version) -> bool {
-        self.versions
-            .get(subdir)
-            .and_then(|names| names.get(name))
-            .is_some_and(|versions| versions.contains(version))
+        self.build_number(subdir, name, version).is_some()
+    }
+
+    /// The highest build number that the channel has of this version.
+    pub fn build_number(&self, subdir: &str, name: &str, version: &Version) -> Option<u64> {
+        self.versions.get(subdir)?.get(name)?.get(version).copied()
     }
 }
 
@@ -184,10 +187,12 @@ pub fn index_subdir_repodata(
             continue;
         }
         let ver_key = parse_conda_version(&ver_raw)?;
-        versions_sd
+        let highest = versions_sd
             .entry(name.clone())
             .or_default()
-            .insert(ver_key.clone());
+            .entry(ver_key.clone())
+            .or_default();
+        *highest = rec.build_number.max(*highest);
         let sha256 = rec.sha256.map(hex::encode);
         files_sd.insert(
             filename.to_file_name(),

@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
+use inflexa_catalog::corrections::Corrections;
 use inflexa_catalog::r_lock::{
     LockedPackage, PublishedPin, RLock, bioconductor_archive_url, conda_name,
 };
@@ -54,6 +55,9 @@ pub struct GenerateRequest {
     pub github_roots: Vec<String>,
     /// The channel whose packages are skipped, as a URL.
     pub channel: Option<String>,
+    /// `corrections.toml`. Without it, a recipe has the build number 0, and
+    /// each build number of a version in the channel is sufficient for a skip.
+    pub corrections_path: Option<PathBuf>,
     pub out_dir: PathBuf,
 }
 
@@ -280,6 +284,7 @@ pub(crate) struct Run<'a> {
     pub(crate) locked: Option<BTreeMap<String, crate::resolve::Package>>,
     /// The locked packages that left `locked`, and why.
     pub(crate) moved: BTreeMap<String, Moved>,
+    corrections: Option<&'a Corrections>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +306,7 @@ impl<'a> Run<'a> {
             tried_remotes: BTreeSet::new(),
             locked: None,
             moved: BTreeMap::new(),
+            corrections: None,
         })
     }
 
@@ -361,6 +367,7 @@ pub struct ValidatedRequest {
     packages: Packages,
     /// The channel, and the label that names it in an error.
     channel: Option<(Url, String)>,
+    corrections: Option<Corrections>,
     out_dir: PathBuf,
 }
 
@@ -442,6 +449,10 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
         }
         None => None,
     };
+    let corrections = match &request.corrections_path {
+        Some(path) => Some(Corrections::read(path).map_err(sources_error)?),
+        None => None,
+    };
     let mut seen = BTreeMap::new();
     for (flag, names) in [
         ("--cran", &request.cran_roots),
@@ -469,6 +480,7 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
     Ok(ValidatedRequest {
         packages,
         channel,
+        corrections,
         out_dir: request.out_dir.clone(),
     })
 }
@@ -543,6 +555,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
         }
     };
 
+    run.corrections = request.corrections.as_ref();
     let channel = match &request.channel {
         Some((url, label)) => {
             let names = packages
@@ -856,7 +869,22 @@ async fn generate_package(
             package.name, package.version
         ))
     })?;
-    if channel.has(&conda_name, &version) {
+    let build_number = match run.corrections {
+        None => 0,
+        Some(corrections) => {
+            let number = corrections.build_number(&conda_name, &version);
+            if let Some(highest) = channel.highest_build_number(&conda_name, &version)
+                && highest > number
+            {
+                return Err(RecipeError::source(format!(
+                    "the build number of {conda_name} {} goes down: corrections.toml gives {number}, and the channel has {highest}",
+                    package.version
+                )));
+            }
+            number
+        }
+    };
+    if channel.build_number(&conda_name, &version) >= Some(build_number) {
         return Ok(Outcome::Skipped {
             conda_name,
             version: package.version,
@@ -926,7 +954,7 @@ async fn generate_package(
             mapped
         }
     };
-    let recipe = build_recipe(
+    let mut recipe = build_recipe(
         &PackageFacts {
             package: &package,
             sha256: sha256.as_deref(),
@@ -944,6 +972,7 @@ async fn generate_package(
             bioc_version: run.bioc_version.clone(),
         },
     )?;
+    recipe.build.number = build_number;
     let covered = override_.map_or(&[][..], |override_| override_.covers);
     let unmapped: Vec<String> = rules
         .unmapped

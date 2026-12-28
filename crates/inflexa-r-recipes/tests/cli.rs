@@ -86,6 +86,20 @@ fn usage_errors_exit_with_code_2() {
         stderr(&output)
     );
 
+    let output = run(&[
+        "generate",
+        "--cran",
+        "glue",
+        "--corrections",
+        "no-such-corrections.toml",
+    ]);
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("no-such-corrections.toml"),
+        "{}",
+        stderr(&output)
+    );
+
     let output = run(&["generate", "--sources", "no-such-r-sources.toml"]);
     assert_eq!(code(&output), 2, "{}", stderr(&output));
     assert!(
