@@ -1,3 +1,7 @@
 Source: https://github.com/rstudio/r-system-requirements/tree/40d58f98d6d5e8d44d8e2a8a80cd72a6ff5fc5c0/rules
 License: MIT (see LICENSE in that repository)
 This file combines every rules/<name>.json of that commit, keyed by rule name.
+
+The table of headers in ../includes.rs and the tables of packages in ../sysreqs.rs are our own work.
+Source: the file lists and the index of the conda-forge archives, and the builds of this repository (2026-12-28)
+r-universe (https://cran.r-universe.dev/api/sysdeps) publishes similar data and names no terms for it (2026-12-28), thus nothing here comes from it.

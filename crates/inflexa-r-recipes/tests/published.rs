@@ -1767,7 +1767,10 @@ async fn a_new_row_pins_the_newest_published_recipe() {
             compiled("new", "1.0"),
             compiled("same", "1.0"),
             compiled("rebuilt", "1.0"),
-            compiled("bare", "1.0"),
+            Source {
+                files: &[("src/x.c", "#include <lzma.h>\n")],
+                ..compiled("bare", "1.0")
+            },
             compiled("outputs", "1.0"),
             compiled("absent", "1.0"),
             compiled("V8", "1.0"),
@@ -1846,13 +1849,14 @@ async fn a_new_row_pins_the_newest_published_recipe() {
         assert!(report.contains(needle), "{needle:?} in: {report}");
     }
     world.generate().await.expect("the lock is a valid input");
+    // Spec: "An include changes no recipe of the catalog".
     let host = &world.recipe("r-bare")["requirements"]["host"];
     assert_eq!(*host, serde_json::json!(["r-base ==4.6.2", "zlib"]));
 }
 
 /// Spec: "An ad hoc package takes the published recipe", "The published recipe
 /// of an ad hoc package does not render", "A text that no rule matches", and
-/// "The requirements of a recipe".
+/// "The requirements of a recipe". The include of `sodium` adds nothing to its published recipe.
 #[tokio::test]
 async fn an_ad_hoc_package_takes_the_newest_published_recipe() {
     let with_text = |name, fields| Source {
@@ -1894,11 +1898,14 @@ async fn an_ad_hoc_package_takes_the_newest_published_recipe() {
     };
     let world = catalog(
         &[
-            with_text(
-                "sodium",
-                "SystemRequirements: libsodium (>= 1.0.3)\nImports: dep (>= 1.0)\nLinkingTo: headers\n",
-            ),
-            with_text("refused", "SystemRequirements: perl, libxml2\n"),
+            Source {
+                files: &[("src/x.c", "#include <lzma.h>\n")],
+                ..with_text(
+                    "sodium",
+                    "SystemRequirements: libsodium (>= 1.0.3)\nImports: dep (>= 1.0)\nLinkingTo: headers\n",
+                )
+            },
+            with_text("refused", "SystemRequirements: CUDA, libxml2\n"),
             with_text("patched", ""),
             with_text("text", "SystemRequirements: CmdStan\n"),
             Source {
@@ -1951,10 +1958,11 @@ async fn an_ad_hoc_package_takes_the_newest_published_recipe() {
         serde_json::json!([
             ["r-base ==4.6.2", "libxml2-devel", "zlib"],
             ["r-base ==4.6.2"],
-            ["perl"]
+            ["cuda"]
         ])
     );
     let text = report.to_string();
+    assert!(!text.contains("includes headers"), "{text}");
     for needle in [
         "note refused: no published recipe is pinned: r-refused: ",
         "note patched: no published recipe is pinned: r-patched: the patch old.patch",

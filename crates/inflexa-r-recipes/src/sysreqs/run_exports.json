@@ -1,5 +1,20 @@
 {
   "linux-64": {
+    "arpack": {
+      "version": "3.9.1",
+      "builds": 9,
+      "without_run_exports": []
+    },
+    "atk-1.0": {
+      "version": "2.38.0",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "blosc": {
+      "version": "1.21.7",
+      "builds": 4,
+      "without_run_exports": []
+    },
     "bzip2": {
       "version": "1.0.8",
       "builds": 11,
@@ -15,13 +30,38 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "cyrus-sasl": {
+      "version": "2.1.28",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "dav1d-devel": {
+      "version": "1.5.5",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "expat": {
+      "version": "2.11.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "ffmpeg": {
+      "version": "9.1.0",
+      "builds": 40,
+      "without_run_exports": []
+    },
     "fftw": {
       "version": "3.3.11",
       "builds": 9,
       "without_run_exports": []
     },
+    "fluidsynth": {
+      "version": "2.6.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "fontconfig": {
-      "version": "2.18.4",
+      "version": "2.19.0",
       "builds": 1,
       "without_run_exports": []
     },
@@ -40,6 +80,11 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "glib": {
+      "version": "2.90.3",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "glpk": {
       "version": "5.0",
       "builds": 1,
@@ -48,6 +93,11 @@
     "gmp": {
       "version": "6.3.0",
       "builds": 4,
+      "without_run_exports": []
+    },
+    "gpgme": {
+      "version": "2.3.1",
+      "builds": 1,
       "without_run_exports": []
     },
     "gsl": {
@@ -61,8 +111,8 @@
       "without_run_exports": []
     },
     "hdf5": {
-      "version": "2.3.0",
-      "builds": 6,
+      "version": "2.3.1",
+      "builds": 3,
       "without_run_exports": []
     },
     "icu": {
@@ -70,9 +120,29 @@
       "builds": 4,
       "without_run_exports": []
     },
+    "jansson": {
+      "version": "2.15.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "leptonica": {
+      "version": "1.87.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "libabseil": {
+      "version": "20260817.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
     "libarchive": {
       "version": "3.8.12",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "libavif": {
+      "version": "1.4.2",
+      "builds": 9,
       "without_run_exports": []
     },
     "libboost-devel": {
@@ -83,6 +153,26 @@
     "libcurl": {
       "version": "8.24.0",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "libdb": {
+      "version": "6.2.32",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libdeflate": {
+      "version": "1.27",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libfaiss": {
+      "version": "1.14.3",
+      "builds": 21,
+      "without_run_exports": []
+    },
+    "libflint": {
+      "version": "3.6.0",
+      "builds": 1,
       "without_run_exports": []
     },
     "libgdal-core": {
@@ -100,8 +190,33 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "libgrpc": {
+      "version": "1.86.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libhiredis": {
+      "version": "1.5.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libhwloc": {
+      "version": "2.15.0",
+      "builds": 8,
+      "without_run_exports": []
+    },
+    "libidn2": {
+      "version": "2.3.8",
+      "builds": 4,
+      "without_run_exports": []
+    },
     "libjpeg-turbo": {
       "version": "3.2.2",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "libmagic": {
+      "version": "5.48",
       "builds": 3,
       "without_run_exports": []
     },
@@ -110,9 +225,24 @@
       "builds": 30,
       "without_run_exports": []
     },
+    "libopencv": {
+      "version": "4.13.0",
+      "builds": 310,
+      "without_run_exports": []
+    },
+    "libopengl-devel": {
+      "version": "1.7.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
     "libpng": {
       "version": "1.6.59",
       "builds": 1,
+      "without_run_exports": []
+    },
+    "libpq": {
+      "version": "19.0",
+      "builds": 6,
       "without_run_exports": []
     },
     "libprotobuf": {
@@ -120,9 +250,44 @@
       "builds": 1,
       "without_run_exports": []
     },
+    "librsvg": {
+      "version": "2.62.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libsecret": {
+      "version": "0.21.8",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libsndfile": {
+      "version": "1.2.2",
+      "builds": 6,
+      "without_run_exports": []
+    },
+    "libsodium": {
+      "version": "1.0.22",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "libssh": {
+      "version": "0.12.2",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libssh2": {
+      "version": "1.11.1",
+      "builds": 6,
+      "without_run_exports": []
+    },
     "libtiff": {
       "version": "4.7.2",
       "builds": 5,
+      "without_run_exports": []
+    },
+    "libunwind": {
+      "version": "1.8.3",
+      "builds": 2,
       "without_run_exports": []
     },
     "libuv": {
@@ -130,14 +295,64 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "libwebp-base": {
+      "version": "1.6.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libxcrypt": {
+      "version": "4.5.2",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "libxml2-devel": {
       "version": "2.15.4",
       "builds": 6,
       "without_run_exports": []
     },
+    "libxslt": {
+      "version": "1.1.45",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libz3": {
+      "version": "5.1.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "lz4-c": {
+      "version": "1.11.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "mbedtls": {
+      "version": "4.3.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "mpfr": {
       "version": "4.2.2",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "mysql-devel": {
+      "version": "9.7.4",
+      "builds": 5,
+      "without_run_exports": []
+    },
+    "ncurses": {
+      "version": "6.6",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "openjpeg": {
+      "version": "2.5.4",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "openmpi": {
+      "version": "5.0.11",
+      "builds": 5,
       "without_run_exports": []
     },
     "openssl": {
@@ -150,14 +365,54 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "pcre2": {
+      "version": "10.50",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "poppler": {
+      "version": "26.12.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
     "proj": {
       "version": "9.9.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "quantlib": {
+      "version": "1.44.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "readline": {
+      "version": "8.3",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "sdl2": {
+      "version": "2.32.56",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "sdl3": {
+      "version": "3.4.22",
       "builds": 1,
       "without_run_exports": []
     },
     "sqlite": {
       "version": "3.55.0",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "suitesparse": {
+      "version": "7.10.1",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "tesseract": {
+      "version": "5.5.6",
+      "builds": 1,
       "without_run_exports": []
     },
     "unixodbc": {
@@ -170,9 +425,19 @@
       "builds": 1,
       "without_run_exports": []
     },
+    "xorg-libxft": {
+      "version": "2.3.9",
+      "builds": 2,
+      "without_run_exports": []
+    },
     "xz": {
       "version": "5.8.5",
       "builds": 1,
+      "without_run_exports": []
+    },
+    "zeromq": {
+      "version": "4.3.5",
+      "builds": 17,
       "without_run_exports": []
     },
     "zlib": {
@@ -187,6 +452,21 @@
     }
   },
   "linux-aarch64": {
+    "arpack": {
+      "version": "3.9.1",
+      "builds": 9,
+      "without_run_exports": []
+    },
+    "atk-1.0": {
+      "version": "2.38.0",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "blosc": {
+      "version": "1.21.7",
+      "builds": 4,
+      "without_run_exports": []
+    },
     "bzip2": {
       "version": "1.0.8",
       "builds": 11,
@@ -202,13 +482,38 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "cyrus-sasl": {
+      "version": "2.1.28",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "dav1d-devel": {
+      "version": "1.5.5",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "expat": {
+      "version": "2.11.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "ffmpeg": {
+      "version": "9.1.0",
+      "builds": 30,
+      "without_run_exports": []
+    },
     "fftw": {
       "version": "3.3.11",
       "builds": 12,
       "without_run_exports": []
     },
+    "fluidsynth": {
+      "version": "2.6.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "fontconfig": {
-      "version": "2.18.4",
+      "version": "2.19.0",
       "builds": 1,
       "without_run_exports": []
     },
@@ -227,6 +532,11 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "glib": {
+      "version": "2.90.3",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "glpk": {
       "version": "5.0",
       "builds": 1,
@@ -235,6 +545,11 @@
     "gmp": {
       "version": "6.3.0",
       "builds": 4,
+      "without_run_exports": []
+    },
+    "gpgme": {
+      "version": "2.3.1",
+      "builds": 1,
       "without_run_exports": []
     },
     "gsl": {
@@ -248,8 +563,8 @@
       "without_run_exports": []
     },
     "hdf5": {
-      "version": "2.3.0",
-      "builds": 6,
+      "version": "2.3.1",
+      "builds": 3,
       "without_run_exports": []
     },
     "icu": {
@@ -257,9 +572,29 @@
       "builds": 4,
       "without_run_exports": []
     },
+    "jansson": {
+      "version": "2.15.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "leptonica": {
+      "version": "1.87.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "libabseil": {
+      "version": "20260817.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
     "libarchive": {
       "version": "3.8.12",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "libavif": {
+      "version": "1.4.2",
+      "builds": 9,
       "without_run_exports": []
     },
     "libboost-devel": {
@@ -270,6 +605,26 @@
     "libcurl": {
       "version": "8.24.0",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "libdb": {
+      "version": "6.2.32",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libdeflate": {
+      "version": "1.27",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libfaiss": {
+      "version": "1.14.3",
+      "builds": 9,
+      "without_run_exports": []
+    },
+    "libflint": {
+      "version": "3.6.0",
+      "builds": 1,
       "without_run_exports": []
     },
     "libgdal-core": {
@@ -287,8 +642,33 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "libgrpc": {
+      "version": "1.86.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libhiredis": {
+      "version": "1.5.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libhwloc": {
+      "version": "2.15.0",
+      "builds": 6,
+      "without_run_exports": []
+    },
+    "libidn2": {
+      "version": "2.3.8",
+      "builds": 4,
+      "without_run_exports": []
+    },
     "libjpeg-turbo": {
       "version": "3.2.2",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "libmagic": {
+      "version": "5.48",
       "builds": 3,
       "without_run_exports": []
     },
@@ -297,9 +677,24 @@
       "builds": 30,
       "without_run_exports": []
     },
+    "libopencv": {
+      "version": "4.13.0",
+      "builds": 230,
+      "without_run_exports": []
+    },
+    "libopengl-devel": {
+      "version": "1.7.1",
+      "builds": 2,
+      "without_run_exports": []
+    },
     "libpng": {
       "version": "1.6.59",
       "builds": 1,
+      "without_run_exports": []
+    },
+    "libpq": {
+      "version": "19.0",
+      "builds": 6,
       "without_run_exports": []
     },
     "libprotobuf": {
@@ -307,9 +702,44 @@
       "builds": 1,
       "without_run_exports": []
     },
+    "librsvg": {
+      "version": "2.62.4",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libsecret": {
+      "version": "0.21.8",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libsndfile": {
+      "version": "1.2.2",
+      "builds": 6,
+      "without_run_exports": []
+    },
+    "libsodium": {
+      "version": "1.0.22",
+      "builds": 4,
+      "without_run_exports": []
+    },
+    "libssh": {
+      "version": "0.12.2",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "libssh2": {
+      "version": "1.11.1",
+      "builds": 6,
+      "without_run_exports": []
+    },
     "libtiff": {
       "version": "4.7.2",
       "builds": 5,
+      "without_run_exports": []
+    },
+    "libunwind": {
+      "version": "1.8.3",
+      "builds": 2,
       "without_run_exports": []
     },
     "libuv": {
@@ -317,14 +747,64 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "libwebp-base": {
+      "version": "1.6.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libxcrypt": {
+      "version": "4.5.2",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "libxml2-devel": {
       "version": "2.15.4",
       "builds": 6,
       "without_run_exports": []
     },
+    "libxslt": {
+      "version": "1.1.45",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "libz3": {
+      "version": "5.1.0",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "lz4-c": {
+      "version": "1.11.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "mbedtls": {
+      "version": "4.3.0",
+      "builds": 1,
+      "without_run_exports": []
+    },
     "mpfr": {
       "version": "4.2.2",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "mysql-devel": {
+      "version": "9.7.4",
+      "builds": 5,
+      "without_run_exports": []
+    },
+    "ncurses": {
+      "version": "6.6",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "openjpeg": {
+      "version": "2.5.4",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "openmpi": {
+      "version": "5.0.11",
+      "builds": 5,
       "without_run_exports": []
     },
     "openssl": {
@@ -337,14 +817,49 @@
       "builds": 2,
       "without_run_exports": []
     },
+    "pcre2": {
+      "version": "10.50",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "poppler": {
+      "version": "26.12.0",
+      "builds": 3,
+      "without_run_exports": []
+    },
     "proj": {
       "version": "9.9.1",
+      "builds": 1,
+      "without_run_exports": []
+    },
+    "readline": {
+      "version": "8.3",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "sdl2": {
+      "version": "2.32.56",
+      "builds": 2,
+      "without_run_exports": []
+    },
+    "sdl3": {
+      "version": "3.4.22",
       "builds": 1,
       "without_run_exports": []
     },
     "sqlite": {
       "version": "3.55.0",
       "builds": 2,
+      "without_run_exports": []
+    },
+    "suitesparse": {
+      "version": "7.10.1",
+      "builds": 3,
+      "without_run_exports": []
+    },
+    "tesseract": {
+      "version": "5.5.6",
+      "builds": 1,
       "without_run_exports": []
     },
     "unixodbc": {
@@ -357,9 +872,19 @@
       "builds": 1,
       "without_run_exports": []
     },
+    "xorg-libxft": {
+      "version": "2.3.9",
+      "builds": 2,
+      "without_run_exports": []
+    },
     "xz": {
       "version": "5.8.5",
       "builds": 1,
+      "without_run_exports": []
+    },
+    "zeromq": {
+      "version": "4.3.5",
+      "builds": 17,
       "without_run_exports": []
     },
     "zlib": {

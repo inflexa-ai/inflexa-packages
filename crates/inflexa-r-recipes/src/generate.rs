@@ -29,7 +29,7 @@ use crate::recipe::{Recipe, SolverRequirements};
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
-use crate::sysreqs::{Mapped, Patch, map_system_requirements};
+use crate::sysreqs::{Mapped, Patch, map_system_requirements, reason_unmapped};
 use inflexa_catalog::r_sources::is_valid_r_name;
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
@@ -176,6 +176,10 @@ impl fmt::Display for GenerateReport {
             writeln!(f, "moved {}", Sanitized(moved))?;
         }
         for (package, rules) in &self.unmapped {
+            let rules: Vec<String> = rules
+                .iter()
+                .map(|rule| format!("{rule} ({})", reason_unmapped(rule)))
+                .collect();
             writeln!(
                 f,
                 "note {package}: SystemRequirements matched rules with no conda-forge counterpart: {}",
@@ -244,6 +248,7 @@ pub(crate) enum ExplicitSource {
 struct ArchiveFacts {
     sha256: String,
     has_src: bool,
+    libraries: BTreeSet<&'static str>,
     archive: Arc<TempPath>,
 }
 
@@ -251,6 +256,8 @@ struct ArchiveFacts {
 struct SourceFacts {
     sha256: Option<String>,
     has_src: bool,
+    /// Empty for a git tree, which the generator does not read.
+    libraries: BTreeSet<&'static str>,
     description: Description,
     /// The R source archive, which goes with its last user. `None` for a git
     /// tree.
@@ -893,6 +900,7 @@ async fn generate_package(
     let SourceFacts {
         sha256,
         has_src,
+        libraries,
         description,
         archive,
     } = package_facts(run, known, &package).await?;
@@ -945,7 +953,7 @@ async fn generate_package(
         None => None,
     };
     drop(archive);
-    let rules = match (&taken, requirements) {
+    let mut rules = match (&taken, requirements) {
         (Some(_), _) | (None, None) => Mapped::default(),
         (None, Some(text)) => {
             if mapped == Mapped::default() {
@@ -954,6 +962,16 @@ async fn generate_package(
             mapped
         }
     };
+    // The catalog builds and loads each of its packages, thus an include adds nothing that one needs.
+    if taken.is_none() && matches!(known, Known::AdHoc(_)) {
+        let undeclared = rules.add_libraries(&libraries);
+        if !undeclared.is_empty() {
+            notes.push(format!(
+                "its source includes headers of libraries that its SystemRequirements do not name, thus its build gets them: {}",
+                undeclared.join(", ")
+            ));
+        }
+    }
     let mut recipe = build_recipe(
         &PackageFacts {
             package: &package,
@@ -1138,6 +1156,7 @@ async fn package_facts(
             Ok(SourceFacts {
                 sha256: None,
                 has_src: explicit.has_src,
+                libraries: BTreeSet::new(),
                 description: explicit.description,
                 archive: None,
             })
@@ -1153,6 +1172,7 @@ async fn package_facts(
             Ok(SourceFacts {
                 sha256: Some(facts.sha256.clone()),
                 has_src: facts.has_src,
+                libraries: facts.libraries.clone(),
                 description: explicit.description.clone(),
                 archive: Some(Arc::clone(&facts.archive)),
             })
@@ -1215,6 +1235,7 @@ async fn package_facts(
             Ok(SourceFacts {
                 sha256: Some(facts.sha256),
                 has_src: facts.has_src,
+                libraries: facts.libraries,
                 description,
                 archive: Some(Arc::new(tarball)),
             })
@@ -1579,6 +1600,7 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<()> {
         ArchiveFacts {
             sha256: facts.sha256,
             has_src: facts.has_src,
+            libraries: facts.libraries,
             archive: Arc::new(tarball),
         },
     );
