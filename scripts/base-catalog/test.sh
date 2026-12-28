@@ -194,18 +194,111 @@ stage_pair() {
 # SHA-256, `.puts` the log of the requests that can make an object, and
 # `.uploads/<id>/` each open multipart upload. The fake refuses each request
 # that S3 refuses, and some that S3 takes (C280: a fake is stricter than the
-# service). A bucket with "forbidden" in its name denies each request,
+# service). The names of the bucket, the account, the role, and the region are in
+# its errors, as in the ones of S3, and publish.sh must not print them. It knows
+# only the credentials of the role, and the rights of the role are the ones on
+# `base-catalog/`. A bucket with "forbidden" in its name denies each request,
+# "unreachable" gives no answer,
 # "nowrite" the start of the upload of each image, "nopart" each part,
-# "noabort" each abort, and "nosidecar" each put-object. With "race" another
-# writer makes the key of an image when its upload starts, and with "corrupt"
-# a completion stores another checksum. With "noisy" each call prints a warning
+# "noabort" each abort, and "nosidecar" each put-object. With "nolist" the role
+# has no s3:ListBucket, and "invalid" is no name that the AWS CLI sends. With "race" another
+# writer makes the key of an image when its upload starts, with "latesidecar" the
+# key of a SHA-256 file before its write, and with "corrupt"
+# each write stores another checksum. With "noisy" each call prints a warning
 # on its standard error, as the AWS CLI can on a success. FAKE_CREATE_HOOK is a bash command that
-# runs when an upload starts, for example to change the image.
-# publish.sh runs with bash, thus it gets the function from the environment.
+# runs when an upload starts, for example to change the image. FAKE_TOKEN is the
+# answer of the token service: "refused", or a body.
+# publish.sh runs with bash, thus it gets the functions from the environment.
+publish_role="arn:aws:iam::111122223333:role/internal-role"
+export AWS_REGION="internal-region-1" GITHUB_RUN_ID=1 ACTIONS_ID_TOKEN_REQUEST_URL="https://token.invalid/?api-version=2"
+export ACTIONS_ID_TOKEN_REQUEST_TOKEN="internal-request-token"
+curl() {
+  local output=""
+  if [[ "${*: -1}" != "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" ||
+    " $* " != *" --header Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN} "* ]]; then
+    echo "fake curl: not a request for the token of the job" >&2
+    return 2
+  fi
+  if [[ "${FAKE_TOKEN:-}" == refused ]]; then
+    [[ " $* " == *" --silent "* && " $* " != *" --show-error "* ]] ||
+      echo "curl: (22) The requested URL returned error: 403" >&2
+    return 22
+  fi
+  while [[ $# -ne 0 ]]; do
+    [[ "$1" != --output ]] || output="$2"
+    shift
+  done
+  # The first try stops in the middle of the body. A retry of curl truncates the
+  # file of --output, but not what its standard output got.
+  local body="${FAKE_TOKEN:-{\"count\": 1, \"value\": \"internal-token\"\}}"
+  if [[ -n "${output}" ]]; then
+    printf '%s\n' "${body}" >"${output}"
+  else
+    printf '%s%s\n' "${body:0:15}" "${body}"
+  fi
+}
+# aws_values <operation> <--query> <--output>: the fake prints one form of each
+# answer, thus it takes only the arguments that ask for this form.
+aws_values() {
+  local query=""
+  case "$1" in
+    assume-role-with-web-identity) query="Credentials.[AccessKeyId,SecretAccessKey,SessionToken]" ;;
+    head-object) query=ChecksumSHA256 ;;
+    create-multipart-upload) query=UploadId ;;
+    upload-part) query=ETag ;;
+    # publish.sh aborts in its EXIT trap, where a `return` without a value gives the status before the trap.
+    abort-multipart-upload) [[ -n "$2$3" ]] || return 0 ;;
+  esac
+  if [[ "$2" != "${query}" || "$3" != text ]]; then
+    echo "fake aws: $1 with --query '$2' --output '$3'" >&2
+    return 252
+  fi
+}
+aws_sts() {
+  local role="" session="" token="" query="" output=""
+  while [[ $# -ne 0 ]]; do
+    case "$1" in
+      --role-arn) role="$2" ;;
+      --role-session-name) session="$2" ;;
+      --web-identity-token) token="$2" ;;
+      --query) query="$2" ;;
+      --output) output="$2" ;;
+      *) echo "fake aws: unknown argument $1" >&2; return 252 ;;
+    esac
+    shift 2
+  done
+  aws_values assume-role-with-web-identity "${query}" "${output}" || return
+  # The full answer has the unique id of the role. Here a success also names it.
+  echo "AssumedRoleId: AROAINTERNALROLEID:${session}" >&2
+  if [[ ! "${session}" =~ ^[A-Za-z0-9_+=,.@-]{2,64}$ ]]; then
+    echo "An error occurred (ValidationError) when calling the AssumeRoleWithWebIdentity operation: roleSessionName" >&2
+    return 254
+  fi
+  if [[ "${role}" != arn:aws:iam::111122223333:role/internal-role || "$(cat "${token#file://}")" != internal-token ]]; then
+    echo "An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized to perform sts:AssumeRoleWithWebIdentity on ${role}" >&2
+    echo "An error occurred (SecondError) when calling the AssumeRoleWithWebIdentity operation: the first code is the cause" >&2
+    return 254
+  fi
+  printf 'internal-key-id\tinternal-secret-key\tinternal-session-token\n'
+}
+# aws_denied <operation> <action> <bucket> <key>
+aws_denied() {
+  if [[ "$1" == HeadObject ]]; then
+    echo "An error occurred (403) when calling the HeadObject operation: Forbidden" >&2
+  else
+    echo "An error occurred (AccessDenied) when calling the $1 operation: User: arn:aws:sts::111122223333:assumed-role/internal-role/base-catalog-publish-1 is not authorized to perform: $2 on resource: \"arn:aws:s3:::$3/$4\" because no identity-based policy allows the $2 action" >&2
+  fi
+  return 254
+}
 aws() {
   local operation bucket="" key="" body="" if_none_match="" checksum_mode="" algorithm="" type=""
-  local sha256="" upload_id="" part_number="" parts="" size="" object upload digest count
-  [[ "${1:-}" == s3api ]] || { echo "fake aws: unknown command ${1:-}" >&2; return 254; }
+  local sha256="" upload_id="" part_number="" parts="" size="" object upload digest count name action
+  local query="" output=""
+  if [[ "${1:-} ${2:-}" == "sts assume-role-with-web-identity" ]]; then
+    aws_sts "${@:3}"
+    return
+  fi
+  [[ "${1:-}" == s3api ]] || { echo "fake aws: unknown command ${1:-}" >&2; return 252; }
   operation="$2"
   shift 2
   while [[ $# -ne 0 ]]; do
@@ -222,20 +315,48 @@ aws() {
       --part-number) part_number="$2"; shift 2 ;;
       --multipart-upload) parts="$2"; shift 2 ;;
       --mpu-object-size) size="$2"; shift 2 ;;
-      --output | --query) shift 2 ;;
-      *) echo "fake aws: unknown argument $1" >&2; return 254 ;;
+      --query) query="$2"; shift 2 ;;
+      --output) output="$2"; shift 2 ;;
+      *) echo "fake aws: unknown argument $1" >&2; return 252 ;;
     esac
   done
   [[ "${bucket}" != *noisy* ]] || echo "warning: a notice of the AWS CLI on its standard error" >&2
-  if [[ "${bucket}" == *forbidden* ]]; then
-    echo "An error occurred (403) when calling the ${operation} operation: Access Denied" >&2
+  case "${operation}" in
+    head-object) name=HeadObject action=s3:GetObject ;;
+    put-object) name=PutObject action=s3:PutObject ;;
+    create-multipart-upload) name=CreateMultipartUpload action=s3:PutObject ;;
+    upload-part) name=UploadPart action=s3:PutObject ;;
+    complete-multipart-upload) name=CompleteMultipartUpload action=s3:PutObject ;;
+    abort-multipart-upload) name=AbortMultipartUpload action=s3:AbortMultipartUpload ;;
+    *) echo "fake aws: unknown operation ${operation}" >&2; return 252 ;;
+  esac
+  aws_values "${operation}" "${query}" "${output}" || return
+  if [[ "${bucket}" == *invalid* ]]; then
+    echo "aws: [ERROR]: An error occurred (ParamValidation): Parameter validation failed: Invalid bucket name \"${bucket}\"" >&2
+    return 252
+  fi
+  if [[ "${bucket}" == *unreachable* ]]; then
+    echo "Could not connect to the endpoint URL: \"https://${bucket}.s3.${AWS_REGION}.amazonaws.com/${key}\"" >&2
+    return 255
+  fi
+  if [[ "${AWS_ACCESS_KEY_ID:-} ${AWS_SECRET_ACCESS_KEY:-} ${AWS_SESSION_TOKEN:-}" != "internal-key-id internal-secret-key internal-session-token" ]]; then
+    echo "An error occurred (InvalidAccessKeyId) when calling the ${name} operation: ${AWS_ACCESS_KEY_ID:-none}" >&2
     return 254
+  fi
+  if [[ "${bucket}" == *forbidden* || "${key}" != base-catalog/?* ]]; then
+    aws_denied "${name}" "${action}" "${bucket}" "${key}"
+    return
   fi
   object="${FAKE_S3_DIR:?}/${key}"
   upload="${FAKE_S3_DIR}/.uploads/${upload_id}"
   case "${operation}" in
     head-object)
       if [[ ! -f "${object}" ]]; then
+        # S3 says that an object is absent only to a role with s3:ListBucket.
+        if [[ "${bucket}" == *nolist* ]]; then
+          aws_denied "${name}" s3:ListBucket "${bucket}" "${key}"
+          return
+        fi
         echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2
         return 254
       fi
@@ -251,27 +372,35 @@ aws() {
       fi
       echo "put ${key}" >>"${FAKE_S3_DIR}/.puts"
       if [[ "${bucket}" == *nosidecar* ]]; then
-        echo "An error occurred (403) when calling the PutObject operation: Access Denied" >&2
-        return 254
+        aws_denied "${name}" "${action}" "${bucket}" "${key}"
+        return
       fi
       digest="$(openssl dgst -sha256 -binary "${body}" | base64 | tr -d '\n')"
       if [[ "${sha256}" != "${digest}" ]]; then
         echo "An error occurred (BadDigest) when calling the PutObject operation: the SHA-256 is not the one of the body" >&2
         return 254
       fi
-      if [[ -n "${if_none_match}" && -e "${object}" ]]; then
-        echo "An error occurred (412) when calling the PutObject operation: PreconditionFailed" >&2
+      if [[ "${if_none_match}" != "*" ]]; then
+        echo "fake aws: put-object without --if-none-match '*'" >&2
+        return 254
+      fi
+      if [[ "${bucket}" == *latesidecar* ]]; then
+        printf 'another writer' | tee "${object}" | openssl dgst -sha256 -binary | base64 >"${object}.stored"
+      fi
+      if [[ -e "${object}" ]]; then
+        echo "An error occurred (PreconditionFailed) when calling the PutObject operation: At least one of the pre-conditions you specified did not hold" >&2
         return 254
       fi
       mkdir -p "$(dirname "${object}")"
       cp "${body}" "${object}"
       printf '%s\n' "${digest}" >"${object}.stored"
+      [[ "${bucket}" != *corrupt* ]] || echo AAAA >"${object}.stored"
       echo "\"ETag\""
       ;;
     create-multipart-upload)
       if [[ "${bucket}" == *nowrite* ]]; then
-        echo "An error occurred (403) when calling the CreateMultipartUpload operation: Access Denied" >&2
-        return 254
+        aws_denied "${name}" "${action}" "${bucket}" "${key}"
+        return
       fi
       # SHA-256 has the composite type only.
       if [[ "${algorithm}" != SHA256 || "${type}" != COMPOSITE ]]; then
@@ -298,8 +427,8 @@ aws() {
         return 254
       fi
       if [[ "${bucket}" == *nopart* ]]; then
-        echo "An error occurred (403) when calling the UploadPart operation: Access Denied" >&2
-        return 254
+        aws_denied "${name}" "${action}" "${bucket}" "${key}"
+        return
       fi
       digest="$(openssl dgst -sha256 -binary "${body}" | base64 | tr -d '\n')"
       # A composite upload needs the checksum of each part.
@@ -320,12 +449,12 @@ aws() {
       # The parts: consecutive from 1, each the uploaded part with its ETag and
       # its checksum, each but the last at least 5 MiB, all of the size that
       # the request names.
-      if ! count="$(python3 -I - "${parts#file://}" "${upload}" "${size}" <<'EOF'
+      if ! count="$(python3 -I - "${parts#file://}" "${upload}" "${size}" 2>&1 <<'EOF'
 import json, os, sys
 parts = json.load(open(sys.argv[1]))["Parts"]
 upload = sys.argv[2]
 if not sys.argv[3].isdigit():
-    sys.exit("fake aws: complete-multipart-upload without --mpu-object-size")
+    sys.exit("InvalidRequest: complete-multipart-upload without --mpu-object-size")
 for number, part in enumerate(parts, 1):
     if set(part) != {"PartNumber", "ETag", "ChecksumSHA256"} or part["PartNumber"] != number:
         sys.exit(f"InvalidPartOrder: part {number}: {part}")
@@ -343,7 +472,7 @@ if sum(os.path.getsize(os.path.join(upload, str(n))) for n in range(1, len(parts
 print(len(parts))
 EOF
       )"; then
-        echo "An error occurred when calling the CompleteMultipartUpload operation" >&2
+        echo "An error occurred (${count%%:*}) when calling the CompleteMultipartUpload operation: ${count#*: }" >&2
         return 254
       fi
       if [[ "${if_none_match}" != "*" ]]; then
@@ -368,8 +497,8 @@ EOF
       ;;
     abort-multipart-upload)
       if [[ "${bucket}" == *noabort* ]]; then
-        echo "An error occurred (403) when calling the AbortMultipartUpload operation: Access Denied" >&2
-        return 254
+        aws_denied "${name}" "${action}" "${bucket}" "${key}"
+        return
       fi
       if [[ ! -d "${upload}" || "$(cat "${upload}/key")" != "${key}" ]]; then
         echo "An error occurred (NoSuchUpload) when calling the AbortMultipartUpload operation: the upload does not exist" >&2
@@ -377,10 +506,9 @@ EOF
       fi
       rm -rf "${upload}"
       ;;
-    *) echo "fake aws: unknown operation ${operation}" >&2; return 254 ;;
   esac
 }
-export -f aws
+export -f curl aws aws_sts aws_denied aws_values
 # publish <bucket> <directory> <version> <arch>...: the sha256 that `build`
 # exported is the one of the sidecar of each architecture, or zeros when the
 # sidecar is absent.
@@ -393,8 +521,40 @@ publish() {
       sha256="$(cut -d ' ' -f 1 "${directory}/base-catalog-${version_of}-${architecture}.sqfs.sha256")"
     arguments+=(--sha256 "${architecture}=${sha256}")
   done
-  FAKE_S3_DIR="${work}/bucket" "${here}/publish.sh" --bucket "${bucket}" --directory "${directory}" \
-    --version "${version_of}" "${arguments[@]}" "$@"
+  publish_with "${bucket}" "${directory}" "${version_of}" "${arguments[@]}" "$@"
+}
+
+# publish_with <bucket> <directory> <version> <argument>...: publish.sh with
+# these arguments. The log of each publication goes also to one file.
+publish_with() {
+  mkdir -p "${work}/publish-tmp"
+  TMPDIR="${work}/publish-tmp" FAKE_S3_DIR="${work}/bucket" "${here}/publish.sh" --role "${publish_role}" --bucket "internal-bucket-$1" \
+    --directory "$2" --version "$3" "${@:4}" 2>&1 | tee -a "${work}/publish.log"
+}
+
+# one_line <command>...: the command, and exit code 99 when it does not print
+# exactly one line.
+one_line() {
+  local rc=0 out
+  out="$("$@")" || rc=$?
+  printf '%s\n' "${out}"
+  [[ "$(wc -l <<<"${out}")" -eq 1 ]] || return 99
+  return "${rc}"
+}
+
+# no_work_left: each publication deleted its work directory.
+no_work_left() {
+  [[ -d "${work}/publish-tmp" && -z "$(ls -A "${work}/publish-tmp")" ]] && echo "no work directory is left"
+}
+
+# no_name_in_log: the logs of all publications hold no name and no credential.
+# Each of them has `internal`, in any case, or the number of the account in it.
+no_name_in_log() {
+  [[ -s "${work}/publish.log" ]] || return 1
+  if grep -i -E 'internal|111122223333' "${work}/publish.log"; then
+    return 1
+  fi
+  echo "no name in $(wc -l <"${work}/publish.log") line(s)"
 }
 
 # writes <count>: the bucket got this count of writes.
@@ -2257,16 +2417,40 @@ expect "the second publication writes nothing" 0 "| already published |" publish
 expect "the second publication leaves the two objects" 0 "the bucket got 2" writes 2
 expect "an image with other bytes than the sha256 that build exported fails the publication before the first write" 1 \
   "is not the image that build checked" \
-  env FAKE_S3_DIR="${work}/bucket" "${here}/publish.sh" --bucket ok --directory "${work}/a" --version "${version}" \
+  publish_with ok "${work}/a" "${version}" \
   --sha256 "${arch}=0000000000000000000000000000000000000000000000000000000000000000" "${arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 2" writes 2
 expect "a publication without the sha256 of an architecture fails before the first write" 2 "no --sha256 for ${arch}" \
-  env FAKE_S3_DIR="${work}/bucket" "${here}/publish.sh" --bucket ok --directory "${work}/a" --version "${version}" "${arch}"
+  publish_with ok "${work}/a" "${version}" "${arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 2" writes 2
 expect "a version with an absent file fails the publication" 1 "is not there" publish ok "${work}/a" absent "${arch}"
 expect "the refused publication writes nothing" 0 "the bucket got 2" writes 2
-expect "a bucket that denies a read fails the publication" 1 "cannot read" publish forbidden "${work}/a" "${version}" "${arch}"
+stage_pair "${work}/empty-bucket" nolist "${arch}"
+expect "a bucket that denies a read fails the publication" 1 "cannot read base-catalog/base-catalog-${version}-${arch}.sqfs: HeadObject: 403" publish forbidden "${work}/a" "${version}" "${arch}"
 expect "the denied publication writes nothing" 0 "the bucket got 2" writes 2
+expect "a bucket that gives no answer fails the publication" 1 "HeadObject: no error code, the AWS CLI exited 255" \
+  publish unreachable "${work}/a" "${version}" "${arch}"
+expect "a request that the AWS CLI does not send names its error code" 1 "HeadObject: ParamValidation" \
+  publish invalid "${work}/a" "${version}" "${arch}"
+expect "a role without s3:ListBucket fails the publication of an absent object, and the error names the right" 1 \
+  "HeadObject: 403 (the role needs s3:GetObject, and s3:ListBucket for an absent object)" \
+  publish nolist "${work}/empty-bucket" nolist "${arch}"
+publish_role="${publish_role}-other"
+expect "a role that does not trust the job fails the publication" 1 \
+  "cannot assume the publish role: AssumeRoleWithWebIdentity: AccessDenied" one_line publish ok "${work}/a" "${version}" "${arch}"
+publish_role="${publish_role%-other}"
+export -n ACTIONS_ID_TOKEN_REQUEST_TOKEN
+expect "a job without the right to a token fails the publication" 1 "no \`id-token: write\`" \
+  one_line publish ok "${work}/a" "${version}" "${arch}"
+export ACTIONS_ID_TOKEN_REQUEST_TOKEN
+export FAKE_TOKEN=refused
+expect "a refused request for the token fails the publication" 1 \
+  "::error::cannot get the OIDC token of the job: curl exited 22" one_line publish ok "${work}/a" "${version}" "${arch}"
+export FAKE_TOKEN='{"message": "internal-text"}'
+expect "an answer without a token fails the publication" 1 \
+  "::error::cannot get the OIDC token of the job: the answer has no token" one_line publish ok "${work}/a" "${version}" "${arch}"
+unset FAKE_TOKEN
+expect "the refused publications write nothing" 0 "the bucket got 2" writes 2
 object="${work}/bucket/base-catalog/base-catalog-${version}-${arch}.sqfs"
 rm -f "${object}.sha256.stored"
 expect "an object without a stored SHA-256 fails the publication" 1 "without a stored SHA-256" \
@@ -2335,18 +2519,18 @@ absent_two() {
 }
 image_two="${work}/two/base-catalog-two-${arch}.sqfs"
 absent_two
-expect "a refused part aborts the upload" 1 "part 1: An error occurred (403) when calling the UploadPart operation" \
+expect "a refused part aborts the upload" 1 "part 1: UploadPart: AccessDenied" \
   publish nopart "${work}/two" two "${arch}"
 expect "the refused part leaves no open upload" 0 "0 open upload" open_uploads 0
 expect "the refused part writes no object" 0 "the bucket got 7" writes 7
-expect "a failed abort names the error of the part" 1 "part 1: An error occurred (403) when calling the UploadPart operation" \
+expect "a failed abort names the error of the part" 1 "part 1: UploadPart: AccessDenied" \
   publish nopart-noabort "${work}/two" two "${arch}"
 rm -rf "${work}/bucket/.uploads"
 expect "a failed abort names the open upload" 1 "cannot abort the upload upload-" \
   publish nopart-noabort "${work}/two" two "${arch}"
 expect "the failed abort leaves the upload open" 0 "1 open upload" open_uploads 1
 rm -rf "${work}/bucket/.uploads"
-expect "a key that appears between the two phases refuses the completion" 1 "PreconditionFailed" \
+expect "a key that appears between the two phases refuses the completion" 1 "CompleteMultipartUpload: PreconditionFailed" \
   publish race "${work}/two" two "${arch}"
 expect "the refused completion leaves no open upload" 0 "0 open upload" open_uploads 0
 expect "the refused completion stops the publication before the SHA-256 file" 0 "the bucket got 8" writes 8
@@ -2354,7 +2538,7 @@ absent_two
 # Phase 2 sends the part digests of phase 1: an image that changes after phase
 # 1 does not go up.
 export FAKE_CREATE_HOOK="printf y | dd of='${image_two}' bs=1 seek=7 conv=notrunc status=none"
-expect "an image that changes between the two phases fails its part" 1 "BadDigest" \
+expect "an image that changes between the two phases fails its part" 1 "UploadPart: BadDigest" \
   publish ok "${work}/two" two "${arch}"
 unset FAKE_CREATE_HOOK
 expect "the changed image leaves no open upload" 0 "0 open upload" open_uploads 0
@@ -2374,9 +2558,15 @@ absent_two
 expect "the publication of the image of two parts again" 0 "| published |" publish ok "${work}/two" two "${arch}"
 rm -f "${work}/bucket/base-catalog/base-catalog-two-${arch}.sqfs.sha256"{,.stored}
 expect "a refused write of the SHA-256 file stops the publication" 1 \
-  "cannot write s3://nosidecar/base-catalog/base-catalog-two-${arch}.sqfs.sha256: An error occurred (403)" \
+  "cannot write base-catalog/base-catalog-two-${arch}.sqfs.sha256: PutObject: AccessDenied" \
   publish nosidecar "${work}/two" two "${arch}"
 expect "the refused write of the SHA-256 file is the last write" 0 "the bucket got 12" writes 12
+expect "a key of a SHA-256 file that appears between the two phases refuses the write" 1 \
+  "cannot write base-catalog/base-catalog-two-${arch}.sqfs.sha256: PutObject: PreconditionFailed" \
+  publish latesidecar "${work}/two" two "${arch}"
+rm -f "${work}/bucket/base-catalog/base-catalog-two-${arch}.sqfs.sha256"{,.stored}
+expect "a stored checksum of the SHA-256 file that differs after the write fails the publication" 1 \
+  "base-catalog-two-${arch}.sqfs.sha256 after the write" publish corrupt "${work}/two" two "${arch}"
 # A warning of the AWS CLI on a success changes no value of publish.sh.
 absent_two
 expect "a warning of the AWS CLI on a success changes no value" 0 "| published |" publish noisy "${work}/two" two "${arch}"
@@ -2394,6 +2584,9 @@ expect "the bucket holds the SHA-256 file of the checked image" 0 "" \
   cmp "${work}/two.sha256" "${work}/bucket/base-catalog/base-catalog-two-${arch}.sqfs.sha256"
 rm -rf "${work}/two"
 absent_two
+expect "no log of a publication names the bucket, the account, the role, or the region, or holds a credential" 0 \
+  "no name in" no_name_in_log
+expect "no publication leaves its work directory with the token" 0 "no work directory is left" no_work_left
 
 if [[ "${failures}" -ne 0 ]]; then
   echo "${failures} base catalog test(s) failed" >&2

@@ -8,7 +8,9 @@ name: Base Catalog
 # (`continue-on-error`: the image size and the result of `check.sh` go to the
 # run summary) and on a dispatch. `publish` uploads the image and its SHA-256
 # file to the artifact bucket, and only from a dispatch on `main`, through the
-# GitHub OIDC token, a role and a bucket named by repository variables. A
+# GitHub OIDC token. The role, the bucket, and the region are secrets of its
+# environment, because GitHub prints the variables of a step into the public
+# log. `acceptance` then runs the acceptance suite on the published image. A
 # schedule and a dispatch are not fork triggers, thus the self-hosted builders
 # never run the code of a fork.
 #
@@ -257,18 +259,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the repository variables
+      - name: Check the secrets of the environment
         env:
-          ROLE_ARN: ${{ vars.BASE_CATALOG_ROLE_ARN }}
-          BUCKET: ${{ vars.BASE_CATALOG_BUCKET }}
-          REGION: ${{ vars.BASE_CATALOG_REGION }}
+          ROLE_ARN: ${{ secrets.BASE_CATALOG_ROLE_ARN }}
+          BUCKET: ${{ secrets.BASE_CATALOG_BUCKET }}
+          REGION: ${{ secrets.BASE_CATALOG_REGION }}
         run: |
           set -euo pipefail
           missing=0
           for entry in "BASE_CATALOG_ROLE_ARN=${ROLE_ARN}" "BASE_CATALOG_BUCKET=${BUCKET}" "BASE_CATALOG_REGION=${REGION}"; do
             name="${entry%%=*}"
             if [[ -z "${entry#*=}" ]]; then
-              echo "::error::the repository variable ${name} is not set; the publish cannot assume its role or name its bucket"
+              echo "::error::the environment base-catalog-publish has no secret ${name}"
               missing=1
             fi
           done
@@ -307,27 +309,28 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Assume the publish role
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
-        with:
-          role-to-assume: ${{ vars.BASE_CATALOG_ROLE_ARN }}
-          aws-region: ${{ vars.BASE_CATALOG_REGION }}
-          role-session-name: base-catalog-publish-${{ github.run_id }}
-          mask-aws-account-id: true
-          unset-current-credentials: true
-
       - name: Publish the images and the SHA-256 files
         # A version is published one time (scripts/base-catalog/publish.sh).
         env:
-          BUCKET: ${{ vars.BASE_CATALOG_BUCKET }}
+          ROLE_ARN: ${{ secrets.BASE_CATALOG_ROLE_ARN }}
+          BUCKET: ${{ secrets.BASE_CATALOG_BUCKET }}
+          AWS_REGION: ${{ secrets.BASE_CATALOG_REGION }}
           SHA256_AMD64: ${{ needs.build.outputs.sha256_amd64 }}
           SHA256_ARM64: ${{ needs.build.outputs.sha256_arm64 }}
           AWS_MAX_ATTEMPTS: "8"
           AWS_RETRY_MODE: adaptive
         run: |
           set -euo pipefail
-          export AWS_MAX_ATTEMPTS AWS_RETRY_MODE
           mkdir -p .publish-tmp
           export TMPDIR="${PWD}/.publish-tmp"
-          scripts/base-catalog/publish.sh --bucket "${BUCKET}" --directory dist --version "${VERSION}" \
+          scripts/base-catalog/publish.sh --role "${ROLE_ARN}" --bucket "${BUCKET}" --directory dist --version "${VERSION}" \
             --sha256 "amd64=${SHA256_AMD64}" --sha256 "arm64=${SHA256_ARM64}" amd64 arm64 | tee -a "${GITHUB_STEP_SUMMARY}"
+
+  acceptance:
+    name: Accept the published image
+    needs: [build, publish]
+    uses: ./.github/workflows/acceptance.yml
+    with:
+      channel: https://packages.inflexa.dev
+      base_sha256_amd64: ${{ needs.build.outputs.sha256_amd64 }}
+      base_sha256_arm64: ${{ needs.build.outputs.sha256_arm64 }}
