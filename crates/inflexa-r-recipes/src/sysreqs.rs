@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use regex::{Regex, RegexBuilder};
@@ -29,6 +29,10 @@ struct Counterpart {
     host: &'static [&'static str],
     run: &'static [&'static str],
     build: &'static [&'static str],
+    /// The packages with the `.pc` files that the ones of `host` name. `pkg-config` stops without
+    /// them, also when nothing links their libraries, and conda-forge has them in packages of
+    /// their own that `host` does not get.
+    pc: &'static [&'static str],
     /// The `host` packages pin themselves in `run` through their
     /// `run_exports`. A test checks each build of `conda-forge` for it.
     #[cfg(test)]
@@ -40,8 +44,16 @@ const fn lib(host: &'static [&'static str]) -> Counterpart {
         host,
         run: &[],
         build: &[],
+        pc: &[],
         #[cfg(test)]
         exports_run: true,
+    }
+}
+
+impl Counterpart {
+    const fn with_pc(mut self, pc: &'static [&'static str]) -> Self {
+        self.pc = pc;
+        self
     }
 }
 
@@ -51,6 +63,7 @@ const fn headers(host: &'static [&'static str]) -> Counterpart {
         host,
         run: &[],
         build: &[],
+        pc: &[],
         #[cfg(test)]
         exports_run: false,
     }
@@ -62,6 +75,7 @@ const fn runtime_tool(run: &'static [&'static str]) -> Counterpart {
         host: &[],
         run,
         build: &[],
+        pc: &[],
         #[cfg(test)]
         exports_run: false,
     }
@@ -72,6 +86,7 @@ const fn tool(build: &'static [&'static str]) -> Counterpart {
         host: &[],
         run: &[],
         build,
+        pc: &[],
         #[cfg(test)]
         exports_run: false,
     }
@@ -82,6 +97,7 @@ const fn host_and_run(names: &'static [&'static str]) -> Counterpart {
         host: names,
         run: names,
         build: &[],
+        pc: &[],
         #[cfg(test)]
         exports_run: false,
     }
@@ -91,60 +107,201 @@ const fn host_and_run(names: &'static [&'static str]) -> Counterpart {
 /// package `rust` has no activation, and Cargo then calls the `cc` of `PATH`.
 const RUST_COMPILER: &str = "${{ compiler('rust') }}";
 
+/// `cairo.pc` and the ones that name it need `fontconfig.pc` and `x11.pc`.
+const FONTCONFIG_X11_PC: &[&str] = &["expat", "freetype", "xorg-xorgproto"];
+
+const POPPLER_PC: &[&str] = &["expat", "freetype", "harfbuzz", "xorg-xorgproto"];
+
 static COUNTERPARTS: &[(&str, Counterpart)] = &[
-    ("zlib", lib(&["zlib"])),
-    ("libxml2", lib(&["libxml2-devel"])),
-    ("libcurl", lib(&["libcurl"])),
-    ("openssl", lib(&["openssl"])),
-    ("hdf5", lib(&["hdf5"])),
-    ("jags", host_and_run(&["jags"])),
-    ("nlopt", host_and_run(&["nlopt"])),
-    ("libpng", lib(&["libpng"])),
-    ("libjpeg", lib(&["libjpeg-turbo"])),
+    ("Abseil", lib(&["libabseil"])),
+    ("QuantLib", lib(&["quantlib"])),
+    ("apparmor", host_and_run(&["libapparmor"])),
+    ("arpack", lib(&["arpack"])),
+    ("atk", lib(&["atk-1.0"])),
+    ("automake", tool(&["automake"])),
+    ("berkeleydb", lib(&["libdb"])),
+    ("blosc", lib(&["blosc"])),
+    ("boost", lib(&["libboost-devel"])),
+    ("bwidget", runtime_tool(&["bwidget"])),
+    ("cairo", lib(&["cairo"]).with_pc(FONTCONFIG_X11_PC)),
+    ("cmake", tool(&["cmake"])),
+    ("coin-or-clp", lib(&["coin-or-clp"])),
+    ("eigen", headers(&["eigen"])),
+    ("exiftool", runtime_tool(&["exiftool"])),
+    ("expat", lib(&["expat"])),
+    ("faiss", lib(&["libfaiss"])),
+    ("fftw3", lib(&["fftw"])),
+    ("flint", lib(&["libflint"])),
+    ("fluidsynth", lib(&["fluidsynth"])),
+    (
+        "fontconfig",
+        lib(&["fontconfig"]).with_pc(&["expat", "freetype"]),
+    ),
     ("freetype", lib(&["freetype"])),
-    ("fontconfig", lib(&["fontconfig"])),
-    ("harfbuzz", lib(&["harfbuzz"])),
     ("fribidi", lib(&["fribidi"])),
-    ("imagemagick", host_and_run(&["imagemagick"])),
-    ("glpk", lib(&["glpk"])),
-    ("gsl", lib(&["gsl"])),
-    ("gmp", lib(&["gmp"])),
-    ("mpfr", lib(&["mpfr"])),
-    ("netcdf4", lib(&["libnetcdf"])),
-    ("libuv", lib(&["libuv"])),
-    ("libprotobuf", lib(&["libprotobuf"])),
-    ("protobuf-compiler", tool(&["protobuf"])),
-    ("libicu", lib(&["icu"])),
-    ("libbz2", lib(&["bzip2"])),
-    ("liblzma", lib(&["xz"])),
-    ("libzstd", lib(&["zstd"])),
-    ("opengl", lib(&["libgl-devel"])),
-    ("glu", host_and_run(&["libglu"])),
-    ("x11", lib(&["xorg-libx11"])),
-    ("pandoc", runtime_tool(&["pandoc"])),
-    ("python", runtime_tool(&["python"])),
     ("gdal", lib(&["libgdal-core"])),
     ("geos", lib(&["geos"])),
-    ("proj", lib(&["proj"])),
-    ("cairo", lib(&["cairo"])),
-    ("pango", lib(&["pango"])),
-    ("libtiff", lib(&["libtiff"])),
-    ("fftw3", lib(&["fftw"])),
-    ("eigen", headers(&["eigen"])),
-    ("boost", lib(&["libboost-devel"])),
-    ("libarchive", lib(&["libarchive"])),
-    ("sqlite3", lib(&["sqlite"])),
-    ("libgit2", lib(&["libgit2"])),
-    ("coin-or-clp", lib(&["coin-or-clp"])),
-    ("udunits2", host_and_run(&["udunits2"])),
+    ("git", tool(&["git"])),
+    // `libglib` has no `glibconfig.h`.
+    ("glib", lib(&["glib"])),
+    ("glpk", lib(&["glpk"])),
+    (
+        "glu",
+        host_and_run(&["libglu"]).with_pc(&["libopengl-devel"]),
+    ),
+    ("gmp", lib(&["gmp"])),
     ("gnumake", tool(&["make"])),
-    ("cmake", tool(&["cmake"])),
+    ("gpgme", lib(&["gpgme"])),
+    ("grpcpp", lib(&["libgrpc"])),
+    ("gsl", lib(&["gsl"])),
+    (
+        "gtk",
+        host_and_run(&["gtk2"]).with_pc(&["pango", "expat", "freetype", "xorg-xorgproto"]),
+    ),
+    ("harfbuzz", lib(&["harfbuzz"]).with_pc(FONTCONFIG_X11_PC)),
+    ("hdf5", lib(&["hdf5"])),
+    // The package `hiredis` is the one of Python, with no header.
+    ("hiredis", lib(&["libhiredis"])),
+    ("hwloc", lib(&["libhwloc"]).with_pc(&["libxml2-devel"])),
+    ("imagemagick", host_and_run(&["imagemagick"])),
+    ("jags", host_and_run(&["jags"])),
+    ("jansson", lib(&["jansson"])),
+    ("java", host_and_run(&["openjdk"])),
+    ("leptonica", lib(&["leptonica"])),
+    ("libarchive", lib(&["libarchive"])),
+    ("libavfilter", lib(&["ffmpeg"])),
+    ("libavif", lib(&["libavif"]).with_pc(&["dav1d-devel"])),
+    ("libbz2", lib(&["bzip2"])),
+    ("libcurl", lib(&["libcurl"])),
+    ("libdeflate", lib(&["libdeflate"])),
+    ("libgit2", lib(&["libgit2"])),
+    ("libicu", lib(&["icu"])),
+    ("libidn2", lib(&["libidn2"])),
+    ("libjpeg", lib(&["libjpeg-turbo"])),
+    ("libjq", host_and_run(&["jq"])),
+    ("liblzma", lib(&["xz"])),
+    ("libmagic", lib(&["libmagic"])),
+    ("libmysqlclient", lib(&["mysql-devel"])),
+    ("libpng", lib(&["libpng"])),
+    ("libprotobuf", lib(&["libprotobuf"])),
+    (
+        "librsvg2",
+        lib(&["librsvg"]).with_pc(&["expat", "freetype", "libxml2-devel", "xorg-xorgproto"]),
+    ),
+    ("libsecret", lib(&["libsecret"])),
+    ("libsndfile", lib(&["libsndfile"])),
+    ("libsodium", lib(&["libsodium"])),
+    ("libssh", lib(&["libssh"])),
+    ("libssh2", lib(&["libssh2"])),
+    ("libtiff", lib(&["libtiff"])),
+    ("libtool", tool(&["libtool"])),
+    ("libunwind", lib(&["libunwind"])),
+    ("libuv", lib(&["libuv"])),
+    ("libwebp", lib(&["libwebp-base"])),
+    ("libxcrypt", lib(&["libxcrypt"])),
+    ("libxml2", lib(&["libxml2-devel"])),
+    ("libxslt", lib(&["libxslt"]).with_pc(&["libxml2-devel"])),
+    ("libzstd", lib(&["zstd"])),
+    ("lz4", lib(&["lz4-c"])),
+    ("mbedtls", lib(&["mbedtls"])),
+    ("mpfr", lib(&["mpfr"])),
+    ("ncurses", lib(&["ncurses"])),
+    ("netcdf4", lib(&["libnetcdf"])),
+    ("nlopt", host_and_run(&["nlopt"])),
+    ("odbc", lib(&["unixodbc"])),
+    ("openbabel", host_and_run(&["openbabel"])),
+    ("opencl", host_and_run(&["ocl-icd", "opencl-headers"])),
+    // The packages of CRAN look for `opencv4.pc`, and version 5 has `opencv5.pc`.
+    ("opencv", lib(&["libopencv <5"])),
+    ("opengl", lib(&["libgl-devel"])),
+    ("openjpeg", lib(&["openjpeg"])),
+    ("openmpi", lib(&["openmpi"])),
+    ("openssl", lib(&["openssl"])),
+    ("osmium-tool", runtime_tool(&["osmium-tool"])),
+    ("pandoc", runtime_tool(&["pandoc"])),
+    // `pandoc` does the work of `pandoc-citeproc` since its version 2.11.
+    ("pandoc-citeproc", runtime_tool(&["pandoc"])),
+    ("pango", lib(&["pango"]).with_pc(FONTCONFIG_X11_PC)),
+    // R code without a compiled part calls the program `gp`.
+    ("pari-gp", host_and_run(&["pari"])),
+    ("patch", tool(&["patch"])),
+    ("pcre2", lib(&["pcre2"])),
+    ("perl", tool(&["perl"])),
     ("pkg-config", tool(&["pkg-config"])),
+    ("poppler", lib(&["poppler"]).with_pc(POPPLER_PC)),
+    ("poppler-data", runtime_tool(&["poppler-data"])),
+    ("poppler-glib", lib(&["poppler"]).with_pc(POPPLER_PC)),
+    ("postgresql", lib(&["libpq"])),
+    ("proj", lib(&["proj"])),
+    ("protobuf-compiler", tool(&["protobuf"])),
+    ("protobuf-grpc", tool(&["libgrpc"])),
+    ("python", runtime_tool(&["python"])),
+    ("python3", runtime_tool(&["python"])),
+    // No vendored rule has this name: only an include gives it.
+    ("readline", lib(&["readline"])),
     // The packages have their crates in `vendor.tar.xz`, and few of them name `xz`.
     ("rust", tool(&[RUST_COMPILER, "xz"])),
+    ("sasl", lib(&["cyrus-sasl"])),
+    ("sdl2", lib(&["sdl2"])),
+    ("sdl3", lib(&["sdl3"])),
+    ("sqlite3", lib(&["sqlite"])),
+    ("suitesparse", lib(&["suitesparse"])),
+    ("tcltk", host_and_run(&["tk"])),
+    ("tesseract", lib(&["tesseract"])),
+    ("tk", host_and_run(&["tk"])),
+    ("tktable", runtime_tool(&["tktable"])),
+    ("udunits2", host_and_run(&["udunits2"])),
+    ("wget", tool(&["wget"])),
+    ("x11", lib(&["xorg-libx11"]).with_pc(&["xorg-xorgproto"])),
+    ("xft", lib(&["xorg-libxft"]).with_pc(FONTCONFIG_X11_PC)),
     ("xz", tool(&["xz"])),
-    ("odbc", lib(&["unixodbc"])),
+    ("z3", lib(&["libz3"])),
+    ("zeromq", lib(&["zeromq"])),
+    ("zlib", lib(&["zlib"])),
 ];
+
+/// The rules with no package that a recipe can name, and why.
+static NO_COUNTERPART: &[(&str, &str)] = &[
+    ("blender", ABSENT),
+    ("bowtie2", "only bioconda has it, for command-line tools"),
+    ("chrome", ABSENT),
+    ("cln", ABSENT),
+    ("coinor-symphony", ABSENT),
+    ("cuda", "the packages build for the CPU only"),
+    ("dcraw", ABSENT),
+    ("dotnet10", "no package of the runtime has a fixed series"),
+    ("dotnet8", "no package of the runtime has a fixed series"),
+    ("dotnet9", "no package of the runtime has a fixed series"),
+    ("ggobi", "conda-forge has it for linux-64 only, from 2019"),
+    ("ginac", ABSENT),
+    ("gtkmm2", ABSENT),
+    ("haveged", ABSENT),
+    ("imagej", ABSENT),
+    ("latex", "conda-forge has only a part of TeX Live"),
+    ("libbsd", ABSENT),
+    (
+        "libclang",
+        "a build does not find it without the path of its library",
+    ),
+    (
+        "libmecab",
+        "conda-forge has it for linux-64 only, from 2021, and with no dictionary",
+    ),
+    ("mongodb", "it is a server"),
+    ("mysql", "it is a server"),
+    ("openmpt", ABSENT),
+    ("qgis", "it is an application of the desktop"),
+    ("redland", ABSENT),
+    ("saga", ABSENT),
+    ("saint", ABSENT),
+    ("swftools", ABSENT),
+    (
+        "v8",
+        "conda-forge has it only for an older `icu` than the one of `r-base`",
+    ),
+];
+
+const ABSENT: &str = "conda-forge has no package of it";
 
 fn rules() -> &'static [Rule] {
     RULES.get_or_init(|| {
@@ -176,14 +333,52 @@ pub struct Mapped {
     pub run: Vec<String>,
     pub build: Vec<String>,
     /// The matched rules that have no `conda-forge` counterpart (such as
-    /// `pandoc`), so that the report can name them.
+    /// `cuda`), so that the report can name them.
     pub unmapped: Vec<String>,
 }
 
 impl Mapped {
+    fn add(&mut self, counterpart: &Counterpart, compiled: bool) {
+        let owned = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        self.host.extend(owned(counterpart.host));
+        if compiled {
+            self.host.extend(owned(counterpart.pc));
+        }
+        self.run.extend(owned(counterpart.run));
+        self.build.extend(owned(counterpart.build));
+    }
+
+    /// Add the packages of `libraries`, each one a rule of `COUNTERPARTS`, and return the rules
+    /// whose packages were not here.
+    pub(crate) fn add_libraries(
+        &mut self,
+        libraries: &BTreeSet<&'static str>,
+    ) -> Vec<&'static str> {
+        let mut added = Vec::new();
+        for (rule, counterpart) in COUNTERPARTS {
+            let is_here = |name: &&str| self.host.iter().any(|of| of == name);
+            if libraries.contains(rule) && !counterpart.host.iter().all(is_here) {
+                self.add(counterpart, true);
+                added.push(*rule);
+            }
+        }
+        added
+    }
+
     pub fn needs_rust(&self) -> bool {
         self.build.iter().any(|package| package == RUST_COMPILER)
     }
+}
+
+/// Why no recipe has a package for `rule`, one of `Mapped::unmapped`.
+pub fn reason_unmapped(rule: &str) -> &'static str {
+    let known = NO_COUNTERPART.iter().find(|(name, _)| *name == rule);
+    known.map_or("a noarch package gets no build tool", |(_, reason)| reason)
 }
 
 /// A noarch package has no build tools: a rule that only gives them is
@@ -201,15 +396,7 @@ pub fn map_system_requirements(text: &str, compiled: bool) -> Mapped {
             Some((_, counterpart))
                 if compiled || !counterpart.host.is_empty() || !counterpart.run.is_empty() =>
             {
-                mapped
-                    .host
-                    .extend(counterpart.host.iter().map(|s| s.to_string()));
-                mapped
-                    .run
-                    .extend(counterpart.run.iter().map(|s| s.to_string()));
-                mapped
-                    .build
-                    .extend(counterpart.build.iter().map(|s| s.to_string()));
+                mapped.add(counterpart, compiled);
             }
             _ => mapped.unmapped.push(rule.name.clone()),
         }
@@ -351,12 +538,16 @@ mod tests {
     use super::*;
     use crate::builder::COMPILED_HOST;
     use crate::fetch::{Fetch, HttpFetch};
-    use rattler_conda_types::Version;
+    use rattler_conda_types::{ParseStrictness, Version, VersionSpec};
     use serde::Serialize;
     use std::str::FromStr;
 
     /// The `conda-forge` subdirs that the recipes build for.
     const SUBDIRS: [&str; 2] = ["linux-64", "linux-aarch64"];
+
+    /// The libraries that `conda-forge` has for one platform only. On the other one, the solve of
+    /// the build stops and names the library.
+    const ABSENT_IN: [(&str, &str); 1] = [("linux-aarch64", "quantlib")];
 
     /// The record of `run_exports` for the latest version of each library
     /// that `host` alone lists, by subdir and package. The live test
@@ -373,18 +564,32 @@ mod tests {
         without_run_exports: Vec<String>,
     }
 
+    /// The packages of `pc` that have no library.
+    const WITHOUT_LIBRARY: [&str; 1] = ["xorg-xorgproto"];
+
     /// The libraries that trust their `run_exports` for `run`: the rules
-    /// built with `lib()` and the fixed host set of a compiled recipe.
-    fn libraries_in_host_alone() -> Vec<&'static str> {
-        let mut names: Vec<&'static str> = COUNTERPARTS
+    /// built with `lib()`, each `pc`, and the fixed host set of a compiled recipe.
+    fn libraries_in_host_alone() -> Vec<(&'static str, VersionSpec)> {
+        let mut specs: Vec<&'static str> = COUNTERPARTS
             .iter()
             .filter(|(_, counterpart)| counterpart.exports_run)
             .flat_map(|(_, counterpart)| counterpart.host.iter().copied())
             .chain(COMPILED_HOST)
+            .chain(
+                COUNTERPARTS
+                    .iter()
+                    .flat_map(|(_, of)| of.pc.iter().copied()),
+            )
+            .filter(|spec| !WITHOUT_LIBRARY.contains(spec))
             .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
+        specs.sort_unstable();
+        specs.dedup();
+        let parsed = specs.into_iter().map(|spec| {
+            let (name, version) = spec.split_once(' ').unwrap_or((spec, "*"));
+            let version = VersionSpec::from_str(version, ParseStrictness::Strict);
+            (name, version.expect("the version of a counterpart parses"))
+        });
+        parsed.collect()
     }
 
     /// A build without `run_exports` leaves its library out of `run`, and the
@@ -394,8 +599,12 @@ mod tests {
     fn each_library_in_host_alone_has_run_exports_in_each_build() {
         let record: Record = serde_json::from_str(RECORD_JSON).expect("the record is JSON");
         for subdir in SUBDIRS {
-            for name in libraries_in_host_alone() {
+            for (name, _) in libraries_in_host_alone() {
                 let latest = record.get(subdir).and_then(|packages| packages.get(name));
+                if ABSENT_IN.contains(&(subdir, name)) {
+                    assert_eq!(latest, None, "{subdir} has {name} now");
+                    continue;
+                }
                 let Some(latest) = latest else {
                     panic!(
                         "{subdir}/{name} is not in src/sysreqs/run_exports.json: run `cargo test -p inflexa-r-recipes --lib the_record_of_run_exports_matches_conda_forge -- --ignored`"
@@ -426,7 +635,7 @@ mod tests {
         run_exports: BTreeMap<String, Vec<String>>,
     }
 
-    fn latest(index: &Index, name: &str) -> Option<Latest> {
+    fn latest(index: &Index, name: &str, spec: &VersionSpec) -> Option<Latest> {
         let mut builds: BTreeMap<(Version, String), bool> = BTreeMap::new();
         for (file, entry) in index.packages.iter().chain(&index.packages_conda) {
             let stem = file
@@ -445,6 +654,9 @@ mod tests {
             let Ok(version) = Version::from_str(version) else {
                 continue;
             };
+            if !spec.matches(&version) {
+                continue;
+            }
             let exports = ["weak", "strong"].iter().any(|kind| {
                 entry
                     .run_exports
@@ -489,8 +701,8 @@ mod tests {
                 .expect("the index downloads");
             let index: Index = serde_json::from_slice(&bytes).expect("the index is JSON");
             let packages = record.entry(subdir.to_string()).or_default();
-            for name in libraries_in_host_alone() {
-                if let Some(latest) = latest(&index, name) {
+            for (name, spec) in libraries_in_host_alone() {
+                if let Some(latest) = latest(&index, name, &spec) {
                     packages.insert(name.to_string(), latest);
                 }
             }
@@ -507,6 +719,34 @@ mod tests {
         assert!(!rules().is_empty());
         for rule in rules() {
             assert!(!rule.patterns.is_empty(), "{}", rule.name);
+        }
+    }
+
+    #[test]
+    fn each_rule_has_a_package_or_a_reason() {
+        let is_known = |name: &str| COUNTERPARTS.iter().any(|(rule, _)| *rule == name);
+        for Rule { name, .. } in rules() {
+            let has_reason = NO_COUNTERPART.iter().any(|(rule, _)| rule == name);
+            assert!(is_known(name) != has_reason, "{name}");
+        }
+        for (name, _) in NO_COUNTERPART {
+            assert!(rules().iter().any(|rule| rule.name == *name), "{name}");
+        }
+        for (library, _) in crate::includes::HEADERS {
+            assert!(is_known(library), "{library}");
+        }
+    }
+
+    #[test]
+    fn each_library_of_an_include_exists_on_each_platform() {
+        for (library, _) in crate::includes::HEADERS {
+            let (_, counterpart) = COUNTERPARTS
+                .iter()
+                .find(|(rule, _)| rule == library)
+                .expect("a counterpart");
+            for (subdir, absent) in ABSENT_IN {
+                assert!(!counterpart.host.contains(&absent), "{library}: {subdir}");
+            }
         }
     }
 
@@ -532,6 +772,19 @@ mod tests {
         );
     }
 
+    /// `pkg-config` reads `cairo.pc`, `fontconfig.pc`, and `x11.pc` to the end, and each of them
+    /// names a `.pc` file of a package that no dependency brings.
+    #[test]
+    fn a_library_comes_with_the_pc_files_that_its_own_one_names() {
+        let mapped = map_system_requirements("Poppler Glib interface headers", true);
+        for package in ["poppler", "expat", "freetype", "harfbuzz", "xorg-xorgproto"] {
+            assert!(mapped.host.iter().any(|of| of == package), "{mapped:?}");
+        }
+        assert!(mapped.run.is_empty(), "{mapped:?}");
+        let noarch = map_system_requirements("X11", false);
+        assert_eq!(noarch.host, ["xorg-libx11"], "it compiles nothing");
+    }
+
     /// conda-forge publishes builds of these libraries with no `run_exports`,
     /// thus the recipe lists each in `run` too: `r-magick` did not load
     /// without `imagemagick` in its test environment.
@@ -543,21 +796,21 @@ mod tests {
             ("udunits-2", "udunits2"),
         ] {
             let mapped = map_system_requirements(text, true);
-            assert_eq!(mapped.host, [package], "{text}");
+            assert_eq!(mapped.host[0], package, "{text}");
             assert_eq!(mapped.run, [package], "{text}");
         }
     }
 
     #[test]
     fn a_rule_without_a_counterpart_is_reported() {
-        let mapped = map_system_requirements("perl, GNU make, pandoc (>= 2.8), Quarto", true);
+        let mapped = map_system_requirements("CUDA, GNU make, pandoc (>= 2.8), Quarto", true);
         assert_eq!(mapped.build, ["make"]);
         assert_eq!(
             mapped.run,
             ["pandoc"],
             "as the r-rmarkdown feedstock lists it"
         );
-        assert_eq!(mapped.unmapped, ["perl"]);
+        assert_eq!(mapped.unmapped, ["cuda"]);
     }
 
     #[test]
@@ -580,6 +833,7 @@ mod tests {
         );
         assert_eq!(mapped.run, ["pandoc"]);
         assert_eq!(mapped.unmapped, ["cmake", "rust"]);
+        assert_eq!(map_system_requirements("pari/gp", false).run, ["pari"]);
     }
 
     #[test]

@@ -1644,10 +1644,10 @@ async fn an_archive_that_disagrees_with_the_index_is_refused() {
 #[tokio::test]
 async fn an_unmapped_rule_is_reported_and_a_noarch_recipe_has_no_compiler() {
     let mut fake = mini_index(&[("alpha", "1.0", false), ("beta", "2.0", true)]);
-    // beta is compiled and asks for perl, pandoc, libxml2, and CMake.
+    // beta is compiled and asks for CUDA, pandoc, libxml2, and CMake.
     let bytes = common::tarball_gz(
         "beta",
-        "Package: beta\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: MIT\nSystemRequirements: perl, pandoc (>= 2.8), libxml2, CMake\nNeedsCompilation: yes\nImports: alpha\n",
+        "Package: beta\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: MIT\nSystemRequirements: CUDA, pandoc (>= 2.8), libxml2, CMake\nNeedsCompilation: yes\nImports: alpha\n",
         &[("src/x.c", "int x(void) { return 0; }\n")],
     );
     fake.documents.insert(
@@ -1681,10 +1681,10 @@ async fn an_unmapped_rule_is_reported_and_a_noarch_recipe_has_no_compiler() {
     .expect("generates");
     assert_eq!(
         report.unmapped,
-        BTreeMap::from([("beta".to_string(), vec!["perl".to_string()])])
+        BTreeMap::from([("beta".to_string(), vec!["cuda".to_string()])])
     );
     assert!(report.to_string().contains(
-        "note beta: SystemRequirements matched rules with no conda-forge counterpart: perl"
+        "note beta: SystemRequirements matched rules with no conda-forge counterpart: cuda (the packages build for the CPU only)"
     ));
     let alpha = read(&report, "r-alpha");
     assert!(
@@ -1709,6 +1709,132 @@ async fn an_unmapped_rule_is_reported_and_a_noarch_recipe_has_no_compiler() {
         "{beta}"
     );
     assert_eq!(report.written.iter().filter(|w| w.noarch).count(), 1);
+}
+
+/// `mini_index` with one compiled package `beta` 2.0, whose archive has `files`.
+fn index_with_source(description: &str, files: &[(&str, &str)]) -> FakeFetch {
+    let mut fake = mini_index(&[("beta", "2.0", true)]);
+    let bytes = common::tarball_gz(
+        "beta",
+        &format!(
+            "Package: beta\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: MIT\nNeedsCompilation: yes\n{description}"
+        ),
+        files,
+    );
+    let index = common::packages_text(&[("beta", "2.0", true, &common::md5_hex(&bytes))]);
+    fake.documents.insert(INDEX_URLS[0].to_string(), index);
+    fake.documents.insert(
+        "https://cran.r-project.org/src/contrib/beta_2.0.tar.gz".to_string(),
+        bytes,
+    );
+    fake
+}
+
+/// The `host` section of the recipe of `beta`, and the report.
+async fn host_of_beta(description: &str, files: &[(&str, &str)]) -> (String, String) {
+    let request = GenerateRequest {
+        cran_roots: vec!["beta".to_string()],
+        ..request()
+    };
+    let report = run(&request, &index_with_source(description, files))
+        .await
+        .expect("generates");
+    let recipe = read(&report, "r-beta");
+    let (_, host) = recipe.split_once("  host:\n").expect("a host section");
+    let (host, _) = host.split_once("  run:\n").expect("a run section");
+    (host.to_string(), report.to_string())
+}
+
+/// Spec: "A library that only an include names is in host".
+#[tokio::test]
+async fn a_library_that_only_an_include_names_is_in_host() {
+    let (host, report) = host_of_beta(
+        "SystemRequirements: libcurl\n",
+        &[
+            (
+                "src/a.cpp",
+                "#include <R.h>\n  #  include <fftw3.h>\n#include <curl/curl.h>\n",
+            ),
+            (
+                "src/deep/b.h",
+                "#include \"lzma.h\"\r\n#include <RcppGSL.h>\n",
+            ),
+            ("src/RcppGSL.hpp", ""),
+        ],
+    )
+    .await;
+    assert_eq!(
+        host,
+        "  - r-base ==4.6.2\n  - libcurl\n  - fftw\n  - gsl\n  - xz\n  - zlib\n"
+    );
+    assert!(
+        report.contains("note beta: its source includes headers of libraries that its SystemRequirements do not name, thus its build gets them: fftw3, gsl, liblzma\n"),
+        "{report}"
+    );
+}
+
+/// Spec: "A header that the archive has gives no library".
+#[tokio::test]
+async fn a_header_that_the_archive_has_gives_no_library() {
+    let (host, report) = host_of_beta(
+        "",
+        &[
+            (
+                "src/a.c",
+                "#include <lzma.h>\n#include <gsl/gsl>\n#include <openssl/ssl.h>\n#include <cairo.h>\n",
+            ),
+            ("src/xz/api/lzma.h", ""),
+            ("src/cairo/cairo.h", ""),
+            ("src/include/openssl/evp.h", ""),
+        ],
+    )
+    .await;
+    assert_eq!(host, "  - r-base ==4.6.2\n  - zlib\n");
+    assert!(!report.contains("includes headers"), "{report}");
+}
+
+/// A certificate is no copy of OpenSSL.
+#[tokio::test]
+async fn a_file_that_is_no_header_does_not_hide_a_library() {
+    let (host, _) = host_of_beta(
+        "",
+        &[
+            (
+                "src/a.c",
+                "#include <openssl/ssl.h>\n#include <X11/Xft/Xft.h>\n",
+            ),
+            ("inst/openssl/cert.pem", ""),
+            ("src/myX11/a.h", ""),
+        ],
+    )
+    .await;
+    assert_eq!(
+        host,
+        "  - r-base ==4.6.2\n  - openssl\n  - xorg-libx11\n  - xorg-xorgproto\n  - xorg-libxft\n  - expat\n  - freetype\n  - zlib\n"
+    );
+}
+
+/// Spec: "Only an include of a C or C++ file of src counts".
+#[tokio::test]
+async fn only_an_include_of_a_c_file_of_src_counts() {
+    let (host, _) = host_of_beta(
+        "",
+        &[
+            ("src/a.c", "// #include <png.h>\nint x; /* fftw3.h */\n"),
+            ("src/configure", "#include <png.h>\n"),
+            ("tests/b.c", "#include <png.h>\n"),
+        ],
+    )
+    .await;
+    assert_eq!(host, "  - r-base ==4.6.2\n  - zlib\n");
+}
+
+#[tokio::test]
+async fn the_scan_reads_only_the_start_of_a_file() {
+    let filler = "int x;\n".repeat(4 * 1024 * 1024 / 7);
+    let source = format!("#include <png.h>\n{filler}#include <lzma.h>\n");
+    let (host, _) = host_of_beta("", &[("src/a.c", &source)]).await;
+    assert_eq!(host, "  - r-base ==4.6.2\n  - libpng\n  - zlib\n");
 }
 
 /// No roots is a usage error that reaches no network.

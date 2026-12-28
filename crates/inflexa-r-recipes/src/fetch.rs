@@ -18,6 +18,7 @@ use tar::Archive;
 use url::Url;
 
 use crate::error::RecipeError;
+use crate::includes::Includes;
 use crate::resolve::Origin;
 
 /// A `PACKAGES.gz` index, compressed and expanded. CRAN: 1.9 MiB compressed,
@@ -549,6 +550,8 @@ pub struct TarballFacts {
     pub description: Vec<u8>,
     /// Whether the package directory has a `src` entry, of any type.
     pub has_src: bool,
+    /// The rules of the system libraries whose headers `src` includes and the archive does not have.
+    pub libraries: BTreeSet<&'static str>,
 }
 
 /// Read a stream once and hash it with SHA-256 and MD5 in one pass.
@@ -586,7 +589,11 @@ fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballF
     )
     .map_err(from_refusal)?;
     file.rewind().map_err(from_io)?;
-    let (description, has_src) = scan_entries(Archive::new(expanded(&file, max_expanded)))?;
+    let Scanned {
+        description,
+        has_src,
+        libraries,
+    } = scan_entries(Archive::new(expanded(&file, max_expanded)))?;
     let description =
         description.ok_or_else(|| FetchError::Api("no DESCRIPTION in the archive".to_string()))?;
     Ok(TarballFacts {
@@ -594,6 +601,7 @@ fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballF
         md5: hex::encode(md5),
         description,
         has_src,
+        libraries,
     })
 }
 
@@ -629,23 +637,37 @@ fn package_path(path: &Path) -> Option<String> {
     (parts.len() > 1).then(|| parts[1..].join("/"))
 }
 
-/// The `DESCRIPTION` of an archive stream, from a regular file only, and
-/// whether the package has a `src` entry of any type.
-fn scan_entries(mut archive: Archive<impl Read>) -> FetchResult<(Option<Vec<u8>>, bool)> {
+struct Scanned {
+    /// From a regular file only.
+    description: Option<Vec<u8>>,
+    has_src: bool,
+    libraries: BTreeSet<&'static str>,
+}
+
+fn scan_entries(mut archive: Archive<impl Read>) -> FetchResult<Scanned> {
     let mut description = None;
     let mut has_src = false;
+    let mut includes = Includes::default();
     for entry in archive.entries().map_err(from_io)? {
         let mut entry = entry.map_err(from_io)?;
         let Some(path) = package_path(&entry.path().map_err(from_io)?) else {
             continue;
         };
-        if path == "DESCRIPTION" && entry.header().entry_type().is_file() {
+        has_src |= path == "src" || path.starts_with("src/");
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        if path == "DESCRIPTION" {
             description = Some(read_bounded(&mut entry, MAX_DOCUMENT_BYTES)?);
-        } else if path == "src" || path.starts_with("src/") {
-            has_src = true;
+        } else {
+            includes.read(&path, &mut entry).map_err(from_io)?;
         }
     }
-    Ok((description, has_src))
+    Ok(Scanned {
+        description,
+        has_src,
+        libraries: includes.libraries(),
+    })
 }
 
 /// The names and versions that a channel has, by subdir, from its
