@@ -6,6 +6,7 @@ pub mod conda_names;
 pub mod corrections;
 pub mod dag_common;
 pub mod dag_plan;
+pub mod defects;
 pub mod image_sources;
 pub mod license_texts;
 pub mod lock;
