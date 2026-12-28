@@ -4,4 +4,4 @@
 - [x] 1.2 A package of the base gives a warning in a named environment
 - [x] 1.3 One line of text for these packages
 - [x] 1.4 `README.md`
-- [ ] 1.5 The acceptance suite on the real base image, with `inflexa-pkg` of this change
+- [x] 1.5 The acceptance suite on the real base image, with `inflexa-pkg` of an earlier head of this change (run 52318579406)

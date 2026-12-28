@@ -48,7 +48,7 @@
 - **THEN** `check` exits `1`, and the result has the outcome `failed` with that package
 
 #### Scenario: A dependency replaces a file of the base
-- **WHEN** a dependency has a program or a module that a package of the base also has, and this target does not load
+- **WHEN** a dependency that the base does not have has a program or a module that a package of the base also has, and this target does not load
 - **THEN** in `default` and `tools`, `check` exits `1`, and the result has the outcome `failed` with the target. In a named environment, `check` exits `0`, and `warnings` has one entry with the two packages, which has a line of its own
 
 #### Scenario: An interpreter does not start
