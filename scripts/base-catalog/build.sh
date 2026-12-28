@@ -136,7 +136,7 @@ docker run --rm \
       local line="$1" sha256 url directory wheel
       read -r sha256 url directory <<<"${line}"
       wheel="/work/${directory}.whl"
-      curl --proto "=https" --fail --silent --show-error --location --retry 3 --output "${wheel}" "${url}" ||
+      curl --proto "=https" --fail --silent --show-error --location --retry 3 --retry-all-errors --output "${wheel}" "${url}" ||
         { echo "cannot download ${directory} over HTTPS: ${url}" >&2; return 1; }
       if ! echo "${sha256}  ${wheel}" | sha256sum --check --quiet; then
         echo "sha256 of ${directory} does not match the lockfile" >&2
