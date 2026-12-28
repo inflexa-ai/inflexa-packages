@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: The generator knows each license text with one clear meaning
-The tables of R license forms SHALL have the spellings of authors that name one license and its versions, for example `CC BY 4.0`, `GNU GPLv3`, `GPL3`, `GPL >= 2.0`, `LGPL (>= 2.0, < 3)`, and `Apache-2.0 or MIT`. An SPDX expression that a table gives SHALL be a known text too. A range that starts between two versions SHALL start at the next version that exists. A text that differs from a known text in more than white space SHALL fail the run, and a license that forbids commercial use SHALL fail the run.
+Only the tables of R license forms SHALL decide which text names which license. They SHALL have frequent spellings of authors with one clear meaning, for example `CC BY 4.0`, `GNU GPLv3`, `GPL3`, `GPL >= 2.0`, `LGPL (>= 2.0, < 3)`, and `Apache-2.0 or MIT`. An SPDX expression that a table gives SHALL be a known text too. A range that starts between two versions SHALL start at the next version that exists. A text that differs from a known text in more than white space SHALL fail the run, and a license that forbids commercial use SHALL fail the run.
 
 #### Scenario: A clear license text maps to SPDX
 - **WHEN** a `DESCRIPTION` has `License: CC BY 4.0`, `License: GNU GPLv3`, `License: GPL3`, or `License: Apache-2.0 or MIT`
