@@ -54,7 +54,7 @@ If `conda-forge` has the version of CRAN or Bioconductor for the R of the base, 
 
 The script asks no question. With `--json`, stdout holds the JSON result of the last step. Set `GITHUB_TOKEN` to prevent the rate limit of the GitHub API. Only the step that writes the recipes gets the token. A build script has the network and the proxy variables, thus a proxy address must not hold a password. The last check loads the new packages with no network. It finds a broken package, but it does not show that a package is safe. When a requested package, a package that the install built, a package of the Inflexa channel, or a package of the base does not load, the install stops and the project does not change. This is also true when such a package shares the module or the program with a dependency. When only a dependency does not load, the install continues and prints a warning of one line with the package and the cause.
 
-A build has one job of `make` for each core, but not more than one for each 3 GiB of free memory, after 1 GiB for the other tools. Thus a machine with 8 GiB has one or two jobs. Set `CPU_COUNT` to give another number, for example when two installs run at the same time. With too many jobs for the memory, a build can run for hours. If a build with more than one job fails, the script builds the package again with one job. This needs a provisioner image with an `inflexa-pkg` later than 0.4.0.
+A build has one job of `make` for each core, but not more than one for each 3 GiB of free memory, after 1 GiB for the other tools. Thus a machine with 8 GiB has one or two jobs. Set `CPU_COUNT` to give another number, for example when two installs run at the same time. With too many jobs for the memory, a build can run for hours. If a build with more than one job fails, the script builds the package again with one job.
 
 If an install only adds packages, the last check makes only the new packages. Docker shows them on top of `base-env/` of the base image as one `/opt/env`. If the install changes or removes a package of the base, or if Docker cannot make this mount, the script prints one line with the reason, and makes the complete environment. The two ways give the same result, but the complete environment takes longer.
 
@@ -68,7 +68,7 @@ A `hint:` of a conflict names a section of `project.toml`. The requests of the s
 | `[envs.<name>.dependencies]` | `--env <name> --conda` |
 | `[envs.<name>.pypi-dependencies]` | `--env <name> --pypi` |
 
-The two images and the base catalog must be from the same release, and `inflexa-pkg` of that release must have the subcommand `install`. The default images are the ones that `scripts/project-install/images.sh` pins. Give other images with `--provisioner-image` and `--runtime-image`. The default images are from a release, thus they can refuse a flag of this README that is newer, for example `--remove`.
+The two images and the base catalog must be from the same release, and `inflexa-pkg` of that release must have the subcommand `install`. The default images are the ones that `scripts/project-install/images.sh` pins. Give other images with `--provisioner-image` and `--runtime-image`. The default images have a release of `inflexa-pkg`, thus they can refuse a flag of this README that is newer.
 
 Limits, with the way out of each one:
 

@@ -267,19 +267,24 @@ fn the_workflow_has_no_trigger_of_a_pull_request_and_no_secret() {
 fn the_install_of_a_user_takes_the_pinned_images_that_the_suite_names() {
     let read = |rel: &str| fs::read_to_string(scripts().join("..").join(rel)).expect("script");
     let install = read("project-install.sh");
-    for image in ["PROVISIONER", "RUNTIME"] {
+    let is_hex = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let commits = ["PROVISIONER", "RUNTIME"].map(|image| {
         let name = image.to_lowercase();
         let default = format!("{name}_image=\"${{PROJECT_{image}_IMAGE}}\"");
         assert!(install.contains(&default), "{default}");
         let images = read("project-install/images.sh");
-        let start = format!("readonly PROJECT_{image}_IMAGE=\"ghcr.io/inflexa-ai/{name}");
-        let line = images
+        let start = format!("readonly PROJECT_{image}_IMAGE=\"ghcr.io/inflexa-ai/{name}:");
+        let pin = images
             .lines()
-            .find(|line| line.starts_with(&start))
+            .find_map(|line| line.strip_prefix(&start)?.strip_suffix('"'))
             .expect("pin");
-        let (_, digest) = line.split_once("@sha256:").expect("digest");
-        assert_eq!(digest.trim_end_matches('"').len(), 64, "{line}");
-    }
+        let (commit, digest) = pin.split_once("@sha256:").expect("digest");
+        assert!(is_hex(commit, 40) && is_hex(digest, 64), "{pin}");
+        commit.to_owned()
+    });
+    assert_eq!(commits[0], commits[1], "the two images are of one commit");
 }
 
 /// conda-forge has some of the packages too, and it must not hide an absent one.
