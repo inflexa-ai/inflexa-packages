@@ -19,6 +19,8 @@ Defines `inflexa-pkg solve`, which reads a base lockfile in `pixi.lock` format a
 ### Requirement: Tier 2 drops conflicting unused catalog packages and reports them
 When a requested package conflicts with one or more unused catalog packages from the base lockfile, `inflexa-pkg solve` SHALL drop only the conflicting unused catalog packages, report each dropped package name, and produce an ABI-consistent `project.lock` keeping non-conflicting catalog packages intact.
 
+The requirement `A request that drops more than 20 R packages stops` limits the drops, and the requirement `A request that needs another version of R stops` keeps the version of `r-base`.
+
 For each dropped package, the report SHALL give its version in the base lockfile, a `reason`, and `needed_by`:
 - `reason` SHALL be the derivation that the solver gives, as it gives it, for the dropped package with the requirements of `needed_by`.
 - `needed_by` SHALL be a minimal set of the direct requirements of the solve (the project requirements of the same environment and ecosystem, then the kept catalog packages) that cannot solve with the dropped package. Minimal means that each proper subset solves with the dropped package. Each entry SHALL name the requirement and its source (`project` or `base.lock`). For a dropped PyPI package, `needed_by` SHALL also hold the conda requests of the requirement of the conda request that changes a wheel.
@@ -60,10 +62,10 @@ When a single-process request in `project.toml` is unsatisfiable even after drop
 The conflict SHALL give:
 - `chain`: a minimal set of the project requirements of the failed environment and ecosystem that cannot solve together, sorted by name, each with the source `project`. When the final solve after Tier 2 fails, the chain can also hold kept catalog packages with the source `base.lock`. Minimal means that each proper subset solves when each requested package comes from the channel that the requests of the project select. A request of the chain can still fail in a project of its own.
 - `reason`: the derivation that the solver gives for that minimal set, as it gives it. When the chain is one PyPI request, and a conda package of the same solve gives this Python package in a version that the request does not permit, a last line SHALL name the conda package and the version that this solve has, and SHALL say that no wheel replaces a conda package. The reason of a conda conflict SHALL have no such line.
-- `suggestion`: `relax-pin` when a requirement of the chain pins one exact version, else `replace-or-remove` when exactly one requirement of the chain has the source `project`, alone or with `base.lock` requirements, else `named-environment` when the chain holds two or more requirements, else null.
+- `suggestion`: `relax-pin` when a request of the project in the chain pins one exact version, else `replace-or-remove` when exactly one requirement of the chain has the source `project`, alone or with `base.lock` requirements, else `named-environment` when the chain holds two or more requirements, else null.
 - `hint`: one sentence that names a request and the section of `project.toml` for it, or null.
 
-A hint is never false, because `solve` ran it. The chain and the reason help a person, and they carry no such promise. Each hint SHALL come only from a complete solve with the request in the section that the hint names, for each platform. That solve SHALL have the same input as a solve of a `project.toml` with the request in that section, also the order of the requests. When that solve fails for any reason, the hint SHALL be null, and the conflict and its exit code SHALL stay.
+A hint is never false, because `solve` ran it. The chain and the reason help a person, and they carry no such promise. Each hint SHALL come only from a complete solve with the request in the section that the hint names, for each platform. That solve SHALL have the same input as a solve of a `project.toml` with the request in that section, also the order of the requests. The trial of a PyPI request in the requirement `A request that needs another version of R stops` is the one exception: it can have another order, because it permits no drop, and the order cannot decide if a solution without a drop exists. When that solve fails for any reason, the hint SHALL be null, and the conflict and its exit code SHALL stay.
   1. When the chain of a conda conflict has one request of the project, and `tools` solves with that request beside its other requests, the hint SHALL name `[tools.dependencies]`. A package that depends on `python` or `python_abi` SHALL not get this hint.
   2. When the chain of a PyPI conflict has one request of the project, and the environment solves with the request in its conda section, the hint SHALL name `[dependencies]` (`[envs.<name>.dependencies]` in a named environment, with quotation marks around a name that has a dot). The conda request SHALL name the conda package of the base that gives the Python package, or, when the base of no platform has one, the conda package with the name of the PyPI package. Conda SHALL give the same Python package in that solve. The requirement `A Python package comes from conda or from PyPI, and never from the two` states which Python packages a conda package gives. When the base has no such package, that solve SHALL drop no package of the base, and the hint SHALL not say that conda gives the requested project. A PyPI request with extras SHALL get no such hint.
   3. When the chain has two or more requests of the project, and an environment with only one of them solves, the hint SHALL name that request and `[envs.<name>.dependencies]` or `[envs.<name>.pypi-dependencies]`. An exact pin SHALL come before another request, then the order of the chain SHALL decide. `solve` SHALL try at most four requests. A conflict of `tools` SHALL not get this hint.
@@ -72,7 +74,7 @@ When the query for the other versions of the requested packages fails, `chain` S
 
 The text on stderr SHALL end with the hint when it is not null.
 
-The conflict of a request that changes `openblas` to its OpenMP build has its own rules for `chain`, `reason`, `suggestion`, and `hint`.
+The conflict of a request that changes `openblas` to its OpenMP build has its own rules for `chain`, `reason`, `suggestion`, and `hint`. The requirements `A request that needs another version of R stops` and `A request that drops more than 20 R packages stops` give more rules for `chain`, `reason`, and `hint` of their conflicts.
 
 When the `tools` environment resolves an R package, the conflict SHALL name the R package and its version in `reason`, give an empty `chain`, give the suggestion null, and give the hint null.
 
@@ -498,3 +500,89 @@ When the major version of `to` is lower than the one of `from`, the entry in `mo
 #### Scenario: A lower minor version gives no warning
 - **WHEN** a request moves a package from `1.43.117` to `1.27.59`
 - **THEN** `warning` is null, and stderr has no warning
+
+### Requirement: A request that needs another version of R stops
+When a package of the base needs `r-base`, and `inflexa-pkg solve` cannot keep each package of the base, `solve` SHALL NOT change the version of `r-base`. The version counts, and not the build. This applies to `default` and to each named environment. When the conda requests solve, but not together with the version of `r-base` in the base, `solve` SHALL fail with exit code `3` and the outcome `conflict`, and SHALL write no lock. The count of the solves for this conflict SHALL NOT depend on the count of the R packages in the base.
+
+`chain` SHALL hold a minimal set of the requests that cannot solve with that version, and `r-base` with `==<version>` and the source `base.lock`. When the query for the other versions of the requested packages fails, `chain` SHALL hold each request and `r-base`, and `reason` SHALL say that the chain is not minimal. The last line of `reason` SHALL name the version of R in the base, and SHALL say that `solve` drops no package for another version of R.
+
+When the chain has one request of the project, and its conda package gives a Python package, the hint SHALL name that Python package and the section for PyPI requests of the environment. The Python package SHALL be the one of the conda record that the requests of the project get when they solve without the base, and not of another version or of another channel. This hint SHALL come only from a complete solve of the environment with the request in that section, for each platform, that drops no package of the base. When that solve fails, or the request has no form in PyPI, the hint SHALL be null. Else the rules of Tier 4 decide the hint. A request for an R package SHALL get no hint for `tools`, because `tools` refuses each R package.
+
+When the requests solve with the R of the base, Tier 2 SHALL drop each package that needs another version of R, and `r-base` SHALL keep its version.
+
+When no package of the base needs `r-base`, and when `solve` keeps each package of the base, a solve SHALL move `r-base` as each other package.
+
+#### Scenario: A request for another version of R stops
+- **WHEN** the base has `r-base` 4.6.2 and some hundred packages that need it, a channel has `r-base` 4.5.3, and `[dependencies]` requests `r-base <4.6`
+- **THEN** `solve --json` exits `3`, `chain` holds `r-base <4.6` from the project and `r-base ==4.6.2` from `base.lock`, `suggestion` is `replace-or-remove`, `hint` is null, and no lock exists
+
+#### Scenario: A package that needs another version of R names PyPI
+- **WHEN** the same base gets the request `forecast`, whose conda package needs `r-base <4.6`, and PyPI has a wheel `forecast`
+- **THEN** `solve --json` exits `3`, `chain` holds `forecast` and `r-base ==4.6.2`, `reason` names R 4.6.2, and `hint` names `forecast` and `[pypi-dependencies]`
+
+#### Scenario: Two requests need another version of R together
+- **WHEN** the requests `left` and `right` each solve with the R of the base, and they solve together only with another version of R
+- **THEN** `chain` holds the two requests and `r-base ==4.6.2`, `suggestion` is `named-environment`, and `hint` names one of them and `[envs.<name>.dependencies]`
+
+#### Scenario: PyPI does not have the package
+- **WHEN** the same request has no usable wheel on PyPI
+- **THEN** `solve --json` exits `3`, and `hint` is null
+
+#### Scenario: The hint has the Python package of the record that conda takes
+- **WHEN** an older version of the request gives the Python package `old-name`, and the version that conda takes gives `new-name`
+- **THEN** `hint` names `new-name`
+- **WHEN** the package of the request in the first channel is no Python package, and a later channel has a Python package with the same name
+- **THEN** `hint` is null
+
+#### Scenario: A named environment also stops
+- **WHEN** `[envs.fc.dependencies]` requests `forecast`
+- **THEN** `solve --json` exits `3`, and `hint` names `[envs.fc.pypi-dependencies]`
+
+#### Scenario: The count of the solves does not grow
+- **WHEN** two bases have a different count of R packages, and each one gets the request `r-base <4.6`
+- **THEN** the two conflicts need the same count of solves, and each one ends in less than 60 seconds
+
+#### Scenario: A library does not stay in place of R
+- **WHEN** a request makes the library `aaa` of the base conflict with `r-base` 4.6.2, and the request solves with that `r-base`
+- **THEN** `solve` drops `aaa`, and keeps `r-base` 4.6.2 and each R package
+
+#### Scenario: A base without R packages moves R
+- **WHEN** no package of the base needs `r-base`, and `[dependencies]` requests `r-base <4.6`
+- **THEN** `solve` succeeds, and `moved` has `r-base`
+
+#### Scenario: Each R package moves with R
+- **WHEN** the channel has each R package of the base for `r-base` 4.6.3, and a request needs `r-base >=4.6.3`
+- **THEN** `solve` succeeds, `moved` has `r-base`, and `dropped` is empty
+
+### Requirement: A request that drops more than 20 R packages stops
+An R package of the base is a package of the base with `r-base` in its `depends`. When Tier 2 must drop more than 20 R packages of the base from one environment on one platform, `inflexa-pkg solve` SHALL fail with exit code `3` and the outcome `conflict`, and SHALL write no lock. The count SHALL be the count of the R packages that Tier 2 without this limit drops. It SHALL NOT depend on time, on the machine, or on the count of the solves. A drop of a package that is no R package SHALL NOT count.
+
+`chain` SHALL hold a minimal set of the requests and of the kept packages of the base that cannot solve with one of these R packages, and that R package. A line after the derivation in `reason` SHALL give the limit, and SHALL name more than 20 R packages that must leave. `reason` SHALL name no flag of `install`. When the query for the other versions of the requested packages fails, `chain` SHALL hold each request and the packages of the base of one set that cannot solve with them, and `reason` SHALL say that the chain is not minimal. The rules for `hint` are the ones of `A request that needs another version of R stops`.
+
+This is an exception to the rule that a request that solves keeps its result: a request that solves only with more than 20 such drops is a conflict, for example `r-terra`, `r-stars`, `r-lwgeom`, and `r-sf` from conda-forge.
+
+The requirements of the base SHALL only select the R package that `solve` tries next. Only a solve decides that a package must leave.
+
+#### Scenario: The limit is exact
+- **WHEN** a request makes 20 R packages of the base leave, and another base has 21 of them
+- **THEN** the first `solve` succeeds with 20 entries in `dropped`, and the second one gives a conflict whose `reason` names the 21 R packages
+
+#### Scenario: The chain names the request that causes the drops
+- **WHEN** the base has `lib` 1 and more than 20 R packages that need `lib <3`, `atool` solves with `lib` 2, and `[dependencies]` requests `atool` and `lib >=3`
+- **THEN** `solve --json` exits `3`, `chain` holds `lib >=3` and one of the R packages, `hint` does not name `atool`, and no lock exists
+
+#### Scenario: `solve` names no command for an R package
+- **WHEN** the request `r-new` of `[dependencies]` needs the drop of more than 20 R packages
+- **THEN** the last line of `reason` names R packages that must leave, `reason` names no flag, and `hint` is null
+
+#### Scenario: A failed query keeps a chain that cannot solve
+- **WHEN** a request makes more than 20 R packages leave only because the library `aaa` of the base stays, and the query for the other versions of the request fails
+- **THEN** `chain` holds each request, `aaa`, and one of the R packages
+
+#### Scenario: An R package that leaves takes the ones that need it
+- **WHEN** a request makes one R package leave, and more than 20 other R packages need that package
+- **THEN** `solve` stops, and the count of the solves is exactly the count that the test states
+
+#### Scenario: An R package that needs a dropped one can stay
+- **WHEN** a request makes one R package leave, and the channel has older versions of some R packages, which do not need it
+- **THEN** `solve` succeeds, drops only that package, and moves the other ones to the older versions
