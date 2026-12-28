@@ -30,6 +30,8 @@ pub struct LiveChannelIndex {
     /// The highest build number of each version, by subdir and name.
     pub versions: BTreeMap<String, BTreeMap<String, BTreeMap<Version, u64>>>,
     pub files: BTreeMap<String, BTreeMap<String, LiveArchiveRecord>>,
+    /// `<subdir>/<file>` of each defective build. The channel has the file, and `files` can be without it.
+    pub marked: BTreeSet<String>,
 }
 
 impl LiveChannelIndex {
@@ -173,6 +175,10 @@ pub fn index_subdir_repodata(
     subdir: &str,
     repodata: &RepoData,
 ) -> Result<()> {
+    let marked = repodata.removed.iter().map(|file| file.to_file_name());
+    index
+        .marked
+        .extend(marked.map(|file| format!("{subdir}/{file}")));
     let versions_sd = index.versions.entry(subdir.to_string()).or_default();
     let files_sd = index.files.entry(subdir.to_string()).or_default();
 
