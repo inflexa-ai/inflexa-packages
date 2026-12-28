@@ -525,7 +525,6 @@ pub fn override_for(r_package: &str) -> Option<Override> {
         "v8" => Some(v8_override()),
         "arrow" => Some(arrow_override()),
         "azimuth" => Some(at_first_use(include_str!("sysreqs/azimuth.patch"))),
-        "infercnv" => Some(at_first_use(include_str!("sysreqs/infercnv.patch"))),
         "preprocesscore" => Some(preprocess_core_override()),
         "processx" => Some(at_first_use(include_str!("sysreqs/processx.patch"))),
         "rcppparallel" => Some(at_first_use(include_str!("sysreqs/rcppparallel.patch"))),
@@ -872,5 +871,37 @@ mod tests {
             "the override keys on the lowercase name"
         );
         assert!(override_for("Rcpp").is_none());
+    }
+
+    #[test]
+    fn each_patch_belongs_to_a_package_of_the_catalog() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lock = std::fs::read_to_string(root.join("../../r-lock.json")).expect("r-lock.json");
+        let lock: serde_json::Value = serde_json::from_str(&lock).expect("JSON");
+        let names: Vec<String> = lock["packages"]
+            .as_array()
+            .expect("packages")
+            .iter()
+            .map(|row| row["name"].as_str().expect("name").to_ascii_lowercase())
+            .collect();
+        let mut patches = 0;
+        for file in std::fs::read_dir(root.join("src/sysreqs")).expect("src/sysreqs") {
+            let file = file
+                .expect("file")
+                .file_name()
+                .into_string()
+                .expect("UTF-8");
+            let Some(package) = file.strip_suffix(".patch") else {
+                continue;
+            };
+            assert!(
+                names.iter().any(|name| name == package),
+                "r-lock.json has no {package}"
+            );
+            let patch = override_for(package).and_then(|override_| override_.patch);
+            assert!(patch.is_some(), "no override uses {file}");
+            patches += 1;
+        }
+        assert!(patches > 0);
     }
 }
