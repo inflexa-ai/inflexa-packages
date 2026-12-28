@@ -213,7 +213,7 @@ For the R package `V8`, the generator SHALL add the static `libv8` archive of `j
 - **THEN** the recipe of `r-v8` has the V8 source with its `sha256`, the two conditional static archive sources with their sha256 values and `target_directory: .deps`, `export V8_PKG_LIBS="-L$PWD/.deps/lib -lv8_monolith"` in `build.script`, `DOWNLOAD_STATIC_LIBV8` absent, and no `libv8` and no `icu` in `host` or `run`
 
 ### Requirement: The generator skips the packages that the channel already has
-When a channel is configured, the generator SHALL query its `noarch`, `linux-64`, and `linux-aarch64` repodata and skip a package whose name and version the channel has in `noarch`, or in each of `linux-64` and `linux-aarch64`. The generator SHALL compare the versions as conda versions, not as text. HTTP 404 of a subdir is an empty subdir. An error of the channel SHALL name the channel by its origin, or as `file channel`, and SHALL not show its path or its query.
+When a channel is configured, the generator SHALL query its `noarch`, `linux-64`, and `linux-aarch64` repodata and skip a package whose name and version the channel has in `noarch`, or in each of `linux-64` and `linux-aarch64`. The generator SHALL compare the versions as conda versions, not as text. With `--corrections <corrections.toml>`, the recipe of a package SHALL have the build number of its row, or 0 without a row for this version. Then the generator SHALL skip the package only when each of these places has this build number, and SHALL fail and name the package and the two numbers when a subdir has a higher one. Without `--corrections`, a recipe SHALL have the build number 0, and each build number of the channel SHALL be sufficient for a skip. HTTP 404 of a subdir is an empty subdir. An error of the channel SHALL name the channel by its origin, or as `file channel`, and SHALL not show its path or its query.
 
 #### Scenario: The channel versions compare as values
 - **WHEN** the channel has `r-alpha 5.6` in `noarch` and the closure needs `alpha 5-6`
@@ -254,6 +254,18 @@ When a channel is configured, the generator SHALL query its `noarch`, `linux-64`
 #### Scenario: Too many `Remotes:` entries fail the run
 - **WHEN** the GitHub packages of the closure name more than 1000 `Remotes:` entries
 - **THEN** the generator fails with exit code `2`, names the count and the limit, and reads no repository
+
+#### Scenario: Only the corrected package builds again
+- **WHEN** the channel has each package of the lock with the build number 0, and `corrections.toml` has a row with the build number 1 for one of them
+- **THEN** only this package gets a recipe, with the build number 1
+
+#### Scenario: A row that is gone
+- **WHEN** the channel has the build number 1 of a package on one platform or more, and `corrections.toml` has no row for it
+- **THEN** the generator fails and names the package, its version, and the two numbers
+
+#### Scenario: A run without the corrections
+- **WHEN** the channel has the build numbers 0 and 1 of a version, and the generator runs without `--corrections`
+- **THEN** no recipe is written for the package
 
 ### Requirement: The command accepts roots next to the catalog
 `inflexa-r-recipes generate` SHALL accept `--sources` together with `--lock` for the catalog, or ad hoc roots with an optional `--lock`: repeatable `--cran`, `--bioc`, and `--github owner/repo[/subdir][@ref]` roots, an optional `--channel` (an `https`, `http`, or `file` URL with no user name and no password), and `--out` (the default `recipes`). A `--cran` or `--bioc` root SHALL be a valid R package name. A `--github` repository SHALL obey the rule of the catalog for a GitHub repository, and a `--github` ref SHALL have segments of letters, digits, `-`, `_`, and `.`, with no segment that is empty, `.`, or `..`. The same rule SHALL hold for the ref of a `Remotes:` entry and for the `default_branch` of the API. A `--cran` root that the CRAN index lacks and that has no locked version in the run falls back to the newest archive of `https://cran.r-project.org/src/contrib/Archive/<name>/`. A `--github` ref that is not a commit SHALL resolve to the commit through the GitHub API, a root without a ref SHALL resolve through the default branch, and the recipe pins that commit. When `tag` is set on a new or changed `[[github]]` entry, `lock` SHALL make sure that `refs/tags/<tag>` resolves to `commit`. The usage errors of `--channel` SHALL not echo the URL. One function SHALL validate each argument, compare the names of the index roots with each other, and then make the `--out` directory, before the run reads the network: a run with no root or with an invalid argument SHALL fail with exit code `2` before it reads an index, and a `--out` that cannot be made SHALL fail with exit code `1` before it reads an index.
