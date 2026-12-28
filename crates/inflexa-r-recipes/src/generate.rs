@@ -29,7 +29,7 @@ use crate::recipe::{Recipe, SolverRequirements};
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
-use crate::sysreqs::{Mapped, PATCH_FILE, map_system_requirements};
+use crate::sysreqs::{Mapped, Patch, map_system_requirements};
 use inflexa_catalog::r_sources::is_valid_r_name;
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
@@ -933,7 +933,7 @@ async fn generate_package(
                 known,
             )? {
                 None => {
-                    patches.push(PATCH_FILE.to_string());
+                    patches.push(patch.file.to_string());
                     Some(patch)
                 }
                 Some(note) => {
@@ -984,7 +984,7 @@ async fn generate_package(
         .map(|Copied { files, .. }| files)
         .unwrap_or_default();
     if let Some(patch) = patch {
-        files.insert(PATCH_FILE.to_string(), patch.as_bytes().to_vec());
+        files.insert(patch.file.to_string(), patch.text.as_bytes().to_vec());
     }
     Ok(Outcome::Built(Box::new(Built {
         conda_name,
@@ -1008,7 +1008,7 @@ fn patch_refusal(
     package: &crate::resolve::Package,
     archive: Option<&Path>,
     copied: Option<&Copied>,
-    patch: &str,
+    patch: Patch,
     known: Known<'_>,
 ) -> Result<Option<String>> {
     let is_ad_hoc = matches!(known, Known::AdHoc(_));
@@ -1024,12 +1024,13 @@ fn patch_refusal(
     };
     if !is_ad_hoc {
         return Err(RecipeError::source(format!(
-            "{}: {PATCH_FILE} of the generator: {refusal}",
-            package.name
+            "{}: {} of the generator: {refusal}",
+            package.name, patch.file
         )));
     }
     Ok(Some(format!(
-        "the package installs without the patch {PATCH_FILE} of the catalog: {refusal}. An object of the package can hold a path of the build that does not exist"
+        "the package installs without the patch {} of the catalog: {refusal}. {}",
+        patch.file, patch.without
     )))
 }
 
@@ -1038,11 +1039,11 @@ fn applies(
     package: &crate::resolve::Package,
     archive: &Path,
     copied: Option<&Copied>,
-    patch: &str,
+    patch: Patch,
 ) -> std::result::Result<(), String> {
     let mut tree = SourceTree::unpack(archive, &package.name)?;
     if let Some(Copied { patches, files }) = copied {
-        if files.contains_key(PATCH_FILE) {
+        if files.contains_key(patch.file) {
             return Err("the published recipe has a file with this name".to_string());
         }
         for file in patches {
@@ -1050,7 +1051,7 @@ fn applies(
             tree.apply(published.ok_or_else(|| format!("there is no patch file {file}"))?)?;
         }
     }
-    tree.apply(patch.as_bytes())
+    tree.apply(patch.text.as_bytes())
 }
 
 async fn take_published(
