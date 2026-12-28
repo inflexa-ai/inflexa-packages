@@ -135,19 +135,21 @@ impl IndexEntry {
     }
 }
 
-/// A text with CRLF line endings, as Windows-authored `DESCRIPTION` files
-/// have, in the LF form that the format library reads.
-fn lf_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("\r\n") {
-        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
+/// The text in the form that the format library reads: LF line endings, and
+/// each line of white space empty. `read.dcf` of R ends a record at such a
+/// line, and Debian control format reads it as a continuation line.
+fn normal_lines(text: &str) -> String {
+    text.lines()
+        .flat_map(|line| {
+            let blank = line.bytes().all(|b| matches!(b, b' ' | b'\t'));
+            [if blank { "" } else { line }, "\n"]
+        })
+        .collect()
 }
 
 /// Parse a `PACKAGES` file in Debian control format.
 pub fn parse_index(text: &str, file: &str) -> Result<Vec<IndexEntry>> {
-    let text = lf_line_endings(text);
+    let text = normal_lines(text);
     let doc: Deb822 = text
         .parse()
         .map_err(|err| parse_error(file, "<file>", err))?;
@@ -259,15 +261,19 @@ pub struct Description {
 
 impl Description {
     pub fn parse(text: &str, file: &str) -> Result<Self> {
-        let text = lf_line_endings(text);
+        let text = normal_lines(text);
         let doc: Deb822 = text
             .parse()
             .map_err(|err| parse_error(file, "<file>", err))?;
-        let paragraph = doc
-            .iter()
+        let mut paragraphs = doc.iter();
+        let paragraph = paragraphs
             .next()
             .ok_or_else(|| parse_error(file, "<file>", "no record"))?;
         let name = package_name(paragraph, file)?;
+        // R stops here too. The fields after the line can be dependencies.
+        if paragraphs.next().is_some() {
+            return Err(parse_error(file, &name, "contains a blank line"));
+        }
         refuse_template(paragraph, file, &name)?;
         let r_version = raw_r_version(paragraph, file, &name)?;
         Ok(Self {
@@ -444,6 +450,52 @@ NeedsCompilation: no
         .expect("a PACKAGES file with CRLF line endings parses");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].name, "beta");
+    }
+
+    /// `read.dcf` of R reads a line that has only spaces and tabs as an empty
+    /// line. The `DESCRIPTION` of CytoTRACE2 1.1.0 ends with such lines.
+    #[test]
+    fn a_line_with_only_white_space_ends_a_record() {
+        let text = "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D\n  goes on.\nLicense: MIT\nImports:\n    stats,\n    utils";
+        let plain = Description::parse(text, "pkg/DESCRIPTION").expect("parses");
+        for end in [
+            "\n    \n    ",
+            "\n    \n",
+            "\n\t\n \n\n",
+            "\r\n    \r\n  ",
+            "\n    \n\n    \n",
+        ] {
+            assert_eq!(
+                Description::parse(&format!("{text}{end}"), "pkg/DESCRIPTION")
+                    .map_err(|err| err.to_string()),
+                Ok(plain.clone()),
+                "the end is {end:?}"
+            );
+        }
+        let entries = parse_index(
+            "Package: alpha\nVersion: 1.0\n  \nPackage: beta\nVersion: 2.0\n",
+            "PACKAGES",
+        )
+        .map_err(|err| err.to_string())
+        .expect("two records");
+        assert_eq!(
+            entries.iter().map(|entry| &entry.name).collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+    }
+
+    #[test]
+    fn a_description_with_a_blank_line_between_its_fields_is_refused() {
+        for blank in ["", "    ", "\t"] {
+            let text = format!(
+                "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D\nLicense: MIT\n{blank}\nImports: rlang\n"
+            );
+            let err = Description::parse(&text, "pkg/DESCRIPTION").expect_err("a blank line");
+            assert_eq!(
+                err.to_string(),
+                parse_error("pkg/DESCRIPTION", "pkg", "contains a blank line").to_string()
+            );
+        }
     }
 
     #[test]
