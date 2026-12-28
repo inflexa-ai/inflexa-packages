@@ -1,6 +1,6 @@
 //! What `check` loads in a prefix, with the packages that own each target.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,18 @@ use crate::error::{PkgError, Result, canonical_dir};
 use crate::exceptions::{LoadTarget, load_target};
 use crate::load_check::{
     CheckCategory, CheckFailure, InstalledPackages, PrefixReader, RBatches, Targets, conda_files,
-    discover_targets, installed_wheel_file, is_program_file, program_of_target, wheel_name,
+    discover_targets, installed_wheel_file, is_no_program, is_program_file, program_of_target,
+    wheel_name,
 };
 use crate::solve::InstalledEnv;
 
 pub(super) type Packages = BTreeSet<String>;
+
+/// What the check loads: a module, a namespace, or the path of a program.
+pub(super) type Target = (CheckCategory, String);
+
+/// The top-level Python folders that a wheel has by mistake.
+const SIDE_FOLDERS: [&str; 6] = ["doc", "docs", "example", "examples", "test", "tests"];
 
 /// It is made before the code of a package runs, thus that code cannot change it.
 pub(super) struct Table {
@@ -23,7 +30,7 @@ pub(super) struct Table {
     pub(super) packages: Packages,
     /// The files that the search for the targets cannot read.
     pub(super) unread: Vec<CheckFailure>,
-    owners: BTreeMap<(CheckCategory, String), Packages>,
+    owners: BTreeMap<Target, Packages>,
     /// The packages of each file, also of a file that another package replaced.
     files: BTreeMap<PathBuf, Packages>,
     /// The packages with a program or a top-level module of each normalized name.
@@ -31,12 +38,22 @@ pub(super) struct Table {
     prefix: PathBuf,
 }
 
-fn normalized(name: &str) -> String {
+pub(super) fn normalized(name: &str) -> String {
     name.to_ascii_lowercase().replace('_', "-")
 }
 
-fn program_key(program: &Path) -> (CheckCategory, String) {
+fn program_key(program: &Path) -> Target {
     (CheckCategory::Cli, program.display().to_string())
+}
+
+/// The top-level name of a target.
+fn name_of((category, target): &Target) -> String {
+    let name = match category {
+        CheckCategory::Python => target.split('.').next(),
+        CheckCategory::Cli => target.rsplit('/').next(),
+        CheckCategory::R => None,
+    };
+    normalized(name.unwrap_or(target))
 }
 
 fn is_started(program: &Path) -> bool {
@@ -181,17 +198,79 @@ impl Table {
         })
     }
 
-    /// The targets with an owner in `packages`: the ones that must load, or the others.
+    /// The check fails for a program that it cannot read, thus it does not pass over it.
+    fn is_passed_over(&self, program: &str) -> bool {
+        let path = self.prefix.join(program);
+        fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && is_no_program(&path, &meta).unwrap_or(false))
+    }
+
+    /// The one place that decides which parts of a package must load. `must_load` has each package
+    /// that must load, with its normalized names. The main parts are the ones with such a name, else
+    /// the ones outside `SIDE_FOLDERS`, else each part. A part with the name of a request is one too: a
+    /// request only adds main parts, else an unrelated request hides a broken package. Each R namespace
+    /// is one too: R loads many in one process, and its crash does not name the broken one. A program
+    /// that is no part is in the result, thus the install stops when the check refuses it. The result
+    /// has only the packages that own a target of `packages`: a look at each program of the base is
+    /// slow. Ask before the code of a package runs.
+    pub(super) fn main_parts(
+        &self,
+        packages: &Packages,
+        must_load: &HashMap<String, HashSet<String>>,
+        requests: &BTreeSet<String>,
+    ) -> BTreeSet<Target> {
+        let requests: HashSet<String> = requests.iter().map(|name| normalized(name)).collect();
+        let loaded = self.owners.values().flat_map(|owners| {
+            let is_loaded = !owners.is_disjoint(packages);
+            owners.iter().filter(move |_| is_loaded)
+        });
+        let mut parts: HashMap<&String, Vec<&Target>> = loaded
+            .filter(|package| must_load.contains_key(*package))
+            .map(|package| (package, Vec::new()))
+            .collect();
+        let mut main = BTreeSet::new();
+        for (target, owners) in &self.owners {
+            let is_program = target.0 == CheckCategory::Cli;
+            for owner in owners {
+                let Some(parts) = parts.get_mut(owner) else {
+                    continue;
+                };
+                if is_program && self.is_passed_over(&target.1) {
+                    main.insert(target.clone());
+                } else {
+                    parts.push(target);
+                }
+            }
+        }
+        for (package, parts) in parts {
+            let is_named = |part: &&&Target| must_load[package].contains(&name_of(part));
+            let is_always_main =
+                |part: &&&Target| part.0 == CheckCategory::R || requests.contains(&name_of(part));
+            let is_outside = |part: &&&Target| {
+                part.0 != CheckCategory::Python || !SIDE_FOLDERS.contains(&name_of(part).as_str())
+            };
+            let named: Vec<_> = parts.iter().filter(is_named).copied().collect();
+            let outside: Vec<_> = parts.iter().filter(is_outside).copied().collect();
+            let always: Vec<_> = parts.iter().filter(is_always_main).copied().collect();
+            let first = [named, outside, parts]
+                .into_iter()
+                .find(|parts| !parts.is_empty());
+            main.extend(first.into_iter().flatten().chain(always).cloned());
+        }
+        main
+    }
+
+    /// The targets with an owner in `packages`: the ones in `main`, or the others.
     pub(super) fn targets_of(
         &self,
         packages: &Packages,
-        must_load: &Packages,
-        is_required: bool,
+        main: &BTreeSet<Target>,
+        is_main: bool,
     ) -> Targets {
-        let is_wanted = |key: (CheckCategory, String)| {
-            self.owners.get(&key).is_some_and(|owners| {
-                !owners.is_disjoint(packages) && owners.is_disjoint(must_load) != is_required
-            })
+        let is_wanted = |key: Target| {
+            let owners = self.owners.get(&key);
+            owners.is_some_and(|owners| !owners.is_disjoint(packages))
+                && main.contains(&key) == is_main
         };
         let mut targets = self.targets.clone();
         let modules = &mut targets.modules;
@@ -203,18 +282,32 @@ impl Table {
         targets
     }
 
-    /// The packages that own what a failure names: a target, the namespaces of a batch, or a file
-    /// that the check cannot read. Empty when no package has it.
-    pub(super) fn owners_of(&self, failure: &CheckFailure, batches: &RBatches) -> Packages {
+    /// The targets that a failure names: one, or the namespaces of a batch. Empty for a file that the
+    /// check cannot read.
+    pub(super) fn targets_of_failure(
+        &self,
+        failure: &CheckFailure,
+        batches: &RBatches,
+    ) -> Vec<Target> {
         let target = failure.target.as_str();
-        let of_target = |target: &str| {
-            let key = (failure.category, program_of_target(target).to_string());
-            self.owners.get(&key).cloned()
-        };
-        if let Some(namespaces) = batches.get(target) {
-            let owners = namespaces.iter().filter_map(|name| of_target(name));
-            return owners.flatten().collect();
+        let one = [target.to_string()];
+        let names = batches.get(target).map_or(&one[..], Vec::as_slice);
+        let targets = names.iter().map(|name| {
+            let name = program_of_target(name).to_string();
+            (failure.category, name)
+        });
+        targets
+            .filter(|target| self.owners.contains_key(target))
+            .collect()
+    }
+
+    /// The packages that own `targets`, else the file that the failure names. Empty when no package
+    /// has it.
+    pub(super) fn owners_of(&self, failure: &CheckFailure, targets: &[Target]) -> Packages {
+        if targets.is_empty() {
+            return of_path(&self.files, Path::new(&failure.target));
         }
-        of_target(target).unwrap_or_else(|| of_path(&self.files, Path::new(target)))
+        let owners = targets.iter().filter_map(|target| self.owners.get(target));
+        owners.flatten().cloned().collect()
     }
 }

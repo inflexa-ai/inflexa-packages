@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::channels::{is_own, read_environments};
-use super::table::{Packages, Table};
+use super::table::{Packages, Table, normalized};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, content_digest,
 };
@@ -55,12 +55,12 @@ pub struct CheckSummary {
     /// The sha256 of the content of the new generation, which `activate` compares.
     pub content: String,
     pub environments: Vec<EnvironmentCheck>,
-    /// The dependencies, and the packages of the base in a named environment, that do not load. They do
-    /// not stop the install.
+    /// The dependencies, the packages of the base in a named environment, and the side parts of the
+    /// other packages, that do not load. They do not stop the install.
     pub warnings: Vec<LoadWarning>,
 }
 
-/// A package that does not load, and that no request names.
+/// What does not load, and does not stop the install.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoadWarning {
     pub environment: String,
@@ -71,6 +71,8 @@ pub struct LoadWarning {
     /// One line, without a traceback.
     #[serde(serialize_with = "serialize_redacted")]
     pub cause: String,
+    /// The target is a side part of a package that must load. Else each package is a dependency.
+    pub side_part: bool,
 }
 
 impl std::fmt::Display for LoadWarning {
@@ -84,6 +86,28 @@ impl std::fmt::Display for LoadWarning {
         );
         f.write_str(&sanitize_single_line(&text))
     }
+}
+
+/// One line for the side parts of the same packages.
+fn lines_of_side_parts(warnings: &[LoadWarning]) -> Vec<String> {
+    let mut of_packages: BTreeMap<&[String], Vec<&LoadWarning>> = BTreeMap::new();
+    for warning in warnings.iter().filter(|warning| warning.side_part) {
+        let parts = of_packages.entry(&warning.packages).or_default();
+        parts.push(warning);
+    }
+    of_packages
+        .into_iter()
+        .map(|(packages, parts)| {
+            let targets = parts.iter().map(|part| program_of_target(&part.target));
+            sanitize_single_line(&format!(
+                "in `{}`, these side parts of `{}` do not load, and they do not stop the install: `{}`. The first cause: {}",
+                parts[0].environment,
+                packages.join("`, `"),
+                targets.collect::<Vec<_>>().join("`, `"),
+                parts[0].cause
+            ))
+        })
+        .collect()
 }
 
 /// The one line for the packages of the base in a named environment.
@@ -119,8 +143,8 @@ impl Report for CheckSummary {
 }
 
 /// Load what is new in each environment, and each package that directly requires a package that
-/// moved. A dependency that does not load gives a warning. The code of these packages can forge the
-/// result: it finds a broken package, and it is no security gate.
+/// moved. A dependency or a side part that does not load gives a warning. The code of these packages
+/// can forge the result: it finds a broken package, and it is no security gate.
 pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
     for (name, prefix) in [
         ("default", &request.env_prefix),
@@ -362,8 +386,8 @@ struct Loaded {
     of_base: Packages,
 }
 
-/// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the ones
-/// of the dependencies. A crash of a dependency ends the R process of its batch, and its code can
+/// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the side
+/// parts and the dependencies. A crash of a dependency ends the R process of its batch, and its code can
 /// change the prefix. A ready prefix has no `pkg_cache`, because none of its links leads out of it.
 async fn load_in(
     prefix: &Path,
@@ -384,9 +408,11 @@ async fn load_in(
         )));
     }
     let Claims { must_load, of_base } = claims_of(of, plan, &table);
+    let main = table.main_parts(packages, &must_load, &of.requests);
+    let is_dependency = |package: &String| !must_load.contains_key(package);
     let mut loaded = Loaded::default();
     let mut found = std::mem::take(&mut table.unread);
-    for is_required in [true, false] {
+    for is_main in [true, false] {
         // `is_still_folder` gives the error for the other case.
         if !loaded.failures.is_empty() || !is_folder(prefix) {
             break;
@@ -397,7 +423,7 @@ async fn load_in(
             DEFAULT_R_BATCH_SIZE,
             None,
         )?;
-        load.targets = Some(table.targets_of(packages, &must_load, is_required));
+        load.targets = Some(table.targets_of(packages, &main, is_main));
         let reports = match run_load_check(load).await {
             Ok(summary) => summary.prefixes,
             Err(PkgError::LoadCheck(failure)) => {
@@ -412,7 +438,10 @@ async fn load_in(
         }
         let mut accepted = Vec::new();
         for failure in found.drain(..) {
-            let owners = table.owners_of(&failure, &batches);
+            let targets = table.targets_of_failure(&failure, &batches);
+            let owners = table.owners_of(&failure, &targets);
+            let is_of_dependencies = owners.iter().all(is_dependency);
+            let is_side_part = !targets.is_empty() && !targets.iter().any(|of| main.contains(of));
             // The rows are for the versions of the catalog, and a user cannot change them. Thus only
             // the package and the target count, and a row without a failure is no error.
             let has_row = rows.iter().any(|row| {
@@ -430,7 +459,7 @@ async fn load_in(
                     sanitize_single_line(&failure.detail)
                 );
                 accepted.push(failure);
-            } else if owners.is_empty() || !owners.is_disjoint(&must_load) {
+            } else if owners.is_empty() || !(is_of_dependencies || is_side_part) {
                 loaded.failures.push(failure);
             } else {
                 let warning = LoadWarning {
@@ -438,10 +467,13 @@ async fn load_in(
                     packages: owners.iter().cloned().collect(),
                     target: sanitize_single_line(&failure.target),
                     cause: one_line_cause(&failure.detail),
+                    side_part: !is_of_dependencies,
                 };
                 // A batch that crashed has packages that load.
                 let is_batch = batches.contains_key(&failure.target);
-                if !is_batch && owners.is_subset(&of_base) {
+                if warning.side_part {
+                    // `lines_of_side_parts` names it.
+                } else if !is_batch && owners.is_subset(&of_base) {
                     loaded.of_base.extend(owners);
                 } else {
                     loaded.texts.push(warning.to_string());
@@ -454,6 +486,8 @@ async fn load_in(
             report.accepted.extend(accepted);
         }
     }
+    let lines = lines_of_side_parts(&loaded.warnings);
+    loaded.texts.extend(lines);
     Ok(loaded)
 }
 
@@ -487,8 +521,8 @@ fn requests_of(project: &ProjectManifest, environment: &str) -> BTreeSet<String>
 
 /// What the packages of an environment claim, by the name that the table gives them.
 struct Claims {
-    /// The packages whose failure stops the install.
-    must_load: Packages,
+    /// The packages that must load, with their normalized names.
+    must_load: HashMap<String, HashSet<String>>,
     /// The packages that the base has too, each one in any version and from any source.
     of_base: Packages,
 }
@@ -553,6 +587,15 @@ fn claims_of(of: &ToCheck, plan: &Plan, table: &Table) -> Claims {
             }
         }
         must_load.extend(seen);
+    }
+    let mut must_load: HashMap<String, HashSet<String>> = must_load
+        .into_iter()
+        .map(|package| (package, HashSet::new()))
+        .collect();
+    for package in &all {
+        if let Some(names) = must_load.get_mut(&package.name) {
+            names.extend(package.names.iter().map(|name| normalized(name)));
+        }
     }
     Claims { must_load, of_base }
 }
@@ -732,6 +775,7 @@ mod tests {
             packages: vec![name.clone()],
             target: "t".to_string(),
             cause: "c".to_string(),
+            side_part: false,
         };
         let line = line_of_base("x", &Packages::from([name.clone()]));
         let report = CheckSummary {

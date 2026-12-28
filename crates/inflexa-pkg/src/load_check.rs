@@ -1633,6 +1633,14 @@ pub(crate) fn is_program_file(path: &Path) -> std::io::Result<bool> {
     Ok(start.starts_with(b"\x7fELF") || start.starts_with(b"#!"))
 }
 
+/// Whether the check passes over the file of `bin/`, because nothing starts it. An empty file is no such
+/// file: the check refuses it.
+pub(crate) fn is_no_program(path: &Path, meta: &fs::Metadata) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_executable = meta.permissions().mode() & 0o111 != 0;
+    Ok(!is_executable || (meta.len() > 0 && !is_program_file(path)?))
+}
+
 fn is_direct_bin_path(rel: &Path) -> bool {
     let mut comps = rel.components();
     matches!(
@@ -1719,11 +1727,14 @@ async fn check_cli_binaries(
                 }
             };
 
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if (meta.permissions().mode() & 0o111) == 0 {
-                    return CliCheckOutcome::Skipped;
+            match is_no_program(&full_path, &meta) {
+                Ok(true) => return CliCheckOutcome::Skipped,
+                Ok(false) => {}
+                Err(err) => {
+                    return CliCheckOutcome::PreflightFailed(CheckFailure {
+                        target,
+                        ..reader.failure(&full_path, "read file", err)
+                    });
                 }
             }
             // `execvp` of glibc starts an empty file with `/bin/sh`, which exits with 0.
@@ -1732,17 +1743,6 @@ async fn check_cli_binaries(
                     target,
                     ..reader.finding(&full_path, "installed executable is empty")
                 });
-            }
-
-            match is_program_file(&full_path) {
-                Ok(true) => {}
-                Ok(false) => return CliCheckOutcome::Skipped,
-                Err(err) => {
-                    return CliCheckOutcome::PreflightFailed(CheckFailure {
-                        target,
-                        ..reader.failure(&full_path, "read file", err)
-                    });
-                }
             }
 
             let scratch = match WorkerScratch::new() {

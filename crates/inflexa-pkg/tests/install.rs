@@ -1665,6 +1665,228 @@ fn scenario_a_package_that_does_not_load() {
     assert!(!world.path("project/gen-1").exists());
 }
 
+fn with_files(mut package: Pkg, files: &[(&str, &str)]) -> Pkg {
+    let files = files
+        .iter()
+        .map(|(f, text)| (f.to_string(), text.to_string()));
+    package.files.extend(files);
+    package
+}
+
+/// As `meme`, whose scripts for `csh` do not start.
+#[test]
+fn scenario_a_side_part_of_a_request_does_not_load() {
+    let site = "lib/python3.12/site-packages";
+    let no_shell = "#!/no/such/interpreter\n";
+    let tool = with_files(
+        pkg("tool", "1.0").program(STARTS),
+        &[("bin/tool-a", no_shell), ("bin/tool-b", CRASHES)],
+    );
+    let library = with_files(
+        pkg("py-library", "1.0").pypi_name("My.Library"),
+        &[
+            (&format!("{site}/my_library/__init__.py"), ""),
+            (&format!("{site}/doc/source/conf.py"), ""),
+        ],
+    );
+    let base = [python_without("doc.source.conf")];
+    let world = World::new(&base, &[tool.clone(), library]);
+    world.publish("tools", &tool);
+
+    let run = passed(check_of(&world, "one", &["--tool", "tool"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    let parts: Vec<_> = warnings
+        .iter()
+        .map(|of| (&of["target"], &of["packages"], &of["side_part"]))
+        .collect();
+    let of_tool = (&json!(["tool"]), &json!(true));
+    assert_eq!(
+        parts,
+        [
+            (&json!("bin/tool-a (package `tool`)"), of_tool.0, of_tool.1),
+            (&json!("bin/tool-b (package `tool`)"), of_tool.0, of_tool.1),
+        ]
+    );
+    let line = format!(
+        "warning: in `tools`, these side parts of `tool` do not load, and they do not stop the install: `bin/tool-a`, `bin/tool-b`. The first cause: {}",
+        warnings[0]["cause"].as_str().expect("cause")
+    );
+    let lines: Vec<&str> = run.stderr.lines().collect();
+    assert_eq!(lines, [line.as_str(), "checked `tools`: tool"]);
+    let active = passed(world.activate("one"));
+    assert_eq!(active.doc["warnings"], run.doc["warnings"]);
+
+    let run = passed(check_of(&world, "two", &["--conda", "py-library"]));
+    assert_eq!(run.doc["warnings"][0]["target"], "doc.source.conf");
+    assert_eq!(run.doc["warnings"][0]["side_part"], true);
+    let line = "in `default`, these side parts of `py-library` do not load, and they do not stop the install: `doc.source.conf`. ";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+#[test]
+fn scenario_the_main_part_of_a_request_does_not_load() {
+    let site = "lib/python3.12/site-packages";
+    let library = with_files(
+        pkg("library", "1.0").program(STARTS),
+        &[
+            (&format!("{site}/library/__init__.py"), ""),
+            (&format!("{site}/more/__init__.py"), ""),
+        ],
+    );
+    let absent = with_files(
+        pkg("absent", "1.0"),
+        &[("bin/absent", ""), ("bin/more", STARTS)],
+    );
+    let base = [python_without("library")];
+    let world = World::new(&base, &[library, absent]);
+    let run = check_of(&world, "one", &["--conda", "library"]);
+    assert_eq!(failed_targets(&run), ["library"]);
+    let run = check_with_complete(&world, "two", &["--conda", "absent"]);
+    assert_eq!(failed_targets(&run), ["bin/absent (package `absent`)"]);
+}
+
+/// As `tangram-sc` with the modules `tangram`, `docs`, and `tests`.
+#[test]
+fn scenario_no_part_has_the_name_of_the_request() {
+    let site = "lib/python3.12/site-packages";
+    let module = |name: &str| format!("{site}/{name}/__init__.py");
+    for (files, broken, stops) in [
+        (&["short", "tests"][..], "tests", false),
+        (&["short", "tests"], "short", true),
+        (&["short", "other"], "other", true),
+        (&["tests", "docs"], "tests", true),
+    ] {
+        let mut long = pkg("long-name", "1.0");
+        long.files
+            .extend(files.iter().map(|name| (module(name), String::new())));
+        let world = World::new(&[python_without(broken)], &[long]);
+        let run = check_of(&world, "one", &["--conda", "long-name"]);
+        if stops {
+            assert_eq!(failed_targets(&run), [broken]);
+        } else {
+            assert_eq!(passed(run).doc["warnings"][0]["target"], broken);
+        }
+    }
+    let tool = with_files(
+        pkg("suite", "1.0"),
+        &[("bin/one", STARTS), ("bin/two", CRASHES)],
+    );
+    let world = World::new(&base(), &[tool]);
+    let run = check_of(&world, "one", &["--conda", "suite"]);
+    assert_eq!(failed_targets(&run), ["bin/two (package `suite`)"]);
+}
+
+/// `long-name` has a program with the name of a request that is not about it.
+#[test]
+fn the_name_of_another_request_makes_no_side_part() {
+    let site = "lib/python3.12/site-packages";
+    let long = with_files(
+        pkg("long-name", "1.0"),
+        &[
+            (&format!("{site}/real/__init__.py"), ""),
+            ("bin/other", STARTS),
+        ],
+    );
+    let other = with_files(
+        pkg("other", "1.0"),
+        &[(&format!("{site}/other/__init__.py"), "")],
+    );
+    let world = World::new(&[python_without("real")], &[long, other]);
+    let run = check_of(&world, "one", &["--conda", "long-name", "--conda", "other"]);
+    assert_eq!(failed_targets(&run), ["real"]);
+}
+
+#[test]
+fn the_name_of_a_request_shows_a_main_part_in_each_package() {
+    let flow = pkg("flow", "1.0").depends(&["minimal"]);
+    let minimal = |of_flow: &str, more: &str| {
+        with_files(
+            pkg("minimal", "1.0"),
+            &[("bin/flow", of_flow), ("bin/more", more)],
+        )
+    };
+    let world = World::new(&base(), &[flow.clone(), minimal(STARTS, CRASHES)]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/more (package `minimal`)"]);
+
+    let named = |of_flow, more| with_files(minimal(of_flow, more), &[("bin/minimal", STARTS)]);
+    let world = World::new(&base(), &[flow.clone(), named(CRASHES, STARTS)]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["bin/flow (package `minimal`)"]);
+    let world = World::new(&base(), &[flow, named(STARTS, CRASHES)]);
+    let run = passed(check_of(&world, "one", &["--conda", "flow"]));
+    assert_eq!(
+        run.doc["warnings"][0]["target"],
+        "bin/more (package `minimal`)"
+    );
+}
+
+/// `flow` has a file with its name that nothing starts.
+#[test]
+fn a_file_of_a_request_hides_no_main_part_of_another_package() {
+    let flow = with_files(
+        pkg("flow", "1.0").depends(&["minimal"]),
+        &[("bin/flow", "only data\n")],
+    );
+    let minimal = with_files(
+        pkg("minimal", "1.0").program(STARTS),
+        &[("lib/python3.12/site-packages/flow.py", "")],
+    );
+    let world = World::new(&[python_without("flow")], &[flow, minimal]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), ["flow"]);
+}
+
+/// The check loads R namespaces in one process, thus a crash of it does not show which one is broken.
+#[test]
+fn an_r_namespace_of_a_request_is_a_main_part() {
+    let mut packages = base();
+    packages.push(rscript());
+    let tool = |namespace: &str| {
+        let mut tool = r_package(namespace);
+        tool.name = "tool".to_string();
+        tool.program(STARTS)
+    };
+    let world = World::new(&packages, &[tool("bad")]);
+    let run = check_of(&world, "one", &["--conda", "tool"]);
+    assert_eq!(failed_targets(&run), ["bad"]);
+
+    let forge = [tool("good").depends(&["r-dies"]), r_package("dies")];
+    let world = World::new(&packages, &forge);
+    let run = passed(check_of(&world, "one", &["--conda", "tool"]));
+    assert_eq!(warned_packages(&run), json!([["r-dies"]]));
+    assert_eq!(run.doc["warnings"][0]["side_part"], false);
+}
+
+#[test]
+fn a_dependency_replaces_a_side_part_of_the_base() {
+    let more = |script: &str| ("bin/app-more".to_string(), script.to_string());
+    let mut packages = base();
+    let app = packages.iter_mut().find(|of| of.name == "app");
+    app.expect("the base has it").files.push(more(STARTS));
+    let mut helper = pkg("helper", "1.0").depends(&["app"]);
+    helper.files.push(more(CRASHES));
+    let flow = pkg("flow", "1.0").depends(&["helper"]).program(STARTS);
+    let world = World::new(&packages, &[flow, helper]);
+    let run = passed(check_without_layer(&world, "one", &["--conda", "flow"]));
+    assert_eq!(warned_packages(&run), json!([["app", "helper"]]));
+    assert_eq!(run.doc["warnings"][0]["side_part"], true);
+    let line = "these side parts of `app`, `helper` do not load, and they do not stop the install: `bin/app-more`. ";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
+/// A file with no program in it is no part that can load.
+#[test]
+fn a_file_with_the_name_of_the_request_that_nothing_starts_is_not_its_main_part() {
+    let suite = with_files(
+        pkg("suite", "1.0"),
+        &[("bin/suite", "only data\n"), ("bin/run-suite", CRASHES)],
+    );
+    let world = World::new(&base(), &[suite]);
+    let run = check_of(&world, "one", &["--conda", "suite"]);
+    assert_eq!(failed_targets(&run), ["bin/run-suite (package `suite`)"]);
+}
+
 #[test]
 fn scenario_a_moved_package_breaks_a_package_of_the_base() {
     let world = World::new(&base(), &[pkg("lib", "2.0")]);
@@ -1853,6 +2075,7 @@ fn scenario_a_dependency_that_nobody_asked_for_does_not_load() {
             "packages": ["helper"],
             "target": "bin/helper (package `helper`)",
             "cause": "terminated by signal 9",
+            "side_part": false,
         }]);
         assert_eq!(check.doc["warnings"], warnings);
         let warning = format!(
@@ -2030,6 +2253,19 @@ fn a_file_of_a_dependency_that_the_check_cannot_read_gives_one_warning() {
     let of = |field: &str| -> Vec<&Value> { warnings.iter().map(|of| &of[field]).collect() };
     assert_eq!(of("target"), [top_level, "lib/R/library/x_y"]);
     assert_eq!(of("packages"), [&json!(["helper"]), &json!(["helper"])]);
+}
+
+/// The file can hide the main part, thus it is no side part.
+#[test]
+fn a_file_of_a_request_that_the_check_cannot_read_stops_the_install() {
+    let top_level = "lib/python3.12/site-packages/flow-1.0.dist-info/top_level.txt";
+    let flow = with_files(
+        pkg("flow", "1.0").program(STARTS),
+        &[(top_level, &"flow\n".repeat(1 << 20))],
+    );
+    let world = World::new(&base(), &[flow]);
+    let run = check_of(&world, "one", &["--conda", "flow"]);
+    assert_eq!(failed_targets(&run), [top_level]);
 }
 
 /// `top_level.txt` names a parent that has no file, and the name of the wheel is not the one of the
@@ -2499,6 +2735,41 @@ fn a_link_out_of_a_ready_prefix_is_a_failure() {
     assert_eq!(failed_targets(&run), ["bin/extra (package `extra`)"]);
 }
 
+/// A file that nothing starts is no part, and it is no side part.
+#[test]
+fn a_link_out_of_a_ready_prefix_to_a_file_that_nothing_starts_is_a_failure() {
+    let extra = with_files(
+        pkg("extra", "1.0").program(STARTS),
+        &[("bin/more", "only data\n")],
+    );
+    let world = locked_on_ready(&base(), &[extra], &["--conda", "extra"]);
+    passed(world.layer("one"));
+    world.merge(&["default".to_string()]);
+    let more = world.path("env/bin/more");
+    let outside = world.path("base/pkg-cache/more");
+    fs::rename(&more, &outside).expect("move the file");
+    symlink(&outside, &more).expect("link");
+    let run = world.check_with("one", &["default"]);
+    assert_eq!(failed_targets(&run), ["bin/more (package `extra`)"]);
+}
+
+#[test]
+fn a_side_part_that_is_a_link_with_no_target_is_a_warning() {
+    let extra = with_files(pkg("extra", "1.0").program(STARTS), &[("bin/more", STARTS)]);
+    let world = locked_on_ready(&base(), &[extra], &["--conda", "extra"]);
+    passed(world.layer("one"));
+    world.merge(&["default".to_string()]);
+    let more = world.path("env/bin/more");
+    fs::remove_file(&more).expect("delete the program");
+    symlink("absent", &more).expect("link");
+    let run = passed(world.check_with("one", &["default"]));
+    let warning = &run.doc["warnings"][0];
+    assert_eq!(warning["target"], "bin/more (package `extra`)");
+    assert_eq!(warning["side_part"], true);
+    let line = "these side parts of `extra` do not load, and they do not stop the install: `bin/more`. The first cause: read metadata: dangling symlink on the path";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+}
+
 /// The program would stop the install, thus a pass shows that nothing was loaded.
 #[test]
 fn scenario_a_ready_prefix_is_a_link() {
@@ -2824,6 +3095,7 @@ Example:
             "packages": ["gitpython"],
             "target": "git",
             "cause": "ImportError: Failed to initialize: Bad git executable.",
+            "side_part": false,
         }])
     );
     assert!(!run.stderr.contains("Traceback"), "{}", run.stderr);
