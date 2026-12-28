@@ -110,8 +110,38 @@ fn each_row_fits_the_catalog() {
         ),
         (
             "an unknown field",
+            row("r-caller", "1.0", 1, "defect = true"),
+            "unknown field `defect`",
+        ),
+        (
+            "a mark",
             row("r-caller", "1.0", 1, "defective = true"),
-            "unknown field `defective`",
+            "ok",
+        ),
+        (
+            "a reason with a line break",
+            caller.replace("A defect", "A defect\\nand more"),
+            "r-caller: the reason must be one line of at most 500 characters",
+        ),
+        (
+            "a reason with a line separator",
+            caller.replace("A defect", "A defect\u{2028}and more"),
+            "r-caller: the reason must be one line of at most 500 characters",
+        ),
+        (
+            "a reason that changes the direction of the text",
+            caller.replace("A defect", "A \u{202e}defect"),
+            "r-caller: the reason must be one line of at most 500 characters",
+        ),
+        (
+            "the longest reason",
+            row("r-caller", "1.0", 1, "").replace("A defect", &"a".repeat(500)),
+            "ok",
+        ),
+        (
+            "a long reason",
+            caller.replace("A defect", &"a".repeat(501)),
+            "r-caller: the reason must be one line of at most 500 characters",
         ),
         (
             "a malformed version",

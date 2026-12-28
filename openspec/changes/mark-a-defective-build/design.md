@@ -17,7 +17,7 @@ A row with `defective = true` marks each archive of its package and version that
 
 A client that sees `removed` thus always finds the correction and the reason. After a stop between two steps, the same publication continues.
 
-`index-channel.sh` is the one place that gives `--repodata-patch`. It looks for the patch in the channel, because an index run without the patch deletes each mark (measured, `rattler-index` 0.34.12).
+`index-channel.sh` is the one place that gives `--repodata-patch`. It looks for the patch in the channel, because an index run without the patch deletes each mark (measured, `rattler-index` 0.34.12). When the index of the channel has a mark and the patch is absent, the run stops before it writes.
 
 ## Measured limits
 
@@ -30,6 +30,7 @@ A client that sees `removed` thus always finds the correction and the reason. Af
 | --- | --- | --- | --- | --- |
 | M1 | Only a build with a public correction of the same version, in the same subdir, gets a mark | missing | missing | |
 | M2 | A mark does not go away: not with its row, not in a run of `channel-index.yml`, not in a publication without packages | missing | missing | |
+| M10 | An index run without the patch stops when the index has a mark, thus no run loses a mark in silence (condition of the contract) | missing | missing | |
 | M3 | A marked archive stays, with the same bytes. An old lock installs it | missing | missing | |
 | M4 | The reason is in the channel before the index that has the mark | missing | missing | |
 | M5 | A solve from the channel does not take a marked build, also when the correction conflicts | the reader of `removed` in rattler | missing | |

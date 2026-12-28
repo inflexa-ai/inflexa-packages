@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,12 +16,13 @@ use inflexa_catalog::channel_packages::write_channel_packages;
 use inflexa_catalog::conda_names::{PARSELMOUTH, write_conda_names};
 use inflexa_catalog::corrections::Corrections;
 use inflexa_catalog::dag_common::{
-    build_http_client, normalize_channel_url, sanitize_branch_slug, set_mode_0644,
+    VALID_SUBDIRS, build_http_client, normalize_channel_url, sanitize_branch_slug, set_mode_0644,
     validate_smoke_channel_url, validate_test_prefix,
 };
 use inflexa_catalog::dag_plan::{
     check_plan_dir, compute_plan, read_build_order, write_plan_outputs,
 };
+use inflexa_catalog::defects::write_marks;
 use inflexa_catalog::image_sources::fetch_recipe_sources;
 use inflexa_catalog::license_texts::{
     CRATES_IO, LicenseTextsInput, Program, installed_rust, license_texts,
@@ -85,6 +86,18 @@ struct CheckRSourcesArgs {
     path: PathBuf,
     #[arg(long, default_value = "r-lock.json")]
     lock: PathBuf,
+}
+
+#[derive(Parser)]
+struct MarkDefectsArgs {
+    /// Has the `<subdir>/repodata.json` of the channel for each subdir
+    #[arg(long)]
+    index_dir: PathBuf,
+    #[arg(long)]
+    corrections: PathBuf,
+    /// A new directory, only when there is a mark
+    #[arg(long)]
+    out: PathBuf,
 }
 
 /// The command works on the files of the repository, in the current directory.
@@ -550,6 +563,20 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             let r_lock = RLock::read(Path::new("r-lock.json"))?;
             Corrections::read(path)?.check(&r_lock, Path::new("python-recipes"))?;
             println!("corrections valid: {path:?}");
+            Ok(())
+        }
+        "mark-defects" => {
+            let Some(a) = parse_sub_args::<MarkDefectsArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let mut index = BTreeMap::new();
+            for subdir in VALID_SUBDIRS {
+                let path = a.index_dir.join(subdir).join("repodata.json");
+                let label = format!("{subdir}/repodata.json");
+                index.insert(subdir, validate_repodata_file(subdir, &path, &label)?);
+            }
+            let count = write_marks(&index, &Corrections::read(&a.corrections)?, &a.out)?;
+            println!("new marks of defective builds: {count}");
             Ok(())
         }
         "check-lock" => {
@@ -1121,6 +1148,7 @@ fn usage() -> String {
 Usage:
   inflexa-catalog check-r-sources [--path r-sources.toml] [--lock r-lock.json]
   inflexa-catalog check-corrections
+  inflexa-catalog mark-defects --index-dir <dir> --corrections <corrections.toml> --out <new-dir>
   inflexa-catalog check-lock [--path pixi.lock]
   inflexa-catalog channel-packages
   inflexa-catalog validate-prefix <prefix>

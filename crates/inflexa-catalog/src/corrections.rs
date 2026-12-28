@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rattler_conda_types::Version;
+use regex::Regex;
 use serde::Deserialize;
 
 use crate::dag_common::parse_conda_version;
@@ -12,6 +13,8 @@ use crate::r_lock::{RLock, conda_name, conda_version};
 use crate::{CatalogError, Result, read_file_bounded};
 
 const MAX_CORRECTIONS_BYTES: usize = 1024 * 1024;
+/// A client can show the reason of a defective build in one line of its report.
+const MAX_REASON_CHARS: usize = 500;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +27,9 @@ struct Correction {
     /// The packages that compile code of this one and build again. A row of such a package can be
     /// from an earlier correction, thus a person names it here.
     dependents: Option<Vec<String>>,
+    /// Each older build of this version gets a mark in the channel.
+    #[serde(default)]
+    defective: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +47,8 @@ impl Corrections {
         let text = read_file_bounded(path, MAX_CORRECTIONS_BYTES)?;
         let file: File =
             toml::from_str(&text).map_err(|err| CatalogError::Toml(err.to_string()))?;
+        // Also a character that changes the direction of the text, and a separator of lines.
+        let not_one_line = Regex::new(r"[\p{C}\p{Zl}\p{Zp}]").expect("a valid pattern");
         let mut rows = BTreeMap::new();
         for row in file.correction {
             let name = row.package.clone();
@@ -49,6 +57,11 @@ impl Corrections {
             }
             if row.reason.trim().is_empty() {
                 return Err(refuse(&name, "the reason is empty"));
+            }
+            if row.reason.chars().count() > MAX_REASON_CHARS || not_one_line.is_match(&row.reason) {
+                let why =
+                    format!("the reason must be one line of at most {MAX_REASON_CHARS} characters");
+                return Err(refuse(&name, &why));
             }
             let version = parse_conda_version(&row.version).map_err(|_| {
                 let why = format!("{:?} is not a conda version", row.version);
@@ -66,6 +79,13 @@ impl Corrections {
             .get(conda_name)
             .filter(|(corrected, _)| corrected == version)
             .map_or(0, |(_, row)| row.build)
+    }
+
+    /// The package, the version, the build number, and the reason of each row whose older builds
+    /// are defective.
+    pub fn defective(&self) -> impl Iterator<Item = (&str, &Version, u64, &str)> {
+        let rows = self.0.iter().filter(|(_, (_, row))| row.defective);
+        rows.map(|(name, (version, row))| (name.as_str(), version, row.build, row.reason.as_str()))
     }
 
     /// Compare each row with the packages of the catalog, and the number of each recipe in
