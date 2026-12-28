@@ -163,9 +163,12 @@ jobs:
       - name: Build the runtime and builder images
         run: |
           set -euo pipefail
+          # BuildKit of the builders leaves the predefined TARGETARCH empty in a FROM.
           docker build --quiet --file images/Dockerfile --target runtime-base \
+            --build-arg "TARGETARCH=${{ matrix.arch }}" \
             --tag inflexa-runtime:base-catalog "${GITHUB_WORKSPACE}"
           docker build --quiet --file images/Dockerfile --target base-catalog \
+            --build-arg "TARGETARCH=${{ matrix.arch }}" \
             --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
 
       - name: Build the image two times from the lockfile
