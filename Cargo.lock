@@ -2512,6 +2512,7 @@ dependencies = [
  "astral-ini",
  "astral-reqwest-middleware",
  "astral-reqwest-retry",
+ "astral-version-ranges",
  "async-trait",
  "clap",
  "cyclonedx-bom",

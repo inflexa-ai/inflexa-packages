@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock, Once};
 
-use rattler_conda_types::{GenericVirtualPackage, RepoDataRecord, Subdir};
+use rattler_conda_types::{
+    GenericVirtualPackage, MatchSpec, PackageName as CondaName, RepoDataRecord, Subdir,
+};
 use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPath, Verbatim};
 use tokio::sync::Semaphore;
 use url::Url;
@@ -60,6 +62,7 @@ use crate::solve::explain::{
     Explanation, Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict,
     settle, unexplained_conflict,
 };
+use crate::solve::gives_way::GivesWay;
 use crate::solve::replaced::CondaChanges;
 use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion,
@@ -79,6 +82,8 @@ pub struct PypiSolveInput<'a> {
     /// index.
     pub base_indexes: &'a [Url],
     pub conda_records: &'a [RepoDataRecord],
+    pub conda_requests: &'a [MatchSpec],
+    pub base_conda: &'a [RepoDataRecord],
     pub base_packages: &'a [PypiPackageData],
     /// The version of each one is preferred to the version of the base.
     pub previous_packages: &'a [PypiPackageData],
@@ -97,6 +102,8 @@ pub struct PypiSolveInput<'a> {
 
 pub struct PypiSolveOutput {
     pub packages: Vec<PypiPackageData>,
+    /// The packages of `conda_records` that leave the environment, because a wheel replaces them.
+    pub replaced: Vec<CondaName>,
     pub dropped: Vec<Dropped>,
     pub moved: Vec<Moved>,
     #[cfg_attr(
@@ -135,6 +142,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     if input.base_packages.is_empty() && input.requested.is_empty() {
         return Ok(PypiSolveOutput {
             packages: Vec::new(),
+            replaced: Vec::new(),
             dropped: Vec::new(),
             moved: Vec::new(),
             solves: 0,
@@ -167,10 +175,13 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
             detail: format_error_chain(&err),
         })?;
 
-    let conda_installed = CondaInstalledPackages::from_conda_records(input.conda_records);
+    let gives_way = GivesWay::new(input, &requested_uv, &markers)?;
+    let conda_installed =
+        CondaInstalledPackages::from_conda_records(input.conda_records).without(gives_way.names());
     let constraints = Constraints::from_requirements(
         conda_installed
             .requirements()
+            .chain(gives_way.constraints())
             .chain(own_index_requirements(input)?),
     );
     let (preferences, dependency_metadata, locked_sdists, base_versions) = extract_base_state(
@@ -244,8 +255,12 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         let settled = settle(&facts, base, unused, None, explains).await?;
         Ok::<_, PkgError>(match settled {
             Settled::Solved { output, moves } => {
-                let moved = moved_entries(input, &base_versions, &output, moves);
-                Ok((convert_resolution(output, input.base_packages)?, moved))
+                let mut moved = moved_entries(input, &gives_way, &base_versions, &output, moves);
+                let packages = convert_resolution(output, input.base_packages)?;
+                if explains {
+                    moved.extend(gives_way.moves(input, &packages));
+                }
+                Ok((packages, moved))
             }
             Settled::NoSolution(err) => Err(err),
         })
@@ -254,10 +269,10 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         if !explains {
             return unexplained_conflict(pypi_root(input));
         }
-        explain_conflict(pypi_root(input), &facts, &[], items, &[], |item| {
+        let conflict = explain_conflict(pypi_root(input), &facts, &[], items, &[], |item| {
             requirement(item, input.requested, &base_versions)
-        })
-        .await
+        });
+        gives_way.explain(conflict.await, input)
     };
 
     // Tier 1: pin each base version, else prefer the base versions and report each move.
@@ -265,6 +280,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         Ok((packages, moved)) => {
             return Ok(PypiSolveOutput {
                 packages,
+                replaced: gives_way.conda_names(),
                 dropped: Vec::new(),
                 moved,
                 solves: facts.solves(),
@@ -315,7 +331,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
                 ecosystem: Ecosystem::Pypi,
                 environment: input.environment.to_string(),
                 platform: input.subdir.to_string(),
-                needed_by: needed_by(input, &explanation, &base_versions),
+                needed_by: needed_by(input, &gives_way, &explanation, &base_versions),
                 reason: explanation.derivation.text,
             });
         }
@@ -329,6 +345,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     match settle_base(&final_base, &kept_unused).await? {
         Ok((packages, moved)) => Ok(PypiSolveOutput {
             packages,
+            replaced: gives_way.conda_names(),
             dropped,
             moved,
             solves: facts.solves(),
@@ -347,6 +364,7 @@ fn output_versions(output: &ResolverOutput) -> BTreeMap<&PackageName, &Version> 
 
 fn moved_entries(
     input: &PypiSolveInput<'_>,
+    gives_way: &GivesWay<'_>,
     base_versions: &BTreeMap<PackageName, Version>,
     output: &ResolverOutput,
     moves: Vec<MoveExplanation<PackageName>>,
@@ -365,7 +383,7 @@ fn moved_entries(
             // holds it.
             let to = solved.get(&found.moved);
             let to = package(to.expect("a moved package is in the solution"));
-            let needed_by = needed_by(input, &found.explanation, base_versions);
+            let needed_by = needed_by(input, gives_way, &found.explanation, base_versions);
             let advice = MoveAdvice::new(found.pin.map(|(index, version)| {
                 let mut pin = input.requested[index].clone();
                 pin.version_or_url = Some(pep508_rs::VersionOrUrl::VersionSpecifier(
@@ -391,15 +409,15 @@ fn moved_entries(
 /// The minimal set of the solver, then the conda requests that take part in its conflict.
 fn needed_by(
     input: &PypiSolveInput<'_>,
+    gives_way: &GivesWay<'_>,
     explanation: &Explanation<PackageName>,
     base_versions: &BTreeMap<PackageName, Version>,
 ) -> Vec<SolveRequirement> {
     let is_request = |item: &RootReq| matches!(item, RootItem::Project(_));
     let has_request = explanation.set.iter().any(is_request);
-    let conda = input
-        .conda_changes
-        .into_iter()
-        .flat_map(|changes| changes.requests_for(&explanation.derivation.named, has_request));
+    let conda = input.conda_changes.into_iter().flat_map(|changes| {
+        changes.requests_for(&explanation.derivation.named, gives_way, has_request)
+    });
     let set = explanation.set.iter();
     set.map(|item| requirement(item, input.requested, base_versions))
         .chain(conda)
@@ -649,6 +667,14 @@ impl CondaInstalledPackages {
         Self {
             by_name: Arc::new(installed.collect()),
         }
+    }
+
+    fn without<'a>(mut self, names: impl Iterator<Item = &'a PackageName>) -> Self {
+        let by_name = Arc::make_mut(&mut self.by_name);
+        for name in names {
+            by_name.remove(name);
+        }
+        self
     }
 
     fn contains(&self, name: &PackageName) -> bool {
@@ -1109,7 +1135,7 @@ type BasePypiState = (
     BTreeMap<PackageName, Version>,
 );
 
-fn locked_name_and_version(pkg: &PypiPackageData) -> Result<(PackageName, Version)> {
+pub(super) fn locked_name_and_version(pkg: &PypiPackageData) -> Result<(PackageName, Version)> {
     let name = PackageName::from_str(pkg.name().as_ref()).map_err(|err| {
         PkgError::Lock(format!(
             "invalid PyPI package name {:?} in the lockfile: {err}",
@@ -1783,6 +1809,8 @@ mod tests {
             indexes: std::slice::from_ref(&index),
             base_indexes: std::slice::from_ref(&index),
             conda_records: &[],
+            conda_requests: &[],
+            base_conda: &[],
             base_packages: &base,
             previous_packages: &[],
             has_base_python: true,

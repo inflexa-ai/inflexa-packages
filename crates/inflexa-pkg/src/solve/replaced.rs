@@ -10,6 +10,7 @@ use uv_normalize::PackageName as PypiName;
 
 use crate::error::PkgError;
 use crate::solve::conda::{CondaSolveOutput, Holders};
+use crate::solve::gives_way::GivesWay;
 use crate::solve::pypi::{python_providers, versioned_pypi_names};
 use crate::solve::python_minor;
 use crate::solve::result::{Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion, Requirement};
@@ -152,13 +153,16 @@ impl<'a> CondaChanges<'a> {
     pub(super) fn requests_for(
         &self,
         named: &BTreeSet<PypiName>,
+        gives_way: &GivesWay<'_>,
         has_request: bool,
     ) -> Vec<Requirement> {
         let base = python_providers(self.base_conda);
         let solved = python_providers(&self.solution.records);
         let mut requests = BTreeSet::new();
         for name in named {
-            if let Some((record, _)) = solved.get(name) {
+            if let Some((record, _)) = solved.get(name)
+                && !gives_way.replaces(name)
+            {
                 let package = &record.package_record.name;
                 if self.base_versions.get(package) != Some(version(record)) {
                     requests.extend(self.cause(package).requests);
@@ -427,7 +431,8 @@ impl Given<'_> {
     }
 }
 
-/// The Python packages of an environment whose versions are known.
+/// The Python packages of an environment whose versions are known. The conda packages can have one
+/// that a wheel of the environment replaces.
 fn python_packages<'a>(
     conda: &'a [RepoDataRecord],
     wheels: &'a [PypiPackageData],
@@ -440,7 +445,7 @@ fn python_packages<'a>(
     }
     for wheel in wheels {
         if let Ok(name) = PypiName::from_str(wheel.name().as_ref()) {
-            packages.entry(name).or_insert(Given::Wheel(wheel));
+            packages.insert(name, Given::Wheel(wheel));
         }
     }
     packages
@@ -457,7 +462,7 @@ fn version(record: &RepoDataRecord) -> &Version {
     record.package_record.version.version()
 }
 
-fn text_of(record: &RepoDataRecord) -> String {
+pub(super) fn text_of(record: &RepoDataRecord) -> String {
     let package = &record.package_record;
     format!("`{}` {}", package.name.as_source(), package.version)
 }

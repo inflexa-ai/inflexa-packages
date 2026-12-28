@@ -4993,13 +4993,14 @@ async fn scenario_the_reason_names_the_conda_package_of_the_failed_platform() {
             vec![
                 package("python", "3.12.16", vec![]),
                 package("conda-lib", lib, vec!["python"]),
+                package("r-user", "1.0.0", vec!["conda-lib"]),
             ],
         ));
         env.push_str(&format!(
-            "      {subdir}:\n      - conda: {url}/{subdir}/python-3.12.16-h0_0.conda\n      - conda: {url}/{subdir}/conda-lib-{lib}-h0_0.conda\n"
+            "      {subdir}:\n      - conda: {url}/{subdir}/python-3.12.16-h0_0.conda\n      - conda: {url}/{subdir}/conda-lib-{lib}-h0_0.conda\n      - conda: {url}/{subdir}/r-user-1.0.0-h0_0.conda\n"
         ));
         packages.push_str(&format!(
-            "- conda: {url}/{subdir}/python-3.12.16-h0_0.conda\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n- conda: {url}/{subdir}/conda-lib-{lib}-h0_0.conda\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n  depends:\n  - python\n  purls:\n  - pkg:pypi/lib\n"
+            "- conda: {url}/{subdir}/python-3.12.16-h0_0.conda\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n- conda: {url}/{subdir}/conda-lib-{lib}-h0_0.conda\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n  depends:\n  - python\n  purls:\n  - pkg:pypi/lib\n- conda: {url}/{subdir}/r-user-1.0.0-h0_0.conda\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n  depends:\n  - conda-lib\n"
         ));
     }
     write_conda_channel(&forge, &channel);
@@ -5058,7 +5059,7 @@ async fn scenario_the_reason_names_the_conda_package_of_the_failed_platform() {
     assert_eq!(
         reason.lines().last(),
         Some(
-            "The environment has the conda package `conda-lib` 1.0.0, and no wheel replaces a conda package."
+            "The environment has the conda package `conda-lib` 1.0.0, and no wheel can replace it: `r-user` 1.0.0 requires `conda-lib` and is not a Python package."
         ),
         "{reason}"
     );
@@ -5106,6 +5107,7 @@ async fn scenario_a_conflict_names_the_way_out() {
                     package("core", "1.0.0", vec![]),
                     package("core", "2.0.0", vec![]),
                     package("old-only", "1.0.0", vec!["core <2.0.0"]),
+                    package("r-user", "1.0.0", vec!["numpy", "conda-lib"]),
                 ],
             ),
             ("noarch", vec![]),
@@ -5204,8 +5206,15 @@ environments:
       - conda: {root}/linux-64/numpy-2.1.0-h0_0.conda
       - conda: {root}/linux-64/python-3.12.16-h0_0.conda
       - conda: {root}/linux-64/base-only-1.0.0-h0_0.conda
+      - conda: {root}/linux-64/r-user-1.0.0-h0_0.conda
       - conda: {root}/linux-64/shared-1.0.0-h0_0.conda
 packages:
+- conda: {root}/linux-64/r-user-1.0.0-h0_0.conda
+  subdir: linux-64
+  sha256: {SHA256_A}
+  depends:
+  - numpy
+  - conda-lib
 - conda: {root}/linux-64/base-only-1.0.0-h0_0.conda
   subdir: linux-64
   sha256: {SHA256_A}
@@ -5528,13 +5537,23 @@ packages:
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     // Scenario: The reason names the conda package that holds the version.
     for (manifest, holder) in [
-        ("numpy = '>=2.5'", Some("`numpy` 2.1.0")),
-        ("lib = '>=3'", Some("`conda-lib` 1.0.0")),
+        (
+            "numpy = '>=2.5'",
+            Some(
+                "`numpy` 2.1.0, and no wheel can replace it: `r-user` 1.0.0 requires `numpy` and is not a Python package",
+            ),
+        ),
+        (
+            "lib = '>=3'",
+            Some(
+                "`conda-lib` 1.0.0, and no wheel can replace it: `r-user` 1.0.0 requires `conda-lib` and is not a Python package",
+            ),
+        ),
         ("only-source = '*'", None),
         // The conda request moves `numpy` away from the version of the base.
         (
             "numpy = '<2.2'\n[dependencies]\nnumpy = '>=2.3'",
-            Some("`numpy` 2.4.0"),
+            Some("`numpy` 2.4.0, and no wheel can replace it: `numpy` is also a conda request"),
         ),
         // The conda solve fails, and it knows nothing about wheels.
         ("core = '>=99'\n[dependencies]\ncore = '>=99'", None),
@@ -5546,12 +5565,9 @@ packages:
         let note = reason
             .lines()
             .last()
-            .filter(|line| line.contains("no wheel replaces"));
-        let expected = holder.map(|package| {
-            format!(
-                "The environment has the conda package {package}, and no wheel replaces a conda package."
-            )
-        });
+            .filter(|line| line.contains("The environment has"));
+        let expected =
+            holder.map(|holder| format!("The environment has the conda package {holder}."));
         assert_eq!(note, expected.as_deref(), "{manifest}: {reason}");
     }
     server.abort();
@@ -5708,19 +5724,27 @@ impl LocalProject {
         let mut packages = String::from("packages:\n");
         for (name, version, build) in base_conda {
             let file = format!("{name}-{version}-{build}.conda");
-            let depends = &repodata["packages.conda"][&file]["depends"];
+            let record = &repodata["packages.conda"][&file];
+            let depends = &record["depends"];
             assert!(depends.is_array(), "the channel has no {file}");
             lock.push_str(&format!("      - conda: {forge}linux-64/{file}\n"));
             packages.push_str(&format!(
                 "- conda: {forge}linux-64/{file}\n  subdir: linux-64\n  sha256: {SHA256_A}\n  depends: {depends}\n"
             ));
+            for field in ["constrains", "purls"] {
+                if record[field].is_array() {
+                    packages.push_str(&format!("  {field}: {}\n", record[field]));
+                }
+            }
         }
         for (name, version) in base_wheels {
             let file = format!("{}-{version}-py3-none-any.whl", name.replace('-', "_"));
             let url = format!("http://{pypi}/files/{file}");
             lock.push_str(&format!("      - pypi: {url}\n"));
+            let row = index.iter().find(|row| (row.0, row.1) == (*name, *version));
+            let requires = json!(row.expect("a wheel of the index").2);
             packages.push_str(&format!(
-                "- pypi: {url}\n  name: {name}\n  version: '{version}'\n  sha256: {}\n  requires_python: '>=3.12'\n",
+                "- pypi: {url}\n  name: {name}\n  version: '{version}'\n  sha256: {}\n  requires_dist: {requires}\n  requires_python: '>=3.12'\n",
                 fake_sha256(&file)
             ));
         }
@@ -6996,4 +7020,406 @@ async fn scenario_a_conda_version_that_pypi_does_not_know_replaces_no_wheel() {
 
 fn text(value: &Value) -> &str {
     value.as_str().expect("a text")
+}
+
+/// Most requirements are the ones of the real base: `macs3` needs `hmmlearn`, and `r-nloptr` needs
+/// the library in `nlopt`. `boost` and `boost-core` stand for `xgboost` and `py-xgboost`.
+async fn another_version_project() -> LocalProject {
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("pybigwig", "0.3.30", "h0_0", vec!["python"]),
+        ("hmmlearn", "0.3.3", "h0_0", vec!["python"]),
+        ("macs3", "3.0.5", "h0_0", vec!["python", "hmmlearn >=0.3.2"]),
+        ("nlopt", "2.11.0", "h0_0", vec!["python"]),
+        (
+            "r-nloptr",
+            "2.2.1",
+            "h0_0",
+            vec!["nlopt >=2.11.0,<2.12.0a0"],
+        ),
+        ("boost-core", "3.4.2", "cpu_0", vec!["python"]),
+        (
+            "boost",
+            "3.4.2",
+            "h0_0",
+            vec!["python", "boost-core 3.4.2 cpu_0"],
+        ),
+        ("pair", "2.0", "h0_0", vec!["python"]),
+        ("llvmlite", "0.50.0", "h0_0", vec!["python"]),
+        (
+            "numba",
+            "0.68.1",
+            "h0_0",
+            vec!["python", "llvmlite >=0.50.0,<0.51.0a0"],
+        ),
+        ("airr", "2.0.0", "h0_0", vec!["python"]),
+        ("numexpr", "2.14.2", "h0_0", vec!["python"]),
+        ("pandas", "2.3.3", "h0_0", vec!["python"]),
+        ("tbb", "2023.2.0", "h0_0", vec![]),
+        ("twin", "2.0", "h0_0", vec!["python"]),
+        ("twin-base", "2.0", "h0_0", vec!["python"]),
+        ("qdldl", "0.1.7.post0", "h0_0", vec!["python"]),
+        ("zarr", "3.0", "h0_0", vec!["python"]),
+    ];
+    let index: [WheelRow; 31] = [
+        ("qdldl", "0.1.7", &[]),
+        ("cvxpy", "1.9.4", &["qdldl>=0.1.7.post0"]),
+        ("zarr", "2.0", &[]),
+        ("viewer", "2.0", &["zarr>=3; extra == 'plot'"]),
+        ("viewer", "1.0", &[]),
+        ("helper", "1.0", &["viewer[plot]"]),
+        ("reader", "2.0", &["pybigwig>=0.3.30; extra == 'full'"]),
+        ("reader", "1.0", &[]),
+        ("numexpr", "2.8.4rc1", &[]),
+        ("free", "3.0", &[]),
+        ("twin", "1.0", &[]),
+        ("pybigwig", "0.3.24", &[]),
+        ("pybigwig", "0.3.30", &[]),
+        ("hmmlearn", "0.3.0", &[]),
+        ("hmmlearn", "0.3.2", &[]),
+        ("hmmlearn", "0.3.3", &[]),
+        ("nlopt", "2.11.1", &[]),
+        ("boost-core", "3.4.1", &[]),
+        ("pair", "1.0", &[]),
+        ("llvmlite", "0.49.0", &[]),
+        ("numba", "0.67.0", &["llvmlite<0.50"]),
+        ("airr", "1.5.0", &[]),
+        ("airr", "1.7.0", &[]),
+        (
+            "scirpy",
+            "0.23.0",
+            &["airr>=1.6.1", "nlopt; extra == 'fit'"],
+        ),
+        ("scirpy", "0.12.0", &[]),
+        ("dandelion", "1.0", &["airr>=1.8; sys_platform == 'win32'"]),
+        ("numexpr", "2.7.0", &[]),
+        ("numexpr", "2.9.0", &[]),
+        ("tbb", "2023.1.0", &[]),
+        ("free", "1.0", &[]),
+        ("free", "2.0", &[]),
+    ];
+    let base: Vec<_> = channel.iter().map(|row| (row.0, row.1, row.2)).collect();
+    let mut channel = channel.to_vec();
+    channel.push(("numexpr", "2.13.0", "h0_0", vec!["python"]));
+    channel.push(("picker", "1.0", "h0_0", vec!["python", "numexpr <2.14"]));
+    channel.push(("free", "3.0", "h0_0", vec!["python"]));
+    channel.push(("freer", "1.0", "h0_0", vec!["python", "free"]));
+    channel.push(("viewer", "3.0", "h0_0", vec!["python"]));
+    channel.push(("gallery", "1.0", "h0_0", vec!["python", "viewer"]));
+    LocalProject::new(
+        &channel,
+        &index,
+        &base,
+        &[
+            ("scirpy", "0.23.0"),
+            ("dandelion", "1.0"),
+            ("free", "1.0"),
+            ("cvxpy", "1.9.4"),
+            ("viewer", "2.0"),
+            ("helper", "1.0"),
+            ("reader", "2.0"),
+        ],
+        |repodata| {
+            let packages = &mut repodata["packages.conda"];
+            packages["pair-2.0-h0_0.conda"]["purls"] =
+                json!(["pkg:pypi/pair", "pkg:pypi/pair-core"]);
+            packages["tbb-2023.2.0-h0_0.conda"]["purls"] = json!(["pkg:pypi/tbb"]);
+            packages["twin-base-2.0-h0_0.conda"]["purls"] = json!(["pkg:pypi/twin"]);
+            packages["pandas-2.3.3-h0_0.conda"]["constrains"] = json!(["numexpr >=2.8.4"]);
+            packages["tbb-2023.2.0-h0_0.conda"]["constrains"] = json!(["numexpr >=2.0"]);
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_pypi_request_replaces_a_conda_package_that_nothing_needs() {
+    let project = another_version_project().await;
+    let base = conda_versions_in_lock(&project.tmp.path().join("pixi.lock"), "default");
+    let run = project.solve("[pypi-dependencies]\npyBigWig = '==0.3.24'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let mut expected = base.clone();
+    assert!(expected.remove("pybigwig").is_some());
+    assert_eq!(conda_versions_in_lock(&project.lock(), "default"), expected);
+    let wheels = pypi_versions_in_lock(&project.lock(), "default");
+    assert_eq!(wheels.get("pybigwig").map(String::as_str), Some("0.3.24"));
+    assert_eq!(
+        run.doc["moved"],
+        json!([{
+            "name": "pybigwig", "from": "0.3.30", "to": "0.3.24",
+            "ecosystem": "conda", "to_ecosystem": "pypi", "to_package": "pybigwig",
+            "environment": "default", "platform": "linux-64",
+            "reason": "the wheel `pybigwig` 0.3.24 replaces the conda package `pybigwig` 0.3.30, because the project requests `pybigwig ==0.3.24` from PyPI",
+            "needed_by": [requirement("pybigwig", "==0.3.24", "project")],
+            "suggestion": null, "pin": null, "warning": null,
+        }])
+    );
+    assert_eq!(run.doc["dropped"], json!([]));
+
+    // Scenario: The request leaves.
+    let run = project.solve("[pypi-dependencies]\nfree = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(conda_versions_in_lock(&project.lock(), "default"), base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_requirement_of_another_package_is_a_bound() {
+    let project = another_version_project().await;
+    // `numexpr 2.9.0` is in the bound of `constrains` of `pandas`. The requirement of `dandelion` on
+    // `airr` is for another platform.
+    for (request, name, version) in [
+        ("hmmlearn = '<0.3.3'", "hmmlearn", "0.3.2"),
+        ("hmmlearn = '==0.3.2'", "hmmlearn", "0.3.2"),
+        ("numexpr = '<2.14'", "numexpr", "2.9.0"),
+        ("airr = '<2'", "airr", "1.7.0"),
+    ] {
+        let run = project.solve(&format!("[pypi-dependencies]\n{request}"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{request}: {}", run.stderr);
+        let wheels = pypi_versions_in_lock(&project.lock(), "default");
+        assert_eq!(
+            wheels.get(name).map(String::as_str),
+            Some(version),
+            "{request}"
+        );
+        assert_eq!(wheels["scirpy"], "0.23.0");
+        let conda = conda_versions_in_lock(&project.lock(), "default");
+        assert!(!conda.contains_key(name), "{request}: {conda:?}");
+        assert_eq!(conda["macs3"], "3.0.5");
+        assert_eq!(names_of(&run.doc, "moved"), [name]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_that_cannot_replace_the_conda_package_names_the_cause() {
+    let project = another_version_project().await;
+    let mut wrong = Vec::new();
+    for (manifest, name, line) in [
+        // Scenario: Another package of the base needs the version of the base.
+        (
+            "[pypi-dependencies]\nhmmlearn = '==0.3.0'",
+            "hmmlearn",
+            "The wheel `hmmlearn` can replace the conda package `hmmlearn` 0.3.3 only in a version that these packages of the environment permit: `macs3` 3.0.5 requires `hmmlearn >=0.3.2`.",
+        ),
+        (
+            "[pypi-dependencies]\nairr = '==1.5.0'",
+            "airr",
+            "The wheel `airr` can replace the conda package `airr` 2.0.0 only in a version that these packages of the environment permit: `scirpy` 0.23.0 requires `airr >=1.6.1`.",
+        ),
+        // PyPI has 1.5.0 and 1.7.0. The bound excludes only a part of the request.
+        (
+            "[pypi-dependencies]\nairr = '<1.9,!=1.7.0'",
+            "airr",
+            "The wheel `airr` can replace the conda package `airr` 2.0.0 only in a version that these packages of the environment permit: `scirpy` 0.23.0 requires `airr >=1.6.1`.",
+        ),
+        // `tbb` permits this version.
+        (
+            "[pypi-dependencies]\nnumexpr = '==2.7.0'",
+            "numexpr",
+            "The wheel `numexpr` can replace the conda package `numexpr` 2.14.2 only in a version that these packages of the environment permit: `pandas` 2.3.3 permits only `numexpr >=2.8.4`.",
+        ),
+        // `numexpr 2.8.4rc1` is lower than 2.8.4, and `qdldl 0.1.7` is lower than its post release.
+        (
+            "[pypi-dependencies]\nnumexpr = '==2.8.4rc1'",
+            "numexpr",
+            "The wheel `numexpr` can replace the conda package `numexpr` 2.14.2 only in a version that these packages of the environment permit: `pandas` 2.3.3 permits only `numexpr >=2.8.4`.",
+        ),
+        (
+            "[pypi-dependencies]\nqdldl = '==0.1.7'",
+            "qdldl",
+            "The wheel `qdldl` can replace the conda package `qdldl` 0.1.7.post0 only in a version that these packages of the environment permit: `cvxpy` 1.9.4 requires `qdldl >=0.1.7.post0`.",
+        ),
+        // A request, or `helper` of the base, asks for the extra that has the requirement.
+        (
+            "[pypi-dependencies]\npybigwig = '==0.3.24'\nreader = { extras = ['full'] }",
+            "pybigwig",
+            "The wheel `pybigwig` can replace the conda package `pybigwig` 0.3.30 only in a version that these packages of the environment permit: `reader` 2.0 requires `pybigwig >=0.3.30 ; extra == 'full'`.",
+        ),
+        (
+            "[pypi-dependencies]\nzarr = '==2.0'",
+            "zarr",
+            "The wheel `zarr` can replace the conda package `zarr` 3.0 only in a version that these packages of the environment permit: `viewer` 2.0 requires `zarr >=3 ; extra == 'plot'`.",
+        ),
+        // Scenario: Something needs the conda package itself.
+        (
+            "[pypi-dependencies]\nnlopt = '==2.11.1'",
+            "nlopt",
+            "The environment has the conda package `nlopt` 2.11.0, and no wheel can replace it: `r-nloptr` 2.2.1 requires `nlopt >=2.11.0,<2.12.0a0` and is not a Python package.",
+        ),
+        (
+            "[pypi-dependencies]\nboost-core = '==3.4.1'",
+            "boost-core",
+            "The environment has the conda package `boost-core` 3.4.2, and no wheel can replace it: `boost` 3.4.2 requires `boost-core 3.4.2 cpu_0`.",
+        ),
+        (
+            "[pypi-dependencies]\npair = '==1.0'",
+            "pair",
+            "The environment has the conda package `pair` 2.0, and no wheel can replace it: it also gives the Python package `pair-core`.",
+        ),
+        (
+            "[pypi-dependencies]\ntbb = '==2023.1.0'",
+            "tbb",
+            "The environment has the conda package `tbb` 2023.2.0, and no wheel can replace it: it is not a Python package.",
+        ),
+        (
+            "[pypi-dependencies]\ntwin = '==1.0'",
+            "twin",
+            "The environment has the conda package `twin` 2.0, and no wheel can replace it: the conda package `twin-base` 2.0 also gives `twin`.",
+        ),
+        (
+            "[dependencies]\npybigwig = '*'\n[pypi-dependencies]\npybigwig = '==0.3.24'",
+            "pybigwig",
+            "The environment has the conda package `pybigwig` 0.3.30, and no wheel can replace it: `pybigwig` is also a conda request.",
+        ),
+    ] {
+        fs::remove_file(project.lock()).ok();
+        let run = project.solve(manifest);
+        assert_eq!(
+            run.code,
+            i32::from(EXIT_CONFLICT),
+            "{manifest}: {}",
+            run.stderr
+        );
+        assert!(!project.lock().exists());
+        let conflict = &run.doc["conflict"];
+        assert_eq!(conflict["chain"].as_array().expect("chain").len(), 1);
+        assert_eq!(conflict["chain"][0]["name"], name);
+        let reason = text(&conflict["reason"]);
+        if reason.lines().last() != Some(line) {
+            wrong.push(format!("{manifest}: {reason}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_two_requests_replace_a_package_and_the_one_that_it_needs() {
+    let project = another_version_project().await;
+    let run = project.solve("[pypi-dependencies]\nllvmlite = '==0.49.0'\nnumba = '==0.67.0'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let conda = conda_versions_in_lock(&project.lock(), "default");
+    assert!(!conda.contains_key("numba") && !conda.contains_key("llvmlite"));
+    assert_eq!(names_of(&run.doc, "moved"), ["llvmlite", "numba"]);
+
+    // `numba` stays, thus its requirement is a bound.
+    let run = project.solve("[pypi-dependencies]\nllvmlite = '==0.49.0'");
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.stderr);
+    let reason = text(&run.doc["conflict"]["reason"]);
+    assert!(
+        reason.ends_with("`numba` 0.68.1 requires `llvmlite >=0.50.0,<0.51.0a0`."),
+        "{reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_that_the_base_satisfies_moves_nothing() {
+    let project = another_version_project().await;
+    let base = conda_versions_in_lock(&project.tmp.path().join("pixi.lock"), "default");
+    for request in [
+        "pybigwig = '*'",
+        "pybigwig = '>=0.3.24'",
+        "pybigwig = '==0.3.30'",
+    ] {
+        let run = project.solve(&format!("[pypi-dependencies]\n{request}"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{request}: {}", run.stderr);
+        assert_eq!(run.doc["moved"], json!([]), "{request}");
+        assert_eq!(
+            conda_versions_in_lock(&project.lock(), "default"),
+            base,
+            "{request}"
+        );
+        let wheels = pypi_versions_in_lock(&project.lock(), "default");
+        assert!(!wheels.contains_key("pybigwig"), "{request}: {wheels:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wheel_that_a_request_moves_sets_no_bound() {
+    let project = another_version_project().await;
+    let run = project.solve("[pypi-dependencies]\nairr = '==1.5.0'\nscirpy = '<0.20'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let wheels = pypi_versions_in_lock(&project.lock(), "default");
+    assert_eq!((&*wheels["airr"], &*wheels["scirpy"]), ("1.5.0", "0.12.0"));
+    assert_eq!(names_of(&run.doc, "moved"), ["airr", "scirpy"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conda_copy_of_a_wheel_of_the_base_that_leaves_is_in_no_entry() {
+    let project = another_version_project().await;
+    let manifest = |version: &str| {
+        format!("[dependencies]\nfreer = '*'\n[pypi-dependencies]\nfree = '=={version}'")
+    };
+    for version in ["1.0", "2.0"] {
+        let run = project.solve(&manifest(version));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let conda = conda_versions_in_lock(&project.lock(), "default");
+        assert!(conda.contains_key("freer") && !conda.contains_key("free"));
+        let wheels = pypi_versions_in_lock(&project.lock(), "default");
+        assert_eq!(wheels["free"], version);
+        if version == "1.0" {
+            assert_eq!(run.doc["moved"], json!([]));
+        } else {
+            assert_eq!(names_of(&run.doc, "moved"), ["free"]);
+            let moved = &run.doc["moved"][0];
+            assert_eq!(
+                (&moved["from"], &moved["to"], &moved["to_ecosystem"]),
+                (&json!("1.0"), &json!("2.0"), &json!("pypi"))
+            );
+            let request = requirement("free", "==2.0", "project");
+            assert_eq!(moved["needed_by"], json!([request]));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wheel_of_the_base_whose_conda_copy_leaves_sets_its_bounds() {
+    let project = another_version_project().await;
+    let run = project
+        .solve("[dependencies]\ngallery = '*'\n[pypi-dependencies]\nviewer = '<3'\nzarr = '==2.0'");
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.stderr);
+    let reason = text(&run.doc["conflict"]["reason"]);
+    assert!(
+        reason.ends_with("`viewer` 2.0 requires `zarr >=3 ; extra == 'plot'`."),
+        "{reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conflict_explains_only_the_requests_of_its_chain() {
+    let project = another_version_project().await;
+    let run = project.solve("[pypi-dependencies]\nhmmlearn = '==0.3.0'\nnlopt = '==2.11.1'");
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.stderr);
+    let conflict = &run.doc["conflict"];
+    assert_eq!(names_of(conflict, "chain"), ["hmmlearn"]);
+    let reason = text(&conflict["reason"]);
+    assert!(
+        reason.contains("`macs3`") && !reason.contains("nlopt"),
+        "{reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wheel_replaces_a_conda_package_in_a_named_environment_only() {
+    let project = another_version_project().await;
+    let run = project.solve("[envs.legacy.pypi-dependencies]\npybigwig = '==0.3.24'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "moved"), ["pybigwig"]);
+    assert_eq!(run.doc["moved"][0]["environment"], "legacy");
+    let conda = conda_versions_in_lock(&project.lock(), "default");
+    assert_eq!(conda["pybigwig"], "0.3.30");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_that_conda_also_moves_has_one_entry() {
+    let project = another_version_project().await;
+    let run =
+        project.solve("[dependencies]\npicker = '*'\n[pypi-dependencies]\nnumexpr = '==2.9.0'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "moved"), ["numexpr"]);
+    let moved = &run.doc["moved"][0];
+    assert_eq!(
+        (&moved["from"], &moved["to"], &moved["to_ecosystem"]),
+        (&json!("2.14.2"), &json!("2.9.0"), &json!("pypi"))
+    );
+    let conda = conda_versions_in_lock(&project.lock(), "default");
+    assert!(conda.contains_key("picker") && !conda.contains_key("numexpr"));
 }
