@@ -14,9 +14,7 @@ use crate::dag_common::{
 };
 use crate::lock::MAX_LOCK_BYTES;
 use crate::r_lock::{RLock, conda_name, conda_version};
-use crate::repodata::{
-    LiveArchiveRecord, LiveChannelIndex, REPODATA_TIMEOUT_SECS, fetch_channel_index,
-};
+use crate::repodata::{LiveChannelIndex, REPODATA_TIMEOUT_SECS, fetch_channel_index};
 use crate::{CatalogError, Result, read_file_bounded};
 
 pub(crate) const MAX_RECIPE_BYTES: usize = 4 * 1024 * 1024;
@@ -364,7 +362,7 @@ enum LockCheckStatus {
 fn verify_lockfile_channel_records(
     lock_path: &Path,
     channel_url: &str,
-    live_files: &BTreeMap<String, BTreeMap<String, LiveArchiveRecord>>,
+    live: &LiveChannelIndex,
     recipes: &BTreeMap<String, LoadedRecipe>,
     absent_by_subdir: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(usize, Vec<PlannedLockedArchive>)> {
@@ -434,7 +432,7 @@ fn verify_lockfile_channel_records(
                 })?;
 
                 let status = if let Some(live) =
-                    live_files.get(subdir).and_then(|m| m.get(filename))
+                    live.files.get(subdir).and_then(|m| m.get(filename))
                 {
                     let live_sha = live.sha256.as_deref().unwrap_or("");
                     if live_sha != locked_sha {
@@ -447,6 +445,8 @@ fn verify_lockfile_channel_records(
                             }
                         )));
                     }
+                    LockCheckStatus::Present
+                } else if live.marked.contains(rel) {
                     LockCheckStatus::Present
                 } else {
                     let parsed_fn = parse_conda_archive_filename(filename, true, "lockfile")?;
@@ -567,13 +567,7 @@ pub async fn compute_plan(
             absent_x64.difference(&absent_noarch).cloned().collect();
         absent_by_subdir.insert("linux-64".to_string(), compiled_x64);
         absent_by_subdir.insert("linux-aarch64".to_string(), absent_arm64.clone());
-        verify_lockfile_channel_records(
-            lp,
-            &norm_channel,
-            &live.files,
-            &recipes,
-            &absent_by_subdir,
-        )?
+        verify_lockfile_channel_records(lp, &norm_channel, &live, &recipes, &absent_by_subdir)?
     } else {
         (0, Vec::new())
     };

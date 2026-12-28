@@ -807,7 +807,7 @@ fn the_command_compares_the_build_number_of_a_recipe_with_the_channel() {
     }
 }
 
-/// Spec: "A lock with an absent build". The recipe builds the number 1.
+/// Spec: "A lock with an absent build" and "A lock with a marked build". The recipe builds the number 1.
 #[tokio::test]
 async fn a_correction_does_not_build_the_absent_build_of_the_lock() {
     let tmp = TempDir::new().expect("tempdir");
@@ -815,13 +815,24 @@ async fn a_correction_does_not_build_the_absent_build_of_the_lock() {
     let recipe = "package:\n  name: tool\n  version: \"1.0\"\nbuild:\n  number: 1\n";
     write_recipe(&recipes, "tool", recipe);
     let url = format!("file://{}", tmp.path().join("channel").display());
-    for (number, expected) in [
-        (1, None),
+    let index = tmp.path().join("channel/linux-64");
+    fs::create_dir_all(&index).expect("mkdir");
+    for (number, marked, expected) in [
+        (1, "", Ok(1)),
         (
             0,
-            Some("linux-64/tool-1.0-h0_0.conda with the build number 0, and the recipe has 1"),
+            "",
+            Err("linux-64/tool-1.0-h0_0.conda with the build number 0, and the recipe has 1"),
         ),
+        // A later rattler-index leaves no record of a marked file.
+        (0, "tool-1.0-h0_0.conda", Ok(0)),
     ] {
+        let removed: Vec<_> = Some(marked)
+            .filter(|file| !file.is_empty())
+            .into_iter()
+            .collect();
+        let doc = json!({"info": {"subdir": "linux-64"}, "packages": {}, "packages.conda": {}, "removed": removed});
+        fs::write(index.join("repodata.json"), doc.to_string()).expect("repodata.json");
         let archive = format!("{url}/linux-64/tool-1.0-h0_{number}.conda");
         let lock = tmp.path().join("pixi.lock");
         let sha256 = "a".repeat(64);
@@ -833,8 +844,8 @@ async fn a_correction_does_not_build_the_absent_build_of_the_lock() {
             compute_plan(&recipes, &url, Some(&lock), None).await,
             expected,
         ) {
-            (Ok((plan, _)), None) => assert_eq!(plan.planned_locked_archives.len(), 1),
-            (Err(err), Some(expected)) => assert!(err.to_string().contains(expected), "{err}"),
+            (Ok((plan, _)), Ok(planned)) => assert_eq!(plan.planned_locked_archives.len(), planned),
+            (Err(err), Err(expected)) => assert!(err.to_string().contains(expected), "{err}"),
             (result, _) => panic!("the number {number}: {:?}", result.map(|(plan, _)| plan)),
         }
     }
