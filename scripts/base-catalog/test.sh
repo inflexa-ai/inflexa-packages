@@ -1875,7 +1875,7 @@ awk '!done && /^  sha256: [0-9a-f][0-9a-f]*$/ { sub(/: [0-9a-f]/, ": z"); done =
   "${fixture}/pixi.lock" >"${work}/hash/pixi.lock"
 expect "a lockfile with a sha256 that is not hex fails the build before pixi" 1 "no sha256 for" \
   build "${work}/refused" "${work}/hash"
-for d in sdist component http dotdot archive refusals malformed nopath; do
+for d in sdist component http dropped dotdot archive refusals malformed nopath; do
   install -D "${fixture}/pixi.toml" "${work}/${d}/pixi.toml"
 done
 sed 's#six-1.17.0-py2.py3-none-any.whl#six-1.17.0.tar.gz#' "${fixture}/pixi.lock" >"${work}/sdist/pixi.lock"
@@ -1914,6 +1914,24 @@ sed 's#https://files.pythonhosted.org/packages/b7/#http://files.pythonhosted.org
   >"${work}/http/pixi.lock"
 expect "a wheel whose URL is not HTTPS fails the build before unzip" 1 \
   "cannot download six-1.17.0-py2.py3-none-any over HTTPS" build "${work}/refused" "${work}/http"
+# The server closes each connection before TLS starts, as a mirror under load does.
+dropping="$(docker run --detach --rm "${builder}" timeout 600 /usr/bin/python3 -Ic '
+import socket
+server = socket.create_server(("", 443))
+while True:
+    server.accept()[0].close()
+    print("a connection", flush=True)
+')"
+address="$(docker inspect --format '{{.NetworkSettings.Networks.bridge.IPAddress}}' "${dropping}")"
+sed "s#https://files.pythonhosted.org/packages/b7/#https://${address}/packages/b7/#" "${fixture}/pixi.lock" \
+  >"${work}/dropped/pixi.lock"
+expect "a server that drops each connection fails the build and names the wheel" 1 \
+  "cannot download six-1.17.0-py2.py3-none-any over HTTPS" build "${work}/refused" "${work}/dropped"
+connections() {
+  echo "the server had $(($(docker logs "${dropping}" | wc -l))) connection(s)"
+}
+expect "a dropped connection gets three more tries" 0 "had 4 connection(s)" connections
+docker rm --force "${dropping}" >/dev/null
 expect "a warm cache of an absent image fails the build" 1 "the image of --warm-cache-from is not a file" \
   build "${work}/refused" "${fixture}" "${version}" --warm-cache-from "${work}/absent.sqfs"
 expect "an unknown architecture fails the build" 2 "unknown arch" \
