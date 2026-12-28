@@ -617,7 +617,7 @@ async fn a_license_form_without_a_spdx_mapping_writes_no_recipe() {
     let mut fake = FakeFetch::empty();
     let beta = common::tarball_gz(
         "beta",
-        "Package: beta\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: EUPL\n",
+        "Package: beta\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: Free for academic use\n",
         &[],
     );
     let beta_md5 = common::md5_hex(&beta);
@@ -639,11 +639,11 @@ async fn a_license_form_without_a_spdx_mapping_writes_no_recipe() {
         &fake,
     )
     .await
-    .expect_err("EUPL has no SPDX mapping");
+    .expect_err("the text names no license");
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
     assert_eq!(
         err.to_string(),
-        "beta: License \"EUPL\": \"EUPL\" has no SPDX mapping"
+        "beta: License \"Free for academic use\": \"Free for academic use\" has no SPDX mapping"
     );
     assert_eq!(
         std::fs::read_dir(&out).expect("out dir").count(),
