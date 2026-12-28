@@ -2502,6 +2502,7 @@ dependencies = [
  "uv-normalize",
  "walkdir",
  "yaml_serde",
+ "zstd",
 ]
 
 [[package]]

@@ -32,6 +32,7 @@ url.workspace = true
 uv-normalize.workspace = true
 walkdir.workspace = true
 yaml_serde.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "test-util"] }

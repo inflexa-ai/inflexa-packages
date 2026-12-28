@@ -12,9 +12,10 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
+- `takedowns.toml`: each package that the catalog and the channel must not have, with the reason and its public files.
 - `corrections.toml`: the build number of each public package that got a correction with the same version, with the reason.
 - `python-recipes/`: one recipe for each Python package that has no Linux wheel and no usable conda-forge package.
-- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), the build numbers of the corrections (`check-corrections`), `pixi.lock` rules (`check-lock`), the packages of our channel in `pixi.toml` (`channel-packages`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
+- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), the build numbers of the corrections (`check-corrections`), the packages that are taken down (`check-takedowns`), `pixi.lock` rules (`check-lock`), the packages of our channel in `pixi.toml` (`channel-packages`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `warm/`: one script `<package>.py` for each package whose first calls the base catalog image must prove. The script makes the calls of a first analysis, and the image holds the Numba and Matplotlib caches that they make.
@@ -420,6 +421,7 @@ scripts/dag-ci/test.sh \
 - `scripts/dag-ci/gate.sh` unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `load-check`, and `compare-ldd.py` inside offline `runtime`. The two checks accept only the rows of `--exceptions`, and one run shows the failures of all checks. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.
 - `inflexa-catalog check-build-paths` is a check of `gate.sh packages`. It reads the compiled R objects of each built package, and fails when an object holds a path of the build machine. It does not run in a user install (`inflexa-pkg install`).
 - `scripts/dag-ci/publish.sh` does a check of independent manifest digests and `.conda` SHA-256 values through `inflexa-catalog verify-manifest` with zero writes, and stops when a package has no source. Then it writes the source of each package and `README.txt`, after them the packages, and at the end the index with ETag-locked `rattler-index s3`. It refuses a channel that has an index of the shards. It writes each source and each package one time and makes three attempts. If a run stops, start the same run again with "Re-run failed jobs" in one day. It continues after the objects that are there. With `--publish-mode dry-run` it needs no credentials, and prints each object that a publication writes.
+- `scripts/dag-ci/take-down.sh` deletes the files of `takedowns.toml` from one target, and `scripts/dag-ci/check-taken-down.sh` asks the public address for them ("Take a package down").
 - `scripts/dag-ci/smoke-install.sh` removes ambient credentials, does a check of the index and of anonymous write rejection, and runs anonymous `pixi install` for the exact new build.
 
 `.github/workflows/packages.yml` runs `test` on pull requests and pushes to `main` on GitHub-hosted runners with zero secrets. Dispatch runs `plan`, `sources`, `precheck`, `build-amd64`, `build-arm64` or `build-arm64-now`, `passed-gates`, `catalog-gate-amd64`, `catalog-gate-arm64`, `publish` (`environment: r2-publish` on `main` when `publish_mode` is `test-prefix` or `production`), `smoke-live`, and `acceptance`. A `dry-run` dispatch runs `publish-dry-run` in place of `publish`. When the plan has a new `noarch` package, `build-arm64` waits for `build-amd64`. When it has none, `build-arm64-now` builds `linux-aarch64` at the same time as `build-amd64`. A catalog gate does not do its checks again when a dispatch passed the full gate with the same inputs in the last 30 days, and its summary names that run. `r-sources.toml`, `r-lock.json`, and the documents are not inputs of the gate. In a `dry-run` dispatch, each build job builds each recipe that does not need a failed recipe. Then the job fails and lists the failed and skipped recipes in its summary. A failed package gate also does not stop a `dry-run` dispatch: the job uploads its packages and then fails, and the later jobs run.
@@ -455,7 +457,7 @@ Publish the next packages into the same test prefix, and do not delete it. `pack
 
 ### Correct a public package
 
-A public file never changes, and nobody deletes it. A correction with the same upstream version is a new file with a higher build number, beside the old one. A solve without a base image and without a lock file takes the highest build number, if its dependencies solve. A lock file that has the old build installs the old build.
+A public file never changes, and only a take-down deletes it ("Take a package down"). A correction with the same upstream version is a new file with a higher build number, beside the old one. A solve without a base image and without a lock file takes the highest build number, if its dependencies solve. A lock file that has the old build installs the old build.
 
 1. Correct the recipe, for example with a patch in `override_for` of `inflexa-r-recipes`. The source archive must stay the same, because `promote.sh` takes one source for one name and version. For a package of a git repository, an update of the `tar` or `zlib-rs` crate changes this archive too. Then `promote.sh` stops, also for a new commit with the same version. Remove the correction from the test prefix ("Remove a package from the test prefix"). Then build it with the versions of these crates that made the first archive, or wait for a new version of the package.
 2. Add a row to `corrections.toml`, or raise the number of its row:
@@ -478,6 +480,30 @@ When the package gets a new version, delete its row, and its name in `dependents
 
 Do not lower a number that is public, and do not delete its row. The next run of `packages.yml` then stops, because the channel has a higher number. The base image and the lock file of a project keep the build that they have, until a new base image or a new solve replaces it.
 
+### Take a package down
+
+If we cannot distribute a package that is public, take it down. A deletion has no way back, and it breaks each lock file that has the package.
+
+1. Remove the package from `r-sources.toml` or `python-recipes/`, with each package that needs it. Then do the steps of "Update the catalog and lockfile".
+2. Add a row to `takedowns.toml` for the package, and one for each package that needs it:
+
+   ```toml
+   [[takedown]]
+   package = "r-example"
+   reason = "The terms of the package do not let us distribute it"
+   files = ["noarch/r-example-1.2.3-h4616a5c_0.conda"]
+   ```
+
+   `files` names each `.conda` file of the package in the index of the channel. The row also blocks the package: `check-takedowns` stops when the catalog has it, and `publish.sh` refuses it, also in a promotion.
+3. After the merge, make sure that no run of `packages.yml` or `promote.yml` from an older commit is active, because it has the old list. Do not start such a run again, also later. If a publication to a target stopped, complete it with a new run: a take-down stops while the bucket has a package that the index of the target does not name, because its own index run makes this package public. If the publication that stopped was a promotion, take the test prefix down first (step 5), promote again with its new SHA-256 values, and then take the target of the promotion down: a promotion is refused while the test prefix has a listed package. Rebase each open pull request, because its `pixi.lock` names the files.
+4. Dispatch `take-down.yml` with `target = production` and without `files_sha256`. It deletes nothing. It prints each file of the list that the bucket has below any prefix, and a `files_sha256` for each target. If the bucket has another file of the package, the run stops: add this file to the row.
+5. Get an approval for these files. Then dispatch `take-down.yml` for each test prefix, with its `files_sha256`. Examine the runs. Then dispatch it for `production`.
+6. The job `Print the URLs for the purge, and make sure that the public address gives no file` prints the URL of each deleted file. Purge all of them in the cache of Cloudflare, also when the job passes: each data center has its own cache, and the job asks only one. If the job failed, start "Re-run failed jobs" after the purge, which does only this check again.
+
+A run deletes the archives, then the sources, and then it writes the index. If it stops, start "Re-run failed jobs": it continues.
+
+The artifacts of older workflow runs can hold the package until they expire, for example a base image. If a new review clears the package, delete its row.
+
 ### Remove a package from the test prefix
 
 `promote.yml` publishes each package of the test prefix. If one is defective, remove it before the promotion.
@@ -492,7 +518,7 @@ Each of the two runs uses the builders, and builds each other package that is ab
 
 ### Before you delete a package
 
-A person can have each package that an index of the channel names. A deletion breaks each lock file with this package. The channel has two indexes for each subdir, `repodata.json` and `repodata.json.zst`. Clients read `repodata.json.zst`, and a run that stopped can leave the two different. **Delete a package only when neither of them names it.**
+A person can have each package that an index of the channel names. A deletion breaks each lock file with this package. For a package that we cannot distribute, do the steps of "Take a package down". The channel has two indexes for each subdir, `repodata.json` and `repodata.json.zst`. Clients read `repodata.json.zst`, and a run that stopped can leave the two different. **Delete a package only when neither of them names it.**
 
 Wait two minutes after the end of the last run, because the public address can give an index that is 60 seconds old. Then use the key of the object in the bucket:
 

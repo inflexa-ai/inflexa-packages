@@ -128,8 +128,8 @@ case "${mode}" in
     index_subdirs s3 "s3://${R2_BUCKET}"
     ;;
   s3-check | s3-uri)
-    # Only for `publish.sh`, which examined the `S3_*` variables and the URI. It asks before its first upload, and no other
-    # job writes the channel until its index.
+    # Only for `index_channel` of `store.sh`, whose callers examined the `S3_*` variables and the URI. They ask before
+    # their first write, and no other job writes the channel until their index.
     if [[ $# -ne 2 ]]; then
       echo "usage: $0 ${mode} <s3-uri>" >&2
       exit 2
