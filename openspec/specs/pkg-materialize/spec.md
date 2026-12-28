@@ -224,7 +224,7 @@ With `--base <dir>`, `inflexa-pkg materialize` SHALL write a layer into `--prefi
 - Each package of the base environment is in the lockfile of the project with the same SHA-256. A package without a SHA-256 SHALL not count as the same.
 - The project has no two conda packages and no two wheels of one name.
 - The records of `conda-meta/` in the ready environment are exactly the conda packages of `base.lock`, by SHA-256, each one time. The `.dist-info` folders that no conda package has are exactly its PyPI packages, by name and version.
-- `--prefix` is the path for which the ready environment was made: a text file with the path of its prefix has this path. A longer path with the same text, such as `/opt/env-old` for `/opt/env`, is another prefix. A ready environment without such a file does not prove its path.
+- `<dir>/manifest.json` names `--prefix` as the prefix of the ready environment (`environments.<name>.prefix`), the SHA-256 of `<dir>/base.lock` (`base_lock.sha256`), and a release of `inflexa-pkg` that writes the same files as this one (`inflexa_pkg_version`, a string such as `0.5.0`). It is the only proof of these three. The release writes the same files when it is this version, or when it is not older than the first release with the files of this one and not newer than this one.
 - Packages of the base that have one path, or a file above a path of another one, have the same order without and with the new packages, because this order decides which file stays.
 - The wheels of the base have the same order in the two lockfiles, because the last wheel wins a path that two wheels have.
 - `--custom-pkgs` has no archive for a package that is not a new package of the lockfile.
@@ -232,7 +232,7 @@ With `--base <dir>`, `inflexa-pkg materialize` SHALL write a layer into `--prefi
 - `lib/R/share` of the ready environment is a folder or is absent, because `materialize` writes the link of PROJ there.
 - No new path is a path of the ready environment, no folder above a new path is a file or a link there, and no two new packages have one path. No new path is in the `.dist-info` or the `.data` folder of a wheel of the base, because the complete environment refuses such a path. The folder of an entry in `paths.json` SHALL count as such a path, and a folder above a file SHALL not.
 
-The result SHALL say if the prefix is a layer. When `--base` is present and the prefix is complete, `materialize` SHALL write the reason to stderr as one line, without a control character of a path. The checks of the packages before the first write SHALL be the same for a new package of a layer as for a package of a complete environment.
+The result SHALL say if the prefix is a layer. When `--base` is present and the prefix is complete, `materialize` SHALL write the reason to stderr as one line, without a control character of a path, and the JSON result SHALL have the same reason in `complete_because`. For a layer, and without `--base`, `complete_because` SHALL be null. The checks of the packages before the first write SHALL be the same for a new package of a layer as for a package of a complete environment.
 
 #### Scenario: An install that only adds packages
 - **WHEN** the lockfile has each package of the base, a conda package, a `noarch: python` package with an entry point, and a wheel with a script
@@ -271,7 +271,7 @@ The result SHALL say if the prefix is a layer. When `--base` is present and the 
 - **THEN** the prefix has the complete environment
 
 #### Scenario: A damaged base
-- **WHEN** `materialize` cannot read `base.lock`, a record of the ready environment, or its text file with the path of the prefix
+- **WHEN** `materialize` cannot read `base.lock`, `manifest.json`, or a record of the ready environment
 - **THEN** the prefix has the complete environment, and stderr names the file
 
 #### Scenario: A base without a ready environment
@@ -283,12 +283,12 @@ The result SHALL say if the prefix is a layer. When `--base` is present and the 
 - **THEN** the layer has its files as copies, and no link of the layer leads out of the prefix
 
 #### Scenario: The ready environment has no PROJ link for R
-- **WHEN** the two layers together have `share/proj` and `lib/R/share`, and no `lib/R/share/proj`
+- **WHEN** the ready environment has only one of `share/proj` and `lib/R/share`, and a new package brings the other one
 - **THEN** the layer has the link `lib/R/share/proj` with the target `../../../share/proj`
 
 #### Scenario: Another prefix
-- **WHEN** `--prefix` is not the path for which the ready environment was made, also when one of the two paths starts or ends with the other one
-- **THEN** the prefix has the complete environment
+- **WHEN** `manifest.json` names another prefix than `--prefix` for the environment, also when one of the two paths starts or ends with the other one
+- **THEN** the prefix has the complete environment, and the reason names the two prefixes
 
 #### Scenario: A new package changes which file of the base stays
 - **WHEN** two packages of the base have one path, or one has a file above a path of the other one, and with a new package the complete environment keeps the file of the other one
@@ -297,6 +297,26 @@ The result SHALL say if the prefix is a layer. When `--base` is present and the 
 #### Scenario: The wheels of the base have another order
 - **WHEN** two wheels of the base have one path, and the lockfile of the project has them in another order than `base.lock`
 - **THEN** the prefix has the complete environment
+
+#### Scenario: Another base.lock
+- **WHEN** the SHA-256 of `base.lock` is not the one in `manifest.json`
+- **THEN** the prefix has the complete environment, and the reason names `base.lock`
+
+#### Scenario: Another release made the ready environment
+- **WHEN** `manifest.json` names a release of `inflexa-pkg` that is older than the first one with the files of this one, or that is newer than this one
+- **THEN** the prefix has the complete environment, and the reason names this version and the one of `manifest.json`
+
+#### Scenario: A release with the same files made the ready environment
+- **WHEN** `manifest.json` names this version, or a release from the first one with the files of this one up to this one
+- **THEN** the prefix has a layer
+
+#### Scenario: A manifest without one of the fields
+- **WHEN** the base has no `manifest.json`, or `manifest.json` does not have the prefix of the environment, the SHA-256 of `base.lock`, or the version of `inflexa-pkg`, or it has a value of another type there, or a text that is no release
+- **THEN** the prefix has the complete environment, and the reason names `manifest.json` and what is absent
+
+#### Scenario: A change of materialize gives other files
+- **WHEN** a change of `materialize` gives a package another path, mode, content, or link target, and the first release with these files does not change with it
+- **THEN** a test of the repository fails and names the constant to change
 
 ### Requirement: The empty folders of a package
 `inflexa-pkg materialize` SHALL make each folder that `paths.json` of a conda package names with the type `directory`, at the path of a `noarch: python` package for such a package, and SHALL name it in the record of the package. Two packages SHALL be permitted to have the same one.
