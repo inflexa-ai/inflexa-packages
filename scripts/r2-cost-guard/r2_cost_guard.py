@@ -57,7 +57,9 @@ CLASS_B = frozenset(
         "GetBucketSippyConfiguration",
     }
 )
-FREE = frozenset({"DeleteObject", "DeleteBucket", "AbortMultipartUpload"})
+FREE = frozenset(
+    {"DeleteObject", "DeleteObjects", "DeleteObjectsByPrefix", "DeleteBucket", "AbortMultipartUpload"}
+)
 # A copy returns no object body, so only the object size measures the bytes it reads. The schema does not say if
 # the storage class of a copy row is the class of the source, so each copy is charged at the Infrequent Access
 # retrieval price, which is never lower than the retrieval price of the class of the row.
