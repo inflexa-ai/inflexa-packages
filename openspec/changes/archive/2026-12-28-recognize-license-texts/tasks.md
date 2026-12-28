@@ -5,4 +5,4 @@
 - [x] 1.3 Put parentheses around the versions of a license with a file: `a_license_file_restricts_each_version_of_a_license`.
 - [x] 1.4 End a record at a line of white space: `a_line_with_only_white_space_ends_a_record`.
 - [x] 1.5 Add the texts with no version, as the owner decided: `a_license_without_a_version_maps_to_each_version_that_r_names`.
-- [ ] 1.6 Install the packages of the survey on `linux-64` and `linux-aarch64`.
+- [x] 1.6 Install the nine packages of the issue, and call one real function of each one, on `linux-64` and `linux-aarch64`.

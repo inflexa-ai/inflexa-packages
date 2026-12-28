@@ -62,6 +62,6 @@ In the middle of a `DESCRIPTION`, the fields after such a line are not in the re
 | L5 | A new version of R changes no license in silence. | `builder.rs` tests | `a_new_r_needs_a_look_at_the_licenses_without_a_version` | K3, K8 |
 | L6 | A record of a `DESCRIPTION` or of an index ends where `read.dcf` of R ends it. | `dcf.rs` `normal_lines` | `a_line_with_only_white_space_ends_a_record` | O1, S1 |
 | L7 | A `DESCRIPTION` with fields after a blank line stops, and no dependency is lost. | `dcf.rs` `Description::parse` | `a_description_with_a_blank_line_between_its_fields_is_refused` | K2 |
-| L8 | No character of the text is lost: a `+` with nothing after it stops. | `builder.rs` `map_license` | `a_plus_with_nothing_after_it_is_refused` | C1 |
+| L8 | A `+` with nothing after it stops. | `builder.rs` `map_license` | `a_plus_with_nothing_after_it_is_refused` | C1 |
 
 The change has no copy of state, no access rule, and no operation that runs at the same time as another one.
