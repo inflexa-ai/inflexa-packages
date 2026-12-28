@@ -31,6 +31,7 @@ use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::retry::relay_waits;
 use crate::solve::{
     HostSolveInput, HostSolver, SolveConflict, SolveRequest, nullable, solve_project,
+    with_libraries,
 };
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
@@ -186,6 +187,7 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         platform: request.platform,
         r2_channel: r2_channel.map(|of| strip_url_credentials(of.base_url.url()).to_string()),
         builds: Vec::new(),
+        for_hosts: BTreeSet::new(),
         moved: BTreeMap::new(),
         roots: Vec::new(),
         removed: project.remove(environment, &requests.remove)?,
@@ -298,7 +300,9 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         for_solver,
         records,
         folder,
+        for_hosts,
     } = attempt;
+    plan.for_hosts = for_hosts;
     let planned = dir.root().join("planned");
     fs::rename(&folder, &planned).map_err(|source| PkgError::Io {
         path: folder.display().to_string(),
@@ -471,13 +475,61 @@ struct Attempt<'a> {
     for_solver: Installed,
     records: Vec<RepoDataRecord>,
     folder: PathBuf,
+    /// The names of the builds that the solution of a `host` added.
+    for_hosts: BTreeSet<String>,
+}
+
+/// One solve of each `host`.
+enum Turn<'a> {
+    Solved(Hosts),
+    /// A `host` needs the build of this recipe to have the libraries of the project.
+    Adds(&'a Recipe),
+    /// A `host` has no solution, or the builds have no order.
+    Fails(PkgError),
+    /// The build that the turn before added cannot have the libraries of the project.
+    CannotHelp,
 }
 
 impl<'a> Inputs<'a> {
+    /// The project never has a package that only a `host` needs, thus one solve of the project is
+    /// sufficient. A turn adds one recipe, thus a failure after it is the fault of this recipe. The
+    /// recipe leaves the offer, and the loop ends.
     async fn decide(&self, requests: &Requested) -> Result<(Attempt<'a>, Hosts)> {
-        let attempt = self.select(requests, true).await?;
-        let hosts = self.hosts(&attempt).await?;
-        Ok((attempt, hosts))
+        let mut attempt = self.select(requests, true).await?;
+        let mut offered = self.offered(&attempt);
+        let mut added: Vec<&Recipe> = Vec::new();
+        loop {
+            match self.turn(requests, &attempt, &offered, &added).await? {
+                Turn::Solved(hosts) => {
+                    attempt.for_hosts = added.iter().map(|of| of.name().to_string()).collect();
+                    attempt.sources.builds.extend(added);
+                    return Ok((attempt, hosts));
+                }
+                Turn::Adds(recipe) => added.push(recipe),
+                Turn::Fails(err) if added.is_empty() => return Err(err),
+                Turn::Fails(_) | Turn::CannotHelp => {
+                    let last = added.pop().map(Recipe::name);
+                    offered.retain(|recipe| Some(recipe.name()) != last);
+                    added.clear();
+                }
+            }
+        }
+    }
+
+    /// The recipes that a `host` can add to the builds. The build of a package that the lock has can
+    /// move it in the project.
+    fn offered(&self, attempt: &Attempt<'_>) -> Vec<&'a Recipe> {
+        let names = |of: &RepoDataRecord| of.package_record.name.as_normalized().to_string();
+        let of_builds = attempt
+            .sources
+            .builds
+            .iter()
+            .map(|of| of.name().to_string());
+        let used: BTreeSet<String> = attempt.records.iter().map(names).chain(of_builds).collect();
+        let recipes = self.recipes.iter();
+        recipes
+            .filter(|of| !used.contains(of.name()) && sources::refuse_unmapped(&[of]).is_ok())
+            .collect()
     }
 
     /// The packages of the channels when they are sufficient, else a build for each recipe.
@@ -600,6 +652,7 @@ impl<'a> Inputs<'a> {
             for_solver,
             records,
             folder,
+            for_hosts: BTreeSet::new(),
         })
     }
 
@@ -652,64 +705,106 @@ impl<'a> Inputs<'a> {
         ))
     }
 
-    /// The packages that each build gets, by the name of its recipe.
-    async fn hosts(&self, attempt: &Attempt<'_>) -> Result<Hosts> {
+    /// Solve the `host` of each build of `attempt` and of `added`. `offered` has the recipes of
+    /// `added` too.
+    async fn turn(
+        &self,
+        requests: &Requested,
+        attempt: &Attempt<'_>,
+        offered: &[&'a Recipe],
+        added: &[&'a Recipe],
+    ) -> Result<Turn<'a>> {
         let Attempt {
             sources,
             for_solver,
-            records,
+            records: records_of_lock,
             ..
         } = attempt;
         let request = self.request;
-        let mut hosts = BTreeMap::new();
+        let mut hosts = Hosts::new();
         if sources.builds.is_empty() {
-            return Ok(hosts);
+            return Ok(Turn::Solved(hosts));
         }
+        // The last recipe can fail, thus its `host` comes first.
+        let builds = added.iter().rev().chain(&sources.builds);
+        let builds: Vec<&Recipe> = builds.copied().collect();
+        let is_added = |name: &str| added.iter().any(|of| of.name() == name);
         let build_of = |record: &&RepoDataRecord| {
             let name = record.package_record.name.as_normalized();
-            sources.builds.iter().find(|of| of.name() == name)
+            builds.iter().find(|of| of.name() == name)
         };
         let own = for_solver.private.values().map(|package| &package.record);
-        let (own, builds) = own.partition::<Vec<_>, _>(|record| build_of(record).is_none());
+        let (own, of_builds) = own.partition::<Vec<_>, _>(|record| build_of(record).is_none());
         let is_planned = |record: &&RepoDataRecord| {
-            build_of(record)
-                .is_some_and(|of| of.has_version(record.package_record.version.version()))
+            build_of(record).is_some_and(|of| {
+                of.has_version(record.package_record.version.version()) && !is_added(of.name())
+            })
         };
+        let (of_added, more): (Vec<&Recipe>, Vec<&Recipe>) =
+            offered.iter().partition(|of| is_added(of.name()));
+        let planned = |recipes: &[&Recipe]| -> Result<Vec<RepoDataRecord>> {
+            let mut records = Vec::new();
+            for recipe in recipes {
+                let packages = planned_packages(&request.dir, &requests.plan, &[recipe])?;
+                let packages = packages.into_values().map(|package| package.record);
+                records
+                    .extend(packages.map(|of| with_libraries(of, &recipe.host, records_of_lock)));
+            }
+            Ok(records)
+        };
+        let (of_added, more) = (planned(&of_added)?, planned(&more)?);
+        let of_builds = of_builds.into_iter().filter(is_planned);
         let cache_dir = request.cache_dir.join("solve");
         let solver = HostSolver::new(HostSolveInput {
             base_lock: self.base_lock,
             subdir: request.platform,
             channels: &request.config.default,
             cache_dir: &cache_dir,
-            lock: records.iter().collect(),
+            lock: records_of_lock.iter().collect(),
             own,
-            builds: builds.into_iter().filter(is_planned).collect(),
+            builds: of_builds.chain(&of_added).collect(),
+            recipes: more.iter().collect(),
         })
         .await?;
-        for recipe in &sources.builds {
-            let host = solver.solve(&recipe.host).await?.map_err(|reason| {
-                let reason: Vec<String> = reason.lines().map(sanitize_single_line).collect();
-                PkgError::Install(format!(
-                    "the project cannot build `{}` {}: no packages satisfy its `host`: {}",
-                    recipe.build.name,
-                    recipe.build.version,
-                    reason.join("\n")
-                ))
-            })?;
+        let mut adds = None;
+        for recipe in &builds {
+            let host = match solver.solve(&recipe.host).await? {
+                Ok(host) => host,
+                Err(reason) => {
+                    let reason: Vec<String> = reason.lines().map(sanitize_single_line).collect();
+                    return Ok(Turn::Fails(PkgError::Install(format!(
+                        "the project cannot build `{}` {}: no packages satisfy its `host`: {}",
+                        recipe.build.name,
+                        recipe.build.version,
+                        reason.join("\n")
+                    ))));
+                }
+            };
             // `rattler-build` gives the package that this install builds to each build after it.
-            for record in &host {
+            for record in &host.records {
                 let of_host = &record.package_record.version;
                 let build = build_of(&record).filter(|of| !of.has_version(of_host.version()));
                 if let Some(Recipe { build, .. }) = build {
-                    return Err(PkgError::Install(format!(
+                    return Ok(Turn::Fails(PkgError::Install(format!(
                         "the project keeps `{}` {of_host}, which the build of `{}` {} permits, but this install builds {} for another package",
                         build.name, recipe.build.name, recipe.build.version, build.version
-                    )));
+                    ))));
                 }
             }
-            hosts.insert(recipe.build.name.clone(), host);
+            if is_added(recipe.name()) && !host.has_libraries_of_lock {
+                return Ok(Turn::CannotHelp);
+            }
+            let is_needed = |of: &&&Recipe| {
+                let mut names = host.of_recipes.iter();
+                names.any(|name| name.as_normalized() == of.name())
+            };
+            adds = adds.or_else(|| offered.iter().find(is_needed).copied());
+            hosts.insert(recipe.build.name.clone(), host.records);
         }
-        Ok(hosts)
+        if let Err(err) = sources::build_order(&builds, &hosts) {
+            return Ok(Turn::Fails(err));
+        }
+        Ok(adds.map_or(Turn::Solved(hosts), Turn::Adds))
     }
 }
 

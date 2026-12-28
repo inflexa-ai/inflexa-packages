@@ -100,6 +100,9 @@ pub(crate) struct Plan {
     /// The URL of the Inflexa channel, without a credential.
     pub(crate) r2_channel: Option<String>,
     pub(crate) builds: Vec<PlannedBuild>,
+    /// The names of `builds` that the solution of a `host` added. `plan` and `lock` solve the
+    /// project without them.
+    pub(crate) for_hosts: BTreeSet<String>,
     /// The packages that a build gets in another version than the lock of the plan has, by the name of
     /// the recipe: no solution of its `host` has the version of the lock.
     pub(crate) moved: BTreeMap<String, Vec<MovedForBuild>>,
@@ -156,6 +159,14 @@ impl Plan {
     fn active(&self, dir: &InstallDir) -> Option<PathBuf> {
         let active = self.generation - 1;
         (active > 0).then(|| dir.project.join(generation_name(active)))
+    }
+
+    /// The plan with the builds that the project can get.
+    fn of_project(&self) -> Self {
+        let mut plan = self.clone();
+        plan.builds
+            .retain(|build| !self.for_hosts.contains(&build.name));
+        plan
     }
 
     fn read(dir: &InstallDir) -> Result<Self> {

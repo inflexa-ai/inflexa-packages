@@ -36,6 +36,9 @@ const KEEPS_COMMIT: u64 = 1 << 33;
 /// From this seed on, a package that only the build of a later install needs leaves the project, or
 /// another version of it stays. The other cases almost never do it.
 const LEAVES: u64 = 3 << 32;
+/// From this seed on, a package of the channel can need an older `LIBRARY` than the base has.
+const LINKS_LIBRARY: u64 = 1 << 34;
+const LIBRARY: &str = "libx";
 /// Cases that failed on earlier versions of `install`, or that were at a limit of it: a dependency
 /// that took the place of a request for conda (318, 608, 313), a refusal of the correct package
 /// (484), a build without the old version of a package (803, 1809), a dependency that lost its
@@ -81,6 +84,10 @@ const FOUND_LINKING: [u64; 7] = [
     4_295_000_019,
     4_294_968_201,
 ];
+/// A package of the channel that only `host` needs has a dependency that no channel has.
+const FOUND_FOR_HOST: [u64; 3] = [8_589_947_209, 8_589_966_427, 8_589_995_346];
+/// A package of the channel needs an older `LIBRARY`, and the install builds it for a `host`.
+const FOUND_LIBRARY: [u64; 3] = [17_179_869_212, 17_179_869_215, 17_179_870_184];
 /// Cases where a build permits the version of the lock, and the install builds another one.
 const FOUND_KEPT: [u64; 2] = [8589934622, 12884901924];
 /// The version of `r-base` in the base.
@@ -137,11 +144,15 @@ enum Shape {
     Linking,
     /// The package of the channel can have looser requirements than its release on CRAN.
     Commit,
+    /// The package of the channel can need an older `LIBRARY`.
+    Library,
 }
 
 /// The shape of a new seed.
 fn shape_of(seed: u64) -> Shape {
-    if seed >= KEEPS_COMMIT {
+    if seed >= LINKS_LIBRARY {
+        Shape::Library
+    } else if seed >= KEEPS_COMMIT {
         Shape::Commit
     } else {
         Shape::Linking
@@ -164,6 +175,8 @@ struct Upstream {
     cran: usize,
     /// The version of each commit on GitHub.
     commits: [usize; 2],
+    /// The versions whose package of the channel needs the older `LIBRARY`.
+    with_older_library: BTreeSet<usize>,
 }
 
 /// How the package of the channel differs from the one that we build.
@@ -286,10 +299,12 @@ struct Count {
     built_dependency: usize,
     /// An install that built a package although the ones of the channel were sufficient.
     unneeded: usize,
+    /// An install that built a recipe, because no `host` has a solution without it.
+    for_host: usize,
 }
 
 impl Count {
-    fn paths(&self) -> [(&'static str, usize); 11] {
+    fn paths(&self) -> [(&'static str, usize); 12] {
         [
             ("installs", self.installed),
             ("conflicts in `plan`", self.conflict),
@@ -308,6 +323,10 @@ impl Count {
                 self.other_build,
             ),
             ("conflicts of a built dependency", self.built_dependency),
+            (
+                "builds that only the solution of a `host` needs",
+                self.for_host,
+            ),
         ]
     }
 
@@ -324,6 +343,7 @@ impl Count {
         self.other_build += other.other_build;
         self.built_dependency += other.built_dependency;
         self.unneeded += other.unneeded;
+        self.for_host += other.for_host;
     }
 }
 
@@ -350,6 +370,7 @@ impl Case {
         let mut random = Random(seed);
         let mut channels = (shape >= Shape::Channels).then_some(Random(!seed));
         let mut linking = (shape >= Shape::Linking).then_some(Random(seed.rotate_left(32)));
+        let mut libraries = (shape >= Shape::Library).then_some(Random(!seed.rotate_left(32)));
         // A package needs only packages before it in this order, which is not the one of the names.
         let mut order = NAMES;
         for index in (1..order.len()).rev() {
@@ -381,13 +402,17 @@ impl Case {
             let releases = VERSIONS.iter().map(|_| release()).collect();
             let is_unmapped = channels.as_mut().is_some_and(|random| random.percent(10));
             let package = Upstream {
-                is_arch: random.percent(30),
+                is_arch: random.percent(30) || shape >= Shape::Library,
                 is_unmapped,
                 releases,
                 depends,
                 linking: vec![BTreeSet::new(); VERSIONS.len()],
                 cran: 1 + random.below(3),
                 commits: [random.below(VERSIONS.len()), random.below(VERSIONS.len())],
+                with_older_library: libraries
+                    .as_mut()
+                    .map(|random| random.some_versions(40))
+                    .unwrap_or_default(),
             };
             upstream.insert(*name, package);
         }
@@ -456,7 +481,7 @@ impl Case {
             }
         }
 
-        let leaves = (seed >= LEAVES).then(|| Leaves {
+        let leaves = (LEAVES..LINKS_LIBRARY).contains(&seed).then(|| Leaves {
             low: order[0],
             // It needs nothing else, thus the base can have it.
             dep: order[1],
@@ -491,10 +516,11 @@ impl Case {
         }
 
         if let Some(linking) = &mut linking {
+            let percent = if shape >= Shape::Library { 70 } else { 30 };
             for package in upstream.values_mut().filter(|package| package.is_arch) {
                 for (depends, linking_of) in package.depends.iter().zip(&mut package.linking) {
                     let names = depends.iter().map(|of| requirement_name(of).to_string());
-                    linking_of.extend(names.filter(|_| linking.percent(30)));
+                    linking_of.extend(names.filter(|_| linking.percent(percent)));
                 }
             }
         }
@@ -552,11 +578,16 @@ impl Case {
             {
                 base.insert(name, version);
                 versions.insert(version);
-                upstream.get_mut(name).expect("package").releases[version] = Release::Same;
+                let package = upstream.get_mut(name).expect("package");
+                package.releases[version] = Release::Same;
+                package.with_older_library.remove(&version);
             }
             channel.insert(name, versions);
         }
         let mut base_packages = vec![python(), pkg("r-base", R_BASE)];
+        if shape >= Shape::Library {
+            base_packages.push(pkg(LIBRARY, "2.0"));
+        }
         for (name, version) in &base {
             base_packages.push(release(name, &upstream[name], *version));
         }
@@ -607,7 +638,8 @@ impl Case {
                 records.push(serde_json::from_value(record).expect("record"));
             }
         }
-        for package in python_packages.iter().chain(&base_packages) {
+        let older = (shape >= Shape::Library).then(|| pkg(LIBRARY, "1.0"));
+        for package in python_packages.iter().chain(&base_packages).chain(&older) {
             let (_, record) = world.publish("forge", package);
             records.push(serde_json::from_value(record).expect("record"));
         }
@@ -624,11 +656,12 @@ impl Case {
                 .collect();
             writeln!(
                 log,
-                "{name}: arch {}, unmapped {}, base {:?}, channel {versions:?} of {:?}, cran {}, commits {:?}, needs {}",
+                "{name}: arch {}, unmapped {}, base {:?}, channel {versions:?} of {:?} (older library: {:?}), cran {}, commits {:?}, needs {}",
                 package.is_arch,
                 package.is_unmapped,
                 base.get(name).map(|version| VERSIONS[*version]),
                 package.releases,
+                package.with_older_library,
                 VERSIONS[package.cran],
                 package.commits.map(|version| VERSIONS[version]),
                 depends.join(" ")
@@ -905,7 +938,7 @@ impl Case {
             });
             let in_channel: BTreeSet<&str> = in_channel.map(|of| of.name).collect();
             let (all, _) = self.sources(&recipes, &BTreeSet::new(), &of_conda, &given_version);
-            let (least, from_channel) =
+            let (mut least, mut from_channel) =
                 self.sources(&recipes, &in_channel, &of_conda, &given_version);
             let is_needed = |name: &str| all.iter().any(|of| of.name == name);
             let given = recipes
@@ -1017,12 +1050,34 @@ impl Case {
                 .map(|build| build["name"].as_str().expect("name"))
                 .collect();
             let names_of = |of: &[&Generated]| of.iter().map(|of| of.name).collect::<BTreeSet<_>>();
-            let is_least = builds == names_of(&least);
+            let first = locked(
+                &self.world.path("project").join(self.world.planned(&id)),
+                "default",
+            );
             // The solver prefers the newest package, and the version of the base before the one of the
             // project. Thus the packages of the channel can move a package that they need not move,
             // and the plan builds more than it must.
             let is_unneeded = takes_channel && self.leaves.is_some();
-            if !is_least && (builds != names_of(&all) || (takes_channel && !is_unneeded)) {
+            let must_be_least = takes_channel && !is_unneeded;
+            let is_more = builds.is_superset(&names_of(&least)) && builds.len() > least.len();
+            let of_channel = from_channel.clone();
+            if is_more && (must_be_least || builds != names_of(&all)) {
+                let more = recipes.iter().copied();
+                let more = more.filter(|of| builds.contains(of.name));
+                self.check_builds_for_hosts(&least, &more.collect::<Vec<_>>(), &first, &set)?;
+                least = recipes
+                    .iter()
+                    .copied()
+                    .filter(|of| builds.contains(of.name))
+                    .collect();
+                from_channel = of_channel
+                    .into_iter()
+                    .filter(|of| !builds.contains(of.name))
+                    .collect();
+                count.for_host += 1;
+            }
+            let is_least = builds == names_of(&least);
+            if !is_least && (must_be_least || builds != names_of(&all)) {
                 return Err(format!(
                     "the plan builds {builds:?}, and not {:?} (the channel is sufficient: {takes_channel}) or {:?}",
                     names_of(&least),
@@ -1042,10 +1097,6 @@ impl Case {
                     wanted.insert(request.name, (install, request.clone()));
                 }
             }
-            let first = locked(
-                &self.world.path("project").join(self.world.planned(&id)),
-                "default",
-            );
             self.expect("build", &self.world.build(&id))?;
             let lock = self.world.lock(&id);
             self.expect("lock", &lock)?;
@@ -1471,6 +1522,41 @@ impl Case {
         Err(format!("the stop is false: {message}"))
     }
 
+    /// `builds` has more recipes than `least`. Each `host` must have a solution with the libraries of
+    /// `lock`, and some `host` must have none when one of the added recipes is absent.
+    fn check_builds_for_hosts(
+        &self,
+        least: &[&Generated],
+        builds: &[&Generated],
+        lock: &BTreeMap<String, PackageRecord>,
+        set: &Set<'_>,
+    ) -> Result<(), String> {
+        let names = lock.keys().map(String::as_str);
+        let of_r = names.filter(|name| name.starts_with("r-") && *name != "r-base");
+        let free: BTreeSet<&str> = of_r.collect();
+        let has_hosts = |builds: &[&Generated]| {
+            let candidates = self.of_host(builds, lock, set);
+            let mut hosts = builds
+                .iter()
+                .map(|of| self.solve_host(of, &candidates, lock, Some(&free)));
+            hosts.all(|host| host.is_some())
+        };
+        if !has_hosts(builds) {
+            return Err("an added build does not give each `host` a solution".to_string());
+        }
+        let is_added = |of: &&&Generated| !least.iter().any(|old| old.name == of.name);
+        for added in builds.iter().filter(is_added) {
+            let others = builds.iter().copied().filter(|of| of.name != added.name);
+            if has_hosts(&others.collect::<Vec<_>>()) {
+                return Err(format!(
+                    "the plan builds `{}`, and each `host` has a solution without it",
+                    added.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Each build saw the version of the new generation for each package that it had, except where no
     /// solution has this version beside the other ones that it saw.
     fn check_hosts(
@@ -1857,6 +1943,9 @@ fn release(name: &str, upstream: &Upstream, version: usize) -> Pkg {
         }
     };
     package.depends.push(format!("r-base {series}"));
+    if upstream.with_older_library.contains(&version) {
+        package.depends.push(format!("{LIBRARY} <2.0"));
+    }
     package
 }
 
@@ -1921,10 +2010,13 @@ fn random_installs_give_the_packages_of_their_requests() {
             let new = CASES
                 .chain(FOUND_LINKING)
                 .chain(FOUND_KEPT)
+                .chain(FOUND_FOR_HOST)
+                .chain(FOUND_LIBRARY)
                 .chain(GIVES_WAY..GIVES_WAY + 10);
             let new = new
                 .chain(KEEPS_COMMIT..KEEPS_COMMIT + 20)
-                .chain(LEAVES..LEAVES + 20);
+                .chain(LEAVES..LEAVES + 20)
+                .chain(LINKS_LIBRARY..LINKS_LIBRARY + 20);
             let new = new.map(|seed| (seed, shape_of(seed)));
             let found = |shape| FOUND.map(move |seed| (seed, shape));
             new.chain(found(Shape::Builds))
