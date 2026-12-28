@@ -6,11 +6,19 @@ The proof that the published packages and images work as a user gets them: the l
 ## Requirements
 
 ### Requirement: The acceptance run uses published artifacts
-The suite SHALL take the URL of a channel, and SHALL use the images that `scripts/project-install.sh` names by digest. It SHALL use no package, no image, and no `inflexa-pkg` of a local build. With `--base <dir>`, it SHALL use a directory with the layout of the base catalog image. Without it, the suite SHALL make this directory from the channel and `r-lock.json`, and SHALL take each R package of the lock from the channel only. With `--base`, the suite SHALL solve all R packages of the lock against the channel, thus an absent package also fails this run. Each install SHALL resolve against the same channel.
+The suite SHALL take the URL of a channel, and SHALL use the images that `scripts/project-install.sh` names by digest. It SHALL use no package, no image, and no `inflexa-pkg` of a local build. With `--base <dir>`, it SHALL use a directory with the layout of the base catalog image. `acceptance.yml` SHALL mount the image that the calling run published and give it with `--base` when its caller gives the SHA-256 of the image, and SHALL stop before the mount when the SHA-256 of the image is not the one that the caller published. Without it, the suite SHALL make this directory from the channel and `r-lock.json`, and SHALL take each R package of the lock from the channel only. With `--base`, the suite SHALL solve all R packages of the lock against the channel, thus an absent package also fails this run. Each install SHALL resolve against the same channel.
 
 #### Scenario: A package of the lock is absent from the channel
 - **WHEN** the channel does not have one package of `r-lock.json` at its version
 - **THEN** the run fails, and the summary names the package
+
+#### Scenario: The run of a publication of the base catalog image
+- **WHEN** `base-catalog.yml` calls `acceptance.yml` with the SHA-256 values of its images
+- **THEN** the suite runs on the mounted image, and an absent Python library fails the run
+
+#### Scenario: An image with other bytes
+- **WHEN** the SHA-256 of the image is not the one that the caller gives
+- **THEN** the job fails before the mount
 
 ### Requirement: Each library of the base passes its test
 The suite SHALL run each library test in the `runtime` image with no network, as uid 1000, with no capability, and with a read-only root. A library that is absent, fails, crashes, or reaches the time limit SHALL fail the run. When the base has no PyPI package, an absent Python library SHALL be a row that waits for the base catalog image, and the first line of the summary SHALL give the number of these rows. A Python library that is installed and whose import fails SHALL fail the run. A library that the catalog has on one architecture only SHALL be a `SKIP` row on the other, and SHALL not fail the run. The suite SHALL run `inflexa-pkg load-check` on the two prefixes.
@@ -42,7 +50,7 @@ The suite SHALL write one Markdown summary with a row for each library and each 
 - **THEN** the summary also has the results of the installs
 
 ### Requirement: The workflow is no gate of a pull request
-The workflow SHALL run on GitHub-hosted runners for the two architectures, by hand and after a publication to the channel. It SHALL use no secret, and no pull request SHALL start it.
+The workflow SHALL run on GitHub-hosted runners for the two architectures, by hand, after a publication to the channel, and after a publication of the base catalog image. It SHALL use no secret, and no pull request SHALL start it.
 
 #### Scenario: A dry run
 - **WHEN** `packages.yml` runs in the `dry-run` mode
