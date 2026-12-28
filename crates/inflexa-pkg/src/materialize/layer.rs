@@ -61,7 +61,8 @@ fn check_manifest(
     let own = env!("CARGO_PKG_VERSION");
     let release_of = |text| release(text).ok_or_else(|| format!("`{text}` is no release"));
     let [of, since, to] = [
-        release_of(maker)?,
+        release_of(maker)
+            .map_err(|err| format!("`inflexa_pkg_version` of `manifest.json`: {err}"))?,
         release_of(FILES_SINCE)?,
         release_of(own)?,
     ];
