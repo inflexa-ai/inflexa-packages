@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Make `pkg-cache/`, `base-env/`, and `base-tools/` of the base image for `<dir>/base.lock`, with the
-# `inflexa-pkg` of an image.
+# Make `pkg-cache/`, `base-env/`, `base-tools/`, and `manifest.json` of the base image for
+# `<dir>/base.lock`, with the `inflexa-pkg` of an image. The manifest has only what `materialize` reads.
 #   scripts/project-install/unpack-base.sh <runtime image> <linux-64|linux-aarch64> <dir>
 set -euo pipefail
 export LC_ALL=C
@@ -39,4 +39,9 @@ docker run --rm --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-
   inflexa-pkg materialize --lock /opt/base.lock --platform "$1" --env tools --prefix /opt/tools --pkg-cache /opt/pkg-cache
   mv /opt/env /opt/base-env
   mv /opt/tools /opt/base-tools
+  maker="$(inflexa-pkg --version)"
+  sha256="$(sha256sum /opt/base.lock)"
+  printf "{\"inflexa_pkg_version\":\"%s\",\"base_lock\":{\"sha256\":\"%s\"},\"environments\":{%s,%s}}\n" \
+    "${maker#inflexa-pkg }" "${sha256%% *}" \
+    "\"default\":{\"prefix\":\"/opt/env\"}" "\"tools\":{\"prefix\":\"/opt/tools\"}" >/opt/manifest.json
 ' bash "${platform}"

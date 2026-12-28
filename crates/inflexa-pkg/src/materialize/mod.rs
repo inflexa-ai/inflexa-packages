@@ -39,6 +39,10 @@ pub use crate::materialize::conda::LinkStrategy;
 
 pub const DEFAULT_ENV_PREFIX: &str = "/opt/env";
 pub const TOOLS_ENV_PREFIX: &str = "/opt/tools";
+/// The first release that writes the same files as this one. A layer needs a ready environment with the
+/// files of this release. When a change gives a package another path, mode, content, or link target,
+/// set the next version here, thus the older base images get no layer.
+pub const FILES_SINCE: &str = "0.5.0";
 const INSTALL_IO_CONCURRENCY_LIMIT: usize = 100;
 
 #[derive(Debug, Clone)]
@@ -99,6 +103,8 @@ pub struct MaterializeSummary {
     pub prefix_bytes: u64,
     /// The prefix has only what the ready environment of the base does not have.
     pub layer: bool,
+    /// Why `--base` gave the complete environment. Null for a layer, and without `--base`.
+    pub complete_because: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -138,17 +144,25 @@ impl Report for MaterializeSummary {
 /// Make the complete environment, or with `base` a layer when the two are the same environment.
 pub async fn materialize_prefix(request: MaterializeRequest) -> Result<MaterializeSummary> {
     let target = Target::read(&request)?;
+    let mut complete_because = None;
     if let Some(base) = &request.base {
         match write_layer(&request, &target, base).await? {
             Ok(summary) => return Ok(summary),
-            Err(reason) => eprintln!(
-                "note: `{}` is a complete environment and no layer: {reason}",
-                request.environment
-            ),
+            Err(reason) => {
+                eprintln!(
+                    "note: `{}` is a complete environment and no layer: {reason}",
+                    request.environment
+                );
+                complete_because = Some(reason);
+            }
         }
     }
     let planned = plan(&request, &target, &target.records)?;
-    place(&request, &target, planned, None).await
+    let summary = place(&request, &target, planned, None).await?;
+    Ok(MaterializeSummary {
+        complete_because,
+        ..summary
+    })
 }
 
 /// Write only the packages that the ready environment of `base` does not have, or nothing: `Err` is
@@ -425,6 +439,7 @@ async fn place(
         copied_executable_bytes,
         prefix_bytes,
         layer: ready.is_some(),
+        complete_because: None,
         prefix: target.prefix.clone(),
     })
 }

@@ -175,7 +175,7 @@ pub struct InstallLayerArgs {
     #[command(flatten)]
     pub dir: InstallDirArgs,
 
-    /// The base image, with `base.lock`, `pkg-cache/`, `base-env/`, and `base-tools/`
+    /// The base image, with `base.lock`, `manifest.json`, `pkg-cache/`, `base-env/`, and `base-tools/`
     #[arg(long, default_value = "/base")]
     pub base: PathBuf,
 
@@ -353,8 +353,8 @@ pub struct MaterializeArgs {
     #[arg(long, default_value = "default")]
     pub env: String,
 
-    /// The base image, with `base.lock`, `base-env/`, and `base-tools/`: write only what its ready
-    /// environment does not have, when the two together are the complete environment
+    /// The base image, with `base.lock`, `manifest.json`, `base-env/`, and `base-tools/`: write only
+    /// what its ready environment does not have, when the two together are the complete environment
     #[arg(long)]
     pub base: Option<PathBuf>,
 

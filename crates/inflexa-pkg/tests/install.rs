@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use common::{write_executable, write_file};
+use inflexa_pkg::extract::sha256_hex;
 use json::{JsonRun, run_json_in};
 use random::{host_of, recipe, write_recipes};
 use rattler_conda_types::compression_level::CompressionLevel;
@@ -691,7 +692,7 @@ done
         ]
     }
 
-    /// Make `base-env/` and `base-tools/`, as the build of the base image does.
+    /// Make `base-env/`, `base-tools/`, and `manifest.json`, as the build of the base image does.
     fn make_ready(&self) {
         for (environment, prefix, ready) in [
             ("default", "env", "base/base-env"),
@@ -701,6 +702,16 @@ done
             passed(run_json_in("materialize", args, |_| {}));
             fs::rename(self.path(prefix), self.path(ready)).expect("move the environment");
         }
+        let lock = fs::read(self.path("base/base.lock")).expect("read base.lock");
+        let manifest = json!({
+            "inflexa_pkg_version": env!("CARGO_PKG_VERSION"),
+            "base_lock": { "sha256": sha256_hex(&compute_bytes_digest::<Sha256>(&lock)) },
+            "environments": {
+                "default": { "prefix": self.path("env") },
+                "tools": { "prefix": self.path("env-tools") },
+            },
+        });
+        write_file(&self.path("base/manifest.json"), manifest.to_string());
     }
 
     fn materialize_args(&self, environment: &str, lock: &str, prefix: &str) -> Vec<OsString> {
