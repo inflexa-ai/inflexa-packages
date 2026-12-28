@@ -9,7 +9,7 @@
 
 ## 2. The proof on the real image
 
-- [ ] 2.1 On both platforms: two builds with the same bytes, `check.sh`, `python -v`, and the time of an import before and after
+- [x] 2.1 On both platforms: two builds with the same bytes, `check.sh`, `python -v`, and the time of an import before and after
 
 ## 3. The end
 
