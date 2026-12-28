@@ -7,6 +7,10 @@
 # build = 1
 # reason = "The defect, and its correction"
 # dependents = ["r-other"]
+# defective = true
 #
 # `dependents` is necessary when other packages compile the code of this one (LinkingTo). It names the ones that build
 # again. Each of them has a row too. `reason` tells why the others stay.
+#
+# With `defective = true`, each older build of this version gets a mark in the channel, and `reason` becomes public beside
+# it. `reason` is one line of 500 characters at most.
