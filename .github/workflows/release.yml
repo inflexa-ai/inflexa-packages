@@ -208,9 +208,33 @@ jobs:
           path: inflexa-pkg-licenses.txt
           if-no-files-found: error
 
+  # The build runs code of many crates, thus the job that can sign runs none of it.
+  attest:
+    name: Attest the binaries
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: inflexa-pkg-*-*
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/inflexa-pkg-darwin-arm64
+            dist/inflexa-pkg-darwin-x64
+            dist/inflexa-pkg-linux-amd64
+            dist/inflexa-pkg-linux-arm64
+
   publish:
     name: Create tag and GitHub release
-    needs: [gate, build, license-texts]
+    needs: [gate, attest, license-texts]
     if: needs.gate.outputs.release == 'true'
     runs-on: ubuntu-24.04
     environment: release
@@ -218,6 +242,7 @@ jobs:
     permissions:
       contents: write
       checks: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -296,6 +321,19 @@ jobs:
             inflexa-pkg-linux-arm64 > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+
+      - name: Make sure that each binary has the attestation that README.md asks for
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for binary in inflexa-pkg-*-*; do
+            gh attestation verify "${binary}" --repo "${GITHUB_REPOSITORY}" \
+              --cert-identity https://github.com/inflexa-ai/inflexa-packages/.github/workflows/release.yml@refs/heads/main \
+              --source-digest "${GITHUB_SHA}"
+            echo "${binary}: signed by release.yml on main at ${GITHUB_SHA}"
+          done
 
       - name: Publish draft-first GitHub release
         env:

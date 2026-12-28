@@ -96,6 +96,22 @@ Limits, with the way out of each one:
 - If a new version of a package needs a package of the project that needs the old version, the script stops and names the two packages. Request a different version of one of them.
 - A named environment keeps the commit of an R package that it has, also when `default` gets a new commit with the same version. Request the package from a named environment that does not have it.
 
+## Examine a binary of a release
+
+Each release of `inflexa-pkg` after 0.5.0 has a build attestation for each binary. It proves that `release.yml` on `main` made the binary from the commit of the release. `SHA256SUMS` proves only that the download is complete. Install the [GitHub CLI](https://cli.github.com), and log in with `gh auth login`. Then download the binary, and run this command with the version of the release:
+
+```bash
+version=<version>
+commit="$(gh api "repos/inflexa-ai/inflexa-packages/commits/tags/inflexa-pkg-v${version}" --jq .sha)" &&
+  [ -n "${commit}" ] &&
+  gh attestation verify inflexa-pkg-linux-amd64 --repo inflexa-ai/inflexa-packages \
+    --cert-identity https://github.com/inflexa-ai/inflexa-packages/.github/workflows/release.yml@refs/heads/main \
+    --source-digest "${commit}" \
+    --format json --jq '.[].verificationResult.signature.certificate | .buildSignerURI, .sourceRepositoryDigest'
+```
+
+If the binary is correct, the command gives the workflow and the commit. **If it gives an error or nothing, do not use the binary.** The command refuses a binary that a different workflow or branch signed, and a binary from a different release. `HTTP 404: Not Found` means that no attestation has the checksum of the file: a byte is different, or the release is 0.5.0 or older. Keep the two options `--cert-identity` and `--source-digest`. Without them, the command accepts each workflow of the repository, and each old binary.
+
 ## Run `inflexa-pkg solve`
 
 `inflexa-pkg solve` reads a base lockfile in `pixi.lock` format and a `project.toml` manifest. It solves the `default` and `tools` environments separately, writes `project.lock`, and writes each Tier 3 named environment to `envs/<name>.lock`:
