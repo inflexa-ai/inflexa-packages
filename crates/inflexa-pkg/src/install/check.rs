@@ -8,6 +8,7 @@ use rattler_conda_types::{MatchSpec, ParseStrictness};
 use rattler_digest::Sha256Hash;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use super::channels::{is_own, read_environments};
 use super::table::{Packages, Table};
@@ -54,11 +55,12 @@ pub struct CheckSummary {
     /// The sha256 of the content of the new generation, which `activate` compares.
     pub content: String,
     pub environments: Vec<EnvironmentCheck>,
-    /// The dependencies that do not load. They do not stop the install.
+    /// The dependencies, and the packages of the base in a named environment, that do not load. They do
+    /// not stop the install.
     pub warnings: Vec<LoadWarning>,
 }
 
-/// A dependency that does not load, and that no request names.
+/// A package that does not load, and that no request names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoadWarning {
     pub environment: String,
@@ -73,15 +75,25 @@ pub struct LoadWarning {
 
 impl std::fmt::Display for LoadWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "in `{}`, a dependency that no request names does not load: `{}`: {}: {}",
+        let text = format!(
+            "in `{}`, a package that no request names does not load: `{}`: {}: {}",
             self.environment,
             self.packages.join("`, `"),
             self.target,
             self.cause
-        )
+        );
+        f.write_str(&sanitize_single_line(&text))
     }
+}
+
+/// The one line for the packages of the base in a named environment.
+fn line_of_base(environment: &str, packages: &Packages) -> String {
+    let names: Vec<&str> = packages.iter().map(String::as_str).collect();
+    sanitize_single_line(&format!(
+        "in `{environment}`, packages of the base do not load: {} (`{}`). No request of this environment names them",
+        names.len(),
+        names.join("`, `")
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -98,11 +110,9 @@ impl Report for CheckSummary {
         self.environments
             .iter()
             .map(|check| {
-                format!(
-                    "checked `{}`: {}\n",
-                    check.environment,
-                    check.packages.join(", ")
-                )
+                let packages = check.packages.join(", ");
+                let line = format!("checked `{}`: {packages}", check.environment);
+                sanitize_single_line(&line) + "\n"
             })
             .collect()
     }
@@ -161,7 +171,8 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
 /// An environment of the new generation that the check loads.
 pub(super) struct ToCheck {
     environment: InstalledEnv,
-    base: InstalledEnv,
+    /// Each name of each package of the base.
+    base_names: HashSet<String>,
     requests: BTreeSet<String>,
     packages: Packages,
 }
@@ -235,7 +246,9 @@ pub(super) fn environments_to_check(
             conda,
             pypi,
         };
-        let packages = packages_to_check(&environment, &base);
+        let base = packages_of(&base);
+        let base_names = names_of(&base);
+        let packages = packages_to_check(&environment, &base, &base_names);
         let requests = requests_of(&project, name);
         // The active generation passed its check with these packages. A new request can name one
         // that gave only a warning.
@@ -247,7 +260,7 @@ pub(super) fn environments_to_check(
         if !packages.is_empty() && !is_active {
             to_check.push(ToCheck {
                 environment,
-                base,
+                base_names,
                 requests,
                 packages,
             });
@@ -293,24 +306,14 @@ async fn check_environments(
                     && row.prefix == Path::new(use_prefix)
             })
             .collect();
-        let must_load = |table: &Table| {
-            packages_that_must_load(
-                &of.environment,
-                &of.base,
-                &of.requests,
-                packages,
-                plan,
-                table,
-            )
-        };
         let (loaded, cleared) = if is_ready {
-            let loaded = load_in(prefix, None, of, must_load, &rows).await;
+            let loaded = load_in(prefix, None, of, plan, &rows).await;
             (loaded, is_still_folder(prefix))
         } else {
             let pkg_cache = &request.pkg_cache;
             let materialize = of.materialize(&request.dir, plan, pkg_cache.clone(), prefix);
             let loaded = match materialize_prefix(materialize).await {
-                Ok(_) => load_in(prefix, Some(pkg_cache), of, must_load, &rows).await,
+                Ok(_) => load_in(prefix, Some(pkg_cache), of, plan, &rows).await,
                 Err(err) => Err(err),
             };
             // This run made the content of the prefix, and the next environment can need the place.
@@ -321,8 +324,11 @@ async fn check_environments(
         }
         let loaded = loaded?;
         if loaded.failures.is_empty() {
-            for warning in &loaded.warnings {
-                eprintln!("warning: {warning}");
+            for text in &loaded.texts {
+                eprintln!("warning: {text}");
+            }
+            if !loaded.of_base.is_empty() {
+                eprintln!("warning: {}", line_of_base(name, &loaded.of_base));
             }
             warnings.extend(loaded.warnings);
             environments.extend(loaded.report.map(|report| EnvironmentCheck {
@@ -349,6 +355,11 @@ struct Loaded {
     report: Option<PrefixLoadReport>,
     failures: Vec<CheckFailure>,
     warnings: Vec<LoadWarning>,
+    /// The warnings that have a line of their own.
+    texts: Vec<String>,
+    /// The packages of the other ones. A request in a named environment can move many packages of the
+    /// base, thus they have one line.
+    of_base: Packages,
 }
 
 /// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the ones
@@ -358,7 +369,7 @@ async fn load_in(
     prefix: &Path,
     pkg_cache: Option<&PathBuf>,
     of: &ToCheck,
-    must_load: impl FnOnce(&Table) -> Packages,
+    plan: &Plan,
     rows: &[&Exception],
 ) -> Result<Loaded> {
     let environment = of.name();
@@ -372,7 +383,7 @@ async fn load_in(
             absent.join("`, `")
         )));
     }
-    let must_load = must_load(&table);
+    let Claims { must_load, of_base } = claims_of(of, plan, &table);
     let mut loaded = Loaded::default();
     let mut found = std::mem::take(&mut table.unread);
     for is_required in [true, false] {
@@ -422,12 +433,20 @@ async fn load_in(
             } else if owners.is_empty() || !owners.is_disjoint(&must_load) {
                 loaded.failures.push(failure);
             } else {
-                loaded.warnings.push(LoadWarning {
+                let warning = LoadWarning {
                     environment: environment.to_string(),
-                    packages: owners.into_iter().collect(),
+                    packages: owners.iter().cloned().collect(),
                     target: sanitize_single_line(&failure.target),
                     cause: one_line_cause(&failure.detail),
-                });
+                };
+                // A batch that crashed has packages that load.
+                let is_batch = batches.contains_key(&failure.target);
+                if !is_batch && owners.is_subset(&of_base) {
+                    loaded.of_base.extend(owners);
+                } else {
+                    loaded.texts.push(warning.to_string());
+                }
+                loaded.warnings.push(warning);
             }
         }
         loaded.report = merge(loaded.report.into_iter().chain(reports));
@@ -466,36 +485,49 @@ fn requests_of(project: &ProjectManifest, environment: &str) -> BTreeSet<String>
     conda.chain(pypi).collect()
 }
 
-/// The packages whose failure stops the install: a request with its content, a package that we built,
-/// and a package of the base, because that one worked before the install.
-fn packages_that_must_load(
-    environment: &InstalledEnv,
-    base: &InstalledEnv,
-    requests: &BTreeSet<String>,
-    packages: &Packages,
-    plan: &Plan,
-    table: &Table,
-) -> Packages {
-    let is_of_channel = |url: &str| {
+/// What the packages of an environment claim, by the name that the table gives them.
+struct Claims {
+    /// The packages whose failure stops the install.
+    must_load: Packages,
+    /// The packages that the base has too, each one in any version and from any source.
+    of_base: Packages,
+}
+
+/// A request with its content and a package that the project built must load. Else a package of the base
+/// must load in `default` and `tools`, because it worked before the install. A named environment is a
+/// copy of the base that a request can move, thus the base claims nothing there. Else a package must
+/// load when we built it for our channel.
+fn claims_of(of: &ToCheck, plan: &Plan, table: &Table) -> Claims {
+    let ToCheck {
+        environment,
+        base_names,
+        requests,
+        packages,
+    } = of;
+    let is_of_channel = |url: &Url| {
         plan.r2_channel
             .as_ref()
-            .is_some_and(|of| url.starts_with(of))
+            .is_some_and(|of| url.as_str().starts_with(of))
     };
-    let built = environment.conda.iter().filter(|record| {
-        is_own(&record.url, plan.generation, &environment.environment)
-            || is_of_channel(record.url.as_str())
-    });
-    let built = built.map(|record| record.package_record.name.as_normalized().to_string());
-    let base = packages_of(base);
-    let known: HashSet<&String> = base
-        .iter()
-        .flat_map(|package| &package.names)
-        .chain(requests)
-        .collect();
+    let mut must_load = Packages::new();
+    let mut of_base = Packages::new();
     let all = packages_of(environment);
-    let is_known = |package: &&Package| package.names.iter().any(|name| known.contains(name));
-    let named = all.iter().filter(is_known).map(|of| of.name.clone());
-    let mut must_load: Packages = built.chain(named).collect();
+    for package in &all {
+        let is_own = |url| is_own(url, plan.generation, &environment.environment);
+        let is_of_base = package.names.iter().any(|name| base_names.contains(name));
+        if is_of_base {
+            of_base.insert(package.name.clone());
+        }
+        if package.conda_url.is_some_and(is_own)
+            || package.names.iter().any(|name| requests.contains(name))
+            || match is_of_base {
+                true => !of.is_named(),
+                false => package.conda_url.is_some_and(is_of_channel),
+            }
+        {
+            must_load.insert(package.name.clone());
+        }
+    }
 
     let mut by_name: HashMap<&String, &Package> = HashMap::new();
     for package in &all {
@@ -522,7 +554,7 @@ fn packages_that_must_load(
         }
         must_load.extend(seen);
     }
-    must_load
+    Claims { must_load, of_base }
 }
 
 /// The URL of a package that the project built names its generation, thus only the bytes count.
@@ -536,15 +568,16 @@ fn has_same_archives(a: &InstalledEnv, b: &InstalledEnv) -> bool {
 }
 
 /// One package of an environment, from conda or PyPI, by its normalized name.
-struct Package {
+struct Package<'a> {
     name: String,
     /// `name`, and the PyPI names of a conda package, because a wheel requires those.
     names: Vec<String>,
+    conda_url: Option<&'a Url>,
     sha256: Option<Sha256Hash>,
     requires: Vec<String>,
 }
 
-fn packages_of(environment: &InstalledEnv) -> Vec<Package> {
+fn packages_of(environment: &InstalledEnv) -> Vec<Package<'_>> {
     let conda = environment.conda.iter().map(|record| {
         let package = &record.package_record;
         let requires = package.depends.iter().filter_map(|depend| {
@@ -556,6 +589,7 @@ fn packages_of(environment: &InstalledEnv) -> Vec<Package> {
         Package {
             names: std::iter::once(name.clone()).chain(pypi_names).collect(),
             name,
+            conda_url: Some(&record.url),
             sha256: package.sha256,
             requires: requires.collect(),
         }
@@ -569,6 +603,7 @@ fn packages_of(environment: &InstalledEnv) -> Vec<Package> {
         Package {
             names: vec![package.name().to_string()],
             name: package.name().to_string(),
+            conda_url: None,
             sha256: pypi_sha256(package),
             requires: requires.collect(),
         }
@@ -576,11 +611,17 @@ fn packages_of(environment: &InstalledEnv) -> Vec<Package> {
     conda.chain(pypi).collect()
 }
 
-fn packages_to_check(environment: &InstalledEnv, base: &InstalledEnv) -> BTreeSet<String> {
-    let base = packages_of(base);
+fn names_of(packages: &[Package]) -> HashSet<String> {
+    let names = packages.iter().flat_map(|package| &package.names);
+    names.cloned().collect()
+}
+
+fn packages_to_check(
+    environment: &InstalledEnv,
+    base: &[Package],
+    base_names: &HashSet<String>,
+) -> Packages {
     let in_base: HashSet<Sha256Hash> = base.iter().filter_map(|package| package.sha256).collect();
-    let names_of = |package: &'_ Package| package.names.clone();
-    let base_names: HashSet<String> = base.iter().flat_map(names_of).collect();
     let packages = packages_of(environment);
     let is_new = |package: &Package| {
         package
@@ -592,7 +633,7 @@ fn packages_to_check(environment: &InstalledEnv, base: &InstalledEnv) -> BTreeSe
         .filter(|package| {
             is_new(package) && package.names.iter().any(|name| base_names.contains(name))
         })
-        .flat_map(names_of)
+        .flat_map(|package| package.names.clone())
         .collect();
     packages
         .iter()
@@ -674,4 +715,52 @@ fn clear(prefix: &Path) -> Result<()> {
         result => result,
     }
     .map_err(io_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The record of a package gives its name, and no reader of a record refuses one.
+    #[test]
+    fn a_name_with_control_characters_stays_in_its_line() {
+        let name = "a\nwarning: \u{202e}b".to_string();
+        let wanted = "a\\nwarning: \\u{202e}b";
+        let warning = LoadWarning {
+            environment: "x".to_string(),
+            packages: vec![name.clone()],
+            target: "t".to_string(),
+            cause: "c".to_string(),
+        };
+        let line = line_of_base("x", &Packages::from([name.clone()]));
+        let report = CheckSummary {
+            content: String::new(),
+            environments: vec![EnvironmentCheck {
+                environment: "x".to_string(),
+                packages: vec![name],
+                ready: false,
+                report: PrefixLoadReport {
+                    prefix: PathBuf::new(),
+                    python_modules_checked: 0,
+                    r_namespaces_checked: 0,
+                    r_batches_run: 0,
+                    cli_binaries_checked: 0,
+                    accepted: Vec::new(),
+                    r_batches: RBatches::new(),
+                },
+            }],
+            warnings: Vec::new(),
+        }
+        .format_report();
+        assert_eq!(
+            [warning.to_string(), line, report],
+            [
+                format!("in `x`, a package that no request names does not load: `{wanted}`: t: c"),
+                format!(
+                    "in `x`, packages of the base do not load: 1 (`{wanted}`). No request of this environment names them"
+                ),
+                format!("checked `x`: {wanted}\n"),
+            ]
+        );
+    }
 }

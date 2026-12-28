@@ -30,6 +30,7 @@ use tempfile::TempDir;
 const PLATFORM: &str = "linux-64";
 const STARTS: &str = "#!/bin/sh\nexit 0\n";
 const CRASHES: &str = "#!/bin/sh\nkill -9 $$\n";
+const NEEDS_LIB_1: &str = "#!/bin/sh\nread -r version < \"$(dirname \"$0\")/../share/lib/version\" || :\n[ \"$version\" = 1.0 ] || kill -9 $$\n";
 /// `materialize` puts the path of the prefix in its place.
 const PLACEHOLDER: &str = "/placeholder_of_the_prefix";
 
@@ -982,9 +983,7 @@ fn lock_text(environments: &[(&str, &[(String, Value)])]) -> String {
 fn base() -> Vec<Pkg> {
     vec![
         pkg("lib", "1.0"),
-        pkg("app", "1.0").depends(&["lib"]).program(
-            "#!/bin/sh\nread -r version < \"$(dirname \"$0\")/../share/lib/version\" || :\n[ \"$version\" = 1.0 ] || kill -9 $$\n",
-        ),
+        pkg("app", "1.0").depends(&["lib"]).program(NEEDS_LIB_1),
         // Its failure is not new, thus no check of an install may report it.
         pkg("bystander", "1.0").program(CRASHES),
     ]
@@ -1669,12 +1668,140 @@ fn scenario_a_package_that_does_not_load() {
 #[test]
 fn scenario_a_moved_package_breaks_a_package_of_the_base() {
     let world = World::new(&base(), &[pkg("lib", "2.0")]);
-    passed(world.plan("one", &["--conda", "lib >=2"]));
-    passed(world.build("one"));
-    let lock = passed(world.lock("one"));
-    assert_eq!(lock.doc["moved"][0]["name"], "lib", "{}", lock.doc);
-    let run = world.check("one");
+    world.set_base(&base(), &base());
+    world.publish("tools", &pkg("lib", "2.0"));
+    for (id, flag) in [("one", "--conda"), ("two", "--tool")] {
+        passed(world.plan(id, &[flag, "lib >=2"]));
+        passed(world.build(id));
+        let lock = passed(world.lock(id));
+        assert_eq!(lock.doc["moved"][0]["name"], "lib", "{}", lock.doc);
+        let run = world.check(id);
+        assert_eq!(failed_targets(&run), ["bin/app (package `app`)"]);
+    }
+}
+
+fn warned_packages(run: &JsonRun) -> Value {
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    warnings.iter().map(|of| of["packages"].clone()).collect()
+}
+
+/// The request requires `app`, and works without it.
+#[test]
+fn scenario_a_request_of_a_named_environment_breaks_a_package_of_the_base() {
+    let mut more = pkg("more", "1.0").depends(&["lib"]).program(NEEDS_LIB_1);
+    more.files
+        .push(("bin/more-2".to_string(), NEEDS_LIB_1.to_string()));
+    let mut packages = base();
+    packages.push(more);
+    let new = pkg("new", "1.0")
+        .depends(&["lib >=2", "app", "helper"])
+        .program(STARTS);
+    let helper = pkg("helper", "1.0").program(CRASHES);
+    let world = World::new(&packages, &[pkg("lib", "2.0"), new, helper]);
+    let requests = ["--env", "x", "--conda", "new"];
+    let run = passed(check_with_complete(&world, "one", &requests));
+    assert_eq!(
+        warned_packages(&run),
+        json!([["app"], ["helper"], ["more"], ["more"]])
+    );
+    let lines: Vec<&str> = run.stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "warning: in `x`, a package that no request names does not load: `helper`: bin/helper (package `helper`): terminated by signal 9",
+            "warning: in `x`, packages of the base do not load: 2 (`app`, `more`). No request of this environment names them",
+            "checked `x`: app, helper, lib, more, new",
+        ]
+    );
+    assert_eq!(
+        passed(world.activate("one")).doc["warnings"],
+        run.doc["warnings"]
+    );
+
+    let requests = ["--env", "x", "--conda", "lib >=2", "--conda", "app"];
+    let run = check_with_complete(&world, "two", &requests);
     assert_eq!(failed_targets(&run), ["bin/app (package `app`)"]);
+}
+
+#[test]
+fn a_package_of_the_inflexa_channel_can_fail_only_when_the_base_has_it() {
+    let mut packages = base();
+    packages.push(pkg("r-ours", "1.0"));
+    let forge = [
+        pkg("moves", "1.0").depends(&["r-ours >=2"]).program(STARTS),
+        pkg("adds", "1.0").depends(&["r-new"]).program(STARTS),
+    ];
+    let world = World::new(&packages, &forge);
+    world.write_config(&format!("r2_channel = \"{}\"", world.url("own")));
+    world.publish("own", &pkg("r-ours", "2.0").program(CRASHES));
+    world.publish("own", &pkg("r-new", "1.0").program(CRASHES));
+
+    let run = passed(check_with_complete(
+        &world,
+        "one",
+        &["--env", "x", "--conda", "moves"],
+    ));
+    assert_eq!(warned_packages(&run), json!([["r-ours"]]));
+    let line = "packages of the base do not load: 1 (`r-ours`)";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+
+    let run = check_with_complete(&world, "two", &["--conda", "moves"]);
+    assert_eq!(failed_targets(&run), ["bin/r-ours (package `r-ours`)"]);
+    let run = check_with_complete(&world, "three", &["--env", "x", "--conda", "adds"]);
+    assert_eq!(failed_targets(&run), ["bin/r-new (package `r-new`)"]);
+}
+
+/// As `msgpack-python` of conda in place of the wheel `msgpack` of the base.
+#[test]
+fn a_package_with_another_conda_name_is_the_one_of_the_base() {
+    for channel in ["own", "forge"] {
+        let base = [python(), pkg("lib", "1.0").pypi_name("lib-on-pypi")];
+        let flow = pkg("flow", "1.0").depends(&["py-lib"]).program(STARTS);
+        let world = World::new(&base, &[flow]);
+        world.write_config(&format!("r2_channel = \"{}\"", world.url("own")));
+        let lib = pkg("py-lib", "2.0").pypi_name("lib-on-pypi");
+        world.publish(channel, &lib.program(CRASHES));
+
+        let requests = ["--env", "x", "--conda", "flow"];
+        let run = passed(check_with_complete(&world, "one", &requests));
+        assert_eq!(warned_packages(&run), json!([["py-lib"]]));
+        let line = "packages of the base do not load: 1 (`py-lib`)";
+        assert!(run.stderr.contains(line), "{}", run.stderr);
+
+        let run = check_with_complete(&world, "two", &["--conda", "flow"]);
+        assert_eq!(failed_targets(&run), ["bin/py-lib (package `py-lib`)"]);
+    }
+}
+
+/// As `scenario_a_request_with_nothing_to_load`, with a request that the base has.
+#[test]
+fn the_content_of_a_request_that_the_base_has_must_load_in_a_named_environment() {
+    let mut packages = base();
+    packages.push(pkg("meta", "1.0").depends(&["app"]));
+    let world = World::new(&packages, &[pkg("lib", "2.0")]);
+    let requests = ["--env", "x", "--conda", "lib >=2", "--conda", "meta"];
+    let run = check_with_complete(&world, "one", &requests);
+    assert_eq!(failed_targets(&run), ["bin/app (package `app`)"]);
+}
+
+/// One package ends the R process, and the check does not know which one.
+#[test]
+fn a_batch_of_r_packages_of_the_base_is_not_in_the_line_of_the_base() {
+    let mut packages = base();
+    packages.push(rscript());
+    packages.push(r_package("dies").depends(&["lib"]));
+    packages.push(r_package("good").depends(&["lib"]));
+    let world = World::new(&packages, &[pkg("lib", "2.0")]);
+    let requests = ["--env", "x", "--conda", "lib >=2"];
+    let run = passed(check_with_complete(&world, "one", &requests));
+    assert_eq!(
+        warned_packages(&run),
+        json!([["app"], ["r-dies", "r-good"]])
+    );
+    let line = "packages of the base do not load: 1 (`app`)";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+    let line = "a package that no request names does not load: `r-dies`, `r-good`: ";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
 }
 
 /// The result of `check` for `requests`, which can fail. The check on the ready base gives the same.
@@ -1729,7 +1856,7 @@ fn scenario_a_dependency_that_nobody_asked_for_does_not_load() {
         }]);
         assert_eq!(check.doc["warnings"], warnings);
         let warning = format!(
-            "warning: in `{environment}`, a dependency that no request names does not load: `helper`: bin/helper (package `helper`): terminated by signal 9"
+            "warning: in `{environment}`, a package that no request names does not load: `helper`: bin/helper (package `helper`): terminated by signal 9"
         );
         let summary = format!("checked `{environment}`: flow, helper");
         let lines: Vec<&str> = check.stderr.lines().collect();
@@ -1934,7 +2061,7 @@ fn a_module_belongs_to_the_conda_package_that_has_its_files() {
 }
 
 #[test]
-fn a_dependency_that_replaces_a_program_of_the_base_must_load() {
+fn scenario_a_dependency_replaces_a_file_of_the_base() {
     let mut helper = pkg("helper", "1.0").depends(&["app"]);
     helper
         .files
@@ -1943,6 +2070,11 @@ fn a_dependency_that_replaces_a_program_of_the_base_must_load() {
     let world = World::new(&base(), &[flow, helper]);
     let run = check_without_layer(&world, "one", &["--conda", "flow"]);
     assert_eq!(failed_targets(&run), ["bin/app (package `helper`)"]);
+    let requests = ["--env", "x", "--conda", "flow"];
+    let run = passed(check_with_complete(&world, "two", &requests));
+    assert_eq!(warned_packages(&run), json!([["app", "helper"]]));
+    let line = "a package that no request names does not load: `app`, `helper`: bin/app ";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
 }
 
 /// As `opencv-python` and `opencv-python-headless`, which both have the module `cv2`.
@@ -2485,6 +2617,27 @@ fn a_package_that_an_earlier_install_built_must_still_load() {
         };
         assert_eq!(failed_targets(&run), ["bin/r-dep (package `r-dep`)"]);
     }
+}
+
+#[test]
+fn a_package_of_the_base_that_the_project_built_must_load_in_a_named_environment() {
+    let mut packages = base();
+    packages.push(pkg("r-dep", "0.1"));
+    let world = World::new(&packages, &[]);
+    let dep = pkg("r-dep", "0.2").depends(&["lib"]).program(NEEDS_LIB_1);
+    let demo = pkg("r-demo", "0.1").depends(&["r-dep >=0.2"]);
+    world.builds(
+        &[
+            ("r-dep", "0.2", "noarch", json!(null)),
+            ("r-demo", "0.1", "noarch", json!("cran")),
+        ],
+        &[dep, demo.program(STARTS)],
+    );
+    world.install("one", &["--cran", "demo"]);
+    world.publish("forge", &pkg("lib", "2.0"));
+    let requests = ["--env", "x", "--conda", "r-demo", "--conda", "lib >=2"];
+    let run = check_with_complete(&world, "two", &requests);
+    assert_eq!(failed_targets(&run), ["bin/r-dep (package `r-dep`)"]);
 }
 
 #[test]
