@@ -1345,13 +1345,12 @@ async fn an_ad_hoc_package_takes_the_patch_when_it_applies_and_else_tells_that_i
         let patches = &recipe["source"][0]["patches"];
         assert_eq!(patches == &serde_json::json!([AT_FIRST_USE]), applies);
         assert_eq!(patches.is_null(), !applies);
-        assert_eq!(
-            report.to_string().contains(
-                "note RcppParallel: the package installs without the patch compute-at-first-use.patch of the catalog: it does not apply to 6.2.2"
-            ),
-            !applies,
-            "{report}"
-        );
+        for text in [
+            "note RcppParallel: the package installs without the patch compute-at-first-use.patch of the catalog: it does not apply to 6.2.2",
+            "An object of the package can hold a path of the build that does not exist",
+        ] {
+            assert_eq!(report.to_string().contains(text), !applies, "{report}");
+        }
     }
 }
 
@@ -1406,6 +1405,68 @@ async fn a_git_source_takes_the_patch_at_the_commit_of_the_catalog_only() {
         ),
         "{report}"
     );
+}
+
+/// Spec: "The patch of preprocessCore". The generator does not read the tree of a git source, thus
+/// the test needs no copy of the C files.
+#[tokio::test]
+async fn preprocess_core_gets_the_patch_for_its_threads() {
+    const URL: &str = "https://git.bioconductor.org/packages/preprocessCore";
+    let description =
+        "Package: preprocessCore\nTitle: T\nVersion: 1.76.0\nDescription: D.\nLicense: GPL-3\n";
+    let mut world = catalog(&[], &[]);
+    let files: &[(&str, &[u8])] = &[("DESCRIPTION", description.as_bytes())];
+    let commit = world.fake.add_git_repo(URL, files);
+    world.sources = format!(
+        "bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[git]]\nname = \"preprocessCore\"\nurl = \"{URL}\"\ncommit = \"{commit}\"\n"
+    );
+    world.packages = vec![serde_json::json!({
+        "name": "preprocessCore",
+        "version": "1.76.0",
+        "source": { "git": { "name": "preprocessCore", "url": URL, "commit": commit } },
+    })];
+    world.run().await.expect("generates");
+    assert_eq!(
+        world.recipe("r-preprocesscore")["source"][0]["patches"],
+        serde_json::json!(["threads.patch"])
+    );
+    let patch = world.out().join("r-preprocesscore").join("threads.patch");
+    let patch = std::fs::read_to_string(patch).expect("the patch");
+    for line in [
+        "\n-  pthread_attr_setstacksize (&attr, stacksize);\n",
+        "\n+     returnCode = pthread_create(&threads[i], &attr, subColSummarize_medianpolish_group,",
+    ] {
+        assert!(patch.contains(line), "{patch}");
+    }
+}
+
+/// Spec: "The patch of preprocessCore does not apply".
+#[tokio::test]
+async fn a_refused_patch_of_preprocess_core_names_its_own_file_and_effect() {
+    const FILE: &str = "threads.patch";
+    let source = || Source {
+        name: "preprocessCore",
+        version: "1.76.0",
+        fields: "",
+        files: &[("src/qnorm.c", "int x(void) { return 0; }\n")],
+    };
+    World::new(&[source()])
+        .refused(
+            "preprocesscore",
+            &["preprocessCore: ", FILE, "does not apply to 1.76.0"],
+        )
+        .await;
+
+    let world = catalog(&[source()], &[]);
+    let report = world.ad_hoc(&["preprocessCore"]).await.expect("generates");
+    let report = report.to_string();
+    assert!(world.recipe("r-preprocesscore")["source"][0]["patches"].is_null());
+    for text in [
+        "note preprocessCore: the package installs without the patch threads.patch of the catalog: it does not apply to 1.76.0",
+        "Its functions that start a thread can stop with an error of pthread_create, and subColSummarizeMedianpolish gives the medians",
+    ] {
+        assert!(report.contains(text), "{report}");
+    }
 }
 
 /// Two patches of one line: the second one applies to the result of the first.
