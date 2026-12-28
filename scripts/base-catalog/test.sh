@@ -680,6 +680,7 @@ expect "sha256-file.sh without arguments prints its usage" 2 "usage:" "${here}/s
 expect "host-run.sh without a command prints its usage" 2 "usage:" "${here}/host-run.sh"
 expect "check-links.py without arguments prints its usage" 2 "usage:" python3 -I "${here}/check-links.py"
 expect "pyc-times.py without arguments prints its usage" 2 "usage:" python3 -I "${here}/pyc-times.py"
+expect "compile-pyc.py without arguments prints its usage" 2 "usage:" python3 -I "${here}/compile-pyc.py"
 expect "run-defect-cases.py without arguments prints its usage" 2 "usage:" python3 -B -I "${here}/run-defect-cases.py"
 
 echo "== check-links.py unit tests (plain temp tree, no docker)"
@@ -2024,6 +2025,61 @@ used_bytecode() {
   [[ "${stale}" -eq 0 && "${used}" -gt 0 ]]
 }
 expect "Python uses the .pyc files of its standard library" 0 "stale: 0," used_bytecode
+# from_source: the modules of packages that the Python of the good image compiles, for wheels and a `noarch` package.
+from_source() {
+  local out module
+  out="$(docker run --rm --network none --mount "type=bind,source=${work}/base-tree/base-env,target=/opt/env,readonly" \
+    "${runtime}" /opt/env/bin/python3 -I -v -c 'import numpy, rich.console, six, toolz' 2>&1)" || return
+  grep "^# code object from '\\?/opt/env/lib/python[0-9.]*/site-packages/.*[.]py'\\?\$" <<<"${out}" && return 1
+  for module in numpy/__pycache__/__init__ rich/__pycache__/console __pycache__/six toolz/__pycache__/__init__; do
+    grep -q "^# .*/site-packages/${module}[.]cpython-[0-9]*[.]pyc matches " <<<"${out}" || { echo "Python did not read ${module}"; return 1; }
+  done
+  echo "each module has a .pyc file"
+}
+expect "Python compiles no source of a wheel or of a noarch package" 0 "each module has a .pyc file" from_source
+# made_files: the .pyc files that `make` adds to a wheel, a `noarch: python` package, and a package for one platform,
+# the new paths of the record, and the names of the sources that do not compile.
+made_files() {
+  python3 -I - "${work}/made-files" "${here}/compile-pyc.py" <<'MADE'
+import json, pathlib, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+tag = sys.implementation.cache_tag
+
+def write(path, text="a = 1\n"):
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text)
+
+def package(name, noarch, *files):
+    write(f"{name}/info/index.json", json.dumps({"noarch": noarch}))
+    paths = [{"_path": path, "path_type": "hardlink", **more} for path, more in files]
+    write(f"{name}/info/paths.json", json.dumps({"paths": paths, "paths_version": 1}))
+    for path, _more in files:
+        write(f"{name}/{path}")
+
+for path in ("a.py", "info/b.py", "w-1.0.dist-info/c.py", "w-1.0.data/purelib/d.py", "own.py"):
+    write(f"wheels/w/{path}")
+write("wheels/w/old.py", "print 1\n")
+write(f"wheels/w/__pycache__/own.{tag}.pyc", "own")
+(root / "wheels/w/link.py").symlink_to("a.py")
+package("pure", "python", ("site-packages/e.py", {}), ("python-scripts/f.py", {}),
+        ("site-packages/g.py", {"prefix_placeholder": "/placeholder", "file_mode": "text"}),
+        ("site-packages/i.py", {"path_type": "softlink"}))
+package("native", None, ("site-packages/h.py", {}))
+made = subprocess.run([sys.executable, "-I", sys.argv[2], "make", *(str(root / name) for name in ("wheels/w", "pure", "native"))],
+                      check=True, capture_output=True, text=True).stdout
+files = sorted(str(path.relative_to(root)).replace(f".{tag}", "") for path in root.rglob("*.pyc"))
+paths = json.loads((root / "pure/info/paths.json").read_text())["paths"][4:]
+print("made:", *files, *(path["_path"].replace(f".{tag}", "") for path in paths), made.replace(str(root), ""))
+MADE
+}
+expect "only a source that has no .pyc file and that materialize does not change gets one" 0 \
+  "made: pure/site-packages/__pycache__/e.pyc wheels/w/__pycache__/a.pyc wheels/w/__pycache__/own.pyc wheels/w/info/__pycache__/b.pyc site-packages/__pycache__/e.pyc no .pyc file: /wheels/w/old.py: SyntaxError" made_files
+expect "a .pyc file of a package stays as it is" 0 "own" \
+  bash -c 'cat "$1"/own.*.pyc' bash "${work}/made-files/wheels/w/__pycache__"
+rm "${work}/made-files/pure/info/paths.json"
+expect "a noarch package without paths.json stops the build with its name" 1 "made-files/pure has no info/paths.json" \
+  python3 -I "${here}/compile-pyc.py" make "${work}/made-files/pure"
 # other_times: an entry of the good image with another time than 0 is a source with a .pyc file.
 other_times() {
   python3 -I - "${work}/base-tree" <<'TIMES'
@@ -2097,6 +2153,25 @@ touch --date=@101 "${work}/archive-times/pkg/rounded.py"
 expect "a check that finds a source one second after its .pyc file fails" 1 "lost its time: ${work}/archive-times/pkg/rounded.py" \
   python3 -I "${here}/pyc-times.py" check "${work}/archive-times"
 mkdir -p "${work}/no-pyc"
+# prefix_tree <JSON of the placeholder>: a prefix with one source without a .pyc file, and its record.
+prefix_tree() {
+  python3 -I - "${work}/prefix-tree" "$1" <<'PREFIX'
+import json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+source = f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages/config.py"
+(root / source).parent.mkdir(parents=True, exist_ok=True)
+(root / source).write_text("prefix = '/opt/env'\n")
+(root / "conda-meta").mkdir(exist_ok=True)
+path = {"_path": source, "path_type": "hardlink", **json.loads(sys.argv[2])}
+(root / "conda-meta/config-1.0-0.json").write_text(json.dumps({"paths_data": {"paths": [path]}}))
+PREFIX
+  python3 -I "${here}/compile-pyc.py" check "${work}/prefix-tree"
+}
+expect "a source with the prefix needs no .pyc file" 0 "0 sources of ${work}/prefix-tree ok" \
+  prefix_tree '{"prefix_placeholder": "/placeholder", "file_mode": "text"}'
+expect "a source without the prefix needs a .pyc file" 1 "a source has no .pyc file of its content: ${work}/prefix-tree/lib/" \
+  prefix_tree '{}'
 expect "a check that finds no .pyc file with a time fails" 1 "no source has a .pyc file with a time" \
   python3 -I "${here}/pyc-times.py" check "${work}/no-pyc"
 
@@ -2455,6 +2530,33 @@ defect("pkg-cache symlinks inside /opt/env, /opt/tools, and /pkg-cache pass each
 defect("a source of a prefix at the time 0 fails the check",
        "touch --date=@0 base-env/lib/python3.12/os.py",
        1, "a source with a .pyc file lost its time: /base/base-env/lib/python3.12/os.py")
+defect("a source of a wheel without a .pyc file fails the check",
+       "rm base-env/lib/python3.12/site-packages/__pycache__/six.cpython-312.pyc",
+       1, "a source has no .pyc file of its content: /opt/env/lib/python3.12/site-packages/six.py")
+defect("a source of a wheel with the .pyc file of another content fails the check",
+       "echo '# other' >>base-env/lib/python3.12/site-packages/six.py",
+       1, "a source has no .pyc file of its content: /opt/env/lib/python3.12/site-packages/six.py")
+defect("an empty .pyc file fails the check",
+       "f=base-env/lib/python3.12/site-packages/__pycache__/six.cpython-312.pyc; rm $f && touch $f",
+       1, "a source has no .pyc file of its content: /opt/env/lib/python3.12/site-packages/six.py")
+defect("a source that is a link and has no .pyc file fails the check",
+       "ln -s six.py base-env/lib/python3.12/site-packages/linked.py",
+       1, "a source has no .pyc file of its content: /opt/env/lib/python3.12/site-packages/linked.py")
+defect("a .pyc file with the size of another content fails the check",
+       "f=base-env/lib/python3.12/site-packages/__pycache__/six.cpython-312.pyc; { head -c 4 $f; head -c 12 /dev/zero; } >x && mv x $f",
+       1, "a source has no .pyc file of its content: /opt/env/lib/python3.12/site-packages/six.py")
+defect("a .pyc file of another Python fails the check",
+       "printf 'x' | dd of=base-env/lib/python3.12/site-packages/__pycache__/six.cpython-312.pyc bs=1 conv=notrunc status=none",
+       1, "a source has no .pyc file of its content: /opt/env/lib/python3.12/site-packages/six.py")
+defect("a Python of the tools that prints nothing does not pass the check of the .pyc files",
+       "printf '#!/bin/sh\\nexit 0\\n' >base-tools/bin/python3 && chmod 0755 base-tools/bin/python3",
+       1, "the Python of /opt/tools exited 0: ")
+defect("a .pyc file with a hash that Python does not check fails the check, also for a source with the prefix",
+       "printf '\\001' | dd of=\"$(echo base-env/lib/python3.12/__pycache__/_sysconfigdata__linux_*.cpython-312.pyc)\" bs=1 seek=4 conv=notrunc status=none",
+       1, "a .pyc file has a hash that Python does not check: /base/base-env/lib/python3.12/__pycache__/_sysconfigdata__linux_")
+defect("a source of a noarch package without a .pyc file fails the check",
+       "rm base-env/lib/python3.12/site-packages/toolz/__pycache__/recipes.cpython-312.pyc",
+       1, "a source has no .pyc file of its content: /opt/env/lib/python3.12/site-packages/toolz/recipes.py")
 defect("a source of pkg-cache that no prefix has, at the time 0, fails the check",
        "touch --date=@0 pkg-cache/python-3.12*/lib/python3.12/_sysconfigdata__linux*.py",
        1, "a source with a .pyc file lost its time: /base/pkg-cache/python-3.12")

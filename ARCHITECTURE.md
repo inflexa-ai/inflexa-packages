@@ -63,7 +63,7 @@ Keep these contracts identical across repositories.
 
 `base-catalog-<version>-<arch>.sqfs` holds these paths:
 
-- `/pkg-cache/<name>-<version>-<build>/`: unpacked immutable conda packages, and `/pkg-cache/wheels/<name>-<version>-<tags>/`: unpacked PyPI wheels.
+- `/pkg-cache/<name>-<version>-<build>/`: unpacked immutable conda packages, and `/pkg-cache/wheels/<name>-<version>-<tags>/`: unpacked PyPI wheels. A wheel and a `noarch: python` package bring no `.pyc` files, and the image is read-only, thus Python would compile their sources in each new process. `scripts/base-catalog/compile-pyc.py` adds these files here, before `materialize`. For `materialize` they are files of the package, thus the prefixes of the image and a complete environment of a project get the same ones, and no step of an install compiles. A package that a user adds has only the `.pyc` files that it brings.
 - `/base-env/` and `/base-tools/`: `default` and `tools`, materialized at `/opt/env` and `/opt/tools` with hardlinks into `/pkg-cache/`. Each prefix is self-contained: a consumer mounts `base-env/` at `/opt/env` and does not mount `pkg-cache/`. Inside one image a hardlink has no second real path, thus `/proc/self/exe` and `$ORIGIN` stay in the prefix. A project prefix that `materialize` makes with symlinks into `pkg-cache/` is on another mount and must have that mount.
 - `/warm-cache/numba-cache/` and `/warm-cache/matplotlib_config/`: proven warm caches, and `/warm-cache/record.json`, their record. A consumer copies the two directories to a writable directory of one analysis, and sets `NUMBA_CACHE_DIR` and `MPLCONFIGDIR` to the copies.
 - `/base.lock`, `/manifest.json`, and `/sbom.cdx.json`.
