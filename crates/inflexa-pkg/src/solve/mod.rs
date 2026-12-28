@@ -37,7 +37,7 @@ use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::ProjectManifest;
 use crate::solve::conda::{CondaSolveInput, conda_root, holders, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
-pub(crate) use crate::solve::host::{HostSolveInput, HostSolver};
+pub(crate) use crate::solve::host::{HostSolveInput, HostSolver, with_libraries};
 use crate::solve::openblas::check_openblas;
 use crate::solve::pypi::{
     PypiSolveInput, PypiSolveOutput, conda_changes_require_pypi_resolve, solve_pypi,
