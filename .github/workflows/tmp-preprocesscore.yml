@@ -1,0 +1,51 @@
+name: Temporary probe of preprocessCore
+on:
+  push:
+    branches: [chore/9-preprocesscore-probe]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    name: ${{ matrix.what }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: t6, arch: amd64 }
+          - { what: t6, arch: arm64 }
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: base-catalog-${{ matrix.arch }}
+          path: ${{ runner.temp }}/base
+          run-id: 52350025900
+          github-token: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: static-binaries
+          save-if: false
+      - name: Build the tools
+        env:
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools cmake
+          t="$(uname -m)-unknown-linux-musl"
+          export "CC_${t//-/_}=musl-gcc" "CARGO_TARGET_$(tr a-z- A-Z_ <<<"${t}")_LINKER=musl-gcc"
+          cargo build --locked --release -p inflexa-pkg -p inflexa-catalog --target "${t}"
+          cargo build --locked --release -p inflexa-r-recipes
+      - run: bash .github/probe/${{ matrix.what }}.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
