@@ -88,12 +88,10 @@ def _compile(tmpdir):
     grpc_tools bundles the well-known-type .proto includes; --proto_path points
     protoc at their location so imports resolve without a system protoc.
     """
-    import pkg_resources
-
     proto_path = os.path.join(tmpdir, "smoke.proto")
     with open(proto_path, "w") as fh:
         fh.write(_PROTO)
-    well_known = pkg_resources.resource_filename("grpc_tools", "_proto")
+    well_known = os.path.join(os.path.dirname(grpc_tools.__file__), "_proto")
     return protoc.main(
         [
             "grpc_tools.protoc",
