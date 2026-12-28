@@ -14,9 +14,9 @@ The limit: `attest` signs what `build` uploads. Code of the build can thus chang
 
 `--repo` alone accepts each workflow of the repository, on each branch. `--signer-workflow` accepts `release.yml` on each branch. A person who can push a branch can change `release.yml` there. `--cert-identity` compares the complete identity, thus `.../release.yml@refs/heads/main` is the only signer.
 
-An old binary has a correct attestation too. `--source-digest` with the commit of the release tag refuses it. `README.md` gives the two options in one command.
+An old binary has a correct attestation too. `--source-digest` with the commit of the release tag refuses it. `README.md` gives the two options in one command. `gh` takes an empty `--source-digest` as no check, thus the command stops when it does not get the commit.
 
-`gh` compares bytes and not names: the attestation of a run is for all its binaries. A binary with the name of a different platform thus passes, and it does not start. `build` runs each binary on its own platform before the upload.
+`gh` compares bytes and not names: the attestation of a run is for all its binaries. A binary with the name of a different platform thus passes, and it usually does not start. `build` runs each binary on its own platform before the upload.
 
 ## The proof run
 
@@ -42,9 +42,10 @@ The first release after this change is the first proof with `release.yml` on `ma
 | A1 | Only `attest` can sign, and it runs no script and no code of the repository. Each action has a pin | `permissions` and `steps` of the jobs in `release.yml` | `scenario_only_a_job_without_code_of_the_build_can_sign_a_release` | K2, K5, K11, S2 |
 | A2 | No release without a signature | `needs` and `if` of `publish` | the test of A1 | K1, S3 |
 | A3 | Each published binary has the attestation that the command of `README.md` accepts | the step with `gh attestation verify` in `publish`, before the draft | `scenario_a_failed_signature_stops_the_release` runs the step with a `gh` that refuses one binary. The proof run has the real `gh` | K1, W1, S1 |
-| A4 | A changed byte, a different workflow, a different branch, and a different release are refused | `--cert-identity` and `--source-digest` in `release.yml` and `README.md` | `scenario_a_failed_signature_stops_the_release` for the options in the two files, and the proof run | K3, K6, K9, W3, S4 |
+| A4 | A changed byte, a different workflow, a different branch, and a different release are refused | `--cert-identity` and `--source-digest` in `release.yml` and `README.md` | `scenario_a_failed_signature_stops_the_release` for `release.yml`, the test of A7 for `README.md`, and the proof run | K3, K6, K9, R15, W3, S4 |
 | A5 | `SHA256SUMS` keeps its form | the step "Generate SHA-256 checksums" does not change | the diff | |
 | A6 | A pull request that changes the pin shows which binary has which result | `CONTRIBUTING.md` | a person reads it | R3, K4, W4, S5 |
+| A7 | The command of `README.md` stops when it does not get the commit of the release | `&&` and the test of an empty value in the command | `scenario_the_command_of_the_readme_needs_the_commit_of_the_release` takes the command from `README.md` and runs it | R14 |
 
 ### Access
 
@@ -68,6 +69,6 @@ The first release after this change is the first proof with `release.yml` on `ma
 | --- | --- |
 | Two runs of `release.yml` | one after the other (group `release-inflexa-pkg`) |
 | A second attempt after a failure in `publish` | the first attestation stays, and it is correct. If `build` runs again, `attest` signs the new bytes too |
-| A run that signs and then does not publish | an attestation without a release. A person can download the artifact of the run, and its attestation is true. No release tag has the commit, thus `--source-digest` refuses the file |
+| A run that signs and then does not publish | an attestation without a release. A person can download the artifact of the run, and its attestation is true. If no release tag has the commit, `--source-digest` refuses the file. If a second attempt of the same commit makes the release, the command accepts the files of the two attempts: it proves the workflow and the commit, not that the file is in the release. `SHA256SUMS` of the release has the published files |
 
 Questions for the user: none.
