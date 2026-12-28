@@ -2269,6 +2269,9 @@ defect("a file beside the package directories fails the check",
 defect("a manifest.json with another version fails the manifest check",
        f'sed -i \'s/"version": "{version}"/"version": "other"/\' manifest.json',
        1, f"manifest.json version is 'other', expected '{version}'")
+defect("a manifest.json with another inflexa-pkg fails the check",
+       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["inflexa_pkg_version"] = "0.0.1"\'',
+       1, "manifest.json inflexa_pkg_version is '0.0.1', expected '")
 defect("a manifest.json with a key that the build does not write fails the check",
        '/usr/bin/python3 /w/mut-json.py manifest.json \'value["built_at"] = "2026-01-01T00:00:00Z"\'',
        1, "manifest.json built_at is a key that the build does not write")

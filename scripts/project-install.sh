@@ -15,8 +15,8 @@ usage() {
 usage: scripts/project-install.sh --project <dir> --base <dir> [options] <request>...
 
   --project <dir>            the folder of the project, with its generations gen-<N>
-  --base <dir>               the mounted base image, with base.lock and pkg-cache/. With base-env/
-                             and base-tools/ too, the check makes only the new packages
+  --base <dir>               the mounted base image, with base.lock and pkg-cache/. With base-env/,
+                             base-tools/, and manifest.json too, the check makes only the new packages
   --cache <dir>              keep the package indexes there for the next install
   --config <file>            the TOML configuration of the channels
   --provisioner-image <image>

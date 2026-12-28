@@ -153,9 +153,11 @@ pub(crate) fn redact_url_or_path(location: &UrlOrPath) -> String {
 }
 
 pub fn read_lockfile(path: &Path) -> Result<LockFile> {
-    let raw = read_file_bounded(path, MAX_LOCK_BYTES)?;
-    LockFile::from_str_with_base_directory(&raw, None)
-        .map_err(|err| PkgError::Lock(err.to_string()))
+    parse_lockfile(&read_file_bounded(path, MAX_LOCK_BYTES)?)
+}
+
+pub(crate) fn parse_lockfile(raw: &str) -> Result<LockFile> {
+    LockFile::from_str_with_base_directory(raw, None).map_err(|err| PkgError::Lock(err.to_string()))
 }
 
 pub(crate) fn extract_env_records(

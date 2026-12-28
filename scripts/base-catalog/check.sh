@@ -239,6 +239,7 @@ def same(got, wanted):
 
 shape = {
     "schema": None, "version": None, "arch": None, "platform": None, "image": None,
+    "inflexa_pkg_version": None,
     "pkg_cache": {"directory": None, "conda_packages": None, "wheels": None},
     "environments": {
         "default": {"directory": None, "prefix": None, "conda_packages": None},
@@ -265,7 +266,9 @@ def compare_shape(path, value, wanted):
             compare_shape(f"{path}{key}.", value[key], sub)
 compare_shape("", manifest, shape)
 
+maker = subprocess.run(["/usr/local/bin/inflexa-pkg", "--version"], check=True, capture_output=True, text=True)
 expected = {"schema": 1, "version": version, "arch": arch, "platform": platform, "image": name,
+            "inflexa_pkg_version": maker.stdout.strip().removeprefix("inflexa-pkg "),
             "pkg_cache.directory": "pkg-cache", "warm_cache.directory": "warm-cache",
             "warm_cache.record": "warm-cache/record.json",
             "base_lock.file": "base.lock", "sbom.file": "sbom.cdx.json"}

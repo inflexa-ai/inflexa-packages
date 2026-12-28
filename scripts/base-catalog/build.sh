@@ -177,10 +177,11 @@ docker run --rm \
     mv /pkg-cache /work/stage/pkg-cache
     chmod 0644 /work/stage/base.lock /work/stage/sbom.cdx.json
 
-    python3 -I - "${PLATFORM}" "${VERSION}" "${NAME}" <<'"'"'PY'"'"' > /work/stage/manifest.json
+    maker="$(inflexa-pkg --version)"
+    python3 -I - "${PLATFORM}" "${VERSION}" "${NAME}" "${maker#inflexa-pkg }" <<'"'"'PY'"'"' > /work/stage/manifest.json
 import hashlib, json, pathlib, sys
 
-platform, version, name = sys.argv[1:4]
+platform, version, name, maker = sys.argv[1:5]
 stage = pathlib.Path("/work/stage")
 
 def digest(path):
@@ -196,6 +197,7 @@ manifest = {
     "arch": {"linux-64": "amd64", "linux-aarch64": "arm64"}[platform],
     "platform": platform,
     "image": name,
+    "inflexa_pkg_version": maker,
     "pkg_cache": {
         "directory": "pkg-cache",
         "conda_packages": directories(stage / "pkg-cache", "wheels"),

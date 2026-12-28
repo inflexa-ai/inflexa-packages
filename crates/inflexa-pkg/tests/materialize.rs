@@ -11,6 +11,8 @@ use std::str::FromStr;
 use elf_fixture::{x86_64_elf, x86_64_elf_with_interp};
 use goblin::elf::header;
 use inflexa_pkg::error::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
+use inflexa_pkg::extract::sha256_hex;
+use inflexa_pkg::materialize::FILES_SINCE;
 use rattler_conda_types::compression_level::CompressionLevel;
 use rattler_conda_types::package::{
     BuildString, EntryPoint, FileMode, IndexJson, LinkJson, NoArchLinks, PathType, PathsEntry,
@@ -20,7 +22,7 @@ use rattler_conda_types::prefix_record::LinkType;
 use rattler_conda_types::{
     NoArchType, PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir, VersionWithSource,
 };
-use rattler_digest::{Sha256, compute_file_digest};
+use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
 use rattler_lock::{
     Channel as LockChannel, CondaPackageData, LockFileBuilder, PackageHashes, PlatformData,
     PypiDistributionData, PypiIndexes, PypiPackageData, PypiSourceData, UrlOrPath, Verbatim,
@@ -8352,6 +8354,7 @@ impl Made {
         let mut json = self.json.clone();
         if let Some(fields) = json.as_object_mut() {
             fields.remove("layer");
+            fields.remove("complete_because");
         }
         (self.out.status.code(), json, &self.tree)
     }
@@ -8441,12 +8444,36 @@ impl OnBase {
         (path, pypi_lock_entry_with_hash(name, version, &file, hash))
     }
 
-    /// Write `base.lock` and `base-env/`.
+    /// Write `base.lock`, `base-env/`, and `manifest.json`.
     fn make_ready(&self) {
         let made = self.run("default", self.conda.clone(), self.pypi.clone(), None);
         assert!(made.out.status.success(), "{}", stderr_of(&made.out));
         fs::rename(self.path("made"), self.path("base/base-env")).expect("move base-env");
         fs::rename(self.path("project.lock"), self.path("base/base.lock")).expect("move the lock");
+        self.write_manifest();
+    }
+
+    fn write_manifest(&self) {
+        let lock = self.path("base/base.lock");
+        let lock = compute_file_digest::<Sha256>(&lock).expect("sha256");
+        let manifest = serde_json::json!({
+            "inflexa_pkg_version": env!("CARGO_PKG_VERSION"),
+            "base_lock": { "sha256": sha256_hex(&lock) },
+            "environments": {
+                "default": { "prefix": self.path("env") },
+                "tools": { "prefix": self.path("env") },
+            },
+        });
+        let to = self.path("base/manifest.json");
+        fs::write(to, manifest.to_string()).expect("write the manifest");
+    }
+
+    fn edit_manifest(&self, change: &dyn Fn(&mut serde_json::Value)) {
+        let path = self.path("base/manifest.json");
+        let text = fs::read(&path).expect("read the manifest");
+        let mut manifest = serde_json::from_slice(&text).expect("parse the manifest");
+        change(&mut manifest);
+        fs::write(path, manifest.to_string()).expect("write the manifest");
     }
 
     /// Materialize at `env`, and move the result to `made`.
@@ -8527,6 +8554,10 @@ impl OnBase {
             "{reason}: {stderr}"
         );
         assert_ne!(with_base.json["layer"], true, "{reason}");
+        if with_base.out.status.success() {
+            let because = with_base.json["complete_because"].as_str();
+            assert!(because.is_some_and(|of| of.contains(reason)), "{because:?}");
+        }
         let notes: Vec<_> = stderr
             .lines()
             .filter(|line| line.starts_with("note: "))
@@ -8547,6 +8578,12 @@ impl OnBase {
         assert!(layer.out.status.success(), "{}", stderr_of(&layer.out));
         assert_eq!(complete.json["layer"], false);
         assert_eq!(layer.json["layer"], true, "{}", stderr_of(&layer.out));
+        for run in [&complete, &layer] {
+            assert_eq!(
+                run.json.get("complete_because"),
+                Some(&serde_json::Value::Null)
+            );
+        }
         let mut merged = tree(&self.path("base/base-env"));
         for (path, entry) in &layer.tree {
             let hidden = merged.insert(path.clone(), entry.clone());
@@ -8673,6 +8710,7 @@ fn scenario_a_package_of_the_base_without_a_digest_gives_the_complete_environmen
         host_subdir(),
         &[("default", base.conda.clone(), vec![without.clone()])],
     );
+    base.write_manifest();
     let new = base.new_file("new", "share/new.txt");
     base.assert_complete(
         base.with(vec![new]),
@@ -8732,15 +8770,13 @@ fn scenario_a_ready_environment_that_is_not_the_one_of_base_lock_is_not_used() {
     };
     let other_bytes = |record: &mut serde_json::Value| record["sha256"] = "0".repeat(64).into();
     type Change<'a> = &'a dyn Fn(&OnBase);
-    let cases: [(&str, Change<'_>); 12] = [
+    let cases: [(&str, Change<'_>); 11] = [
         ("`lib` has two records", &|base| {
             edit(base, "lib-copy.json", &|_| {});
         }),
-        ("prefix.txt`", &|base| {
-            fs::remove_file(base.path("base/base-env/share/lib/prefix.txt")).expect("delete");
-        }),
         ("`base.lock`: ", &|base| {
             fs::write(base.path("base/base.lock"), "version: 99\n").expect("write");
+            base.write_manifest();
         }),
         ("`base-env/conda-meta/more.json`", &|base| {
             fs::write(base.path("base/base-env/conda-meta/more.json"), "{").expect("write");
@@ -8928,27 +8964,80 @@ fn scenario_a_layer_for_another_prefix_gives_the_complete_environment() {
         let stderr = stderr_of(&with_base.out);
         assert!(complete.out.status.success(), "{stderr}");
         assert!(complete.outcome() == with_base.outcome(), "{stderr}");
-        assert!(stderr.contains("no file shows that"), "{stderr}");
+        let reason = format!("not for `{}`", other.display());
+        assert!(stderr.contains(&reason), "{stderr}");
     }
 }
 
-/// The path of the ready environment ends with the other prefix.
 #[test]
-fn scenario_a_layer_for_the_end_of_the_prefix_gives_the_complete_environment() {
+fn scenario_the_manifest_of_the_base_decides() {
     let base = OnBase::new();
-    let env = base.path("env");
-    let file = base.path("base/base-env/share/lib/prefix.txt");
-    let text = fs::read_to_string(&file).expect("read the text");
-    let longer = text.replace(
-        env.to_str().expect("UTF-8"),
-        &format!("/mnt{}", env.display()),
-    );
-    fs::write(&file, longer).expect("write the text");
-    let new = base.new_file("new", "share/new.txt");
+    let conda = base.with(vec![base.new_file("new", "share/new.txt")]);
+    let good = fs::read(base.path("base/manifest.json")).expect("read the manifest");
+    let env = base.path("env").display().to_string();
+
+    type Change<'a> = &'a dyn Fn(&mut serde_json::Value);
+    let prefix = |of: &mut serde_json::Value, prefix: String| {
+        of["environments"]["default"]["prefix"] = prefix.into();
+    };
+    let remove = |of: &mut serde_json::Value, key: &str| {
+        of.as_object_mut().expect("an object").remove(key);
+    };
+    let made_by = |maker: &str| {
+        let own = env!("CARGO_PKG_VERSION");
+        format!("`inflexa-pkg` {maker} made `base-env`, and {own} can write other files")
+    };
+    let cases: [(&str, Change<'_>); 13] = [
+        ("is made for `/mnt/", &|of| prefix(of, format!("/mnt{env}"))),
+        ("/nested`, not for `", &|of| {
+            prefix(of, format!("{env}/nested"))
+        }),
+        ("-old`, not for `", &|of| prefix(of, format!("{env}-old"))),
+        ("another `base.lock`", &|of| {
+            of["base_lock"]["sha256"] = "0".repeat(64).into();
+        }),
+        (&made_by("0.4.0"), &|of| {
+            of["inflexa_pkg_version"] = "0.4.0".into()
+        }),
+        (&made_by("999.0.0"), &|of| {
+            of["inflexa_pkg_version"] = "999.0.0".into();
+        }),
+        ("`no version` is no release", &|of| {
+            of["inflexa_pkg_version"] = "no version".into()
+        }),
+        ("no text `inflexa_pkg_version`", &|of| {
+            remove(of, "inflexa_pkg_version")
+        }),
+        ("no text `base_lock.sha256`", &|of| remove(of, "base_lock")),
+        ("no text `environments.default.prefix`", &|of| {
+            remove(&mut of["environments"]["default"], "prefix");
+        }),
+        ("no text `environments.default.prefix`", &|of| {
+            remove(&mut of["environments"], "default");
+        }),
+        ("no text `environments.default.prefix`", &|of| {
+            of["environments"]["default"] = serde_json::json!([env]);
+        }),
+        ("no text `base_lock.sha256`", &|of| {
+            of["base_lock"] = serde_json::json!([of["base_lock"]["sha256"]]);
+        }),
+    ];
+    for (reason, change) in cases {
+        fs::write(base.path("base/manifest.json"), &good).expect("write the good manifest");
+        base.edit_manifest(change);
+        base.assert_complete(conda.clone(), base.pypi.clone(), reason);
+    }
+    fs::write(base.path("base/manifest.json"), "{").expect("write");
     base.assert_complete(
-        base.with(vec![new]),
+        conda.clone(),
         base.pypi.clone(),
-        "no file shows that",
+        "`manifest.json`: EOF while parsing",
+    );
+    fs::remove_file(base.path("base/manifest.json")).expect("delete");
+    base.assert_complete(
+        conda,
+        base.pypi.clone(),
+        "manifest.json`: No such file or directory",
     );
 }
 
@@ -9044,6 +9133,7 @@ fn scenario_a_layer_has_copies_of_the_packages_of_pkg_cache() {
             ("tools", vec![tool.clone()], Vec::new()),
         ],
     );
+    base.write_manifest();
     let conda = vec![tool, base.conda[1].clone()];
     write_lockfile(
         &base.path("project.lock"),
@@ -9085,22 +9175,198 @@ fn scenario_a_layer_has_copies_of_the_packages_of_pkg_cache() {
 
 #[test]
 fn scenario_a_layer_has_the_proj_link_that_the_ready_environment_does_not_have() {
-    let mut base = OnBase::new();
-    for (name, file) in [
-        ("r-base", "lib/R/share/licenses/GPL-2"),
-        ("proj", "share/proj/proj.db"),
-    ] {
-        let package = base.cached(&base.arch(name, "1.0", vec![regular_file(file, b"x")]));
-        base.conda.push(package);
-    }
-    fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
-    base.make_ready();
     let link = Path::new("lib/R/share/proj");
-    let conda = base.with(vec![base.new_file("new", "share/new.txt")]);
-    let layer = base.assert_layer(conda.clone(), base.pypi.clone());
-    assert!(!layer.tree.contains_key(link));
+    let r = ("r-base", "lib/R/share/licenses/GPL-2");
+    let proj = ("proj", "share/proj/proj.db");
+    for (of_base, new) in [
+        (vec![r, proj], ("new", "share/new.txt")),
+        (vec![proj], r),
+        (vec![r], proj),
+    ] {
+        let mut base = OnBase::new();
+        for (name, file) in &of_base {
+            let package = base.cached(&base.arch(name, "1.0", vec![regular_file(file, b"x")]));
+            base.conda.push(package);
+        }
+        fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+        base.make_ready();
+        let layer = base.assert_layer(
+            base.with(vec![base.new_file(new.0, new.1)]),
+            base.pypi.clone(),
+        );
+        let target = layer.tree.get(link).map(|(_, target)| target.as_slice());
+        let wanted = (of_base.len() == 1).then_some(b"../../../share/proj".as_slice());
+        assert_eq!(target, wanted, "the new package is {}", new.0);
+    }
+}
 
-    fs::remove_file(base.path("base/base-env").join(link)).expect("delete the link");
-    let layer = base.assert_layer(conda, base.pypi.clone());
-    assert_eq!(layer.tree[link].1, b"../../../share/proj");
+/// `FILES_SINCE` lets `inflexa-pkg` take a base of an older release. Thus it must move with the files.
+#[test]
+fn scenario_the_files_of_a_prefix_name_their_first_release() {
+    let mut base = OnBase::new();
+    let files = |name: &str| {
+        let placeholder = "/placeholder".to_string();
+        vec![
+            FixtureFileSpec::Regular {
+                rel_path: format!("bin/{name}-python"),
+                content: b"#!/placeholder/bin/python\nprint()\n".to_vec(),
+                executable: true,
+                placeholder: Some((placeholder, FileMode::Text)),
+            },
+            with_prefix(&format!("bin/{name}"), FileMode::Text, true),
+            with_prefix(&format!("lib/{name}.bin"), FileMode::Binary, false),
+            regular_file(&format!("share/{name}/data.txt"), b"data"),
+            FixtureFileSpec::SoftLink {
+                rel_path: format!("lib/{name}-link.bin"),
+                target: format!("{name}.bin"),
+            },
+            FixtureFileSpec::Directory {
+                rel_path: format!("share/{name}/empty"),
+                no_link: false,
+            },
+        ]
+    };
+    let pure = |name: &str| {
+        conda_spec(
+            name,
+            "1.0",
+            "0",
+            "noarch",
+            NoArchType::python(),
+            vec![
+                regular_file(&format!("site-packages/{name}/__init__.py"), b"pure"),
+                fixture_file(&format!("python-scripts/{name}-tool"), b"#!/bin/sh\n", true),
+            ],
+            vec![format!("{name}-script = {name}:main")],
+        )
+    };
+    let of_r = regular_file("lib/R/share/licenses/GPL-2", b"GPL");
+    let of_proj = regular_file("share/proj/proj.db", b"proj");
+    let shared = |name: &str| vec![regular_file("share/shared.txt", name.as_bytes())];
+    let cached = [
+        base.arch("shared-a", "1.0", shared("a")),
+        base.arch("shared-b", "1.0", shared("b")),
+        base.arch("cached", "1.0", files("cached")),
+        base.arch("r-base", "1.0", vec![of_r]),
+        base.arch("proj", "1.0", vec![of_proj]),
+        pure("cachedpure"),
+    ];
+    let cached = cached.map(|spec| base.cached(&spec)).to_vec();
+    let custom = [
+        base.arch("custom", "1.0", files("custom")),
+        pure("custompure"),
+    ];
+    let custom = custom.map(|spec| base.new_conda(&spec)).to_vec();
+    let (_, wheel) = base.wheel("demo", "1.0", "demo.py", &["demo-script"]);
+    base.pypi.push(wheel);
+    for (name, is_cached) in [("cacheddata", true), ("customdata", false)] {
+        let files = [
+            (
+                format!("{name}-1.0.data/scripts/{name}-tool"),
+                b"#!python\n".to_vec(),
+            ),
+            (
+                format!("{name}-1.0.data/data/share/{name}.txt"),
+                b"data".to_vec(),
+            ),
+        ];
+        let spec = wheel_spec(name, "1.0", files.to_vec(), Vec::new());
+        let file = if is_cached {
+            cached_wheel(&base.path("archives"), &base.path("base/pkg-cache"), &spec)
+        } else {
+            build_wheel_archive(&base.path("custom-pkgs"), &spec).1
+        };
+        base.pypi.push(pypi_lock_entry(name, "1.0", &file));
+    }
+    let conda = base.with([cached, custom].concat());
+    let made = base.run("default", conda, base.pypi.clone(), None);
+    assert!(made.out.status.success(), "{}", stderr_of(&made.out));
+
+    let env = base.path("env");
+    let is_short = env.as_os_str().len() < 100;
+    assert!(
+        is_short,
+        "a long path gives a script another first line, thus set a shorter TMPDIR"
+    );
+    let of_us = base.path("mode");
+    fs::write(&of_us, "").expect("write");
+    let mode = of_us.metadata().expect("stat").mode() & 0o777;
+    assert_eq!(mode, 0o644, "the modes are of the umask 022, thus set it");
+    let listing = listing(&made.tree, &env);
+    let digest = sha256_hex(&compute_bytes_digest::<Sha256>(&listing));
+    assert_eq!(
+        (FILES_SINCE, digest.as_str()),
+        (
+            "0.5.0",
+            "fec04fcc8290474bac6624b06a9fe01cebc6af012f2057d2e7c958bb7a269553"
+        ),
+        "`materialize` writes other files. Set `FILES_SINCE` to the next version of `inflexa-pkg`, \
+         thus a base of an older release gets no layer. Then change the two values here. The files:\n\
+         {listing}"
+    );
+}
+
+/// Each path with its mode, and its content or its target, without what the path of the prefix changes:
+/// the path itself, the count of zero bytes after it, and the digest and the size of a script.
+fn listing(tree: &Tree, prefix: &Path) -> String {
+    let mut lines = String::new();
+    for (path, (mode, content)) in tree {
+        let utf8 = || std::str::from_utf8(content).expect("UTF-8");
+        let text = if path.starts_with("conda-meta") && path.extension() == Some("json".as_ref()) {
+            paths_of_record(utf8())
+        } else if path.ends_with("RECORD") {
+            let lines = utf8().lines().map(|line| match line.split_once(',') {
+                Some((script, _)) if line.starts_with("../") => script,
+                _ => line,
+            });
+            lines.collect::<Vec<_>>().join("\\n")
+        } else {
+            without_prefix(content, prefix)
+        };
+        // The system gives a link its mode, and no other mode has a meaning there.
+        let is_link = mode & 0o170_000 == 0o120_000;
+        let mode = if is_link { 0o120_000 } else { *mode };
+        lines.push_str(&format!("{} {mode:o} {text}\n", path.display()));
+    }
+    lines
+}
+
+/// In a binary file, zero bytes keep the length of a string when a prefix replaces the placeholder.
+/// Thus the length of the prefixes in a string and the count of its zero bytes have a constant sum.
+fn without_prefix(content: &[u8], prefix: &Path) -> String {
+    let prefix = prefix.to_str().expect("UTF-8");
+    let escaped = prefix.as_bytes().escape_ascii().to_string();
+    let mut text = String::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|byte| *byte == 0);
+        let (string, after) = rest.split_at(end.unwrap_or(rest.len()));
+        let zeros = after.iter().take_while(|byte| **byte == 0).count();
+        let string = string.escape_ascii().to_string();
+        text.push_str(&string.replace(&escaped, "<prefix>"));
+        if zeros > 0 {
+            let constant = zeros + string.matches(&escaped).count() * prefix.len();
+            text.push_str(&format!("<{constant} zero bytes>"));
+        }
+        rest = &after[zeros..];
+    }
+    text
+}
+
+fn paths_of_record(record: &str) -> String {
+    let mut record: serde_json::Value = serde_json::from_str(record).expect("a record");
+    let mut data = record["paths_data"].take();
+    for path in data["paths"].as_array_mut().expect("the paths") {
+        let of_prefix: &[&str] = match path["path_type"].as_str() {
+            Some("unix_python_entry_point") => &["sha256", "size_in_bytes"],
+            _ if path.get("prefix_placeholder").is_some() => &["sha256_in_prefix", "size_in_bytes"],
+            _ => &[],
+        };
+        for key in of_prefix {
+            if let Some(value) = path.get_mut(*key) {
+                *value = "of the prefix".into();
+            }
+        }
+    }
+    data.to_string()
 }

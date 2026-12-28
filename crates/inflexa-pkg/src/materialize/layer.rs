@@ -6,22 +6,90 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use rattler_conda_types::package::FileMode;
 use rattler_conda_types::{PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir};
-use rattler_digest::Sha256Hash;
+use rattler_digest::{Sha256, Sha256Hash, compute_bytes_digest};
+use serde_json::Value;
 
-use super::Planned;
 use super::conda::conda_destinations;
 use super::pypi::WheelSource;
+use super::{FILES_SINCE, Planned};
 use crate::elf_audit::Roots;
-use crate::error::{PkgError, Result, canonical_dir, read_file_bounded};
+use crate::error::{PkgError, canonical_dir, read_file_bounded};
+use crate::extract::sha256_hex;
 use crate::load_check::{CheckCategory, InstalledPackages, PrefixReader, conda_files};
-use crate::lockfile::{EnvPlatformRecords, extract_env_records, pypi_sha256, read_lockfile};
+use crate::lockfile::{
+    EnvPlatformRecords, MAX_LOCK_BYTES, extract_env_records, parse_lockfile, pypi_sha256,
+};
 
 /// `Err` is the reason in one line why only the complete environment is correct.
 pub(crate) type OrComplete<T> = std::result::Result<T, String>;
 
-const MAX_PREFIX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Whether `manifest.json` says that the ready environment `folder` is for this prefix and this
+/// `base.lock`, with our files.
+fn check_manifest(
+    base: &Path,
+    environment: &str,
+    folder: &str,
+    lock: &str,
+    target_prefix: &Path,
+) -> OrComplete<()> {
+    let text =
+        read_file_bounded(&base.join("manifest.json"), MAX_MANIFEST_BYTES).map_err(reason)?;
+    let manifest: Value =
+        serde_json::from_str(&text).map_err(|err| format!("`manifest.json`: {err}"))?;
+    let text_at = |keys: &[&str]| {
+        let value = keys.iter().try_fold(&manifest, |value, key| value.get(key));
+        value
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`manifest.json` has no text `{}`", keys.join(".")))
+    };
+
+    let prefix = Path::new(text_at(&["environments", environment, "prefix"])?);
+    if prefix != target_prefix {
+        let (prefix, target_prefix) = (prefix.display(), target_prefix.display());
+        return Err(format!(
+            "`{folder}` is made for `{prefix}`, not for `{target_prefix}`"
+        ));
+    }
+    let sha256 = compute_bytes_digest::<Sha256>(lock.as_bytes());
+    if text_at(&["base_lock", "sha256"])? != sha256_hex(&sha256) {
+        return Err("`manifest.json` is of another `base.lock`".to_string());
+    }
+    let maker = text_at(&["inflexa_pkg_version"])?;
+    let own = env!("CARGO_PKG_VERSION");
+    let release_of = |text| release(text).ok_or_else(|| format!("`{text}` is no release"));
+    let [of, since, to] = [
+        release_of(maker)?,
+        release_of(FILES_SINCE)?,
+        release_of(own)?,
+    ];
+    if !writes_our_files(of, since, to) {
+        return Err(format!(
+            "`inflexa-pkg` {maker} made `{folder}`, and {own} can write other files"
+        ));
+    }
+    Ok(())
+}
+
+type Release = [u64; 3];
+
+/// Before its release, a change has a `since` that is newer than `own`, and reads what it made itself.
+fn writes_our_files(maker: Release, since: Release, own: Release) -> bool {
+    maker == own || (since <= maker && maker < own)
+}
+
+/// The numbers of a text such as `0.5.0`, and of no other spelling of them.
+fn release(text: &str) -> Option<Release> {
+    let numbers: Vec<u64> = text
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let release @ [major, minor, patch] = numbers.try_into().ok()?;
+    (text == format!("{major}.{minor}.{patch}")).then_some(release)
+}
 
 /// The new packages of a project, and the ready environment that has each other one.
 pub(super) struct OnReady {
@@ -53,7 +121,9 @@ impl OnReady {
             return Err(format!("`{base}` has no `base.lock` and `{folder}`"));
         }
         let ready = canonical_dir(&ready, "--base").map_err(reason)?;
-        let lock = read_lockfile(&lock).map_err(|err| format!("`base.lock`: {err}"))?;
+        let lock = read_file_bounded(&lock, MAX_LOCK_BYTES).map_err(reason)?;
+        check_manifest(base, environment, folder, &lock, target_prefix)?;
+        let lock = parse_lockfile(&lock).map_err(|err| format!("`base.lock`: {err}"))?;
         let (conda, pypi) = extract_env_records(&lock, environment, platform).map_err(reason)?;
         if conda.is_empty() {
             return Err(format!("`base.lock` has no package for `{platform}`"));
@@ -104,12 +174,6 @@ impl OnReady {
         if let Some(difference) = installed.difference(&conda, &pypi) {
             return Err(format!(
                 "`{folder}` is not the environment of `base.lock`: {difference}"
-            ));
-        }
-        if !is_made_for(&ready, &installed.conda, target_prefix).map_err(reason)? {
-            let prefix = target_prefix.display();
-            return Err(format!(
-                "no file shows that `{folder}` is made for `{prefix}`"
             ));
         }
         let sharing = sharing_a_path(&installed.conda);
@@ -262,24 +326,6 @@ fn first_repeated<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<&'a st
     names.find(|name| !seen.insert(*name))
 }
 
-/// Whether a text file with the path of its prefix has `target_prefix`, and not only a longer path with
-/// the same text, such as `/opt/env-old` for `/opt/env`.
-fn is_made_for(ready: &Path, conda: &[PrefixRecord], target_prefix: &Path) -> Result<bool> {
-    let below_target = format!("{}/", target_prefix.display());
-    let is_of_a_path = |before: char| before.is_alphanumeric() || "/._-".contains(before);
-    let files = conda.iter().flat_map(|record| &record.paths_data.paths);
-    let files = files
-        .filter(|path| path.prefix_placeholder.is_some() && path.file_mode == Some(FileMode::Text));
-    for file in files {
-        let text = read_file_bounded(&ready.join(&file.relative_path), MAX_PREFIX_TEXT_BYTES)?;
-        let mut found = text.match_indices(&below_target);
-        if found.any(|(at, _)| !text[..at].ends_with(is_of_a_path)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// The packages that share a path, or have a file above a path of another one. `rattler` gives the
 /// place to one of them, by the order of all packages of the environment.
 fn sharing_a_path(installed: &[PrefixRecord]) -> HashSet<PackageName> {
@@ -298,4 +344,50 @@ fn sharing_a_path(installed: &[PrefixRecord]) -> HashSet<PackageName> {
         })
         .map(|record| record.name().clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::FILES_SINCE;
+    use super::{release, writes_our_files};
+
+    #[test]
+    fn scenario_only_a_release_with_the_same_files_gives_a_layer() {
+        for (maker, since, own, wanted) in [
+            ("0.5.0", "0.6.0", "0.8.0", false),
+            ("0.6.0", "0.6.0", "0.8.0", true),
+            ("0.7.3", "0.6.0", "0.8.0", true),
+            ("0.8.0", "0.6.0", "0.8.0", true),
+            ("0.8.1", "0.6.0", "0.8.0", false),
+            ("0.10.0", "0.6.0", "0.8.0", false),
+            // Before the release of a change of the files.
+            ("0.8.0", "0.8.1", "0.8.0", true),
+            ("0.7.3", "0.8.1", "0.8.0", false),
+            ("0.8.1", "0.8.1", "0.8.0", false),
+        ] {
+            let [of, from, to] = [maker, since, own].map(|text| release(text).expect("a release"));
+            let is_ours = writes_our_files(of, from, to);
+            assert_eq!(is_ours, wanted, "{maker} for {since} to {own}");
+        }
+    }
+
+    #[test]
+    fn a_release_has_one_spelling() {
+        assert_eq!(release("0.10.2"), Some([0, 10, 2]));
+        assert!(release(FILES_SINCE).is_some());
+        assert!(release(env!("CARGO_PKG_VERSION")).is_some());
+        for text in [
+            "",
+            "0.5",
+            "0.5.0.0",
+            "0.05.0",
+            "+0.5.0",
+            "0.5.0rc1",
+            "0.5.0-rc.1",
+            "0.5.0 ",
+            "v0.5.0",
+        ] {
+            assert_eq!(release(text), None, "{text}");
+        }
+    }
 }
