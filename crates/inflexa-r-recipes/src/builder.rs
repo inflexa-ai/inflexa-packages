@@ -382,10 +382,6 @@ const R_LICENSE_FORMS: &[(&str, &str, &[&str])] = &[
         "CC-BY-SA-4.0",
         &[],
     ),
-    // `license.db` does not have these licenses.
-    ("CC-BY 2.0", "CC-BY-2.0", &[]),
-    ("CC BY-SA 3.0", "CC-BY-SA-3.0", &[]),
-    ("Unlicense", "Unlicense", &[]),
     ("CeCILL-2", "CECILL-2.0", &[]),
     ("CeCILL-2.1", "CECILL-2.1", &[]),
     ("CeCILL (>= 2)", "CECILL-2.0 OR CECILL-2.1", &[]),
@@ -401,6 +397,10 @@ const R_LICENSE_FORMS: &[(&str, &str, &[&str])] = &[
     ("FreeBSD", "BSD-2-Clause-Views", &[]),
     ("FreeBSD License", "BSD-2-Clause-Views", &[]),
     ("zlib License", "Zlib", &[]),
+    // `license.db` does not have these licenses.
+    ("CC-BY 2.0", "CC-BY-2.0", &[]),
+    ("CC BY-SA 3.0", "CC-BY-SA-3.0", &[]),
+    ("Unlicense", "Unlicense", &[]),
     // R defines `Unlimited`, and SPDX has no id for it.
     ("Unlimited", "LicenseRef-Unlimited", &[]),
 ];
