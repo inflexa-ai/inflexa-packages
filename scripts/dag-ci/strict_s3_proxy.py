@@ -13,8 +13,8 @@ S3/R2 (never looser):
 A line `<method> <path suffix> <fault> <count>` of `--faults-file` gives a fault to the first
 `<count>` requests that match it. The fault is an HTTP status, which the store does not see,
 `reset`: the store gets the request, and the client gets no answer, `cut`: the client gets half of
-the body, `signature`: the store gets a wrong signature, or `<n>s`: the store gets the request after <n>
-seconds.
+the body, `short`: the same with a correct length, `signature`: the store gets a wrong signature, or `<n>s`: the store
+gets the request after <n> seconds.
 """
 
 from __future__ import annotations
@@ -194,6 +194,8 @@ def make_handler(
                 resp = conn.getresponse()
                 resp_body = b"" if self.command == "HEAD" else resp.read()
                 self._record(resp.status, None)
+                if fault == "short":
+                    resp_body = resp_body[: len(resp_body) // 2]
                 if fault == "reset":
                     self.close_connection = True
                     return

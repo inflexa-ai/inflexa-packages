@@ -37,11 +37,13 @@ use inflexa_catalog::precheck::{PrecheckOptions, precheck, report_failures};
 use inflexa_catalog::r_lock::RLock;
 use inflexa_catalog::r_sources::validate_r_sources_file;
 use inflexa_catalog::repodata::{
-    PROBE_TIMEOUT_SECS, REPODATA_TIMEOUT_SECS, check_expected_archives_in_repodata,
-    fetch_channel_index, probe_channel, validate_repodata_file,
+    LiveChannelIndex, PROBE_TIMEOUT_SECS, REPODATA_TIMEOUT_SECS,
+    check_expected_archives_in_repodata, fetch_channel_index, index_subdir_repodata, probe_channel,
+    read_compressed_indexes, validate_repodata_file,
 };
 use inflexa_catalog::sources::{DEFAULT_FETCH_SOURCES_OPTS, fetch_sources, pair_sources};
-use inflexa_catalog::{CatalogError, Result};
+use inflexa_catalog::takedowns::{MAX_KEYS_BYTES, Takedowns, compare_indexes};
+use inflexa_catalog::{CatalogError, Result, read_file_bounded};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1)) {
@@ -90,6 +92,41 @@ struct CheckRSourcesArgs {
 /// The command works on the files of the repository, in the current directory.
 #[derive(Parser)]
 struct RepositoryArgs {}
+
+#[derive(Parser)]
+struct TakedownFilesArgs {
+    #[arg(long, default_value = "takedowns.toml")]
+    takedowns: PathBuf,
+    /// The test prefix of the target. Without it, the target is the production channel
+    #[arg(long)]
+    prefix: Option<String>,
+    /// A directory with `<subdir>/repodata.json.zst` of the target
+    #[arg(long, requires = "bucket_keys")]
+    index_dir: Option<PathBuf>,
+    /// Each key of the bucket, one for each line
+    #[arg(long, requires = "index_dir")]
+    bucket_keys: Option<PathBuf>,
+}
+
+#[derive(Parser)]
+struct TakedownSearchArgs {
+    #[arg(long, default_value = "takedowns.toml")]
+    takedowns: PathBuf,
+    /// Each key of the bucket, one for each line
+    #[arg(long)]
+    bucket_keys: PathBuf,
+}
+
+#[derive(Parser)]
+struct TakedownCompareArgs {
+    #[arg(long, default_value = "takedowns.toml")]
+    takedowns: PathBuf,
+    /// A directory with `<subdir>/repodata.json.zst` of the target, from the time before the deletion
+    #[arg(long)]
+    before: PathBuf,
+    #[arg(long)]
+    after: PathBuf,
+}
 
 #[derive(Parser)]
 struct ValidatePrefixArgs {
@@ -331,6 +368,9 @@ struct VerifyManifestArgs {
     plan: Option<PathBuf>,
     #[arg(long)]
     channel: Option<String>,
+    /// Refuse an archive of a package that this file names
+    #[arg(long)]
+    takedowns: Option<PathBuf>,
     #[arg(long)]
     reproducibility_out: Option<PathBuf>,
     #[arg(long)]
@@ -550,6 +590,63 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             let r_lock = RLock::read(Path::new("r-lock.json"))?;
             Corrections::read(path)?.check(&r_lock, Path::new("python-recipes"))?;
             println!("corrections valid: {path:?}");
+            Ok(())
+        }
+        "check-takedowns" => {
+            if parse_sub_args::<RepositoryArgs>(&cmd, args.collect())?.is_none() {
+                return Ok(());
+            }
+            let path = Path::new("takedowns.toml");
+            let r_lock = RLock::read(Path::new("r-lock.json"))?;
+            let lock = inflexa_pkg::lockfile::read_lockfile(Path::new("pixi.lock"))?;
+            Takedowns::read(path)?.check(&r_lock, Path::new("python-recipes"), &lock)?;
+            println!("takedowns valid: {path:?}");
+            Ok(())
+        }
+        "takedown-files" => {
+            let Some(a) = parse_sub_args::<TakedownFilesArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let takedowns = Takedowns::read(&a.takedowns)?;
+            let root = match a.prefix.as_deref() {
+                Some(prefix) => format!("{}/", validate_test_prefix(prefix)?),
+                None => String::new(),
+            };
+            if let (Some(dir), Some(keys)) = (a.index_dir, a.bucket_keys) {
+                let indexes = read_compressed_indexes(&dir)?;
+                takedowns.check_dependents(&indexes)?;
+                let keys = read_file_bounded(&keys, MAX_KEYS_BYTES)?;
+                takedowns.check_not_indexed(&indexes, keys.lines(), &root)?;
+            }
+            for file in takedowns.files() {
+                println!("{root}{file}");
+            }
+            Ok(())
+        }
+        "takedown-search" => {
+            let Some(a) = parse_sub_args::<TakedownSearchArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let keys = read_file_bounded(&a.bucket_keys, MAX_KEYS_BYTES)?;
+            for key in Takedowns::read(&a.takedowns)?.search(keys.lines())? {
+                println!("{key}");
+            }
+            Ok(())
+        }
+        "takedown-compare" => {
+            let Some(a) = parse_sub_args::<TakedownCompareArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let read = |dir: &Path| -> Result<LiveChannelIndex> {
+                let mut index = LiveChannelIndex::default();
+                for (subdir, repodata) in read_compressed_indexes(dir)? {
+                    index_subdir_repodata(&mut index, subdir, &repodata)?;
+                }
+                Ok(index)
+            };
+            let takedowns = Takedowns::read(&a.takedowns)?;
+            let stay = compare_indexes(&takedowns, &read(&a.before)?, &read(&a.after)?)?;
+            println!("the index has the other {stay} packages, with the same bytes");
             Ok(())
         }
         "check-lock" => {
@@ -889,6 +986,9 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
                     a.plan.as_deref(),
                     live_channel.as_ref(),
                 )?;
+                if let Some(path) = a.takedowns {
+                    Takedowns::read(&path)?.refuse_archives(verified.effective.keys())?;
+                }
                 if let Some(repro_path) = a.reproducibility_out {
                     let json = serde_json::to_string_pretty(&verified.reproducibility_findings)
                         .map_err(|err| CatalogError::Dag(format!("serialize findings: {err}")))?;
@@ -1121,6 +1221,10 @@ fn usage() -> String {
 Usage:
   inflexa-catalog check-r-sources [--path r-sources.toml] [--lock r-lock.json]
   inflexa-catalog check-corrections
+  inflexa-catalog check-takedowns
+  inflexa-catalog takedown-files [--takedowns takedowns.toml] [--prefix <prefix>] [--index-dir <dir> --bucket-keys <path>]
+  inflexa-catalog takedown-compare [--takedowns takedowns.toml] --before <dir> --after <dir>
+  inflexa-catalog takedown-search [--takedowns takedowns.toml] --bucket-keys <path>
   inflexa-catalog check-lock [--path pixi.lock]
   inflexa-catalog channel-packages
   inflexa-catalog validate-prefix <prefix>
@@ -1140,7 +1244,7 @@ Usage:
   inflexa-catalog collect-wave --plan <path> --wave <n> --results-dir <dir> --output-dir <dir> --intra-channel <dir> --reproducibility-out <path>
   inflexa-catalog skipped-recipes --plan <path> --wave <n> --results-dir <dir> [--upstream-failures <path>]
   inflexa-catalog check-build-complete --plan <path> --results-dir <dir> [--reconciled-manifest-out <path>] [--upstream-failures <path>] [--failures-out <path>]
-  inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-archives <path>] [--write-specs <path> --platform <plat>] [--sources-dir <dir> --sources-manifest <sha256:path> --write-sources <path>]
+  inflexa-catalog verify-manifest --packages-dir <dir> --manifest <sha256:path>... [--allowed-subdir <sd>...] [--check-noarch-repodata] [--plan <path>] [--channel <url>] [--takedowns <path>] [--reproducibility-out <path>] [--effective-manifest-out <path>] [--write-archives <path>] [--write-specs <path> --platform <plat>] [--sources-dir <dir> --sources-manifest <sha256:path> --write-sources <path>]
   inflexa-catalog fetch-sources --recipes-dir <dir>... --out-dir <new-dir> --manifest-out <path>
   inflexa-catalog fetch-recipe-sources --recipes-dir <dir>... --pins <path> --out-dir <new-dir>
   inflexa-catalog license-texts --source <dir> (--package <name> --target <triple>... | --binary <elf>) [--texts <dir>] --out <path>

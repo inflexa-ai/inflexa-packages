@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use rattler_conda_types::{RepoData, Version};
@@ -269,8 +270,45 @@ pub async fn probe_channel(
 
 /// Validate a downloaded `repodata.json` file strictly (`smoke-install.sh`).
 pub fn validate_repodata_file(subdir: &str, path: &Path, label: &str) -> Result<RepoData> {
-    let raw = read_bytes_bounded(path, MAX_REPODATA_BYTES)?;
-    let val: serde_json::Value = serde_json::from_slice(&raw)
+    validate_repodata_bytes(
+        subdir,
+        &read_bytes_bounded(path, MAX_REPODATA_BYTES)?,
+        label,
+    )
+}
+
+/// Read `<dir>/<subdir>/repodata.json.zst` of each subdir that has one.
+pub fn read_compressed_indexes(dir: &Path) -> Result<BTreeMap<&'static str, RepoData>> {
+    let mut indexes = BTreeMap::new();
+    for subdir in VALID_SUBDIRS {
+        let path = dir.join(subdir).join("repodata.json.zst");
+        if !path.exists() {
+            continue;
+        }
+        let label = path.display().to_string();
+        let failed = |source| CatalogError::Io {
+            path: label.clone(),
+            source,
+        };
+        let file = fs::File::open(&path).map_err(failed)?;
+        let decoder = zstd::stream::read::Decoder::new(file).map_err(failed)?;
+        let mut raw = Vec::new();
+        let limit = MAX_REPODATA_BYTES as u64;
+        decoder
+            .take(limit + 1)
+            .read_to_end(&mut raw)
+            .map_err(failed)?;
+        if raw.len() > MAX_REPODATA_BYTES {
+            let why = format!("{label} exceeds {MAX_REPODATA_BYTES} bytes");
+            return Err(CatalogError::Dag(why));
+        }
+        indexes.insert(subdir, validate_repodata_bytes(subdir, &raw, &label)?);
+    }
+    Ok(indexes)
+}
+
+fn validate_repodata_bytes(subdir: &str, raw: &[u8], label: &str) -> Result<RepoData> {
+    let val: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|err| CatalogError::Dag(format!("invalid repodata JSON at {label}: {err}")))?;
     let info_subdir = val
         .get("info")

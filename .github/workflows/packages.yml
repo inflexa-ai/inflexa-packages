@@ -402,6 +402,7 @@ jobs:
           "${catalog_bin}" check-r-sources --path r-sources.toml
           "${catalog_bin}" check-lock --path pixi.lock
           "${catalog_bin}" check-corrections
+          "${catalog_bin}" check-takedowns
           # A package that the channel has gets no recipe. dag-plan takes its dependencies from r-lock.json,
           # because the build order needs them, and fails when the channel does not have it.
           "${recipes_bin}" generate \

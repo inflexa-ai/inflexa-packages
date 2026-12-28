@@ -1237,6 +1237,7 @@ fn cli_end_to_end_success_defaults_help_and_errors() {
     for args in [
         vec!["check-r-sources"],
         vec!["check-corrections"],
+        vec!["check-takedowns"],
         vec!["check-lock"],
         vec!["check-r-sources", "--path", "r-sources.toml"],
         vec!["check-lock", "--path", "pixi.lock"],
@@ -1711,7 +1712,7 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
         }
     }
     writers.sort();
-    assert_eq!(writers, ["index", "promote", "publish"]);
+    assert_eq!(writers, ["index", "promote", "publish", "take-down"]);
     let index_steps = parse_job_steps(index_job);
     let install_step_idx = index_steps
         .iter()
@@ -2480,6 +2481,9 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
         "scripts/dag-ci/channel-manifest.sh",
         "scripts/dag-ci/promote.sh",
         "scripts/dag-ci/publish.sh",
+        "scripts/dag-ci/store.sh",
+        "scripts/dag-ci/take-down.sh",
+        "scripts/dag-ci/check-taken-down.sh",
         "scripts/dag-ci/smoke-install.sh",
         "scripts/dag-ci/test.sh",
         "scripts/dag-ci/check-links.py",

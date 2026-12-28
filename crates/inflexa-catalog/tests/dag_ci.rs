@@ -204,6 +204,7 @@ fn dag_common_versions_names_prefixes_and_urls() {
         ("linux-64", "reserved"),
         ("linux-aarch64/x", "reserved"),
         ("_smoke-write-probe/x", "invalid format"),
+        ("production", "reserved"),
         ("UPPER", "invalid format"),
     ] {
         let err = validate_test_prefix(bad).expect_err("invalid prefix must fail");

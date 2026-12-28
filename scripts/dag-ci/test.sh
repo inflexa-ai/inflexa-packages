@@ -1999,14 +1999,16 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   proxy_port="$(cat "${proxy_port_file}")"
   proxy_url="http://127.0.0.1:${proxy_port}"
 
-  run_publish_s3_local() {
+  # run_store_script <script> [<option>...]
+  run_store_script() {
+    local script="$1"
+    shift
     S3_ENDPOINT_URL="${proxy_url}" \
     R2_BUCKET="${TEST_BUCKET}" \
     S3_REGION="auto" \
     S3_ACCESS_KEY_ID="${TEST_ACCESS_KEY}" \
     S3_SECRET_ACCESS_KEY="${publish_secret_key}" \
-      bash "${SCRIPT_DIR}/publish.sh" s3-local \
-        "${pub_source_args[@]}" \
+      bash "${SCRIPT_DIR}/${script}" s3-local \
         --inflexa-catalog "${inflexa_catalog_linux_bin}" \
         --rattler-index "${rattler_index_bin}" \
         "$@"
@@ -2029,10 +2031,13 @@ else
   proxy_port="$(cat "${proxy_port_file}")"
   proxy_url="http://127.0.0.1:${proxy_port}"
 
-  run_publish_s3_local() {
+  run_store_script() {
+    local script="$1"
+    shift
     docker run --rm \
       --network "container:${minio_cid}" \
       -v "${SCRIPT_DIR}/..:/scripts:ro" \
+      -v "${DAG_CI_REPO_ROOT}/takedowns.toml:/takedowns.toml:ro" \
       -v "${inflexa_catalog_linux_bin}:/usr/local/bin/inflexa-catalog:ro" \
       -v "${tmp_root}:${tmp_root}:rw" \
       -e "S3_ENDPOINT_URL=${proxy_url}" \
@@ -2041,13 +2046,15 @@ else
       -e "S3_ACCESS_KEY_ID=${TEST_ACCESS_KEY}" \
       -e "S3_SECRET_ACCESS_KEY=${publish_secret_key}" \
       "${CURL_IMAGE}" \
-      bash /scripts/dag-ci/publish.sh s3-local \
-        "${pub_source_args[@]}" \
+      bash "/scripts/dag-ci/${script}" s3-local \
         --inflexa-catalog /usr/local/bin/inflexa-catalog \
         --rattler-index "${rattler_index_bin}" \
         "$@"
   }
 fi
+run_publish_s3_local() {
+  run_store_script publish.sh "${pub_source_args[@]}" "$@"
+}
 
 # Proxy live HTTP self-test (D12, KF29, CF13): send real HTTP requests through the running
 # proxy and assert HTTP 400 on unconditional .conda PUT, unconditional repodata PUT, wildcard
@@ -2456,7 +2463,7 @@ grep -q "/dag-top-.*\.conda is in the channel already$" "${tmp_root}/new-index.l
 # and it does not advise to run it again. The files with the credentials are private.
 cat > "${tmp_root}/fake-index" <<'SH'
 #!/usr/bin/env bash
-stat -c '%a %n' "${PUBLISH_TMP_DIR}" "${PUBLISH_CURL_CONFIG}"
+stat -c '%a %n' "${PUBLISH_TMP_DIR}" "${STORE_CURL_CONFIG}"
 SH
 chmod 0755 "${tmp_root}/fake-index"
 for build in stopped new; do
@@ -2575,6 +2582,133 @@ for subdir in ("noarch", "linux-64", "linux-aarch64"):
 assert sorted(indexed) == sorted(digests), indexed
 PY
 done
+
+# A take-down of `dag-top`. The bucket has it below more than one prefix, and the list of the bucket has two pages.
+bucket_url="http://127.0.0.1:${minio_port}/${TEST_BUCKET}"
+top_rel="$(awk '/\/dag-top-/ { print $2 }' "${pub1_manifest}")"
+mid_rel="$(awk '/\/dag-mid-/ { print $2 }' "${pub1_manifest}")"
+printf '[[takedown]]\npackage = "dag-top"\nreason = "A test"\nfiles = ["%s"]\n' "${top_rel}" > "${tmp_root}/takedowns.toml"
+printf '[[takedown]]\npackage = "dag-mid"\nreason = "A test"\nfiles = ["%s"]\n' "${mid_rel}" > "${tmp_root}/needed.toml"
+store_object() {
+  curl -sS --fail -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "${TEST_ACCESS_KEY}:${TEST_SECRET_KEY}" "$@"
+}
+store_object --upload-file "${SCRIPT_DIR}/channel-readme.txt" "${bucket_url}/a%2Bpage/[1-1001]"
+# A target without an index, and one whose publication stopped before `repodata.json.zst`.
+store_object --upload-file "${pub1_pkgs}/${top_rel}" "${bucket_url}/ci-smoke/{bare,half}/${top_rel}"
+store_object --upload-file "${SCRIPT_DIR}/channel-readme.txt" "${bucket_url}/ci-smoke/half/${top_rel%/*}/repodata.json"
+run_take_down() {
+  run_store_script take-down.sh --takedowns "${tmp_root}/takedowns.toml" "$@"
+}
+# take_down_stops <text> [<option>...]: the run stops with this text, and sends no DELETE.
+take_down_stops() {
+  local text="$1"
+  shift
+  : > "${proxy_log}"
+  if run_take_down "$@" >"${tmp_root}/take-down.log" 2>&1; then
+    echo "error: the take-down must stop: ${text}" >&2; exit 1
+  fi
+  grep -qF -- "${text}" "${tmp_root}/take-down.log" || { cat "${tmp_root}/take-down.log" >&2; exit 1; }
+  if grep -q '"method": "DELETE"' "${proxy_log}"; then
+    echo "error: a take-down that stops deleted an object" >&2; exit 1
+  fi
+}
+: > "${proxy_log}"
+run_take_down >"${tmp_root}/take-down-list.log"
+if grep -Ev '"method": "(GET|HEAD)"' "${proxy_log}"; then
+  echo "error: the list of a take-down writes into the bucket" >&2; exit 1
+fi
+[[ "$(grep -c "\"path\": \"/${TEST_BUCKET}?list-type=2" "${proxy_log}")" -eq 2 ]]
+for prefix in ci-smoke/run1 ci-smoke/empty ci-smoke/crash; do
+  grep -qx "${prefix}/${top_rel}" "${tmp_root}/take-down-list.log"
+  grep -qx "${prefix}/${top_rel%.conda}.source.tar.gz" "${tmp_root}/take-down-list.log"
+done
+approved_for() {
+  sed -n "s:^take-down.sh\: target $1\: files_sha256 ::p" "${tmp_root}/take-down-list.log"
+}
+approved="$(approved_for ci-smoke/empty)"
+[[ "${approved}" == "$(printf 'ci-smoke/empty/%s\n' "${top_rel}" "${top_rel%.conda}.source.tar.gz" | sha256sum | awk '{print $1}')" ]]
+take_down_stops "the approved files are not the ones of the target ci-smoke/empty" --prefix ci-smoke/empty --files-sha256 "$(approved_for ci-smoke/run1)"
+take_down_stops "the approved files are not the ones of the target production" --files-sha256 "${approved}"
+take_down_stops "dag-mid: ${top_rel} needs it, and has no row" --takedowns "${tmp_root}/needed.toml" --prefix ci-smoke/empty --files-sha256 "${approved}"
+take_down_stops "the target has ci-smoke/half/${top_rel%/*}/repodata.json, but not ci-smoke/half/${top_rel%/*}/repodata.json.zst" \
+  --prefix ci-smoke/half --files-sha256 "$(approved_for ci-smoke/half)"
+
+# Half of a list, or a page that is not a list, is not the list of the bucket.
+echo "GET /${TEST_BUCKET} cut 99" > "${proxy_faults}"
+take_down_stops "the store did not list the bucket (HTTP 000)"
+for fault in 200 short; do
+  echo "GET /${TEST_BUCKET} ${fault} 99" > "${proxy_faults}"
+  take_down_stops "the store gave another answer than a complete list of the bucket"
+done
+rm -f -- "${proxy_faults}"
+
+# The index run of the take-down must not make the archive of a stopped publication public.
+late_url="${bucket_url}/ci-smoke/empty/noarch/dag-late-1.0.0-0.conda"
+store_object --upload-file "${SCRIPT_DIR}/channel-readme.txt" "${late_url}"
+take_down_stops "its next index makes them public: ci-smoke/empty/noarch/dag-late-1.0.0-0.conda" --prefix ci-smoke/empty --files-sha256 "${approved}"
+store_object -X DELETE "${late_url}"
+
+# The store refuses the source after the deletion of the archive, and then the index. The same run then continues to its
+# end.
+echo "DELETE .source.tar.gz 403 99" > "${proxy_faults}"
+if run_take_down --prefix ci-smoke/empty --files-sha256 "${approved}" >"${tmp_root}/take-down.log" 2>&1; then
+  echo "error: a refused deletion must stop the take-down" >&2; exit 1
+fi
+rm -f -- "${proxy_faults}"
+grep -q "^error: the store did not delete ci-smoke/empty/${top_rel%.conda}.source.tar.gz (HTTP 403)$" "${tmp_root}/take-down.log"
+grep -q '"Re-run failed jobs" of the workflow run' "${tmp_root}/take-down.log"
+echo "PUT ${top_rel%/*}/repodata.json.zst 403 99" > "${proxy_faults}"
+if run_take_down --prefix ci-smoke/empty --files-sha256 "${approved}" >"${tmp_root}/take-down.log" 2>&1; then
+  echo "error: a refused index must stop the take-down" >&2; exit 1
+fi
+rm -f -- "${proxy_faults}"
+grep -q '"Re-run failed jobs" of the workflow run' "${tmp_root}/take-down.log"
+bash "${SCRIPT_DIR}/channel-manifest.sh" "${bucket_url}/ci-smoke/empty" | diff "${pub1_manifest}" -
+run_take_down --prefix ci-smoke/empty --files-sha256 "${approved}"
+grep -v "/dag-top-" "${pub1_manifest}" | diff - <(bash "${SCRIPT_DIR}/channel-manifest.sh" "${bucket_url}/ci-smoke/empty")
+bash "${SCRIPT_DIR}/channel-manifest.sh" "${bucket_url}/ci-smoke/run1" | diff "${pub1_manifest}" -
+check_taken_down() {
+  bash "${SCRIPT_DIR}/check-taken-down.sh" --inflexa-catalog "${inflexa_catalog_bin}" --takedowns "${tmp_root}/takedowns.toml" \
+    --channel-root "${bucket_url}" --prefix "$1"
+}
+check_taken_down ci-smoke/empty >"${tmp_root}/purge.log"
+[[ "$(grep -cx "${bucket_url}/ci-smoke/empty/${top_rel%.conda}\(.conda\|.source.tar.gz\)" "${tmp_root}/purge.log")" -eq 2 ]]
+if check_taken_down ci-smoke/run1 2>"${tmp_root}/still-public.log"; then
+  echo "error: a public file must fail the check of a take-down" >&2; exit 1
+fi
+[[ "$(grep -cx "error: ${bucket_url}/ci-smoke/run1/${top_rel%.conda}\(.conda\|.source.tar.gz\) is still public" "${tmp_root}/still-public.log")" -eq 2 ]]
+[[ "$(grep -c "still names these files" "${tmp_root}/still-public.log")" -eq 2 ]]
+
+# A target without an index gets none.
+: > "${proxy_log}"
+run_take_down --prefix ci-smoke/bare --files-sha256 "$(approved_for ci-smoke/bare)"
+[[ "$(grep -c '"method": "DELETE"' "${proxy_log}")" -eq 2 ]]
+if grep -q '"method": "PUT"' "${proxy_log}"; then
+  echo "error: a take-down wrote an index into a target without one" >&2; exit 1
+fi
+check_taken_down ci-smoke/bare
+
+# Production is the target without a prefix.
+prod_rel="$(awk '{ print $2 }' "${prod_manifest}")"
+printf '[[takedown]]\npackage = "%s"\nreason = "A test"\nfiles = ["%s"]\n' \
+  "$(basename "${prod_rel}" | sed 's/-[^-]*-[^-]*$//')" "${prod_rel}" > "${tmp_root}/prod.toml"
+run_take_down --takedowns "${tmp_root}/prod.toml" >"${tmp_root}/take-down-list.log"
+run_take_down --takedowns "${tmp_root}/prod.toml" --files-sha256 "$(approved_for production)"
+curl -fsS "${bucket_url}/noarch/repodata.json" | jq -e '."packages.conda" == {}'
+bash "${SCRIPT_DIR}/channel-manifest.sh" "${bucket_url}/ci-smoke/run1" | diff "${pub1_manifest}" -
+
+# No publication brings it back, also not a promotion of a test prefix that still has it.
+: > "${proxy_log}"
+if run_publish_s3_local \
+  --publish-mode test-prefix \
+  --prefix ci-smoke/empty \
+  --packages-dir "${pub1_pkgs}" \
+  --manifest "${pub1_manifest_sha}:${pub1_manifest}" \
+  --takedowns "${tmp_root}/takedowns.toml" 2>"${tmp_root}/taken-down.log"; then
+  echo "error: a publication with a package of takedowns.toml must stop" >&2; exit 1
+fi
+grep -q "dag-top: the publication has ${top_rel} (A test)" "${tmp_root}/taken-down.log"
+[[ ! -s "${proxy_log}" ]]
 
 # A package with other bytes than the stored one stops the run, which names it. The stored bytes and the index stay.
 # The run ends after the slow upload that it started, also when each upload of the list started before the comparison

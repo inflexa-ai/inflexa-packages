@@ -16,6 +16,7 @@ pub mod r_lock;
 pub mod r_sources;
 pub mod repodata;
 pub mod sources;
+pub mod takedowns;
 
 use std::fmt;
 use std::fs::File;
@@ -113,7 +114,7 @@ fn write_escaped_diagnostic(f: &mut fmt::Formatter<'_>, msg: &str) -> fmt::Resul
     Ok(())
 }
 
-pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {
+pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {
     let bytes = read_bytes_bounded(path, max_bytes)?;
     String::from_utf8(bytes).map_err(|err| CatalogError::Io {
         path: path.display().to_string(),

@@ -25,8 +25,14 @@ pub const GIT_LOW_SPEED: [&str; 4] = [
     "-c",
     "http.lowSpeedTime=60",
 ];
-const RESERVED_PREFIX_SEGMENTS: [&str; 4] =
-    ["noarch", "linux-64", "linux-aarch64", "_smoke-write-probe"];
+/// `production` is the name of the target without a prefix in `take-down.yml`.
+const RESERVED_PREFIX_SEGMENTS: [&str; 5] = [
+    "noarch",
+    "linux-64",
+    "linux-aarch64",
+    "_smoke-write-probe",
+    "production",
+];
 
 fn prefix_charset_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
