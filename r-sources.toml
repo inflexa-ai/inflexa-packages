@@ -28,6 +28,11 @@ cran = [
   "quadprog",
   "Rfast",
   "ashr",
+  "fitdistrplus",
+  "mixtools",
+  "MCMCpack",
+  "coin",
+  "kernlab",
 
   # Visualization
   "ggplot2",
@@ -155,7 +160,6 @@ bioc = [
   "batchelor",
   "zellkonverter",
   "ComplexHeatmap",
-  "infercnv",
   "glmGamPoi",
   "UCell",
 
@@ -247,11 +251,6 @@ commit = "515a4e9106dc166f360ec91c4827dbedee9c0c51"
 repo = "biosurf/cyCombine"
 commit = "fcd42dbbe92bfa6bffa6094bf9b4de536e71c249"
 
-# PK/PD simulation
-[[github]]
-repo = "InsightRX/PKPDsim"
-commit = "9fb7ff90766f83cdfb24af4bd10f98fc8a2ed736"
-
 # Mendelian randomization (pinned to v0.7.10 for ieugwasr 1.1.0 compatibility).
 [[github]]
 repo = "MRCIEU/TwoSampleMR"
@@ -312,11 +311,6 @@ commit = "1159e1778820180fd0233bbfc0d7f296e35bd25f"
 
 # Malignant cell calling
 [[github]]
-repo = "navinlabcode/copykat"
-tag = "v1.2.5"
-commit = "01924c0999bb660064da8d3e1561615ac6efb76f"
-
-[[github]]
 repo = "kharchenkolab/numbat"
 commit = "b444f3c51f1ed38f400b2b8bc435cd40fabe6f4e"
 
@@ -340,14 +334,7 @@ url = "https://git.bioconductor.org/packages/DEP"
 commit = "251eef42dac5d6e648742ab8b79b8322d6218533"
 
 [[git]]
-# Absent from Bioconductor 3.24 Linux PACKAGES due to an upstream build failure;
-# pinned to RELEASE_3_24 (cosmosR 1.22.0).
-name = "cosmosR"
-url = "https://git.bioconductor.org/packages/cosmosR"
-commit = "208168d0e76b3e31f108ae38e08775f32cfececb"
-
-[[git]]
-# Absent from Bioconductor 3.24 Linux PACKAGES (cosmosR imports it); pinned to RELEASE_3_24 (decoupleR 2.20.0).
+# Absent from Bioconductor 3.24 Linux PACKAGES; pinned to RELEASE_3_24 (decoupleR 2.20.0).
 name = "decoupleR"
 url = "https://git.bioconductor.org/packages/decoupleR"
 commit = "c67f906f6ea1b6feeb4593e7ce15980eca8a5fee"

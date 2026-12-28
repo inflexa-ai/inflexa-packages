@@ -197,7 +197,6 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
     assert!(sources.cran.iter().any(|n| n == "WGCNA"));
     assert!(sources.bioc.iter().any(|n| n == "GENIE3"));
     assert!(!sources.bioc.iter().any(|n| n == "WGCNA"));
-    assert!(!sources.bioc.iter().any(|n| n == "cosmosR"));
     for omitted in ["remotes", "BiocManager", "devtools", "pak"] {
         assert!(
             !sources.cran.iter().any(|n| n.eq_ignore_ascii_case(omitted)),
@@ -215,7 +214,7 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
             .any(|g| { g.name == "DEP" && g.commit == "251eef42dac5d6e648742ab8b79b8322d6218533" })
     );
     assert!(sources.git.iter().any(|g| {
-        g.name == "cosmosR" && g.commit == "208168d0e76b3e31f108ae38e08775f32cfececb"
+        g.name == "decoupleR" && g.commit == "c67f906f6ea1b6feeb4593e7ce15980eca8a5fee"
     }));
     assert!(!sources.github.is_empty());
     for gh in &sources.github {

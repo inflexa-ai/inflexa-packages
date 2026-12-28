@@ -485,9 +485,8 @@ fn read_file_bounded(url: &Url, max_bytes: usize) -> FetchResult<Vec<u8>> {
     read_bounded(file, max_bytes)
 }
 
-/// The time that one `git` command can take. The shallow fetch of the
-/// largest `[[git]]` source of the catalog, cosmosR (2860 KiB), takes 3 s
-/// (2026-12-14).
+/// The time that one `git` command can take. The shallow fetch of a
+/// `[[git]]` source of 2860 KiB takes 3 s (2026-12-14).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Each output stream is bounded, as each HTTP read is, and the command
