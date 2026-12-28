@@ -68,6 +68,42 @@ struct FailedSet<N> {
     failure: Derivation<N>,
 }
 
+/// The most names of `counted` that `keep_maximal` can remove.
+pub(crate) struct DropLimit<N> {
+    pub counted: BTreeSet<N>,
+    pub most: usize,
+    /// The counted names of the first group. Each next group ends after two times as many.
+    pub first: usize,
+    /// The counted names that need the key. When the key must leave, each of them gets a solve, because
+    /// most of them must leave too. Each one is a name of the search.
+    pub needed_by: BTreeMap<N, Vec<N>>,
+}
+
+impl<N: Ord> DropLimit<N> {
+    /// The ends of the groups of `names`, without the last one. The names before the first counted one
+    /// are a group, thus a conflict with them decides at once that a counted name must leave.
+    fn ends(&self, names: &[N]) -> Vec<usize> {
+        debug_assert!(self.first > 0, "a first group with no name never ends");
+        let counted: Vec<usize> = (0..names.len())
+            .filter(|&index| self.counted.contains(&names[index]))
+            .collect();
+        let next = std::iter::successors(Some(self.first), |count| Some(count * 2));
+        std::iter::once(0)
+            .chain(next)
+            .map_while(|count| counted.get(count).copied())
+            .collect()
+    }
+}
+
+/// The result of `keep_maximal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Kept<N> {
+    /// The names that stay. When `must_leave` is over the limit, only the first of them.
+    pub names: Vec<N>,
+    /// The counted names that cannot stay beside `names`.
+    pub must_leave: BTreeSet<N>,
+}
+
 /// The text of a failure, and the packages that it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Derivation<N> {
@@ -93,6 +129,32 @@ pub(crate) struct Facts<'a, N, S> {
 
 /// Each guess of a wrong cause costs a solve, thus this count bounds the waste of one explanation.
 const MAX_CAUSES: usize = 4;
+
+/// The most guesses of one search that a name must leave, but that a solve refutes. A conflict can name
+/// many packages, and many can need one name, thus this count bounds the waste.
+const MAX_WRONG_GUESSES: usize = 4;
+
+/// The guesses of one search that a name must leave, and the count of the ones that a solve refuted. A
+/// known answer costs no solve, thus it does not count.
+struct Guesses<'f, 'a, N, S> {
+    facts: &'f Facts<'a, N, S>,
+    wrong: usize,
+}
+
+impl<N: Clone + Ord, S: RootSolver<N>> Guesses<'_, '_, N, S> {
+    /// Whether `items` cannot solve, or `false` when the answer needs a solve and no guess is left.
+    async fn fails(&mut self, items: &[RootItem<N>]) -> Result<bool> {
+        if let Some(fails) = self.facts.known_to_fail(items) {
+            return Ok(fails);
+        }
+        if self.wrong == MAX_WRONG_GUESSES {
+            return Ok(false);
+        }
+        let fails = self.facts.record(items).await?.is_err();
+        self.wrong += usize::from(!fails);
+        Ok(fails)
+    }
+}
 
 /// A minimal subset of the candidates that cannot solve with `fixed`, and the derivation that the
 /// solver gives for it.
@@ -150,7 +212,7 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
     }
 
     /// The solution of `items`, or `None` when they cannot solve.
-    async fn attempt(&self, items: &[RootItem<N>]) -> Result<Option<S::Output>> {
+    pub(crate) async fn attempt(&self, items: &[RootItem<N>]) -> Result<Option<S::Output>> {
         if self.smallest_failed(items).is_some() {
             return Ok(None);
         }
@@ -242,7 +304,7 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
     }
 
     /// The smallest set that failed and that `items` imply.
-    fn smallest_failed(&self, items: &[RootItem<N>]) -> Option<Vec<RootItem<N>>> {
+    pub(crate) fn smallest_failed(&self, items: &[RootItem<N>]) -> Option<Vec<RootItem<N>>> {
         let present: BTreeSet<&RootItem<N>> = items.iter().collect();
         let pinned: BTreeSet<&N> = items
             .iter()
@@ -362,60 +424,147 @@ impl<'a, N: Clone + Ord, S: RootSolver<N>> Facts<'a, N, S> {
         Ok(from_first.into_iter().chain(from_second).collect())
     }
 
-    /// The packages of `names` that stay beside the project requirements: each one that solves with
-    /// the ones before it that stay.
-    pub(crate) async fn keep_maximal(&self, names: &[N]) -> Result<Vec<N>> {
-        // This loop only finds answers. The split decides, because a removed name can still stay.
-        // `seen` has the names of the conflicts. A solve of them is much faster than one of `rest`, thus
-        // `rest` gets a solve only when they have no conflict.
-        let mut rest = names.to_vec();
-        let mut seen: BTreeSet<N> = BTreeSet::new();
-        loop {
-            let of_seen: Vec<N> = rest.iter().filter(|n| seen.contains(n)).cloned().collect();
-            let mut items = self.with_project(&of_seen);
-            if of_seen.is_empty() || !self.fails(&items).await? {
-                items = self.with_project(&rest);
-                if !self.fails(&items).await? {
-                    break;
-                }
-            }
-            let Some(conflict) = self
-                .smallest_failed(&items)
-                .filter(|conflict| conflict.len() < self.project + rest.len())
-            else {
-                break;
-            };
-            let named: BTreeSet<N> = conflict
-                .into_iter()
-                .filter_map(|item| match item {
-                    RootItem::Base(name) | RootItem::Pinned(name) => Some(name),
-                    RootItem::Project(_) => None,
-                })
-                .collect();
-            let Some(last) = rest.iter().rposition(|name| named.contains(name)) else {
-                break;
-            };
-            rest.remove(last);
-            seen.extend(named);
-        }
-        let mut kept = Vec::new();
-        self.keep_split(&mut kept, names).await?;
-        Ok(kept)
+    /// The project requirements, `held`, and the packages of `names` by name.
+    fn with_held(&self, held: &[RootItem<N>], names: &[N]) -> Vec<RootItem<N>> {
+        let mut items = self.with_project(names);
+        items.splice(self.project..self.project, held.iter().cloned());
+        items
     }
 
-    async fn keep_split(&self, kept: &mut Vec<N>, candidates: &[N]) -> Result<()> {
+    /// The packages of `names` that stay beside the project requirements and `held`: each one that
+    /// solves with the ones before it that stay. Thus the answer for the first names is final.
+    ///
+    /// With `limit`, the search reads the names in groups, and it stops when more names of
+    /// `limit.counted` than `limit.most` must leave.
+    pub(crate) async fn keep_maximal(
+        &self,
+        held: &[RootItem<N>],
+        names: &[N],
+        limit: Option<&DropLimit<N>>,
+    ) -> Result<Kept<N>> {
+        let is_counted = |name: &N| limit.is_some_and(|limit| limit.counted.contains(name));
+        let is_over =
+            |must_leave: &BTreeSet<N>| limit.is_some_and(|limit| must_leave.len() > limit.most);
+        let mut kept: Vec<N> = Vec::new();
+        // The counted names that cannot stay beside `kept`, also the ones of a later group.
+        let mut must_leave: BTreeSet<N> = BTreeSet::new();
+        let mut guesses = Guesses {
+            facts: self,
+            wrong: 0,
+        };
+        let mut start = 0;
+        for end in limit
+            .map_or_else(Vec::new, |limit| limit.ends(names))
+            .into_iter()
+            .chain([names.len()])
+        {
+            // This loop only finds answers. The split decides, because a removed name can still stay.
+            // `seen` has the names of the conflicts. A solve of them is much faster than one of `rest`,
+            // thus `rest` gets a solve only when they have no conflict.
+            let mut rest = [&kept, &names[start..end]].concat();
+            let mut seen: BTreeSet<N> = BTreeSet::new();
+            let is_final: BTreeSet<N> = kept.iter().cloned().collect();
+            loop {
+                if is_over(&must_leave) {
+                    return Ok(Kept {
+                        names: kept,
+                        must_leave,
+                    });
+                }
+                rest.retain(|name| !must_leave.contains(name));
+                let of_seen: Vec<N> = rest.iter().filter(|n| seen.contains(n)).cloned().collect();
+                let mut items = self.with_held(held, &of_seen);
+                if of_seen.is_empty() || !self.fails(&items).await? {
+                    items = self.with_held(held, &rest);
+                    if !self.fails(&items).await? {
+                        break;
+                    }
+                }
+                let Some(conflict) = self
+                    .smallest_failed(&items)
+                    .filter(|conflict| conflict.len() < self.project + held.len() + rest.len())
+                else {
+                    break;
+                };
+                let name_of = |item: &RootItem<N>| match item {
+                    RootItem::Base(name) | RootItem::Pinned(name) if !held.contains(item) => {
+                        Some(name.clone())
+                    }
+                    RootItem::Base(_) | RootItem::Pinned(_) | RootItem::Project(_) => None,
+                };
+                let (open, fixed): (Vec<_>, Vec<_>) = conflict
+                    .into_iter()
+                    .partition(|item| name_of(item).is_some_and(|name| !is_final.contains(&name)));
+                seen.extend(open.iter().chain(&fixed).filter_map(name_of));
+                let open: BTreeSet<N> = open.iter().filter_map(name_of).collect();
+                let Some(last) = rest.iter().rposition(|name| open.contains(name)) else {
+                    break;
+                };
+                // The names of `fixed` stay, thus a name that fails beside them must leave.
+                let with_fixed = |name: &N| [&fixed[..], &[RootItem::Base(name.clone())]].concat();
+                let mut found = None;
+                for name in open.iter().rev().filter(|name| is_counted(name)) {
+                    if guesses.fails(&with_fixed(name)).await? {
+                        found = Some(name.clone());
+                        break;
+                    }
+                }
+                let (Some(limit), Some(found)) = (limit, found) else {
+                    rest.remove(last);
+                    continue;
+                };
+                must_leave.insert(found.clone());
+                let mut open = VecDeque::from([found]);
+                while let Some(name) = open.pop_front() {
+                    for other in limit.needed_by.get(&name).into_iter().flatten() {
+                        if is_over(&must_leave) {
+                            break;
+                        }
+                        if must_leave.contains(other) || is_final.contains(other) {
+                            continue;
+                        }
+                        if guesses.fails(&with_fixed(other)).await? {
+                            must_leave.insert(other.clone());
+                            open.push_back(other.clone());
+                        }
+                    }
+                }
+            }
+            self.keep_split(held, &mut kept, &names[start..end]).await?;
+            let stays: BTreeSet<&N> = kept.iter().collect();
+            let leave = names[start..end]
+                .iter()
+                .filter(|name| is_counted(name) && !stays.contains(name));
+            must_leave.extend(leave.cloned());
+            if is_over(&must_leave) {
+                break;
+            }
+            start = end;
+        }
+        Ok(Kept {
+            names: kept,
+            must_leave,
+        })
+    }
+
+    async fn keep_split(
+        &self,
+        held: &[RootItem<N>],
+        kept: &mut Vec<N>,
+        candidates: &[N],
+    ) -> Result<()> {
         if candidates.is_empty() {
             return Ok(());
         }
         let trial: Vec<N> = kept.iter().chain(candidates).cloned().collect();
-        if !self.fails(&self.with_project(&trial)).await? {
+        if !self.fails(&self.with_held(held, &trial)).await? {
             kept.extend_from_slice(candidates);
             return Ok(());
         }
         if candidates.len() > 1 {
             let (first, second) = candidates.split_at(candidates.len() / 2);
-            Box::pin(self.keep_split(kept, first)).await?;
-            Box::pin(self.keep_split(kept, second)).await?;
+            Box::pin(self.keep_split(held, kept, first)).await?;
+            Box::pin(self.keep_split(held, kept, second)).await?;
         }
         Ok(())
     }
@@ -472,18 +621,26 @@ pub(crate) fn unexplained_conflict(root: ConflictRoot) -> PkgError {
     )))
 }
 
-/// The conflict of `items`, which cannot solve, or the operational error that stopped its
-/// explanation.
+/// The conflict of `fixed` and `candidates`, which cannot solve, or the operational error that stopped
+/// its explanation. The chain has a minimal set of `candidates`, then `fixed`. `forcing` is the one of
+/// `Facts::explain`.
 pub(crate) async fn explain_conflict<N: Clone + Ord, S: RootSolver<N>>(
     root: ConflictRoot,
     facts: &Facts<'_, N, S>,
-    items: &[RootItem<N>],
+    fixed: &[RootItem<N>],
+    candidates: &[RootItem<N>],
+    forcing: &[RootItem<N>],
     requirement: impl Fn(&RootItem<N>) -> Requirement,
 ) -> PkgError {
-    match facts.explain(&[], items, &[]).await {
+    match facts.explain(fixed, candidates, forcing).await {
         Ok(explanation) => PkgError::Conflict(Box::new(SolveConflict::new(
             root,
-            explanation.set.iter().map(requirement).collect(),
+            explanation
+                .set
+                .iter()
+                .chain(fixed)
+                .map(requirement)
+                .collect(),
             explanation.derivation.text,
         ))),
         Err(err) => err,
@@ -520,10 +677,31 @@ pub(crate) enum Settled<O, F, N> {
 /// - Then each base package that pass 2 moved is pinned again, in the order of `base`, and stays
 ///   pinned when the solve still succeeds. The packages that stay moved are an inclusion-minimal
 ///   set of moves, and the last solve that succeeded is the output.
+/// - If `held` stays moved, the passes run again with its pin in pass 2, thus `held` never moves. The
+///   first run has no pin, because a pin can change the versions that the solver takes.
 pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
     facts: &Facts<'_, N, S>,
     base: &[N],
     unused: &[N],
+    held: Option<&N>,
+    explains: bool,
+) -> Result<Settled<S::Output, S::Failure, N>> {
+    let settled = settle_with(facts, base, unused, None, explains).await?;
+    match (&settled, held) {
+        (Settled::Solved { output, .. }, Some(held))
+            if moved_in(facts.solver, output).contains(held) =>
+        {
+            settle_with(facts, base, unused, Some(held), explains).await
+        }
+        (Settled::Solved { .. } | Settled::NoSolution(_), _) => Ok(settled),
+    }
+}
+
+async fn settle_with<N: Clone + Ord, S: RootSolver<N>>(
+    facts: &Facts<'_, N, S>,
+    base: &[N],
+    unused: &[N],
+    held: Option<&N>,
     explains: bool,
 ) -> Result<Settled<S::Output, S::Failure, N>> {
     debug_assert!(
@@ -578,7 +756,8 @@ pub(crate) async fn settle<N: Clone + Ord, S: RootSolver<N>>(
         let moves = in_base_order(base, found);
         return Ok(Settled::Solved { output, moves });
     }
-    let pass2: Vec<RootItem<N>> = facts.with_project(unused);
+    let pin = held.cloned().map(RootItem::Pinned);
+    let pass2: Vec<RootItem<N>> = facts.with_project(unused).into_iter().chain(pin).collect();
     let mut output = match facts.run(&pass2).await? {
         Ok(output) => output,
         Err(failure) => return Ok(Settled::NoSolution(failure)),
@@ -925,6 +1104,8 @@ mod tests {
         also_named: &'a [u32],
         /// A solution does not hold these base packages.
         absent: &'a [u32],
+        /// A package by name conflicts as its pin, and a solution has only the packages of its items.
+        by_name: bool,
         calls: Cell<usize>,
         relaxed_calls: Cell<usize>,
     }
@@ -968,7 +1149,7 @@ mod tests {
                         })
                     }
                     RootItem::Pinned(name) => Some(*name),
-                    RootItem::Base(_) => None,
+                    RootItem::Base(name) => self.by_name.then_some(*name),
                 })
                 .collect();
             keys.sort_unstable();
@@ -1018,6 +1199,9 @@ mod tests {
         }
 
         fn base_in(&self, keys: &Vec<u32>) -> Vec<RootItem<u32>> {
+            if self.by_name {
+                return keys.iter().copied().map(RootItem::Base).collect();
+            }
             let has_pins = keys.iter().any(|key| *key < 100);
             let is_moved = |name: &u32| {
                 self.inexact.contains(name)
@@ -1060,13 +1244,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_known_answer_does_not_end_the_limit_of_the_wrong_guesses() {
+        let names: Vec<u32> = (0..700).collect();
+        let conflicts: Vec<[u32; 2]> = (0..5)
+            .map(|pair| [512 + 2 * pair, 513 + 2 * pair])
+            .collect();
+        let fake = Fake {
+            conflicts: &conflicts
+                .iter()
+                .map(<[u32; 2]>::as_slice)
+                .collect::<Vec<_>>(),
+            also_named: &names[522..],
+            by_name: true,
+            ..Fake::default()
+        };
+        let limit = DropLimit {
+            counted: names.iter().copied().collect(),
+            most: 20,
+            first: 32,
+            needed_by: BTreeMap::new(),
+        };
+        let facts = Facts::new(&fake, 0);
+        let kept = now(facts.keep_maximal(&[], &names, Some(&limit))).expect("keep");
+        let second: BTreeSet<u32> = conflicts.iter().map(|[_, second]| *second).collect();
+        assert_eq!(kept.must_leave, second);
+        assert_eq!(facts.solves(), 209);
+    }
+
     fn run_settle(
         fake: &Fake<'_>,
         project: usize,
         unused: &[u32],
     ) -> (Settled<Vec<u32>, FakeFailure, u32>, usize) {
         let facts = Facts::new(fake, project);
-        let settled = now(settle(&facts, fake.base, unused, true)).expect("settle");
+        let settled = now(settle(&facts, fake.base, unused, None, true)).expect("settle");
         assert_eq!(facts.solves(), fake.calls.get());
         (settled, facts.solves())
     }
@@ -1320,7 +1532,7 @@ mod tests {
             excluding: &[(1, 0)],
             ..Fake::default()
         };
-        let result = now(settle(&Facts::new(&fake, 1), fake.base, &[], true));
+        let result = now(settle(&Facts::new(&fake, 1), fake.base, &[], None, true));
         assert!(
             matches!(&result, Err(PkgError::Solve(message))
                 if message == "a request that excludes a base version solved with that version"),
@@ -1330,7 +1542,7 @@ mod tests {
     }
 
     fn settle_error(fake: &Fake<'_>, unused: &[u32]) -> PkgError {
-        now(settle(&Facts::new(fake, 1), fake.base, unused, true))
+        now(settle(&Facts::new(fake, 1), fake.base, unused, None, true))
             .err()
             .expect("settle gives an error")
     }
@@ -1431,7 +1643,7 @@ mod tests {
             network_error: true,
             ..Fake::default()
         };
-        let result = now(settle(&Facts::new(&fake, 1), fake.base, &[1], true));
+        let result = now(settle(&Facts::new(&fake, 1), fake.base, &[1], None, true));
         assert!(matches!(result, Err(PkgError::Network { .. })));
         assert_eq!(fake.calls.get(), 1);
     }

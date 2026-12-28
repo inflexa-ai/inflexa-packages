@@ -104,7 +104,7 @@ Links to the folders of `base-env/` cannot replace the overlay: the kernel resol
 ### Conflict resolution ladder in `inflexa-pkg solve`
 
 - **Tier 1:** Solve with each `base.lock` version pinned first, so compatible additions keep the base intact. If that solve fails, solve with the base versions as preferences, and report each base package that moves (`moved`), with the requirements that forced the move.
-- **Tier 2:** If a requested package conflicts with an unused catalog package, drop that unused catalog package, report its name, and solve an ABI-consistent `project.lock`.
+- **Tier 2:** If a requested package conflicts with an unused catalog package, drop that unused catalog package, report its name, and solve an ABI-consistent `project.lock`. If the base has R packages, Tier 2 keeps the version of `r-base` and drops at most 20 R packages. A request that needs more stops with a conflict.
 - **Tier 3:** Put active packages that conflict into a named lockfile (`envs/<name>.lock`).
 - **Tier 4:** If a single-process request is impossible, print the PubGrub conflict chain before download or compile.
 

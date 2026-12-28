@@ -241,7 +241,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     };
     let facts = Facts::new(&root, requested_uv.len());
     let settle_base = async |base: &[PackageName], unused: &[PackageName]| {
-        let settled = settle(&facts, base, unused, explains).await?;
+        let settled = settle(&facts, base, unused, None, explains).await?;
         Ok::<_, PkgError>(match settled {
             Settled::Solved { output, moves } => {
                 let moved = moved_entries(input, &base_versions, &output, moves);
@@ -254,7 +254,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         if !explains {
             return unexplained_conflict(pypi_root(input));
         }
-        explain_conflict(pypi_root(input), &facts, items, |item| {
+        explain_conflict(pypi_root(input), &facts, &[], items, &[], |item| {
             requirement(item, input.requested, &base_versions)
         })
         .await
@@ -294,7 +294,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     } else {
         order.clone_from(&unused_sorted);
     }
-    let mut kept_unused = facts.keep_maximal(&order).await?;
+    let mut kept_unused = facts.keep_maximal(&[], &order, None).await?.names;
     kept_unused.sort();
     let kept_set: BTreeSet<&PackageName> = kept_unused.iter().collect();
     let root_reqs = facts.with_project(&kept_unused);

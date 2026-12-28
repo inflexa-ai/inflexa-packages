@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use pep440_rs::VersionSpecifiers;
 use pep508_rs::VersionOrUrl;
 use rattler_conda_types::{MatchSpec, PackageName, RepoDataRecord};
 
+use crate::config::is_forbidden_tools_r_package;
 use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
 use crate::project::parse_conda_specs;
@@ -109,7 +111,16 @@ impl ProjectSolver<'_> {
         match (conflict.root.ecosystem, chain.as_slice()) {
             (_, []) => None,
             (Ecosystem::Conda, [_]) if conflict.is_library => None,
-            (Ecosystem::Conda, [request]) => self.tools_hint(conda_spec(request)?).await,
+            (Ecosystem::Conda, [request]) => {
+                let spec = conda_spec(request)?;
+                match &conflict.wheel {
+                    Some(wheel) => {
+                        self.pypi_section_hint(env_name, wheel, spec, conda, pypi)
+                            .await
+                    }
+                    None => self.tools_hint(spec).await,
+                }
+            }
             (Ecosystem::Pypi, [request]) => {
                 self.conda_section_hint(env_name, pypi_req(request)?, conda, pypi)
                     .await
@@ -141,6 +152,10 @@ impl ProjectSolver<'_> {
     }
 
     async fn tools_hint(&self, spec: &MatchSpec) -> Option<String> {
+        // `tools` refuses each solution that has it.
+        if is_forbidden_tools_r_package(spec.name.as_exact()?.as_normalized()) {
+            return None;
+        }
         let requested = with_request(&self.manifest.tools_conda, &Requirement::conda(spec))?;
         let solved = self.tools(&requested, None).await.ok()?;
         // Python of `/opt/env` does not see a library of `/opt/tools`.
@@ -155,6 +170,61 @@ impl ProjectSolver<'_> {
             format!(
                 "`{}` solves in `tools`: request it in `[tools.dependencies]`",
                 Requirement::conda(spec).text()
+            )
+        })
+    }
+
+    /// The hint for a conda request that needs the drop of R packages, when the wheel `name` does not
+    /// need it.
+    async fn pypi_section_hint(
+        &self,
+        env_name: &str,
+        name: &pep508_rs::PackageName,
+        spec: &MatchSpec,
+        conda: &[MatchSpec],
+        pypi: &[pep508_rs::Requirement],
+    ) -> Option<String> {
+        if pypi.iter().any(|req| req.name == *name) {
+            return None;
+        }
+        let specifier = Requirement::conda(spec).specifier;
+        let version_or_url = if specifier == "*" {
+            None
+        } else {
+            // Conda writes `1.2.*` with no operator.
+            let version = VersionSpecifiers::from_str(&specifier)
+                .or_else(|_| VersionSpecifiers::from_str(&format!("=={specifier}")));
+            Some(VersionOrUrl::VersionSpecifier(version.ok()?))
+        };
+        let request = pep508_rs::Requirement {
+            name: name.clone(),
+            extras: Vec::new(),
+            version_or_url,
+            marker: pep508_rs::MarkerTree::TRUE,
+            origin: None,
+        };
+        let mut with_wheel = pypi.to_vec();
+        // The order of the keys of `project.toml` can be another one. It can only select other versions, and
+        // not decide if a solution that drops no package exists.
+        let place = with_wheel.partition_point(|req| req.name < request.name);
+        with_wheel.insert(place, request.clone());
+        let without_spec: Vec<_> = conda
+            .iter()
+            .filter(|other| *other != spec)
+            .cloned()
+            .collect();
+        let solved = self
+            .env(env_name, &without_spec, &with_wheel, false, None)
+            .await
+            .ok()?;
+        let is_given = solved
+            .values()
+            .all(|packages| packages.pypi.iter().any(|package| package.name() == name));
+        is_given.then(|| {
+            format!(
+                "PyPI has a package `{name}`: request `{}` in `{}`, not from conda",
+                Requirement::pypi(&request).text(),
+                section(env_name, Ecosystem::Pypi)
             )
         })
     }

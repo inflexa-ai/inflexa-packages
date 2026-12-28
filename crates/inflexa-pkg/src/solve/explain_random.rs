@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
-use crate::solve::explain::{Facts, Relaxed, RootItem, RootSolver, Settled, settle};
+use crate::solve::explain::{
+    DropLimit, Facts, Kept, Relaxed, RootItem, RootSolver, Settled, settle,
+};
 
 const CASES: u64 = 20_000;
 const VERSIONS: u8 = 3;
@@ -313,11 +315,11 @@ impl Reference<'_> {
         [from_first, from_second].concat()
     }
 
-    fn keep_maximal(&self, names: &[usize]) -> Vec<usize> {
+    fn keep_maximal(&self, held: &[Item], names: &[usize]) -> Vec<usize> {
         let mut kept: Vec<Item> = Vec::new();
         for name in names {
             kept.push(RootItem::Base(*name));
-            if self.fails(&[self.project(), kept.clone()].concat()) {
+            if self.fails(&[&self.project(), held, &kept].concat()) {
                 kept.pop();
             }
         }
@@ -446,7 +448,7 @@ fn settled(
     unused: &[usize],
     explains: bool,
 ) -> Solved {
-    match now(settle(facts, base, unused, explains)) {
+    match now(settle(facts, base, unused, None, explains)) {
         Settled::NoSolution(_) => None,
         Settled::Solved { output, moves } => Some((
             output,
@@ -461,6 +463,10 @@ fn settled(
                 .collect(),
         )),
     }
+}
+
+fn kept_names(facts: &Facts<'_, usize, World>, names: &[usize]) -> Vec<usize> {
+    now(facts.keep_maximal(&[], names, None)).names
 }
 
 /// The count of cases that reach each path.
@@ -511,17 +517,17 @@ fn check(seed: u64, reached: &mut Reached) -> (usize, usize) {
                 "{seed}"
             );
         } else {
-            let kept = reference.keep_maximal(&unused);
-            assert_eq!(now(facts.keep_maximal(&unused)), kept, "{seed}");
-            assert_eq!(now(silent.keep_maximal(&unused)), kept, "{seed}");
+            let kept = reference.keep_maximal(&[], &unused);
+            assert_eq!(kept_names(&facts, &unused), kept, "{seed}");
+            assert_eq!(kept_names(&silent, &unused), kept, "{seed}");
             // The order of `solve_pypi`: the packages that the conflict does not name come first.
             let (mut order, named): (Vec<usize>, Vec<usize>) =
                 unused.iter().partition(|package| *package % 2 == 0);
             order.extend(named);
             let of_order = Facts::new(&world, world.project.len());
             assert_eq!(
-                now(of_order.keep_maximal(&order)),
-                reference.keep_maximal(&order),
+                kept_names(&of_order, &order),
+                reference.keep_maximal(&[], &order),
                 "{seed}"
             );
             now(facts.solve_unforced(unused.iter().copied(), &facts.with_project(&unused)));
@@ -585,6 +591,151 @@ fn random_conflicts_give_the_result_of_the_reference() {
         drops,
         pins,
         empty_causes,
+    ] {
+        assert!(count >= 100, "{count}: a path has too few cases");
+    }
+}
+
+/// The count of cases of a held package that reach each path.
+#[derive(Default, Debug)]
+struct ReachedHeld {
+    over_the_limit: usize,
+    stopped_early: usize,
+    below_the_limit: usize,
+    cause_with_the_pin: usize,
+    moved_without_the_pin: usize,
+    moved_back: usize,
+}
+
+/// Tier 2 when the unused package `index` of the base keeps its version, with a limit for the drops.
+fn check_held(seed: u64, index: usize, reached: &mut ReachedHeld) {
+    let world = World::new(seed);
+    let reference = Reference {
+        world: &world,
+        solves: Cell::new(0),
+        kept_by_a_trial: Cell::new(0),
+    };
+    let project = reference.project();
+    let base: Vec<usize> = (0..world.base).collect();
+    let requested: BTreeSet<usize> = world.project.iter().map(|(package, _)| *package).collect();
+    let mut unused = base.clone();
+    unused.retain(|package| !requested.contains(package));
+    let Some(&held) = unused.get(index) else {
+        return;
+    };
+    let pin = [RootItem::Pinned(held)];
+    if world
+        .solution(&[&project[..], &pin].concat(), None)
+        .is_none()
+    {
+        return;
+    }
+    let facts = Facts::new(&world, world.project.len());
+    let kept = reference.keep_maximal(&pin, &unused);
+    assert_eq!(
+        now(facts.keep_maximal(&pin, &unused, None)).names,
+        kept,
+        "{seed}"
+    );
+    let by_name: Vec<Item> = kept.iter().copied().map(RootItem::Base).collect();
+    let dropped = || unused.iter().filter(|package| !kept.contains(package));
+
+    let is_counted = |package: &usize| !(*package as u64 + seed).is_multiple_of(3);
+    let needs = |name: usize| unused.iter().copied().filter(move |of| *of > name);
+    let limit = DropLimit {
+        counted: base.iter().copied().filter(is_counted).collect(),
+        most: usize::from(seed.is_multiple_of(2)),
+        first: 1,
+        // Some of them are wrong guesses.
+        needed_by: unused
+            .iter()
+            .map(|name| (*name, needs(*name).filter(is_counted).collect()))
+            .collect(),
+    };
+    let counted: BTreeSet<usize> = dropped()
+        .copied()
+        .filter(|of| limit.counted.contains(of))
+        .collect();
+    let of_limit = Facts::new(&world, world.project.len());
+    let Kept { names, must_leave } = now(of_limit.keep_maximal(&pin, &unused, Some(&limit)));
+    if must_leave.len() <= limit.most {
+        assert_eq!((&names, &must_leave), (&kept, &counted), "{seed}");
+        reached.below_the_limit += usize::from(!counted.is_empty());
+    } else {
+        assert!(must_leave.is_subset(&counted), "{seed}");
+        assert!(kept.starts_with(&names), "{seed}");
+        for name in &must_leave {
+            let first = names.iter().chain([name]).copied().map(RootItem::Base);
+            let items = [&project[..], &pin, &first.collect::<Vec<_>>()].concat();
+            assert!(world.solution(&items, None).is_none(), "{seed}");
+        }
+        reached.over_the_limit += 1;
+        reached.stopped_early += usize::from(names.len() < kept.len());
+    }
+
+    let without_pin = [&project[..], &by_name].concat();
+    let candidates = [&without_pin[..], &pin].concat();
+    for &name in dropped() {
+        let fixed = [RootItem::Base(name)];
+        let found = now(facts.explain(&fixed, &candidates, &[]));
+        let found = (found.set, found.derivation.text);
+        assert_eq!(found, reference.explain(&fixed, &candidates), "{seed}");
+        if reference.fails(&[&fixed[..], &without_pin].concat()) {
+            assert_eq!(found, reference.explain(&fixed, &without_pin), "{seed}");
+        } else {
+            assert!(found.0.contains(&pin[0]), "{seed}");
+            reached.cause_with_the_pin += 1;
+        }
+    }
+
+    let mut last = base;
+    last.retain(|package| requested.contains(package) || kept.contains(package));
+    let settle_with = |held| {
+        let facts = Facts::new(&world, world.project.len());
+        match now(settle(&facts, &last, &kept, held, true)) {
+            Settled::NoSolution(_) => panic!("{seed}: the pin and the kept packages solve"),
+            Settled::Solved { output, moves } => (output, format!("{moves:?}")),
+        }
+    };
+    let (output, moves) = settle_with(Some(&held));
+    assert_eq!(output[held], Some(0), "{seed}");
+    let (free, free_moves) = settle_with(None);
+    let pass_two = world
+        .solution(&without_pin, None)
+        .expect("the kept packages solve");
+    if free[held] != Some(0) {
+        reached.moved_without_the_pin += 1;
+    } else {
+        // Nothing changes for a request that never moved the held package in the end.
+        assert_eq!((output, moves), (free, free_moves), "{seed}");
+        reached.moved_back += usize::from(pass_two[held] != Some(0));
+    }
+}
+
+#[test]
+fn a_held_package_and_a_limit_give_the_result_of_the_reference() {
+    let mut reached = ReachedHeld::default();
+    for seed in 0..CASES {
+        for index in 0..4 {
+            check_held(seed, index, &mut reached);
+        }
+    }
+    eprintln!("{reached:?}");
+    let ReachedHeld {
+        over_the_limit,
+        stopped_early,
+        below_the_limit,
+        cause_with_the_pin,
+        moved_without_the_pin,
+        moved_back,
+    } = reached;
+    for count in [
+        over_the_limit,
+        stopped_early,
+        below_the_limit,
+        cause_with_the_pin,
+        moved_without_the_pin,
+        moved_back,
     ] {
         assert!(count >= 100, "{count}: a path has too few cases");
     }

@@ -166,6 +166,9 @@ pub struct SolveConflict {
     /// The request gives a Python package, thus `tools` is not a way out.
     #[serde(skip)]
     pub(crate) is_library: bool,
+    /// The PyPI name of the one conda request of a conflict that keeps the R packages of the base.
+    #[serde(skip)]
+    pub(crate) wheel: Option<pep508_rs::PackageName>,
 }
 
 // `schemars` drops `null` from a required `Option`, but a field of this schema is always present
@@ -196,13 +199,13 @@ impl SolveConflict {
             Ecosystem::Conda => Solver::Resolvo,
             Ecosystem::Pypi => Solver::Pubgrub,
         };
-        let project = chain
-            .iter()
-            .filter(|req| req.source == RequirementSource::Project)
-            .count();
-        let suggestion = if chain.iter().any(|req| req.exact_pin) {
+        let of_project = || {
+            let requirements = chain.iter();
+            requirements.filter(|req| req.source == RequirementSource::Project)
+        };
+        let suggestion = if of_project().any(|req| req.exact_pin) {
             Some(Suggestion::RelaxPin)
-        } else if project == 1 {
+        } else if of_project().count() == 1 {
             Some(Suggestion::ReplaceOrRemove)
         } else if chain.len() >= 2 {
             Some(Suggestion::NamedEnvironment)
@@ -217,6 +220,7 @@ impl SolveConflict {
             suggestion,
             hint: None,
             is_library: false,
+            wheel: None,
         }
     }
 

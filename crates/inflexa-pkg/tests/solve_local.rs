@@ -5920,6 +5920,408 @@ async fn scenario_a_base_with_openmp_does_not_stop() {
     assert_eq!(wheels.keys().collect::<Vec<_>>(), ["cvxpy-base", "msgpack"]);
 }
 
+/// A base with R 4.6.2, R packages for it, and the wheel `helper`. The conda package of `forecast` needs
+/// an older R, as `prophet` of conda-forge does.
+async fn r_project() -> LocalProject {
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("r-base", "4.5.3", "h0_0", vec![]),
+        ("r-base", "4.6.2", "h0_0", vec![]),
+        ("r-dplyr", "1.0.0", "h0_0", vec!["r-base ==4.6.2"]),
+        ("r-zoo", "1.0.0", "h0_0", vec!["r-base ==4.6.2"]),
+        (
+            "forecast",
+            "1.1.0",
+            "py312_0",
+            vec!["python", "r-base <4.6"],
+        ),
+        (
+            "forecast",
+            "1.2.0",
+            "py312_0",
+            vec!["python", "r-base <4.6"],
+        ),
+        ("no-wheel", "1.0.0", "h0_0", vec!["python", "r-base <4.6"]),
+        (
+            "moves-helper",
+            "1.0.0",
+            "h0_0",
+            vec!["python", "r-base <4.6"],
+        ),
+        ("other", "1.0.0", "h0_0", vec![]),
+        // Only the query of each version of `new-only` gets to `broken`.
+        ("new-only", "1.0.0", "h0_0", vec!["broken"]),
+        ("new-only", "2.0.0", "h0_0", vec!["r-base <4.6"]),
+        ("broken", "1.0.0", "h0_0", vec![]),
+        // `left` and `right` each solve with R 4.6.2, but not together.
+        ("link", "1.0.0", "h0_0", vec!["r-base <4.6"]),
+        ("link", "2.0.0", "h0_0", vec!["slot ==2.0.0"]),
+        ("slot", "1.0.0", "h0_0", vec![]),
+        ("slot", "2.0.0", "h0_0", vec![]),
+        ("left", "1.0.0", "h0_0", vec!["link"]),
+        ("right", "1.0.0", "h0_0", vec!["slot ==1.0.0"]),
+    ];
+    LocalProject::new(
+        &channel,
+        &[
+            ("helper", "1.0.0", &["pinned ==1.0"]),
+            ("pinned", "1.0", &[]),
+            ("pinned", "2.0", &[]),
+            ("forecast", "1.1.0", &[]),
+            ("forecast", "1.2.0", &[]),
+            ("moves-helper", "1.0.0", &["pinned ==2.0"]),
+        ],
+        &[
+            ("python", "3.12.16", "h0_0"),
+            ("r-base", "4.6.2", "h0_0"),
+            ("r-dplyr", "1.0.0", "h0_0"),
+            ("r-zoo", "1.0.0", "h0_0"),
+        ],
+        &[("helper", "1.0.0"), ("pinned", "1.0")],
+        |repodata| {
+            repodata["packages.conda"]["broken-1.0.0-h0_0.conda"]["depends"] = json!(7);
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_that_needs_another_r_stops() {
+    let project = r_project().await;
+    for (manifest, environment, chain, suggestion, hint) in [
+        (
+            "[dependencies]\nr-base = '<4.6'",
+            "default",
+            &[("r-base", "<4.6")][..],
+            "replace-or-remove",
+            None,
+        ),
+        (
+            "[dependencies]\nr-base = '==4.5.3'",
+            "default",
+            &[("r-base", "==4.5.3")],
+            "relax-pin",
+            None,
+        ),
+        (
+            "[dependencies]\nforecast = '*'",
+            "default",
+            &[("forecast", "*")],
+            "replace-or-remove",
+            Some(
+                "PyPI has a package `forecast`: request `forecast` in `[pypi-dependencies]`, not from conda",
+            ),
+        ),
+        (
+            "[dependencies]\nforecast = '1.1.*'\nother = '*'",
+            "default",
+            &[("forecast", "1.1.*")],
+            "replace-or-remove",
+            Some(
+                "PyPI has a package `forecast`: request `forecast ==1.1.*` in `[pypi-dependencies]`, not from conda",
+            ),
+        ),
+        (
+            "[envs.fc.dependencies]\nforecast = '*'",
+            "fc",
+            &[("forecast", "*")],
+            "replace-or-remove",
+            Some(
+                "PyPI has a package `forecast`: request `forecast` in `[envs.fc.pypi-dependencies]`, not from conda",
+            ),
+        ),
+        // PyPI has no such form of the request.
+        (
+            "[dependencies]\nforecast = '>=1 py312_0'",
+            "default",
+            &[("forecast", ">=1 py312_0")],
+            "replace-or-remove",
+            None,
+        ),
+        (
+            "[dependencies]\nno-wheel = '*'",
+            "default",
+            &[("no-wheel", "*")],
+            "replace-or-remove",
+            None,
+        ),
+        (
+            "[dependencies]\nleft = '*'\nother = '*'\nright = '*'",
+            "default",
+            &[("left", "*"), ("right", "*")],
+            "named-environment",
+            Some(
+                "`left` solves alone: request it in an environment of its own, `[envs.<name>.dependencies]`",
+            ),
+        ),
+        // The search for a minimal chain fails.
+        (
+            "[dependencies]\nnew-only = '>=2'",
+            "default",
+            &[("new-only", ">=2")],
+            "replace-or-remove",
+            None,
+        ),
+        // The wheel needs the drop of `helper`.
+        (
+            "[dependencies]\nmoves-helper = '*'",
+            "default",
+            &[("moves-helper", "*")],
+            "replace-or-remove",
+            None,
+        ),
+    ] {
+        let run = project.solve(manifest);
+        assert_eq!(
+            run.code,
+            i32::from(EXIT_CONFLICT),
+            "{manifest}: {}",
+            run.stderr
+        );
+        let conflict = &run.doc["conflict"];
+        let mut chain: Vec<Value> = chain
+            .iter()
+            .map(|(name, specifier)| requirement(name, specifier, "project"))
+            .collect();
+        chain.push(requirement("r-base", "==4.6.2", "base.lock"));
+        assert_eq!(conflict["chain"], json!(chain), "{manifest}");
+        assert_eq!(conflict["root"]["environment"], environment, "{manifest}");
+        assert!(
+            text(&conflict["reason"]).ends_with(
+                "\nThe base has R 4.6.2 and packages for it. `solve` drops no package of the base for another version of R."
+            ),
+            "{manifest}: {}",
+            conflict["reason"]
+        );
+        assert_eq!(
+            text(&conflict["reason"])
+                .contains("the chain has each request of the project and is not minimal"),
+            manifest.contains("new-only"),
+            "{manifest}"
+        );
+        assert_eq!(conflict["suggestion"], suggestion, "{manifest}");
+        assert_eq!(conflict["hint"], json!(hint), "{manifest}");
+        assert!(!project.lock().exists(), "{manifest}");
+    }
+    // The ways out that the hints name.
+    for manifest in [
+        "[pypi-dependencies]\nforecast = '==1.1.*'",
+        "[envs.fc.pypi-dependencies]\nforecast = '*'",
+        "[dependencies]\nright = '*'\n[envs.new.dependencies]\nleft = '*'",
+    ] {
+        let run = project.solve(manifest);
+        assert_eq!(run.code, i32::from(EXIT_OK), "{manifest}: {}", run.stderr);
+        assert_eq!(run.doc["dropped"], json!([]), "{manifest}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_hint_names_the_python_package_of_the_record_that_conda_takes() {
+    let old_r = || vec!["python", "r-base <4.6"];
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("r-base", "4.5.3", "h0_0", vec![]),
+        ("r-base", "4.6.2", "h0_0", vec![]),
+        ("r-zoo", "1.0.0", "h0_0", vec!["r-base ==4.6.2"]),
+        ("another", "1.0.0", "h0_0", vec!["python"]),
+        ("renamed", "1.0.0", "h0_0", old_r()),
+        ("renamed", "2.0.0", "h0_0", old_r()),
+        ("program", "1.0.0", "h0_0", vec!["r-base <4.6"]),
+    ];
+    let wheels = ["new-name", "old-name", "program"].map(|name| (name, "3.0.0", &[][..]));
+    let project = LocalProject::new(
+        &channel,
+        &wheels,
+        &[
+            ("python", "3.12.16", "h0_0"),
+            ("r-base", "4.6.2", "h0_0"),
+            ("r-zoo", "1.0.0", "h0_0"),
+        ],
+        &[],
+        |repodata| {
+            for (version, name) in [("1.0.0", "old-name"), ("2.0.0", "new-name")] {
+                repodata["packages.conda"][format!("renamed-{version}-h0_0.conda")]["purls"] =
+                    json!([format!("pkg:pypi/{name}")]);
+            }
+        },
+    )
+    .await;
+    // Strict priority excludes this channel for `program`.
+    let other = project.tmp.path().join("other");
+    let python = CondaPkgSpec {
+        name: "program",
+        version: "2.0.0",
+        build: "h0_0",
+        subdir: "linux-64",
+        depends: vec!["python"],
+    };
+    write_conda_channel(&other, &[("linux-64", vec![python]), ("noarch", vec![])]);
+    let config = project.tmp.path().join("channels.toml");
+    let text = fs::read_to_string(&config).expect("read channels.toml");
+    let text = text.replacen("\"]", &format!("\", \"{}\"]", file_channel_url(&other)), 1);
+    fs::write(&config, text).expect("write channels.toml");
+
+    let hints = ["renamed", "program"].map(|request| {
+        let run = project.solve(&format!("[dependencies]\nanother = '*'\n{request} = '*'"));
+        assert_eq!(
+            run.code,
+            i32::from(EXIT_CONFLICT),
+            "{request}: {}",
+            run.stderr
+        );
+        run.doc["conflict"]["hint"].clone()
+    });
+    assert_eq!(
+        hints,
+        [
+            json!(
+                "PyPI has a package `new-name`: request `new-name` in `[pypi-dependencies]`, not from conda"
+            ),
+            json!(null),
+        ]
+    );
+}
+
+/// A base with `lib` 1 and 21 R packages that need `lib <3`.
+async fn drops_project() -> LocalProject {
+    const NAMES: [&str; 21] = [
+        "r-a", "r-b", "r-c", "r-d", "r-e", "r-f", "r-g", "r-h", "r-i", "r-j", "r-k", "r-l", "r-m",
+        "r-n", "r-o", "r-p", "r-q", "r-r", "r-s", "r-t", "r-u",
+    ];
+    let mut channel: Vec<CondaRow> = vec![
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("r-base", "4.6.2", "h0_0", vec![]),
+        ("lib", "1.0.0", "h0_0", vec![]),
+        ("lib", "2.0.0", "h0_0", vec![]),
+        ("lib", "3.0.0", "h0_0", vec![]),
+        ("atool", "1.0.0", "h0_0", vec!["lib ==2.0.0"]),
+        ("atool", "2.0.0", "h0_0", vec!["lib >=3"]),
+        ("new-lib", "1.0.0", "h0_0", vec!["python", "lib >=3"]),
+        ("r-new", "1.0.0", "h0_0", vec!["r-base", "lib >=3"]),
+        ("r-base", "4.6.2", "h1_1", vec!["lib >=3"]),
+        // `new-core` drops the R packages only because `aaa` stays.
+        ("aaa", "1.0.0", "h0_0", vec!["core <2"]),
+        ("aaa", "2.0.0", "h0_0", vec!["lib >=3"]),
+        ("core", "1.0.0", "h0_0", vec![]),
+        ("core", "2.0.0", "h0_0", vec![]),
+        ("new-core", "1.0.0", "h0_0", vec!["broken"]),
+        ("new-core", "2.0.0", "h0_0", vec!["core >=2"]),
+        ("broken", "1.0.0", "h0_0", vec![]),
+    ];
+    channel.extend(NAMES.map(|name| (name, "1.0.0", "h0_0", vec!["r-base ==4.6.2", "lib <3"])));
+    let mut base = vec![
+        ("aaa", "1.0.0", "h0_0"),
+        ("core", "1.0.0", "h0_0"),
+        ("lib", "1.0.0", "h0_0"),
+        ("python", "3.12.16", "h0_0"),
+        ("r-base", "4.6.2", "h0_0"),
+    ];
+    base.extend(NAMES.map(|name| (name, "1.0.0", "h0_0")));
+    LocalProject::new(
+        &channel,
+        &[("new-lib", "1.0.0", &[])],
+        &base,
+        &[],
+        |repodata| {
+            repodata["packages.conda"]["broken-1.0.0-h0_0.conda"]["depends"] = json!(7);
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_that_drops_many_r_packages_stops() {
+    let project = drops_project().await;
+    for (manifest, environment, name, specifier, hint) in [
+        // `atool` has no part in it, because `atool` alone solves with `lib` 2.
+        (
+            "[dependencies]\natool = '*'\nlib = '>=3'",
+            "default",
+            "lib",
+            ">=3",
+            Some("`lib >=3` solves in `tools`: request it in `[tools.dependencies]`"),
+        ),
+        (
+            "[dependencies]\nnew-lib = '*'",
+            "default",
+            "new-lib",
+            "*",
+            Some(
+                "PyPI has a package `new-lib`: request `new-lib` in `[pypi-dependencies]`, not from conda",
+            ),
+        ),
+        (
+            "[envs.x.dependencies]\nnew-lib = '*'",
+            "x",
+            "new-lib",
+            "*",
+            Some(
+                "PyPI has a package `new-lib`: request `new-lib` in `[envs.x.pypi-dependencies]`, not from conda",
+            ),
+        ),
+        ("[dependencies]\nr-new = '*'", "default", "r-new", "*", None),
+        (
+            "[dependencies]\nr-base = '>=4.6 h1_1'",
+            "default",
+            "r-base",
+            ">=4.6 h1_1",
+            None,
+        ),
+    ] {
+        let run = project.solve(manifest);
+        assert_eq!(
+            run.code,
+            i32::from(EXIT_CONFLICT),
+            "{manifest}: {}",
+            run.stderr
+        );
+        let conflict = &run.doc["conflict"];
+        assert_eq!(
+            conflict["chain"],
+            json!([
+                requirement(name, specifier, "project"),
+                requirement("r-a", "*", "base.lock")
+            ]),
+            "{manifest}"
+        );
+        assert_eq!(conflict["root"]["environment"], environment, "{manifest}");
+        let reason = text(&conflict["reason"]);
+        assert!(
+            reason.contains("\n`solve` drops at most 20 R packages of the base, and this project needs the drop of more. Among them are `r-a`, "),
+            "{manifest}: {reason}"
+        );
+        assert_eq!(conflict["suggestion"], "replace-or-remove", "{manifest}");
+        assert!(!reason.contains("--"), "{manifest}: {reason}");
+        assert_eq!(conflict["hint"], json!(hint), "{manifest}");
+        assert!(!project.lock().exists(), "{manifest}");
+    }
+    let run = project.solve("[dependencies]\natool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(run.doc["dropped"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_failed_query_of_the_explanation_keeps_the_kept_packages_in_the_chain() {
+    let project = drops_project().await;
+    let run = project.solve("[dependencies]\natool = '*'\nnew-core = '>=2'");
+    assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.stderr);
+    let conflict = &run.doc["conflict"];
+    let reason = text(&conflict["reason"]);
+    assert!(
+        reason.contains("the chain has each request of the project and is not minimal"),
+        "{reason}"
+    );
+    assert_eq!(
+        conflict["chain"],
+        json!([
+            requirement("atool", "*", "project"),
+            requirement("new-core", ">=2", "project"),
+            requirement("aaa", "*", "base.lock"),
+            requirement("r-a", "*", "base.lock"),
+        ])
+    );
+}
+
 /// A base whose wheels a conda request can replace.
 async fn replaced_project() -> LocalProject {
     let channel = [
