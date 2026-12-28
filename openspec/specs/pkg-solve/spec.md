@@ -59,7 +59,7 @@ When a single-process request in `project.toml` is unsatisfiable even after drop
 
 The conflict SHALL give:
 - `chain`: a minimal set of the project requirements of the failed environment and ecosystem that cannot solve together, sorted by name, each with the source `project`. When the final solve after Tier 2 fails, the chain can also hold kept catalog packages with the source `base.lock`. Minimal means that each proper subset solves when each requested package comes from the channel that the requests of the project select. A request of the chain can still fail in a project of its own.
-- `reason`: the derivation that the solver gives for that minimal set, as it gives it.
+- `reason`: the derivation that the solver gives for that minimal set, as it gives it. When the chain is one PyPI request, and a conda package of the same solve gives this Python package in a version that the request does not permit, a last line SHALL name the conda package and the version that this solve has, and SHALL say that no wheel replaces a conda package. The reason of a conda conflict SHALL have no such line.
 - `suggestion`: `relax-pin` when a requirement of the chain pins one exact version, else `replace-or-remove` when exactly one requirement of the chain has the source `project`, alone or with `base.lock` requirements, else `named-environment` when the chain holds two or more requirements, else null.
 - `hint`: one sentence that names a request and the section of `project.toml` for it, or null.
 
@@ -167,6 +167,24 @@ When the `tools` environment resolves an R package, the conflict SHALL name the 
 #### Scenario: A request that no version gives has no hint
 - **WHEN** the chain has only `core >=99`, which no version gives
 - **THEN** `hint` is null
+
+#### Scenario: The reason names the conda package that holds the version
+- **WHEN** the base has the conda package `conda-lib` 1.0.0, which gives the Python package `lib`, and `project.toml` requests `lib >=3` from PyPI
+- **THEN** the last line of `reason` names `conda-lib` and 1.0.0
+- **WHEN** no conda package gives the requested package
+- **THEN** `reason` has no such line
+
+#### Scenario: A conda request moves the package that holds the version
+- **WHEN** the base has `numpy` 2.1.0 from conda, and `project.toml` requests `numpy >=2.3` from conda and `numpy <2.2` from PyPI
+- **THEN** the last line of `reason` names the version that conda solved, and not 2.1.0
+
+#### Scenario: A conda conflict says nothing about wheels
+- **WHEN** `[dependencies]` and `[pypi-dependencies]` have the same request `numpy >=99`, which conda cannot satisfy
+- **THEN** the conflict is of conda, and `reason` does not name a wheel
+
+#### Scenario: The reason names the package of the platform that fails
+- **WHEN** the base has `conda-lib` 2.0.0 on `linux-64` and 1.0.0 on `linux-aarch64`, and `project.toml` requests `lib >=2` from PyPI
+- **THEN** the conflict is for `linux-aarch64`, and the last line of `reason` names 1.0.0
 
 ### Requirement: Regression of the scanpy, anndata, and numpy conflict
 `inflexa-pkg solve` SHALL solve, or explain before any download, the request that the old package store refused: a base catalog with `pandas 2.3.3` and `numpy 2.5.5`, and a plan that adds `scanpy`, `anndata 0.13.2`, `h5py`, `contourpy`, and `matplotlib`, where `anndata 0.13.2` needs `numpy ==2.5.2`. The tests SHALL use an offline PyPI fixture with the real versions, and SHALL assert on the `--json` result.
