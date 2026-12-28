@@ -7410,3 +7410,29 @@ fn a_removal_is_the_way_out_when_a_new_base_refuses_an_old_request() {
     activated(&world, "two", &["--remove", "torch", "--conda", "tiny"]);
     assert_eq!(default_archives(&world, "gen-2"), ["tiny-1.0-0.conda"]);
 }
+
+#[test]
+fn a_request_that_drops_many_r_packages_names_no_flag() {
+    let mut base = r_base();
+    base.push(pkg("geos", "1.0"));
+    base.extend(
+        ('a'..='u').map(|name| {
+            pkg(&format!("r-many-{name}"), "1.0").depends(&["r-base ==4.6.2", "geos <2"])
+        }),
+    );
+    let forge = [
+        pkg("geos", "2.0"),
+        for_our_r(pkg("r-new", "1.0").depends(&["geos >=2"])),
+    ];
+    let world = World::new(&base, &forge);
+    for requests in [
+        &["--conda", "r-new"][..],
+        &["--env", "x", "--conda", "r-new"],
+    ] {
+        let run = world.plan("no", requests);
+        assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+        let reason = run.doc["conflict"]["reason"].as_str().expect("reason");
+        assert!(reason.contains("drops at most 20 R packages"), "{reason}");
+        assert!(!reason.contains("--"), "{reason}");
+    }
+}
