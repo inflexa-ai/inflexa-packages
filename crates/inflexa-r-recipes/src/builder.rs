@@ -318,6 +318,7 @@ const R_LICENSE_FORMS: &[(&str, &str, &[&str])] = &[
     ("AGPL-3.0-only", "AGPL-3.0-only", &["AGPL-3"]),
     ("MIT", "MIT", &["MIT"]),
     ("MIT License", "MIT", &["MIT"]),
+    ("Apache License", "Apache-2.0", &["Apache-2.0"]),
     ("Apache License (>= 2.0)", "Apache-2.0", &["Apache-2.0"]),
     ("Apache License (>= 2)", "Apache-2.0", &["Apache-2.0"]),
     ("Apache License (== 2.0)", "Apache-2.0", &["Apache-2.0"]),
@@ -994,6 +995,11 @@ mod tests {
                 "Apache-2.0".to_string(),
                 vec![format!("{R_LICENSE_DIR}Apache-2.0"), "LICENSE".to_string()]
             )
+        );
+        assert_eq!(
+            mapped("Apache License", "stars"),
+            mapped("Apache License 2.0", "stars"),
+            "a versionless form lets the user select version 2.0"
         );
         assert_eq!(
             mapped("MPL-2.0 | file LICENSE", "data.table"),
