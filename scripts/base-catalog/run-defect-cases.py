@@ -551,7 +551,7 @@ def default_repack_cmd(
             'eval "$1"\n'
             "cd /\n"
             'mksquashfs /work/x "/out/${name}" -noappend -no-recovery -no-progress -quiet -exit-on-error '
-            "-comp zstd -Xcompression-level 1 -all-root -mkfs-time 0 -all-time 0 -no-xattrs\n"
+            "-comp zstd -Xcompression-level 1 -all-root -mkfs-time 0 -no-xattrs\n"
             "cd /out\n"
             'sha256sum "${name}" >"${name}.sha256"\n'
         ),

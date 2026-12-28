@@ -22,7 +22,9 @@
 #      on /opt/env and makes `/warm-cache`. Numba writes memory addresses into
 #      its entries, thus two runs give other bytes: `--warm-cache-from` takes
 #      `/warm-cache` of another image instead.
-#   4. `mksquashfs` packs the tree with fixed times, root ownership, and zstd.
+#   4. `pyc-times.py` lets each Python source with a `.pyc` file keep the time
+#      of its archive, and each other entry gets the time 0. `mksquashfs` packs
+#      the tree with these times, root ownership, and zstd.
 #
 # The network inputs are the conda archives and the wheels of the lockfile,
 # both checked against its sha256. `inflexa-pkg sbom --pkg-cache` reads the
@@ -219,9 +221,10 @@ print(json.dumps(manifest, indent=1, sort_keys=True))
 PY
     chmod 0644 /work/stage/manifest.json
 
+    python3 -I /catalog/pyc-times.py reset /work/stage
     mksquashfs /work/stage "/out/${NAME}" \
       -noappend -no-recovery -no-progress -quiet -exit-on-error \
-      -comp zstd -all-root -mkfs-time 0 -all-time 0 -no-xattrs
+      -comp zstd -all-root -mkfs-time 0 -no-xattrs
     cd /out
     sha256sum "${NAME}" >"${NAME}.sha256"
     sha256sum --check "${NAME}.sha256"

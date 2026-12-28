@@ -68,7 +68,7 @@ Keep these contracts identical across repositories.
 - `/warm-cache/numba-cache/` and `/warm-cache/matplotlib_config/`: proven warm caches, and `/warm-cache/record.json`, their record. A consumer copies the two directories to a writable directory of one analysis, and sets `NUMBA_CACHE_DIR` and `MPLCONFIGDIR` to the copies.
 - `/base.lock`, `/manifest.json`, and `/sbom.cdx.json`.
 
-`scripts/base-catalog/build.sh` makes the image from `pixi.lock`, and the same lockfile with the same `warm-cache/` gives the same bytes on each builder: one run of the builder image at fixed paths, `mksquashfs` with zstd, the time 0, and root as the owner of each file. `scripts/base-catalog/check.sh` mounts the image read-only with a loop device and runs `inflexa-pkg load-check` in `ghcr.io/inflexa-ai/runtime` with the two prefixes at their contract paths. It also replays each workload of `warm/` there.
+`scripts/base-catalog/build.sh` makes the image from `pixi.lock`, and the same lockfile with the same `warm-cache/` gives the same bytes on each builder: one run of the builder image at fixed paths, `mksquashfs` with zstd, and root as the owner of each file. Each entry has the time 0, but a Python source whose `.pyc` file holds a time keeps its time, because Python ignores the `.pyc` file of a source with another time. `scripts/base-catalog/check.sh` mounts the image read-only with a loop device and runs `inflexa-pkg load-check` in `ghcr.io/inflexa-ai/runtime` with the two prefixes at their contract paths. It also replays each workload of `warm/` there.
 
 ### Per-project storage layout
 

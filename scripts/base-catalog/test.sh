@@ -679,6 +679,7 @@ expect "publish.sh without arguments prints its usage" 2 "usage:" "${here}/publi
 expect "sha256-file.sh without arguments prints its usage" 2 "usage:" "${here}/sha256-file.sh"
 expect "host-run.sh without a command prints its usage" 2 "usage:" "${here}/host-run.sh"
 expect "check-links.py without arguments prints its usage" 2 "usage:" python3 -I "${here}/check-links.py"
+expect "pyc-times.py without arguments prints its usage" 2 "usage:" python3 -I "${here}/pyc-times.py"
 expect "run-defect-cases.py without arguments prints its usage" 2 "usage:" python3 -B -I "${here}/run-defect-cases.py"
 
 echo "== check-links.py unit tests (plain temp tree, no docker)"
@@ -1993,6 +1994,94 @@ cp "$(image a)" "${work}/othername/other-name.sqfs"
 cp "$(image a).sha256" "${work}/othername/other-name.sqfs.sha256"
 expect "an image without its contract name fails before the mount" 2 "must be named" check "${work}/othername/other-name.sqfs"
 
+echo "== the times of the image"
+# used_bytecode: the Python of the good image imports modules of its standard library.
+used_bytecode() {
+  local out stale used
+  out="$(docker run --rm --network none --mount "type=bind,source=${work}/base-tree/base-env,target=/opt/env,readonly" \
+    "${runtime}" /opt/env/bin/python3 -I -v -c 'import email.mime.text' 2>&1)" || return
+  stale="$(grep -c 'bytecode is stale' <<<"${out}")" || true
+  used="$(grep -c '^# .*\.pyc matches ' <<<"${out}")" || true
+  echo "stale: ${stale}, used: ${used}"
+  [[ "${stale}" -eq 0 && "${used}" -gt 0 ]]
+}
+expect "Python uses the .pyc files of its standard library" 0 "stale: 0," used_bytecode
+# other_times: an entry of the good image with another time than 0 is a source with a .pyc file.
+other_times() {
+  python3 -I - "${work}/base-tree" <<'TIMES'
+import glob, os, sys
+
+count = 0
+for folder, folders, files in os.walk(sys.argv[1]):
+    for path in (os.path.join(folder, name) for name in [".", *folders, *files]):
+        if int(os.lstat(path).st_mtime) == 0:
+            continue
+        module = glob.escape(os.path.basename(path).removesuffix(".py"))
+        if not glob.glob(os.path.join(glob.escape(folder), "__pycache__", f"{module}.cpython-*.pyc")):
+            sys.exit(f"{path} has a time")
+        count += 1
+print("only sources" if count else "no entry has a time")
+TIMES
+}
+expect "each other entry of the image has the time 0" 0 "only sources" other_times
+# archive_times: a tree with the forms of a .pyc file and of its source, as an archive can have them.
+archive_times() {
+  python3 -I - "$1" "${here}/pyc-times.py" <<'ARCHIVE'
+import os, pathlib, struct, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+cache = root / "pkg/__pycache__"
+cache.mkdir(parents=True)
+
+def source(name, time, *headers):
+    path = root / f"pkg/{name}.py"
+    path.write_text("a = 1\n")
+    os.utime(path, (time, time))
+    for tag, header in headers:
+        (cache / f"{name}.{tag}.pyc").write_bytes(header)
+
+def header(flags, time, size=6):
+    return struct.pack("<4xIII", flags, time, size)
+
+source("same", 100, ("cpython-312", header(0, 100)))
+source("rounded", 101, ("cpython-312", header(0, 100)))
+source("newer", 102, ("cpython-312", header(0, 100)))
+source("older", 99, ("cpython-312", header(0, 100)))
+source("flag", 100, ("cpython-312", header(2, 100)))
+source("two_pythons", 101, ("cpython-312", header(0, 100)), ("cpython-314t", header(0, 50)))
+source("size", 100, ("cpython-312", header(0, 100, 7)))
+source("hash", 100, ("cpython-312", header(3, 100)))
+source("short", 100, ("cpython-312", b""))
+source("none", 100)
+(cache / "none.cpython-312.pyc").symlink_to("same.cpython-312.pyc")
+(root / "pkg/link.py").symlink_to("none.py")
+(cache / "link.cpython-312.pyc").write_bytes(header(0, 100))
+(cache / "gone.cpython-312.pyc").write_bytes(header(0, 100))
+# The walk finds the hardlink without a .pyc file after the source.
+(root / "z").mkdir()
+os.link(root / "pkg/same.py", root / "z/same.py")
+
+subprocess.run([sys.executable, "-I", sys.argv[2], "reset", root], check=True, stdout=subprocess.DEVNULL)
+kept = {}
+for folder, folders, files in os.walk(root):
+    for path in (pathlib.Path(folder, name) for name in [*folders, *files]):
+        time = int(os.lstat(path).st_mtime)
+        if time:
+            kept[str(path.relative_to(root))] = time
+print(" ".join(f"{path}={time}" for path, time in sorted(kept.items())))
+subprocess.run([sys.executable, "-I", sys.argv[2], "check", root], check=True)
+ARCHIVE
+}
+expect "a source gets the time of a .pyc file only when its archive says that the file is up to date" 0 \
+  "pkg/flag.py=100 pkg/newer.py=102 pkg/older.py=99 pkg/rounded.py=100 pkg/same.py=100 pkg/two_pythons.py=100 z/same.py=100" \
+  archive_times "${work}/archive-times"
+touch --date=@101 "${work}/archive-times/pkg/rounded.py"
+expect "a check that finds a source one second after its .pyc file fails" 1 "lost its time: ${work}/archive-times/pkg/rounded.py" \
+  python3 -I "${here}/pyc-times.py" check "${work}/archive-times"
+mkdir -p "${work}/no-pyc"
+expect "a check that finds no .pyc file with a time fails" 1 "no source has a .pyc file with a time" \
+  python3 -I "${here}/pyc-times.py" check "${work}/no-pyc"
+
 echo "== the warm caches of the build"
 expect "the build prints a workload whose package is not in the catalog" 0 "absent-package: not run" \
   cat "${work}/a/build.log"
@@ -2342,6 +2431,12 @@ defect("pkg-cache symlinks inside /opt/env, /opt/tools, and /pkg-cache pass each
   ln -sfn "lib/libyaml-0.so.2" "${pkg}/ok-cache-rel"
   ln -sfn "dangling-rel-ok" "${pkg}/ok-dangling-rel"
 """, 0, "all base catalog checks passed")
+defect("a source of a prefix at the time 0 fails the check",
+       "touch --date=@0 base-env/lib/python3.12/os.py",
+       1, "a source with a .pyc file lost its time: /base/base-env/lib/python3.12/os.py")
+defect("a source of pkg-cache that no prefix has, at the time 0, fails the check",
+       "touch --date=@0 pkg-cache/python-3.12*/lib/python3.12/_sysconfigdata__linux*.py",
+       1, "a source with a .pyc file lost its time: /base/pkg-cache/python-3.12")
 defect("a prefix whose packages are copies fails",
        'find base-env -type f -links +1 -print0 | while IFS= read -r -d "" f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done',
        1, "not a hardlink into pkg-cache/")
