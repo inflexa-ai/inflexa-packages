@@ -4,8 +4,9 @@
 Fronts a real local MinIO instance and enforces invariants strictly harder than
 S3/R2 (never looser):
   1. Path-style addressing only (`/<bucket>/...`); rejects virtual-host Host headers.
-  2. Every `.conda` and `.source.tar.gz` `PUT` MUST carry `If-None-Match: *` (atomic write-once).
-  3. Every repodata `PUT` (`repodata.json`, `repodata.json.zst`) MUST carry either
+  2. Every `.conda` and `.source.tar.gz` `PUT` MUST carry `If-None-Match: *` (atomic write-once),
+     except the patch of the index, `noarch/patches/inflexa.conda`.
+  3. Every repodata `PUT` (`REPODATA_BASENAMES`) MUST carry either
      `If-None-Match: *` or a single strong quoted ETag in `If-Match` (`^"[^"]+"$`).
      A `PUT` of a CEP-16 shard or of the index of the shards is refused.
   4. Records every request (accepted or rejected) as JSONL to `--log-file`.
@@ -36,6 +37,7 @@ from pathlib import Path
 REPODATA_BASENAMES = {
     "repodata.json",
     "repodata.json.zst",
+    "repodata_from_packages.json",
 }
 SHARD_RE = re.compile(r"/(noarch|linux-64|linux-aarch64)/shards/")
 STRONG_ETAG_RE = re.compile(r'^"[^"]+"$')
@@ -60,7 +62,8 @@ def check_strict_rules(
 
     if method == "PUT":
         base = posixpath.basename(path_only)
-        if base.endswith((".conda", ".source.tar.gz")):
+        # Each publication with a new mark writes the patch of the index again.
+        if base.endswith((".conda", ".source.tar.gz")) and not path_only.endswith("/noarch/patches/inflexa.conda"):
             if (if_none_match or "").strip() != "*":
                 return f"missing required If-None-Match: * on write-once PUT ({path_only})"
         elif base == "repodata_shards.msgpack.zst" or SHARD_RE.search(path_only):

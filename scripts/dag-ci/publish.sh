@@ -74,6 +74,7 @@ usage: publish.sh <r2|s3-local> \
   --sources-dir <dir> \
   --sources-manifest <sha256>:<path> \
   --rattler-index <abs-path> \
+  --corrections <corrections.toml> \
   [--inflexa-catalog <abs-path>] \
   [--channel <url-or-file://dir>] \
   [--reproducibility-out <path>] \
@@ -81,8 +82,8 @@ usage: publish.sh <r2|s3-local> \
   [--plan <plan.json>] \
   [--prefix <test-prefix>]
 
-`dry-run` does each check and prints each object that a publication writes. It needs no credentials
-and no --rattler-index.
+`dry-run` does each check and prints each source, the note, and each package that a publication writes. It
+needs no credentials, no --rattler-index, and no --corrections.
 EOF
   exit 2
 }
@@ -104,6 +105,7 @@ sources_manifest=""
 rattler_index_bin=""
 inflexa_catalog_arg=""
 channel_url=""
+corrections=""
 repro_out=""
 effective_manifest_out=""
 plan_json=""
@@ -120,6 +122,7 @@ while [[ $# -gt 0 ]]; do
     --rattler-index) rattler_index_bin="${2:-}"; shift 2 ;;
     --inflexa-catalog) inflexa_catalog_arg="${2:-}"; shift 2 ;;
     --channel) channel_url="${2:-}"; shift 2 ;;
+    --corrections) corrections="${2:-}"; shift 2 ;;
     --reproducibility-out) repro_out="${2:-}"; shift 2 ;;
     --effective-manifest-out) effective_manifest_out="${2:-}"; shift 2 ;;
     --plan) plan_json="${2:-}"; shift 2 ;;
@@ -179,6 +182,10 @@ fi
 if [[ "${publish_mode}" != "dry-run" ]]; then
   if [[ -z "${rattler_index_bin}" || "${rattler_index_bin}" != /* || ! -f "${rattler_index_bin}" || ! -x "${rattler_index_bin}" ]]; then
     echo "error: --rattler-index must be an absolute path to an executable binary" >&2
+    exit 1
+  fi
+  if [[ ! -f "${corrections}" ]]; then
+    echo "error: --corrections must be the file corrections.toml" >&2
     exit 1
   fi
 
@@ -288,7 +295,7 @@ awk -F'\t' -v OFS='\t' -v root="${key_root}" '{ $3 = root $3; print }' "${source
 awk -F'\t' -v OFS='\t' -v root="${key_root}" '{ $3 = root $3; print }' "${archives_list}" > "${package_uploads}"
 
 if [[ "${publish_mode}" == "dry-run" ]]; then
-  echo "publish.sh: dry run, zero writes performed. A publication writes these objects, and then the index:"
+  echo "publish.sh: dry run, zero writes performed. A publication writes these objects, and then the index and each new mark:"
   cut -f 3 "${source_uploads}"
   echo "${key_root}README.txt"
   cut -f 3 "${package_uploads}"
@@ -368,12 +375,19 @@ index_channel s3-check
 # source is up before the first package.
 echo "publish.sh: uploading the source of each archive"
 upload_all "${source_uploads}"
-readme_status="$(put_object "${CHANNEL_README}" "$(sha256_of "${CHANNEL_README}")" "${key_root}README.txt" \
-  --header "Content-Type: text/plain; charset=utf-8")"
-if [[ "${readme_status}" != "200" ]]; then
-  echo "error: the upload of ${key_root}README.txt failed (HTTP ${readme_status})" >&2
-  exit 1
-fi
+
+# put_again <file> <path in the channel> <curl arguments>...: write an object that is not write-once.
+put_again() {
+  local file="$1" key="${key_root}$2" status
+  shift 2
+  status="$(put_object "${file}" "$(sha256_of "${file}")" "${key}" "$@")"
+  if [[ "${status}" != "200" ]]; then
+    echo "error: the upload of ${key} failed (HTTP ${status})" >&2
+    exit 1
+  fi
+}
+readonly TEXT=(--header "Content-Type: text/plain; charset=utf-8")
+put_again "${CHANNEL_README}" README.txt "${TEXT[@]}"
 
 package_count="$(wc -l < "${package_uploads}" | tr -d ' ')"
 echo "publish.sh: uploading ${package_count} verified .conda archive(s) (mode=${publish_mode})"
@@ -383,6 +397,30 @@ upload_all "${package_uploads}"
 # repodata.json. Each publication writes the complete index, also without a new package, to repair it.
 # NEVER pass --disable-precondition-checks: each write needs the ETag that the run read.
 index_channel s3-uri
+
+# The marks come from the index in the store, because the public address can give an old one. A row marks a build only
+# when this index has its correction.
+for subdir in noarch linux-64 linux-aarch64; do
+  mkdir -p -- "${tmp_dir}/index/${subdir}"
+  status="$(curl --config "${PUBLISH_CURL_CONFIG}" --output "${tmp_dir}/index/${subdir}/repodata.json" \
+    --write-out '%{http_code}' "${PUBLISH_BUCKET_URL}/${key_root}${subdir}/repodata.json")" || status="000"
+  if [[ "${status}" != "200" ]]; then
+    echo "error: the download of ${key_root}${subdir}/repodata.json failed (HTTP ${status})" >&2
+    exit 1
+  fi
+done
+marks="${tmp_dir}/marks"
+"${inflexa_catalog_bin}" mark-defects --index-dir "${tmp_dir}/index" --corrections "${corrections}" --out "${marks}"
+
+if compgen -G "${marks}/*/*.defective.txt" >/dev/null; then
+  # The reason comes before the mark, because Cloudflare keeps the answer for an absent file.
+  for file in "${marks}"/*/*.defective.txt; do
+    echo "publish.sh: marking ${file#"${marks}/"}"
+    put_again "${file}" "${file#"${marks}/"}" "${TEXT[@]}"
+  done
+  put_again "${marks}/noarch/patches/inflexa.conda" noarch/patches/inflexa.conda
+  index_channel s3-uri
+fi
 
 advice=""
 echo "publish.sh: publication complete (mode=${publish_mode}, archives=${package_count})"

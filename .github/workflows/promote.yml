@@ -137,6 +137,7 @@ jobs:
             --manifest "${MANIFEST_SHA256}:${tested}/manifest.sha256" \
             --sources-dir "${tested}/sources" \
             --sources-manifest "${SOURCES_MANIFEST_SHA256}:${tested}/manifest-sources.sha256" \
+            --corrections corrections.toml \
             --inflexa-catalog "${RUNNER_TEMP}/bin/inflexa-catalog" \
             --rattler-index "${RUNNER_TEMP}/publish-tools/.pixi/envs/default/bin/rattler-index"
 
