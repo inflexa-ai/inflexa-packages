@@ -14,8 +14,9 @@
 # programs. Thus `check.sh` stops at its start when one of its tools resolves
 # inside /opt/env on the host, and each container of the check has the PATH of
 # the stage. `load-check` runs in the `runtime` image on purpose: that image is
-# the trust root. The replay of the warm caches is the one exception: only the
-# Python of the prefix can load an entry, and it prints the result.
+# the trust root. Two checks are exceptions, and the program must print its
+# result: only the Python of the prefix can load an entry of the warm caches,
+# and only it knows if a source compiles for it.
 #
 # The host touches no path of the image: no read, no write, no bind mount of
 # a path of the image without the lstat of its source before it, no blocking
@@ -478,11 +479,35 @@ check_modes() {
 }
 
 check_pyc_times() {
-  local name="no source with a .pyc file has lost its time" out rc=0
+  local name="Python checks each .pyc file against its source, and no source has lost its time" out rc=0
   out="$(docker run --rm --user 1000:1000 --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
     --mount "type=bind,source=${mountpoint},target=/base,readonly" \
     --mount "type=bind,source=${here},target=/catalog,readonly" \
     "${builder}" /usr/bin/python3 -I /catalog/pyc-times.py check /base 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 && -z "${out}" ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "the check exited ${rc}: $(tr '\n' ';' <<<"${out}")"
+  fi
+}
+
+check_pyc_files() {
+  local name="each source of a package that compiles has a .pyc file of its content" out rc=0
+  # shellcheck disable=SC2016 # The shell of the container expands it.
+  out="$(docker run --rm --user 1000:1000 --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
+    --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
+    --mount "type=bind,source=${mountpoint}/base-tools,target=/opt/tools,readonly" \
+    --mount "type=bind,source=${here},target=/catalog,readonly" "${runtime}" bash -c '
+      for prefix in /opt/env /opt/tools; do
+        [[ "${prefix}" == /opt/env || -e "${prefix}/bin/python3" ]] || continue
+        rc=0
+        result="$("${prefix}/bin/python3" -I -S -B /catalog/compile-pyc.py check "${prefix}" 2>&1)" || rc=$?
+        if [[ "${rc}" -ne 0 || ! "${result}" =~ ^compile-pyc:\ [1-9][0-9]*\ sources\ of\ "${prefix}"\ ok$ ]]; then
+          echo "the Python of ${prefix} exited ${rc}: ${result}"
+          exit 1
+        fi
+      done
+    ' 2>&1)" || rc=$?
   if [[ "${rc}" -eq 0 && -z "${out}" ]]; then
     pass "${name}"
   else
@@ -571,6 +596,7 @@ check_manifest
 check_links
 check_readable
 check_pyc_times
+check_pyc_files
 check_load_check
 check_warm_cache
 

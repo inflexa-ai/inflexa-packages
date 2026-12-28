@@ -12,7 +12,8 @@
 #   1. `pixi install --skip` each PyPI package gives the unpacked conda
 #      packages of `/pkg-cache`. Each wheel is downloaded over HTTPS, checked
 #      against the sha256 of the lockfile, and unpacked into
-#      `/pkg-cache/wheels/<wheel>/`.
+#      `/pkg-cache/wheels/<wheel>/`. A wheel and a `noarch` conda package bring no
+#      `.pyc` files, thus `compile-pyc.py` makes them beside the sources.
 #   2. `inflexa-pkg materialize` runs at the contract paths `/opt/env` and
 #      `/opt/tools`, because conda packages embed the prefix path. The cache
 #      and the prefixes are on one filesystem, thus `materialize` links with
@@ -149,6 +150,13 @@ docker run --rm \
     xargs -r -P 8 -d "\n" -n 1 bash -euo pipefail -c "fetch_wheel \"\$0\"" </work/wheels.list
     # `unzip` keeps the modes of a wheel, and in some wheels only the owner can read the files.
     chmod -R a+rX /pkg-cache/wheels
+
+    # The unpacked Python runs before a prefix exists. `-B`: it writes no .pyc file of its own library.
+    # A process gets the same packages in the same order in each build, also with another count of CPUs.
+    python="$(python3 -I /catalog/lock-packages.py --lock "${lock}" --environment default --platform "${PLATFORM}" |
+      awk -F"\t" "\$1 == \"conda\" && \$2 == \"python\" { print \$6 }")"
+    find /pkg-cache /pkg-cache/wheels -mindepth 1 -maxdepth 1 -type d ! -path /pkg-cache/wheels -print0 | LC_ALL=C sort -z |
+      xargs -0 -P "$(nproc)" -n 8 "/pkg-cache/${python}/bin/python3" -I -S -B /catalog/compile-pyc.py make
 
     cp "${lock}" /work/stage/base.lock
     inflexa-pkg sbom --lockfile "${lock}" --platform "${PLATFORM}" \
