@@ -68,9 +68,10 @@ jq -r --arg channel "${channel}" '"[feature.inflexa]",
   (.packages[]
     | "\"r-\(.name | ascii_downcase)\" = { version = \"==\(.version | gsub("-"; "_"))\", channel = \"\($channel)\" }")' \
   "${r_lock}" >>"${out}/work/pixi.toml"
-# Do not write the channel into the list of channels of this lock: pixi then keeps the archives of
-# the public channel for the same versions, and the suite tests them in place of the channel.
-cp -- "${root}/pixi.lock" "${out}/work/pixi.lock"
+# pixi keeps an archive of the lock while its version is correct. Thus the lock must not name an archive of
+# the channel: the suite then tests an old build in place of its correction. For the same reason, do not
+# write a channel into the list of channels of this lock.
+awk -v row="      - conda: ${channel%/}/" 'index($0, row) != 1' "${root}/pixi.lock" >"${out}/work/pixi.lock"
 
 readonly locked=(docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL
   --security-opt no-new-privileges -e HOME=/tmp)

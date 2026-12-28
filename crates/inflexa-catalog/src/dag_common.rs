@@ -88,6 +88,7 @@ pub struct ParsedRecipeHeader {
     pub version: String,
     pub version_key: Version,
     pub noarch: bool,
+    pub build_number: u64,
     pub deps: BTreeSet<String>,
     pub run_constraints: Vec<String>,
     pub context: BTreeMap<String, String>,
@@ -188,6 +189,15 @@ pub fn parse_recipe_header(
     }
     let version_key = parse_conda_version(&version)?;
 
+    let build_number = match doc_map.get("build").and_then(|build| build.get("number")) {
+        None => 0,
+        Some(number) => number.as_u64().ok_or_else(|| {
+            CatalogError::Dag(format!(
+                "recipe {source_label} has a build number that is not a whole number"
+            ))
+        })?,
+    };
+
     let is_noarch = match doc_map.get(yaml_serde::Value::String("build".to_string())) {
         None | Some(yaml_serde::Value::Null) => false,
         Some(yaml_serde::Value::Mapping(build_map)) => {
@@ -222,6 +232,7 @@ pub fn parse_recipe_header(
         version,
         version_key,
         noarch: is_noarch,
+        build_number,
         deps,
         run_constraints,
         context,

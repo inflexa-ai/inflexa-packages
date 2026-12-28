@@ -12,8 +12,9 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `pixi.toml` and `pixi.lock`: human-edited workspace manifest and multi-arch lockfile (`linux-64` and `linux-aarch64`) for the `default` (`/opt/env`) and `tools` (`/opt/tools`) environments.
 - `r-sources.toml`: upstream CRAN, Bioconductor `3.24`, pinned GitHub, and pinned git R package inputs for `inflexa-r-recipes`.
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
+- `corrections.toml`: the build number of each public package that got a correction with the same version, with the reason.
 - `python-recipes/`: one recipe for each Python package that has no Linux wheel and no usable conda-forge package.
-- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), `pixi.lock` rules (`check-lock`), the packages of our channel in `pixi.toml` (`channel-packages`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
+- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), the build numbers of the corrections (`check-corrections`), `pixi.lock` rules (`check-lock`), the packages of our channel in `pixi.toml` (`channel-packages`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `warm/`: one script `<package>.py` for each package whose first calls the base catalog image must prove. The script makes the calls of a first analysis, and the image holds the Numba and Matplotlib caches that they make.
@@ -234,7 +235,7 @@ With `--lock`, each package of the catalog keeps its version and gets no recipe.
 
 In the lock, `published` pins the archive of conda-forge or bioconda whose recipe gives the system packages, the build script, and the patches of a compiled package. For a compiled package that has no row, the generator takes the newest published recipe. If there is no published recipe that it can use, it translates the `SystemRequirements` field.
 
-`--channel` skips a package whose name and version the channel has. If a channel subdir returns HTTP 404, the generator uses an empty subdir. If a dependency is in no index and no source, the generator fails with exit code `2` and names the dependency and the packages that need it. For a large closure, set `GITHUB_TOKEN` to prevent the anonymous rate limit of the GitHub API. Use a fine-grained token with read-only access to public repositories only. The generator sends the token to `https://api.github.com` only, but the `Remotes:` field of an upstream `DESCRIPTION` selects the repositories that it reads. Run `inflexa-r-recipes --help` to list the exit codes.
+`--channel` skips a package whose name and version the channel has. With `--corrections corrections.toml`, a package gets the build number of its row, or 0 without a row, and `--channel` skips it only when the channel has this number. If the channel has a higher number, the generator stops. If a channel subdir returns HTTP 404, the generator uses an empty subdir. If a dependency is in no index and no source, the generator fails with exit code `2` and names the dependency and the packages that need it. For a large closure, set `GITHUB_TOKEN` to prevent the anonymous rate limit of the GitHub API. Use a fine-grained token with read-only access to public repositories only. The generator sends the token to `https://api.github.com` only, but the `Remotes:` field of an upstream `DESCRIPTION` selects the repositories that it reads. Run `inflexa-r-recipes --help` to list the exit codes.
 
 ## Add or update an R package
 
@@ -259,7 +260,7 @@ A new row can bring a build script, patches, and other files that the build runs
 
 ## Add or update a Python package of the channel
 
-A Python package gets a recipe in `python-recipes/<name>/recipe.yaml` only when PyPI has no wheel for one of the two platforms, and `conda-forge` has no build for the Python and the R of the catalog. To update a package, change the version, the URL, and the SHA-256 of its recipe. The next run of `packages.yml` builds and publishes each recipe whose version the channel does not have.
+A Python package gets a recipe in `python-recipes/<name>/recipe.yaml` only when PyPI has no wheel for one of the two platforms, and `conda-forge` has no build for the Python and the R of the catalog. To update a package, change the version, the URL, and the SHA-256 of its recipe. The next run of `packages.yml` builds and publishes each recipe whose version the channel does not have. A correction with the same version needs a new build number ("Correct a public package").
 
 - The source is the `.tar.gz` archive of PyPI, because the channel publishes it next to the package.
 - The recipe is not `noarch`. The package is for the Python version of the catalog.
@@ -411,7 +412,7 @@ scripts/dag-ci/test.sh \
   --inflexa-catalog-bin /abs/path/to/inflexa-catalog
 ```
 
-- `inflexa-catalog dag-plan` compares generated recipes against target channel repodata only, places `noarch` on `linux-64` only, and fails on cycles or lockfile mismatches. `packages.yml` runs `generate` with `--channel`, thus a published package gets no recipe. `--r-lock r-lock.json` gives `dag-plan` the dependencies of these packages for the build order, and `dag-plan` fails when the channel does not have one of them.
+- `inflexa-catalog dag-plan` compares generated recipes against target channel repodata only, places `noarch` on `linux-64` only, and fails on cycles or lockfile mismatches. It builds a version that the channel has only when the recipe has a higher build number, and fails when the recipe has a lower one. `packages.yml` runs `generate` with `--channel`, thus a published package gets no recipe. `--r-lock r-lock.json` gives `dag-plan` the dependencies of these packages for the build order, and `dag-plan` fails when the channel does not have one of them.
 - `scripts/dag-ci/precheck.sh` solves each planned recipe on `linux-64` and `linux-aarch64` without a compiler, and reports each failure in one run.
 - `scripts/dag-ci/build.sh` compiles absent recipes in topological waves inside one ephemeral `provisioner` container per recipe with a read-only archive cache. It validates outputs through `inflexa-pkg extract` and reports a reproducibility finding without overwrite when an archive already exists with a different `sha256`. `linux-aarch64` does a SHA-256 check of each `noarch` handoff archive before it builds.
 - `scripts/dag-ci/gate.sh` unpacks caches through `inflexa-pkg extract`. It runs `materialize`, `check-links.py`, `elf-audit`, `load-check`, and `compare-ldd.py` inside offline `runtime`. The two checks accept only the rows of `--exceptions`, and one run shows the failures of all checks. It makes sure that `mode == "symlink"` and `copied_executable_bytes * 10 <= prefix_bytes` from JSON fields only.
@@ -450,12 +451,37 @@ If the step `Compare the public index with the tested packages` fails, the packa
 
 Publish the next packages into the same test prefix, and do not delete it. `packages.yml` builds only the packages that are absent there. A new prefix gets a new build of each package, and `promote.yml` refuses it, because production has these packages with other bytes.
 
+### Correct a public package
+
+A public file never changes, and nobody deletes it. A correction with the same upstream version is a new file with a higher build number, beside the old one. A solve without a base image and without a lock file takes the highest build number, if its dependencies solve. A lock file that has the old build installs the old build.
+
+1. Correct the recipe, for example with a patch in `override_for` of `inflexa-r-recipes`. The source archive must stay the same, because `promote.sh` takes one source for one name and version. For a package of a git repository, an update of the `tar` or `zlib-rs` crate changes this archive too. Then `promote.sh` stops, also for a new commit with the same version. Remove the correction from the test prefix ("Remove a package from the test prefix"). Then build it with the versions of these crates that made the first archive, or wait for a new version of the package.
+2. Add a row to `corrections.toml`, or raise the number of its row:
+
+   ```toml
+   [[correction]]
+   package = "r-example"
+   version = "1.2.3"
+   build = 1
+   reason = "example() stopped with an error on linux-64"
+   dependents = ["r-other"]
+   ```
+
+3. For a package of `python-recipes/`, write the same number into `number` of its `recipe.yaml`.
+4. Run `cargo run --locked -p inflexa-catalog -- check-corrections`. If other R packages compile the code of this package (`LinkingTo`), the command names them, because each of them has a copy of the old code. Name in `dependents` the ones that must build again, and add a row for each one, or raise the number of its row. If the others can stay, tell the reason in `reason`, and leave them out. `dependents = []` means that none builds again. Do this again for each later correction, because the command does not know the numbers of the channel. The command also does not see a package that keeps an object of this package from its own installation, for example a class or a function.
+5. After the merge, publish into the same test prefix, and promote it ("Publish the packages that passed the tests"). `packages.yml` builds only the packages with a new number.
+6. Take the correction into the base image: update `pixi.lock` with `pixi update <name> <name>`, with each package that got a new number, also the ones of `dependents`. `pixi lock` keeps the old builds, and `pixi update` keeps the old build of each package that it does not name. On macOS, use the container of "Update the catalog and lockfile".
+
+When the package gets a new version, delete its row, and its name in `dependents` of each other row: the build number of a new version starts at 0. `check-corrections` stops on a row whose version the catalog does not have. The test suite of a pull request runs the same check.
+
+Do not lower a number that is public, and do not delete its row. The next run of `packages.yml` then stops, because the channel has a higher number. The base image and the lock file of a project keep the build that they have, until a new base image or a new solve replaces it.
+
 ### Remove a package from the test prefix
 
 `promote.yml` publishes each package of the test prefix. If one is defective, remove it before the promotion.
 
 1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before step 5.
-2. Look for the package in the production channel ("Before you delete a package"). If an index of production names it, do not remove it from the test prefix: a corrected package needs a new version. If no index names it, but a stopped promotion left `<subdir>/<file>.conda` in the bucket, delete it there too, then its `.source.tar.gz`.
+2. Look for the package in the production channel ("Before you delete a package"). If an index of production names it, do not remove it from the test prefix: the corrected package needs a new build number ("Correct a public package"). If no index names it, but a stopped promotion left `<subdir>/<file>.conda` in the bucket, delete it there too, then its `.source.tar.gz`.
 3. Correct the recipe on `main`.
 4. Delete `<test prefix>/<subdir>/<file>.conda` in the bucket, then its `.source.tar.gz`. Do this for each platform. Then purge the URL of each deleted object in the cache of Cloudflare. Without this, the public address can give the old files for hours, and the corrected package has the same file name.
 5. Dispatch `packages.yml` into the test prefix. When this run is at its end, dispatch it again. The plan reads `repodata.json` and not the bucket. Thus the first run does not build a package that this index still names, and the second run builds it.
@@ -495,7 +521,7 @@ If the channel is a test prefix, and production has no packages yet, use a new t
 If the object is a package, `<key>.conda`, its source is in the channel too. Do these steps:
 
 1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before the last step.
-2. Look for the package in the two indexes of the channel ("Before you delete a package"). If one of them names it, a person can have the package. Do not delete it. The publication needs the files of the run that published it, or a new version of the package.
+2. Look for the package in the two indexes of the channel ("Before you delete a package"). If one of them names it, a person can have the package. Do not delete it. The publication needs the files of the run that published it, a new build number ("Correct a public package"), or a new version of the package.
 3. If neither of them names it, no person can have the package. Delete `<key>.conda` in the bucket, then `<key>.source.tar.gz`.
 4. The error names only the first objects, and a stopped run can leave many. Do steps 2 and 3 for each `.conda` object of the channel in the bucket that is in neither index. If only one index of production names a package, dispatch `channel-index.yml` now, and not before: it makes each package of the bucket public. Then start the publication again.
 

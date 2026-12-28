@@ -673,10 +673,13 @@ pub async fn channel_versions(
                 {
                     let name = record.name.as_normalized().to_string();
                     if names.contains(&name) {
-                        out.0
+                        let highest = out
+                            .0
                             .entry(subdir.to_string())
                             .or_default()
-                            .insert((name, record.version.version().clone()));
+                            .entry((name, record.version.version().clone()))
+                            .or_default();
+                        *highest = record.build_number.max(*highest);
                     }
                 }
             }
@@ -687,19 +690,35 @@ pub async fn channel_versions(
     Ok(out)
 }
 
-/// The `(name, version)` pairs of each subdir of a channel. The versions are
-/// values: `5.6` and `5_6` are one version.
+/// The highest build number of each `(name, version)` pair in each subdir of a
+/// channel. The versions are values: `5.6` and `5_6` are one version.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ChannelVersions(BTreeMap<String, BTreeSet<(String, Version)>>);
+pub struct ChannelVersions(BTreeMap<String, BTreeMap<(String, Version), u64>>);
 
 impl ChannelVersions {
     /// A package exists when its version is in `noarch`, or in each of the
     /// two Linux architectures: an architecture recipe that the channel built
     /// for one architecture only is still generated.
-    pub fn has(&self, name: &str, version: &Version) -> bool {
+    ///
+    /// The number is the one of `noarch`, or the lower one of the two
+    /// architectures, whichever is higher.
+    pub fn build_number(&self, name: &str, version: &Version) -> Option<u64> {
+        let of = |subdir| self.build_number_in(subdir, name, version);
+        let compiled = of("linux-64").zip(of("linux-aarch64"));
+        of("noarch").max(compiled.map(|(x64, arm64)| x64.min(arm64)))
+    }
+
+    /// The highest build number that one of the subdirs has.
+    pub fn highest_build_number(&self, name: &str, version: &Version) -> Option<u64> {
+        let subdirs = self.0.keys();
+        subdirs
+            .filter_map(|subdir| self.build_number_in(subdir, name, version))
+            .max()
+    }
+
+    fn build_number_in(&self, subdir: &str, name: &str, version: &Version) -> Option<u64> {
         let pair = (name.to_string(), version.clone());
-        let has_in = |subdir: &str| self.0.get(subdir).is_some_and(|set| set.contains(&pair));
-        has_in("noarch") || (has_in("linux-64") && has_in("linux-aarch64"))
+        self.0.get(subdir)?.get(&pair).copied()
     }
 }
 
@@ -797,10 +816,13 @@ mod tests {
             .expect("reads the channel");
         let version = |text: &str| Version::from_str(text).expect("a version");
         assert!(
-            versions.has("r-alpha", &version("1.0")),
+            versions.build_number("r-alpha", &version("1.0")) == Some(0),
             "noarch is enough: {versions:?}"
         );
-        assert!(!versions.has("r-beta", &version("2.0")), "{versions:?}");
+        assert!(
+            versions.build_number("r-beta", &version("2.0")).is_none(),
+            "{versions:?}"
+        );
 
         let too_small = read_file_bounded(
             &Url::from_file_path(dir.path().join("noarch/repodata.json")).expect("a file URL"),

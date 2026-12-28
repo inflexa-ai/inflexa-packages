@@ -29,6 +29,7 @@ fn request() -> GenerateRequest {
         bioc_roots: Vec::new(),
         github_roots: Vec::new(),
         channel: None,
+        corrections_path: None,
         out_dir: out_dir(),
     }
 }
@@ -975,16 +976,23 @@ const CHANNEL: &str = "https://packages.example.test";
 /// Make a channel with `version` of each package in its subdirs: at `dir` for `dag-plan`, and at
 /// `CHANNEL` for `generate`.
 fn write_channel(fake: &mut FakeFetch, dir: &Path, version: &str, packages: &[(&str, &[&str])]) {
+    let builds: Vec<(&str, &str, u64)> = packages
+        .iter()
+        .flat_map(|(name, subdirs)| subdirs.iter().map(|subdir| (*name, *subdir, 0)))
+        .collect();
+    write_builds(fake, dir, version, &builds);
+}
+
+/// `write_channel` with `(name, subdir, build number)` for each archive.
+fn write_builds(fake: &mut FakeFetch, dir: &Path, version: &str, builds: &[(&str, &str, u64)]) {
     for subdir in ["noarch", "linux-64", "linux-aarch64"] {
         let mut records = serde_json::Map::new();
-        for (name, subdirs) in packages {
-            if subdirs.contains(&subdir) {
-                let record = serde_json::json!({
-                    "name": name, "version": version, "build": "r46_0", "build_number": 0,
-                    "depends": [], "subdir": subdir, "sha256": "0".repeat(64)
-                });
-                records.insert(format!("{name}-{version}-r46_0.conda"), record);
-            }
+        for (name, _, number) in builds.iter().filter(|(_, of, _)| *of == subdir) {
+            let record = serde_json::json!({
+                "name": name, "version": version, "build": format!("r46_{number}"),
+                "build_number": number, "depends": [], "subdir": subdir, "sha256": "0".repeat(64)
+            });
+            records.insert(format!("{name}-{version}-r46_{number}.conda"), record);
         }
         let repodata = serde_json::json!({
             "info": {"subdir": subdir}, "packages": {}, "packages.conda": records,
@@ -1131,6 +1139,132 @@ async fn a_published_version_keeps_its_kind() {
         .await
         .expect("plan");
     assert!(!plan.has_work, "{:?}", plan.targets);
+}
+
+/// Spec: "Only the corrected package builds again" and "A build number that goes down". The channel
+/// has each other package of the lock. `dag-plan` gets the output of `generate`, as in `packages.yml`.
+#[tokio::test]
+async fn a_correction_builds_only_its_package_beside_the_published_one() {
+    const X64: &str = "linux-64";
+    const ARM64: &str = "linux-aarch64";
+    /// `(version, build number)` of `r-rlow`.
+    type Rows<'a> = Option<&'a [(&'a str, u64)]>;
+    /// `(subdir, build number)` of `r-rlow` in the channel.
+    type Builds<'a> = &'a [(&'a str, u64)];
+    /// The targets that build `r-rlow`, or the end of the error.
+    type Expected<'a> = Result<&'a [&'a str], &'a str>;
+    const BOTH: &[&str] = &[X64, ARM64];
+    let row: Rows<'_> = Some(&[("1.0-2", 1)]);
+    let first: Builds<'_> = &[(X64, 0), (ARM64, 0)];
+    let cases: &[(&str, Rows<'_>, Builds<'_>, Expected<'_>)] = &[
+        ("published", row, first, Ok(BOTH)),
+        ("conda-version", Some(&[("1.0_2", 1)]), first, Ok(BOTH)),
+        ("not-published", row, &[], Ok(BOTH)),
+        (
+            "second",
+            Some(&[("1.0-2", 2)]),
+            &[(X64, 0), (X64, 1), (ARM64, 0), (ARM64, 1)],
+            Ok(BOTH),
+        ),
+        (
+            "corrected-on-one",
+            row,
+            &[(X64, 0), (X64, 1), (ARM64, 0)],
+            Ok(&[ARM64]),
+        ),
+        // The highest number is not the last one of the index.
+        (
+            "corrected",
+            Some(&[("1.0-2", 10)]),
+            &[(X64, 10), (X64, 9), (ARM64, 10), (ARM64, 9)],
+            Ok(&[]),
+        ),
+        ("no-row", Some(&[]), first, Ok(&[])),
+        ("other-version", Some(&[("0.9", 1)]), first, Ok(&[])),
+        (
+            "lower",
+            row,
+            &[(X64, 2), (ARM64, 2)],
+            Err("corrections.toml gives 1, and the channel has 2"),
+        ),
+        (
+            "row-is-gone",
+            Some(&[]),
+            &[(X64, 0), (X64, 1), (ARM64, 0)],
+            Err("corrections.toml gives 0, and the channel has 1"),
+        ),
+        // A run without `corrections.toml`.
+        ("no-file", None, &[(X64, 0), (X64, 1), (ARM64, 1)], Ok(&[])),
+    ];
+    let mut fake = chain_index();
+    let (sources_path, lock_path) = lock_chain(&fake).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (case, rows, builds, expected) in cases {
+        let channel_dir = tmp.path().join(format!("channel-{case}"));
+        let mut channel = vec![
+            ("r-rhdr", "noarch", 0),
+            ("r-rmid", "noarch", 0),
+            ("r-rtop", X64, 0),
+            ("r-rtop", ARM64, 0),
+        ];
+        channel.extend(
+            builds
+                .iter()
+                .map(|(subdir, number)| ("r-rlow", *subdir, *number)),
+        );
+        write_builds(&mut fake, &channel_dir, "1.0_2", &channel);
+        let corrections_path = rows.map(|rows| {
+            let text: String = rows
+                .iter()
+                .map(|(version, number)| {
+                    format!(
+                        "[[correction]]\npackage = \"r-rlow\"\nversion = \"{version}\"\nbuild = {number}\nreason = \"A defect\"\n"
+                    )
+                })
+                .collect();
+            let path = tmp.path().join(format!("{case}.toml"));
+            std::fs::write(&path, text).expect("corrections.toml");
+            path
+        });
+        let request = GenerateRequest {
+            sources_path: Some(sources_path.clone()),
+            lock_path: Some(lock_path.clone()),
+            channel: Some(CHANNEL.to_string()),
+            corrections_path,
+            out_dir: tmp.path().join(format!("recipes-{case}")),
+            ..request()
+        };
+        let report = run(&request, &fake).await;
+        let targets = match expected {
+            Ok(targets) => targets,
+            Err(expected) => {
+                let err = report.expect_err(case).to_string();
+                let expected = format!("the build number of r-rlow 1.0_2 goes down: {expected}");
+                assert!(err.contains(&expected), "{case}: {err}");
+                continue;
+            }
+        };
+        let report = report.expect(case);
+        let written: &[&str] = if targets.is_empty() { &[] } else { &["r-rlow"] };
+        assert_eq!(sorted_names(&report), written, "{case}");
+        for name in written {
+            let number = &parse(&read(&report, name))["build"]["number"];
+            let row = rows.expect("the rows")[0].1;
+            assert_eq!(number.as_u64(), Some(row), "{case}");
+        }
+        let url = format!("file://{}", channel_dir.display());
+        let (plan, _) = compute_plan(&request.out_dir, &url, None, Some(&lock_path))
+            .await
+            .expect(case);
+        for (target, planned) in [
+            (X64, plan.targets.linux_64),
+            (ARM64, plan.targets.linux_aarch64),
+        ] {
+            let builds = targets.contains(&target);
+            assert_eq!(!planned.is_empty(), builds, "{case}, {target}: {planned:?}");
+            assert!(planned.iter().all(|name| name == "r-rlow"), "{planned:?}");
+        }
+    }
 }
 
 /// Spec: "Another network error fails the run".

@@ -3,6 +3,7 @@ pub mod build_paths;
 pub mod cache_prep;
 pub mod channel_packages;
 pub mod conda_names;
+pub mod corrections;
 pub mod dag_common;
 pub mod dag_plan;
 pub mod image_sources;

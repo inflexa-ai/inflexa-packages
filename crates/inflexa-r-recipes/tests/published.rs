@@ -161,6 +161,7 @@ impl World {
             bioc_roots: Vec::new(),
             github_roots: Vec::new(),
             channel: None,
+            corrections_path: None,
             out_dir: self.out(),
         };
         generate(&validate_request(&request)?, &self.fake).await
@@ -184,6 +185,7 @@ impl World {
             bioc_roots: Vec::new(),
             github_roots: names(github),
             channel: None,
+            corrections_path: None,
             out_dir: self.out(),
         };
         generate(&validate_request(&request)?, &self.fake).await

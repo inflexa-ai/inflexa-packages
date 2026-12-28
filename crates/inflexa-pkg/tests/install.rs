@@ -150,7 +150,7 @@ impl Pkg {
             "name": self.name,
             "version": self.version,
             "build": self.build,
-            "build_number": 0,
+            "build_number": self.build.parse::<u64>().unwrap_or(0),
             "subdir": self.subdir,
             "depends": self.depends,
             "license": "MIT",
@@ -3708,6 +3708,25 @@ fn a_package_of_cran_comes_from_a_channel_that_has_the_same_one() {
             == hex_of_file(&demo(OUR_R, &[]).write(&world.path("other")).0);
         assert_eq!(is_of_channel, !is_built, "{case}");
     }
+}
+
+/// The channel has a correction of `r-demo` 1.0 beside the first build.
+#[test]
+fn a_corrected_package_of_a_channel_is_not_built_and_its_highest_number_wins() {
+    let world = World::new(&r_base(), &[]);
+    world.publish("forge", &for_our_r(pkg("r-demo", "1.0")));
+    world.publish("forge", &for_our_r(pkg("r-demo", "1.0").build("1")));
+    world.builds(
+        &[("r-demo", "1.0", "noarch", json!("cran"))],
+        &[pkg("r-demo", "1.0")],
+    );
+    let plan = passed(world.plan("look", &["--cran", "demo"]));
+    assert!(built(&plan).is_empty(), "{}", plan.doc);
+    world.install("one", &["--cran", "demo"]);
+    assert_eq!(
+        names(&world.path("project/gen-1/custom-pkgs/default")),
+        ["r-demo-1.0-1.conda"]
+    );
 }
 
 #[test]

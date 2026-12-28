@@ -28,6 +28,8 @@ pub struct LoadedRecipe {
     pub version: String,
     pub version_key: Version,
     pub noarch: bool,
+    /// `None` for a published package: the plan takes each number that the channel has.
+    pub build_number: Option<u64>,
     pub deps: BTreeSet<String>,
     pub run_constraints: Vec<String>,
     /// `None` for a published package, which comes from the lock of the R packages.
@@ -53,6 +55,7 @@ pub struct PlanTargets {
 pub struct PlannedTargetSpec {
     pub name: String,
     pub version: String,
+    pub build_number: u64,
     pub subdir: String,
 }
 
@@ -149,6 +152,7 @@ pub fn load_recipes(recipes_dir: &Path) -> Result<BTreeMap<String, LoadedRecipe>
                 version: hdr.version,
                 version_key: hdr.version_key,
                 noarch: hdr.noarch,
+                build_number: Some(hdr.build_number),
                 deps: hdr.deps,
                 run_constraints: hdr.run_constraints,
                 dir: Some(recipe_dir),
@@ -200,6 +204,7 @@ fn add_published(
                 version,
                 version_key,
                 noarch,
+                build_number: None,
                 deps,
                 run_constraints: Vec::new(),
                 dir: None,
@@ -207,6 +212,20 @@ fn add_published(
         );
     }
     Ok(())
+}
+
+/// The channel has the version of `recipe` with its build number.
+fn is_published(live: &LiveChannelIndex, subdir: &str, recipe: &LoadedRecipe) -> Result<bool> {
+    let Some(published) = live.build_number(subdir, &recipe.name, &recipe.version_key) else {
+        return Ok(false);
+    };
+    match recipe.build_number {
+        Some(number) if number < published => Err(CatalogError::Dag(format!(
+            "the build number of {} {} goes down: the recipe has {number}, and {subdir} of the channel has {published}",
+            recipe.name, recipe.version
+        ))),
+        number => Ok(number.is_none_or(|number| number == published)),
+    }
 }
 
 /// Name of the file in each `recipes-<target>` directory that holds its [`BuildOrder`].
@@ -464,6 +483,14 @@ fn verify_lockfile_channel_records(
                              so the planner would skip rebuilding it"
                         )));
                     }
+                    let locked = bin.package_record.build_number;
+                    if let Some(number) = recipe.build_number
+                        && number != locked
+                    {
+                        return Err(CatalogError::Dag(format!(
+                            "lockfile references missing channel package {subdir}/{filename} with the build number {locked}, and the recipe has {number}"
+                        )));
+                    }
                     LockCheckStatus::Planned(PlannedLockedArchive {
                         subdir: subdir.to_string(),
                         filename: filename.to_string(),
@@ -505,7 +532,10 @@ pub async fn compute_plan(
     let mut skipped_arm64 = Vec::new();
 
     for (name, rec) in &recipes {
-        let in_noarch = live.has("noarch", name, &rec.version_key);
+        // Each subdir is examined for a higher number, also one that decides nothing here.
+        let in_noarch = is_published(&live, "noarch", rec)?;
+        let on_x64 = is_published(&live, "linux-64", rec)?;
+        let on_arm64 = is_published(&live, "linux-aarch64", rec)?;
 
         if rec.noarch {
             if in_noarch {
@@ -515,8 +545,8 @@ pub async fn compute_plan(
                 absent_x64.insert(name.clone());
             }
         } else {
-            let in_x64 = in_noarch || live.has("linux-64", name, &rec.version_key);
-            let in_arm64 = in_noarch || live.has("linux-aarch64", name, &rec.version_key);
+            let in_x64 = in_noarch || on_x64;
+            let in_arm64 = in_noarch || on_arm64;
             if in_x64 {
                 skipped_x64.push(name.clone());
             } else {
@@ -568,6 +598,8 @@ pub async fn compute_plan(
 
     let has_work = !order_x64.is_empty() || !order_arm64.is_empty();
 
+    // Only a published package has no number, and the plan does not build it.
+    let number_of = |recipe: &LoadedRecipe| recipe.build_number.expect("a recipe has a number");
     let specs_x64: Vec<PlannedTargetSpec> = order_x64
         .iter()
         .map(|n| {
@@ -575,6 +607,7 @@ pub async fn compute_plan(
             PlannedTargetSpec {
                 name: r.name.clone(),
                 version: r.version.clone(),
+                build_number: number_of(r),
                 subdir: if r.noarch {
                     "noarch".to_string()
                 } else {
@@ -590,6 +623,7 @@ pub async fn compute_plan(
             PlannedTargetSpec {
                 name: r.name.clone(),
                 version: r.version.clone(),
+                build_number: number_of(r),
                 subdir: "linux-aarch64".to_string(),
             }
         })
@@ -986,6 +1020,13 @@ pub fn check_plan_dir(
             return Err(CatalogError::Dag(format!(
                 "recipe {name:?} version {:?} does not match planned {:?} (CF45)",
                 rec.version, spec.version
+            )));
+        }
+        let build_number = rec.build_number.unwrap_or_default();
+        if build_number != spec.build_number {
+            return Err(CatalogError::Dag(format!(
+                "recipe {name:?} build number {build_number} does not match planned {} (CF45)",
+                spec.build_number
             )));
         }
         let got_subdir = if rec.noarch {

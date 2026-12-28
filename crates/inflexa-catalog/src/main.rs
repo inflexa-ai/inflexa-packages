@@ -14,6 +14,7 @@ use inflexa_catalog::cache_prep::{
 };
 use inflexa_catalog::channel_packages::write_channel_packages;
 use inflexa_catalog::conda_names::{PARSELMOUTH, write_conda_names};
+use inflexa_catalog::corrections::Corrections;
 use inflexa_catalog::dag_common::{
     build_http_client, normalize_channel_url, sanitize_branch_slug, set_mode_0644,
     validate_smoke_channel_url, validate_test_prefix,
@@ -86,9 +87,9 @@ struct CheckRSourcesArgs {
     lock: PathBuf,
 }
 
-/// `channel-packages` works on the files of the repository, in the current directory.
+/// The command works on the files of the repository, in the current directory.
 #[derive(Parser)]
-struct ChannelPackagesArgs {}
+struct RepositoryArgs {}
 
 #[derive(Parser)]
 struct ValidatePrefixArgs {
@@ -539,6 +540,16 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             let sources = validate_r_sources_file(&a.path)?;
             RLock::read(&a.lock)?.check(&sources)?;
             println!("r-sources valid: {:?} and {:?}", a.path, a.lock);
+            Ok(())
+        }
+        "check-corrections" => {
+            if parse_sub_args::<RepositoryArgs>(&cmd, args.collect())?.is_none() {
+                return Ok(());
+            }
+            let path = Path::new("corrections.toml");
+            let r_lock = RLock::read(Path::new("r-lock.json"))?;
+            Corrections::read(path)?.check(&r_lock, Path::new("python-recipes"))?;
+            println!("corrections valid: {path:?}");
             Ok(())
         }
         "check-lock" => {
@@ -1035,7 +1046,7 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             ))
         }
         "channel-packages" => {
-            if parse_sub_args::<ChannelPackagesArgs>(&cmd, args.collect())?.is_none() {
+            if parse_sub_args::<RepositoryArgs>(&cmd, args.collect())?.is_none() {
                 return Ok(());
             }
             let count = write_channel_packages(
@@ -1109,6 +1120,7 @@ fn usage() -> String {
     "\
 Usage:
   inflexa-catalog check-r-sources [--path r-sources.toml] [--lock r-lock.json]
+  inflexa-catalog check-corrections
   inflexa-catalog check-lock [--path pixi.lock]
   inflexa-catalog channel-packages
   inflexa-catalog validate-prefix <prefix>
