@@ -9002,9 +9002,10 @@ fn scenario_the_manifest_of_the_base_decides() {
         (&made_by("999.0.0"), &|of| {
             of["inflexa_pkg_version"] = "999.0.0".into();
         }),
-        ("`no version` is no release", &|of| {
-            of["inflexa_pkg_version"] = "no version".into()
-        }),
+        (
+            "`inflexa_pkg_version` of `manifest.json`: `no version` is no release",
+            &|of| of["inflexa_pkg_version"] = "no version".into(),
+        ),
         ("no text `inflexa_pkg_version`", &|of| {
             remove(of, "inflexa_pkg_version")
         }),
@@ -9298,7 +9299,7 @@ fn scenario_the_files_of_a_prefix_name_their_first_release() {
         (FILES_SINCE, digest.as_str()),
         (
             "0.5.0",
-            "fec04fcc8290474bac6624b06a9fe01cebc6af012f2057d2e7c958bb7a269553"
+            "4a0b0ebdc1f5c5749b8c583d1f64c96b46be7848c64f169b1e879046785479f8"
         ),
         "`materialize` writes other files. Set `FILES_SINCE` to the next version of `inflexa-pkg`, \
          thus a base of an older release gets no layer. Then change the two values here. The files:\n\
@@ -9316,7 +9317,7 @@ fn listing(tree: &Tree, prefix: &Path) -> String {
             paths_of_record(utf8())
         } else if path.ends_with("RECORD") {
             let lines = utf8().lines().map(|line| match line.split_once(',') {
-                Some((script, _)) if line.starts_with("../") => script,
+                Some((script, _)) if line.starts_with("../../../bin/") => script,
                 _ => line,
             });
             lines.collect::<Vec<_>>().join("\\n")
