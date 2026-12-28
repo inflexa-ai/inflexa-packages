@@ -128,6 +128,8 @@ class CostTest(unittest.TestCase):
             ([op("HeadBucket", 10_000_000)], 0),
             ([op("HeadBucket", 10_000_001)], decimal.Decimal("0.36")),
             ([op("DeleteObject", 10**9)], 0),
+            ([op("DeleteObjects", 10**9)], 0),
+            ([op("DeleteObjectsByPrefix", 10**9)], 0),
             ([op("GetBucketNotificationConfiguration", 10_000_000)], 0),
             ([op("GetBucketNotificationConfiguration", 10_000_001)], decimal.Decimal("0.36")),
             ([op("GetBucketSippyConfiguration", 10_000_000)], 0),
