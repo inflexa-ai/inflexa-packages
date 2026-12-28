@@ -1779,7 +1779,8 @@ fn scenario_current_repository_files_use_packages_inflexa_dev_and_keep_precondit
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
     }
 
-    // The store: the index of the shards of linux-64 has the status `SHARDS`. Only the three expected URLs get an answer.
+    // The store: the index of the shards of linux-64 has the status `SHARDS`, the patch has `PATCH_STATUS`, and the index of
+    // linux-aarch64 has `INDEX` and the marks `REMOVED`. Only the expected URLs get an answer.
     let fake_curl = tmp.path().join("bin/curl");
     fs::create_dir(tmp.path().join("bin")).expect("create bin");
     fs::write(&fake_curl, r#"#!/usr/bin/env bash
@@ -1787,6 +1788,13 @@ channel=https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/valid-
 case "${@: -1}" in
   "${channel}/linux-64/repodata_shards.msgpack.zst") printf '%s' "${SHARDS:-404}" ;;
   "${channel}/noarch/repodata_shards.msgpack.zst" | "${channel}/linux-aarch64/repodata_shards.msgpack.zst") printf 404 ;;
+  "${channel}/noarch/patches/inflexa.conda") printf '%s' "${PATCH_STATUS:-404}" ;;
+  "${channel}/linux-aarch64/repodata.json")
+    while [[ "$1" != --output ]]; do shift; done
+    printf '{"packages.conda": {}, "removed": [\n  %s\n], "repodata_version": 2}' "${REMOVED:-}" >"$2"
+    printf '%s' "${INDEX:-200}"
+    ;;
+  "${channel}/noarch/repodata.json" | "${channel}/linux-64/repodata.json") printf 404 ;;
   *) exit 6 ;;
 esac
 "#).expect("write fake curl");
@@ -1839,6 +1847,25 @@ esac
             "ARGS=s3 --target-platform linux-aarch64 -- s3://valid-bucket|EP=https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com|REG=auto|STYLE=path|ACC=|AWS=|STOK=",
         ]
     );
+
+    fs::remove_file(&record_file).expect("clear invocations log before the patch");
+    let out = ok_cmd
+        .env("PATCH_STATUS", "200")
+        .env("REMOVED", r#""r-demo-1.0-h0_0.conda""#)
+        .output()
+        .expect("run index-channel.sh s3 with the patch");
+    assert!(out.status.success(), "{out:?}");
+    let recorded = fs::read_to_string(&record_file).expect("read fake invocations");
+    for (line, subdir) in recorded
+        .lines()
+        .zip(["noarch", "linux-64", "linux-aarch64"])
+    {
+        let args = format!(
+            "ARGS=s3 --target-platform {subdir} --repodata-patch patches/inflexa.conda -- s3://valid-bucket|"
+        );
+        assert!(line.starts_with(&args), "{line}");
+    }
+    assert_eq!(recorded.lines().count(), 3);
 
     fs::remove_file(&record_file).expect("clear invocations log before fs test");
     let dash_dir = tmp.path().join("-chan");
@@ -1929,6 +1956,21 @@ esac
             "no answer about the index of the shards",
             vec![("SHARDS", "403")],
             "repodata_shards.msgpack.zst failed (HTTP 403)",
+        ),
+        (
+            "marks in the index, and no patch",
+            vec![("REMOVED", r#""r-demo-1.0-h0_0.conda""#)],
+            "the index of linux-aarch64 has marks of defective builds, and noarch/patches/inflexa.conda is absent",
+        ),
+        (
+            "no answer about the patch",
+            vec![("PATCH_STATUS", "403")],
+            "noarch/patches/inflexa.conda failed (HTTP 403)",
+        ),
+        (
+            "no answer about the marks",
+            vec![("INDEX", "503")],
+            "linux-aarch64/repodata.json failed (HTTP 503)",
         ),
     ] {
         if record_file.exists() {

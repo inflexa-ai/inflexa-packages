@@ -4,6 +4,9 @@ set -euo pipefail
 export LC_ALL=C
 
 readonly SUBDIRS=(noarch linux-64 linux-aarch64)
+# The marks of the defective builds, from `publish.sh`. rattler-index does not index a file that is not directly in a subdir.
+readonly PATCH=patches/inflexa.conda
+patch_args=()
 
 if [[ -z "${RATTLER_INDEX_BIN:-}" || "${RATTLER_INDEX_BIN}" != /* || ! -f "${RATTLER_INDEX_BIN}" || ! -x "${RATTLER_INDEX_BIN}" ]]; then
   echo "error: RATTLER_INDEX_BIN must be an absolute path to an executable rattler-index binary" >&2
@@ -19,33 +22,62 @@ index_subdirs() {
     echo "Indexing subdir: ${subdir}"
     # `common.sh` mounts only this script into a container, thus the configuration is not a file of the repository.
     "${RATTLER_INDEX_BIN}" --config <(printf '[index-config]\nwrite-shards = false\n') --max-parallel "${cores}" \
-      "$1" --target-platform "${subdir}" -- "$2"
+      "$1" --target-platform "${subdir}" ${patch_args[@]+"${patch_args[@]}"} -- "$2"
+  done
+}
+
+# store_status <s3://bucket[/prefix]> <key> <curl arguments>...: print the HTTP status of the object. Stop unless it is
+# 200 or 404.
+store_status() {
+  local object="${1#s3://}/$2" user="${S3_ACCESS_KEY_ID}:${S3_SECRET_ACCESS_KEY}" status
+  shift 2
+  user="${user//\\/\\\\}"
+  status="$(curl -q --config <(printf 'user = "%s"\n' "${user//\"/\\\"}") --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+    --silent --connect-timeout 30 --max-time 60 \
+    --retry 2 --retry-delay 10 --retry-all-errors --write-out '%{http_code}' "$@" \
+    "${S3_ENDPOINT_URL}/${object}")" || status="000, curl error $?"
+  if [[ "${status}" != 200 && "${status}" != 404 ]]; then
+    # The name of the bucket and the host are secrets.
+    echo "error: the request for ${object#*/} failed (HTTP ${status})" >&2
+    exit 1
+  fi
+  printf '%s' "${status}"
+}
+
+# use_patch <s3://bucket[/prefix]>: give the patch to rattler-index when the channel has it. Without the patch,
+# rattler-index deletes each mark. Thus stop when the index has one.
+use_patch() {
+  local subdir status marks
+  status="$(store_status "$1" "noarch/${PATCH}" --head --output /dev/null)"
+  if [[ "${status}" == 200 ]]; then
+    patch_args=(--repodata-patch "${PATCH}")
+    return
+  fi
+  index="$(mktemp)"
+  trap 'rm -f -- "${index}"' EXIT
+  for subdir in "${SUBDIRS[@]}"; do
+    # Not in the condition: a failure in `$( )` stops the script only from an assignment.
+    status="$(store_status "$1" "${subdir}/repodata.json" --output "${index}")"
+    [[ "${status}" == 200 ]] || continue
+    marks="$(tr -d '[:space:]' <"${index}" | { grep -c '"removed":\["' || true; })"
+    if [[ "${marks}" != 0 ]]; then
+      echo "error: the index of ${subdir} has marks of defective builds, and noarch/${PATCH} is absent; see 'The patch of the index is absent' in README.md" >&2
+      exit 1
+    fi
   done
 }
 
 # refuse_shard_index <s3://bucket[/prefix]>: stop when the channel has an index of the shards. rattler-index does not
 # delete it, and a client takes it in place of `repodata.json.zst`. Thus the client sees no package that came later.
 refuse_shard_index() {
-  local path="${1#s3://}" user="${S3_ACCESS_KEY_ID}:${S3_SECRET_ACCESS_KEY}" subdir object status found=false
-  user="${user//\\/\\\\}"
+  local subdir object status found=false
   for subdir in "${SUBDIRS[@]}"; do
-    object="${path}/${subdir}/repodata_shards.msgpack.zst"
-    status="$(curl -q --config <(printf 'user = "%s"\n' "${user//\"/\\\"}") --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
-      --silent --connect-timeout 30 --max-time 60 \
-      --retry 2 --retry-delay 10 --retry-all-errors --head --output /dev/null --write-out '%{http_code}' \
-      "${S3_ENDPOINT_URL}/${object}")" || status="000, curl error $?"
-    # The name of the bucket and the host are secrets.
-    case "${status}" in
-      404) ;;
-      200)
-        echo "error: the channel has an index of the shards: ${object#*/}" >&2
-        found=true
-        ;;
-      *)
-        echo "error: the request for ${object#*/} failed (HTTP ${status})" >&2
-        exit 1
-        ;;
-    esac
+    status="$(store_status "$1" "${subdir}/repodata_shards.msgpack.zst" --head --output /dev/null)"
+    if [[ "${status}" == 200 ]]; then
+      object="${1#s3://}/${subdir}/repodata_shards.msgpack.zst"
+      echo "error: the channel has an index of the shards: ${object#*/}" >&2
+      found=true
+    fi
   done
   if [[ "${found}" == true ]]; then
     echo "error: a client does not see new packages in this channel; see 'The channel has an index of the shards' in README.md" >&2
@@ -125,6 +157,7 @@ case "${mode}" in
     export S3_SECRET_ACCESS_KEY
 
     refuse_shard_index "s3://${R2_BUCKET}"
+    use_patch "s3://${R2_BUCKET}"
     index_subdirs s3 "s3://${R2_BUCKET}"
     ;;
   s3-check | s3-uri)
@@ -136,7 +169,9 @@ case "${mode}" in
     fi
     if [[ "${mode}" == "s3-check" ]]; then
       refuse_shard_index "$2"
-    else
+    fi
+    use_patch "$2"
+    if [[ "${mode}" == "s3-uri" ]]; then
       index_subdirs s3 "$2"
     fi
     ;;
