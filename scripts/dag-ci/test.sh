@@ -1985,6 +1985,8 @@ publish_secret_key="${TEST_SECRET_KEY}"
 proxy_log="${tmp_root}/proxy.jsonl"
 proxy_faults="${tmp_root}/proxy-faults"
 proxy_port_file="${tmp_root}/proxy.port"
+pub_corrections="${tmp_root}/corrections.toml"
+: > "${pub_corrections}"
 touch "${proxy_log}"
 
 if [[ "$(uname -s)" == "Linux" ]]; then
@@ -2007,6 +2009,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     S3_SECRET_ACCESS_KEY="${publish_secret_key}" \
       bash "${SCRIPT_DIR}/publish.sh" s3-local \
         "${pub_source_args[@]}" \
+        --corrections "${pub_corrections}" \
         --inflexa-catalog "${inflexa_catalog_linux_bin}" \
         --rattler-index "${rattler_index_bin}" \
         "$@"
@@ -2043,6 +2046,7 @@ else
       "${CURL_IMAGE}" \
       bash /scripts/dag-ci/publish.sh s3-local \
         "${pub_source_args[@]}" \
+        --corrections "${pub_corrections}" \
         --inflexa-catalog /usr/local/bin/inflexa-catalog \
         --rattler-index "${rattler_index_bin}" \
         "$@"
@@ -2195,14 +2199,16 @@ if [[ -s "${proxy_log}" ]]; then
   exit 1
 fi
 
-# assert_index_only <prefix>: the run wrote the note and the index of each subdir, and no package and no source.
+# assert_index_only <prefix> [<subdir with a mark>]: the run wrote the note and the index of each subdir, and no package
+# and no source. For a mark, rattler-index also keeps the index before the patch.
 assert_index_only() {
-  python3 -I - "${proxy_log}" "/${TEST_BUCKET}/$1/" <<'PY'
+  python3 -I - "${proxy_log}" "/${TEST_BUCKET}/$1/" "${@:2}" <<'PY'
 import json, sys
 from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
 puts = {e["path"].removeprefix(sys.argv[2]) for e in entries if e["method"] == "PUT"}
 index = {f"{s}/{f}" for s in ("noarch", "linux-64", "linux-aarch64") for f in ("repodata.json", "repodata.json.zst")}
+index |= {f"{s}/repodata_from_packages.json" for s in sys.argv[3:]}
 # rattler-index also writes an empty object for each folder.
 assert {p for p in puts if not p.endswith("/")} == {"README.txt", *index}, puts
 PY
@@ -2342,8 +2348,8 @@ python3 -I - "${proxy_log}" <<'PY'
 import json, sys
 from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
-packages = [e["status"] for e in entries if e["path"].endswith(".conda")]
-assert packages == [403] * 3 and not [e for e in entries if e["method"] != "HEAD" and "repodata" in e["path"]], entries
+packages = [e["status"] for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda")]
+assert packages == [403] * 3 and not [e for e in entries if e["method"] == "PUT" and "repodata" in e["path"]], entries
 PY
 
 # A stored source with other bytes stops the run, which names the object.
@@ -2380,7 +2386,7 @@ from pathlib import Path
 entries = [json.loads(l) for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if l.strip()]
 puts = Counter((e["path"].rsplit("/", 1)[1].rsplit("-", 2)[0], e["status"]) for e in entries if e["method"] == "PUT" and e["path"].endswith(".conda"))
 assert puts == {("dag-base", 200): 1, ("dag-mid", 503): 3, ("dag-top", 200): 1, ("dag-top", 412): 1}, puts
-assert not [e for e in entries if e["method"] != "HEAD" and "repodata" in e["path"]], entries
+assert not [e for e in entries if e["method"] == "PUT" and "repodata" in e["path"]], entries
 PY
 
 # The same publication again takes the packages that are there, and finishes.
@@ -2457,6 +2463,7 @@ grep -q "/dag-top-.*\.conda is in the channel already$" "${tmp_root}/new-index.l
 cat > "${tmp_root}/fake-index" <<'SH'
 #!/usr/bin/env bash
 stat -c '%a %n' "${PUBLISH_TMP_DIR}" "${PUBLISH_CURL_CONFIG}"
+exit 1
 SH
 chmod 0755 "${tmp_root}/fake-index"
 for build in stopped new; do
@@ -2476,7 +2483,9 @@ publish_conflict() {
     --sources-dir "${tmp_root}/conflict-sources" \
     --sources-manifest "$(sha256_of "${tmp_root}/conflict-sources.sha256"):${tmp_root}/conflict-sources.sha256"
 }
-publish_conflict stopped >"${tmp_root}/conflict-stopped.log" 2>&1
+if publish_conflict stopped >"${tmp_root}/conflict-stopped.log" 2>&1; then
+  echo "error: a publication without its index must fail" >&2; exit 1
+fi
 private_dir="$(sed -n 's/^700 //p' "${tmp_root}/conflict-stopped.log" | head -n 1)"
 [[ -n "${private_dir}" && ! -e "${private_dir}" ]]
 grep -q "^600 ${private_dir}/curl.conf$" "${tmp_root}/conflict-stopped.log"
@@ -2795,11 +2804,95 @@ correction_installed() {
 }
 correction_pixi before install --locked
 correction_installed before incremental-ok
+mkdir -p "${tmp_root}/correction-old" "${tmp_root}/correction-pinned"
+cp -- "${tmp_root}/correction-before/pixi.toml" "${tmp_root}/correction-before/pixi.lock" "${tmp_root}/correction-old/"
 correction_pixi before update dag-inc.pkg
 correction_pixi before install --locked
 correction_installed before corrected-ok
 correction_pixi after install
 correction_installed after corrected-ok
+
+# The first build gets the mark. Each file stays, an old lock still installs the marked build, and no solve takes it.
+publish_correction() {
+  run_publish_s3_local \
+    --publish-mode test-prefix \
+    --prefix ci-smoke/run1 \
+    --packages-dir "${correction_pkgs}" \
+    --manifest "$(sha256_of "${correction_out}/manifest.sha256"):${correction_out}/manifest.sha256"
+}
+marked="$(awk '{ print $2 }' "${pub2_manifest}")"
+sed 's/.*= "==1.0.0"/"dag-inc.pkg" = { version = "==1.0.0", build-number = "0" }/' \
+  "${tmp_root}/correction-before/pixi.toml" > "${tmp_root}/correction-pinned/pixi.toml"
+correction_pixi pinned lock
+rm -- "${tmp_root}/correction-pinned/pixi.lock"
+cat > "${pub_corrections}" <<'EOF'
+[[correction]]
+package = "dag-inc.pkg"
+version = "1.0.0"
+build = 1
+reason = "The marker has the wrong text"
+defective = true
+EOF
+# A stop between the reason and the index with the mark leaves no mark, and the same publication continues.
+echo "PUT noarch/patches/inflexa.conda 403 1" > "${proxy_faults}"
+if publish_correction >"${tmp_root}/patch-403.log" 2>&1; then
+  echo "error: a refused patch must stop the publication" >&2
+  exit 1
+fi
+rm -f -- "${proxy_faults}"
+grep -q "the upload of ci-smoke/run1/noarch/patches/inflexa.conda failed (HTTP 403)" "${tmp_root}/patch-403.log"
+curl -fsS "${minio_chan_url}/noarch/repodata.json" | jq -e '(.removed // []) == []' > /dev/null
+: > "${proxy_log}"
+publish_correction
+# The order: the reason, then the patch, then the index with the mark.
+grep -o '"path": "[^"]*\(defective.txt\|patches/inflexa.conda\|noarch/repodata.json\)"[^}]*' <(grep '"method": "PUT"' "${proxy_log}") |
+  sed 's/^"path": "[^"]*\(defective.txt\|patches\/inflexa.conda\|noarch\/repodata.json\)".*/\1/' |
+  diff <(printf '%s\n' noarch/repodata.json defective.txt patches/inflexa.conda noarch/repodata.json) -
+# is_marked: the public index names the first build in `removed`, and the manifest of the channel has only the correction.
+is_marked() {
+  curl -fsS "${minio_chan_url}/noarch/repodata.json" | jq -e --arg file "${marked#noarch/}" '.removed == [$file]' > /dev/null
+  bash "${SCRIPT_DIR}/channel-manifest.sh" "${minio_chan_url}" | grep "/dag-inc.pkg-" |
+    diff "${correction_out}/manifest.sha256" -
+}
+is_marked
+[[ "$(curl -fsS "${minio_chan_url}/${marked%.conda}.defective.txt")" == "The marker has the wrong text" ]]
+curl -fsS "${minio_chan_url}/${marked}" -o "${tmp_root}/correction-stored"
+[[ "$(sha256_of "${tmp_root}/correction-stored")" == "$(awk '{ print $1 }' "${pub2_manifest}")" ]]
+correction_pixi old install --locked
+correction_installed old incremental-ok
+if correction_pixi pinned lock 2>"${tmp_root}/pinned.err"; then
+  echo "error: a solve took the marked build" >&2
+  exit 1
+fi
+grep -q "dag-inc.pkg" "${tmp_root}/pinned.err"
+
+# A row goes away with the next version of its package, and the mark stays.
+: > "${pub_corrections}"
+publish_correction
+is_marked
+
+# Without the patch, the index would lose the mark. The publication stops before its first upload.
+store_object() {
+  curl -sS --fail -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "${TEST_ACCESS_KEY}:${TEST_SECRET_KEY}" "$@"
+}
+patch_key="noarch/patches/inflexa.conda"
+store_object -X DELETE "${minio_chan_url}/${patch_key}"
+: > "${proxy_log}"
+if publish_correction 2>"${tmp_root}/no-patch.err"; then
+  echo "error: an index run without the patch lost the marks" >&2
+  exit 1
+fi
+grep -q "the index of noarch has marks of defective builds, and ${patch_key} is absent" "${tmp_root}/no-patch.err"
+[[ "$(grep -c '"method": "PUT"' "${proxy_log}" || true)" == 0 ]]
+# The steps of 'The patch of the index is absent' in README.md.
+for subdir in noarch linux-64 linux-aarch64; do
+  mkdir -p "${tmp_root}/marked-index/${subdir}"
+  curl -fsS "${minio_chan_url}/${subdir}/repodata.json" -o "${tmp_root}/marked-index/${subdir}/repodata.json"
+done
+"${inflexa_catalog_bin}" mark-defects --index-dir "${tmp_root}/marked-index" --corrections /dev/null --out "${tmp_root}/marks"
+store_object --upload-file "${tmp_root}/marks/${patch_key}" "${minio_chan_url}/${patch_key}"
+publish_correction
+is_marked
 
 # The recipe with the first number stops the plan now.
 if "${inflexa_catalog_bin}" dag-plan --recipes-dir "${recipes_src}" --channel "${minio_chan_url}" \
@@ -3008,7 +3101,7 @@ run_publish_s3_local \
   --packages-dir "${cf55_empty_pkgs}" \
   --manifest "${empty_pub_sha}:${empty_pub_manifest}" \
   --reconciled-manifest "${cf55_rec_sha}:${repro_build_out}/manifest-reconciled.sha256"
-assert_index_only ci-smoke/run1
+assert_index_only ci-smoke/run1 noarch
 grep -q "^${orig_base_sha}  ${orig_base_rel}$" "${cf55_effective}"
 
 echo "=== [7/7] Anonymous pixi install smoke tests: HTTP, C295 effective manifest (KF45/CF49/CF55), --expect-archive, file://, empty fallback, PUT 200 fail, timeout fail, wrong-arch fail (D9, W3, KF15, CF07) ==="
@@ -3047,20 +3140,20 @@ bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
   --check-write-reject \
   --platform "${native_platform}" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}" \
-  --manifest "${pub2_manifest}" \
+  --manifest "${correction_out}/manifest.sha256" \
   --retry-seconds 10
 
 # KF15 + CF20: Explicit `--expect-archive` positive case (taking priority over earlier-sorted
 # manifest entries!) + empty-manifest fallback case.
-inc_rel="$(awk '{print $2}' "${pub2_manifest}")"
+correction_rel="$(awk '{print $2}' "${correction_out}/manifest.sha256")"
 bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
   --local-http \
   --platform "${native_platform}" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}" \
   --manifest "${pub1_manifest}" \
-  --expect-archive "${inc_rel}" \
+  --expect-archive "${correction_rel}" \
   --retry-seconds 10 > "${tmp_root}/cf20-smoke.log"
-grep -q "verified ${inc_rel}" "${tmp_root}/cf20-smoke.log"
+grep -q "verified ${correction_rel}" "${tmp_root}/cf20-smoke.log"
 
 bash "${SCRIPT_DIR}/smoke-install.sh" "${minio_chan_url}" \
   --local-http \
@@ -3078,7 +3171,7 @@ run_index_channel_fs "${rattler_index_bin}" "${file_chan_dir}" "${runtime_image}
 bash "${SCRIPT_DIR}/smoke-install.sh" "file://${file_chan_dir}" \
   --platform "${native_platform}" \
   --inflexa-catalog-bin "${inflexa_catalog_bin}" \
-  --expect-archive "${inc_rel}" \
+  --expect-archive "${marked}" \
   --retry-seconds 5
 
 # KF15: Anonymous PUT returning HTTP 200 MUST fail `--check-write-reject`.

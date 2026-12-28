@@ -35,6 +35,20 @@ class StrictS3ProxyTests(unittest.TestCase):
         path = "/b/ci-smoke/shards/noarch/repodata.json"
         self.assertIsNone(proxy.check_strict_rules("PUT", path, "127.0.0.1:9000", "b", None, "*"))
 
+    def test_the_patch_of_the_index_is_not_write_once(self) -> None:
+        for path, is_refused in (
+            ("/b/noarch/patches/inflexa.conda", False),
+            ("/b/ci/run1/noarch/patches/inflexa.conda", False),
+            ("/b/noarch/inflexa.conda", True),
+        ):
+            reason = proxy.check_strict_rules("PUT", path, "127.0.0.1:9000", "b", None, None)
+            self.assertEqual(reason is not None, is_refused, path)
+
+    def test_the_index_before_the_marks_needs_a_precondition(self) -> None:
+        path = "/b/noarch/repodata_from_packages.json"
+        self.assertIsNotNone(proxy.check_strict_rules("PUT", path, "127.0.0.1:9000", "b", None, None))
+        self.assertIsNone(proxy.check_strict_rules("PUT", path, "127.0.0.1:9000", "b", '"etag"', None))
+
     def test_source_put_requires_if_none_match_star(self) -> None:
         bucket = "inflexa-test"
         path = f"/{bucket}/noarch/a-1-0.source.tar.gz"

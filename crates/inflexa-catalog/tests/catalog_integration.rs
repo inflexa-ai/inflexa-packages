@@ -2920,6 +2920,12 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             vec![],
             "--sources-manifest <sha256>:<path> is required",
         ),
+        (
+            "missing corrections rejected",
+            vec!["--publish-mode", "production", "--corrections", ""],
+            vec![],
+            "--corrections must be the file corrections.toml",
+        ),
     ] {
         let mut cmd = Command::new("bash");
         cmd.arg(&pub_script)
@@ -2927,6 +2933,8 @@ fn scenario_packages_workflow_and_dag_ci_scripts_enforce_security_and_preconditi
             .arg("--sources-dir")
             .arg(&pkg_dir)
             .args(["--sources-manifest", &manifest_arg])
+            .arg("--corrections")
+            .arg(root.join("corrections.toml"))
             .args(&extra_args)
             .args(["--packages-dir"])
             .arg(&pkg_dir)

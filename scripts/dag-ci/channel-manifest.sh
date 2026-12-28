@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # channel-manifest.sh <channel-url>: print the line `<sha256>  <subdir>/<file name>` for each package of the index of a
-# channel, sorted by the path. The sha256 of this text names the complete set of the packages.
+# channel that is not marked as defective, sorted by the path. The sha256 of this text names the complete set of the packages.
 set -euo pipefail
 
 export LC_ALL=C
@@ -12,7 +12,7 @@ manifest="$(
     # The limit is the one of `smoke-install.sh` for an index.
     curl -q --globoff --fail --silent --show-error --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
       --max-filesize 67108864 --retry 5 --retry-all-errors "$1/${subdir}/repodata.json" |
-      jq -r --arg subdir "${subdir}" '(.packages + .["packages.conda"]) | to_entries[] | "\(.value.sha256)  \($subdir)/\(.key)"' ||
+      jq -r --arg subdir "${subdir}" '(.removed // []) as $marked | (.packages + .["packages.conda"]) | del(.[$marked[]]) | to_entries[] | "\(.value.sha256)  \($subdir)/\(.key)"' ||
       exit 1
   done | sort -k 2
 )"

@@ -1257,6 +1257,7 @@ jobs:
             --publish-mode "${PUBLISH_MODE}" \
             ${prefix_args[@]+"${prefix_args[@]}"} \
             --channel "${CHANNEL_URL}" \
+            --corrections corrections.toml \
             --reproducibility-out "${RUNNER_TEMP}/publish-reproducibility.json" \
             --effective-manifest-out "${eff_manifest}" \
             --plan "${RUNNER_TEMP}/plan/plan.json" \
