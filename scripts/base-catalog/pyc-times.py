@@ -3,6 +3,7 @@
 
 `reset` gives each entry the time 0, but a source with a .pyc file keeps its time. `check` finds a source
 that lost it. CPython uses a .pyc file with a time only when its source has this time and the size in the file.
+`check` also finds a .pyc file with a hash that CPython does not compare with the source.
 """
 import argparse
 import os
@@ -78,15 +79,30 @@ def reset(directories):
     print(f"pyc-times: {len(found)} sources keep their time, {outdated} of them with a .pyc file that is out of date")
 
 
+def is_unchecked(pyc):
+    """PEP 552: the flag 1 alone is a hash that Python does not check, thus it runs the file for each source."""
+    if not pyc.endswith(".pyc") or file_stat(pyc) is None:
+        return False
+    with open(pyc, "rb") as handle:
+        return handle.read(8)[4:] == b"\x01\0\0\0"
+
+
+def stop_with(reason, paths):
+    more = f" and {len(paths) - LIMIT} more" if len(paths) > LIMIT else ""
+    sys.exit(f"{reason}: {', '.join(paths[:LIMIT])}{more}")
+
+
 def check(directories):
+    unchecked = sorted(entry for directory in directories for entry in entries(directory) if is_unchecked(entry))
+    if unchecked:
+        stop_with("a .pyc file has a hash that Python does not check", unchecked)
     found = sources(directories)
     if not found:
         sys.exit("no source has a .pyc file with a time")
     lost = sorted(source for source, (time, held_times) in found.items()
                   if used_time(time, held_times) != time or time == 0 and 0 not in held_times)
     if lost:
-        more = f" and {len(lost) - LIMIT} more" if len(lost) > LIMIT else ""
-        sys.exit(f"a source with a .pyc file lost its time: {', '.join(lost[:LIMIT])}{more}")
+        stop_with("a source with a .pyc file lost its time", lost)
 
 
 def main():

@@ -5,7 +5,8 @@
 # `markdown-it-py`), and a wheel with native code for each platform (`numpy`).
 # `numba` is the package of the warm workload `warm/numba.py`. Only the
 # owner and the group can read the files of `patool` 5.0.0, as those of
-# `palantir` in the catalog. Another version can have other modes.
+# `palantir` in the catalog. Another version can have other modes. `toolz` is a
+# `noarch: python` conda package, which brings no `.pyc` file.
 [workspace]
 name = "base-catalog-smoke"
 channels = ["conda-forge"]
@@ -16,6 +17,7 @@ python = "3.12.*"
 pyyaml = "*"
 less = "*"
 xorg-libx11 = "*"
+toolz = "*"
 
 [pypi-dependencies]
 six = "*"
