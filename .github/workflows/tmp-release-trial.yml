@@ -1,0 +1,93 @@
+name: Temporary trial of release 0.6.0
+
+on:
+  push:
+    branches: [chore/9-images-060]
+    paths: [".github/workflows/tmp-release-trial.yml"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: tmp-release-trial-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: The suite on the image, with inflexa-pkg of this commit (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            cc_env: CC_x86_64_unknown_linux_musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            cc_env: CC_aarch64_unknown_linux_musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: static-binaries
+          save-if: false
+      - name: Build the images of this commit, with its inflexa-pkg
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_ENV: ${{ matrix.cc_env }}
+          LINKER_ENV: ${{ matrix.linker_env }}
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools cmake
+          export "${CC_ENV}=musl-gcc" "${LINKER_ENV}=musl-gcc"
+          cargo build --locked --release -p inflexa-pkg --target "${TARGET}"
+          docker build --quiet --file images/Dockerfile --target runtime --tag commit:runtime .
+          docker build --quiet --file images/Dockerfile --target provisioner --tag commit:provisioner .
+          mkdir context
+          cp "target/${TARGET}/release/inflexa-pkg" check-exceptions.toml context/
+          cat >context/Dockerfile <<'EOF'
+          FROM commit:runtime AS runtime
+          COPY --chmod=0755 inflexa-pkg /usr/local/bin/
+          COPY check-exceptions.toml /usr/local/share/inflexa/
+          FROM commit:provisioner AS provisioner
+          COPY --chmod=0755 inflexa-pkg /usr/local/bin/
+          EOF
+          docker build --quiet --target runtime --tag trial:runtime context
+          docker build --quiet --target provisioner --tag trial:provisioner context
+          printf 'readonly PROJECT_PROVISIONER_IMAGE=trial:provisioner\nreadonly PROJECT_RUNTIME_IMAGE=trial:runtime\n' >scripts/project-install/images.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: base-catalog-${{ matrix.arch }}
+          path: ${{ runner.temp }}/base-catalog
+          run-id: 52350025900
+          github-token: ${{ github.token }}
+      - name: Mount the image
+        run: |
+          set -euo pipefail
+          sudo mkdir /mnt/base-catalog
+          sudo mount -t squashfs -o loop,ro "${RUNNER_TEMP}"/base-catalog/*.sqfs /mnt/base-catalog
+      - name: Run the acceptance suite
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/acceptance/run.sh --channel https://packages.inflexa.dev --out "${RUNNER_TEMP}/acceptance" --base /mnt/base-catalog
+      - name: Write the summary
+        if: always()
+        run: cat "${RUNNER_TEMP}/acceptance/summary.md" >> "${GITHUB_STEP_SUMMARY}"
