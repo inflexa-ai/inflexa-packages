@@ -229,20 +229,48 @@ pub struct Override {
     pub covers: &'static [&'static str],
     /// Whether the override replaces the published recipe of the package.
     pub replaces_published: bool,
-    /// The text of a patch for the source, which goes into the recipe directory as `PATCH_FILE`.
-    pub patch: Option<&'static str>,
+    pub patch: Option<Patch>,
 }
 
-/// The one kind of patch that an override has: an object that the package computes while it
-/// installs, from a folder of the build, becomes a `delayedAssign`. R stores the result of the
-/// first form in compressed code, where a conda install cannot correct the path. It stores the
-/// expression of the second form, and computes it at the first use. `inflexa-catalog
-/// check-build-paths` finds each such object.
-pub const PATCH_FILE: &str = "compute-at-first-use.patch";
+/// A patch of the generator for the source of a package.
+#[derive(Clone, Copy)]
+pub struct Patch {
+    /// The file name in the recipe directory.
+    pub file: &'static str,
+    pub text: &'static str,
+    /// What can occur in a package that a user installs without the patch.
+    pub without: &'static str,
+}
 
-fn patch_override(patch: &'static str) -> Override {
+/// An object that the package computes while it installs, from a folder of the build, becomes a
+/// `delayedAssign`. R stores the result of the first form in compressed code, where a conda
+/// install cannot correct the path. It stores the expression of the second form, and computes it
+/// at the first use. `inflexa-catalog check-build-paths` finds each such object.
+fn at_first_use(text: &'static str) -> Override {
     Override {
-        patch: Some(patch),
+        patch: Some(Patch {
+            file: "compute-at-first-use.patch",
+            text,
+            without: "An object of the package can hold a path of the build that does not exist",
+        }),
+        ..Override::default()
+    }
+}
+
+/// `preprocessCore` asks for threads with a stack of `PTHREAD_STACK_MIN` and one page. glibc puts
+/// the static thread-local storage of the process into this stack, and OpenBLAS has 140 KiB of it
+/// on x86_64. Thus `pthread_create` fails there with `EINVAL`, also with one thread. The patch
+/// drops the size, and a thread gets the default stack of the system.
+///
+/// The threads of `subColSummarizeMedianpolish` run the function for the median, which gives other
+/// numbers and no error. The patch gives them the function for the median polish.
+fn preprocess_core_override() -> Override {
+    Override {
+        patch: Some(Patch {
+            file: "threads.patch",
+            text: include_str!("sysreqs/preprocesscore.patch"),
+            without: "Its functions that start a thread can stop with an error of pthread_create, and subColSummarizeMedianpolish gives the medians",
+        }),
         ..Override::default()
     }
 }
@@ -309,10 +337,11 @@ pub fn override_for(r_package: &str) -> Option<Override> {
     match r_package.to_ascii_lowercase().as_str() {
         "v8" => Some(v8_override()),
         "arrow" => Some(arrow_override()),
-        "azimuth" => Some(patch_override(include_str!("sysreqs/azimuth.patch"))),
-        "infercnv" => Some(patch_override(include_str!("sysreqs/infercnv.patch"))),
-        "processx" => Some(patch_override(include_str!("sysreqs/processx.patch"))),
-        "rcppparallel" => Some(patch_override(include_str!("sysreqs/rcppparallel.patch"))),
+        "azimuth" => Some(at_first_use(include_str!("sysreqs/azimuth.patch"))),
+        "infercnv" => Some(at_first_use(include_str!("sysreqs/infercnv.patch"))),
+        "preprocesscore" => Some(preprocess_core_override()),
+        "processx" => Some(at_first_use(include_str!("sysreqs/processx.patch"))),
+        "rcppparallel" => Some(at_first_use(include_str!("sysreqs/rcppparallel.patch"))),
         _ => None,
     }
 }

@@ -86,6 +86,19 @@ run_test("WGCNA::cor and WGCNA::bicor are finite 100x100 matrices", function() {
   stopifnot(is.matrix(bmat), nrow(bmat) == 100L, ncol(bmat) == 100L, all(is.finite(bmat)))
 })
 
+run_test("consensusTOM() normalizes the quantiles of two sets", function() {
+  sets <- list(list(data = datExpr[1:15, ]), list(data = datExpr[16:30, ]))
+  consensus <- function(calibration) {
+    result <- suppressWarnings(suppressMessages(consensusTOM(
+      multiExpr = sets, networkCalibration = calibration, saveIndividualTOMs = FALSE,
+      saveConsensusTOMs = FALSE, returnTOMs = TRUE, useDiskCache = FALSE, verbose = 0)))
+    as.matrix(result$consensusTOM[[1]])
+  }
+  TOM <- consensus("full quantile")
+  stopifnot(identical(dim(TOM), c(100L, 100L)), all(TOM >= -1e-8 & TOM <= 1 + 1e-8))
+  stopifnot(!isTRUE(all.equal(TOM, consensus("none"))))
+})
+
 if (failures > 0L) {
   cat(sprintf("FAIL: %d test(s) failed\n", failures))
   quit(save = "no", status = 1)

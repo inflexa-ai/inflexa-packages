@@ -10,3 +10,14 @@
 #
 # `dependents` is necessary when other packages compile the code of this one (LinkingTo). It names the ones that build
 # again. Each of them has a row too. `reason` tells why the others stay.
+
+[[correction]]
+package = "r-preprocesscore"
+version = "1.76.0"
+build = 1
+reason = """
+On linux-64, normalize.quantiles and each other function that starts a thread stopped with the error 22 of pthread_create. \
+With threads, subColSummarizeMedianpolish gave the medians, with no error. \
+affy stays: it compiles only the stubs of preprocessCore, which find the functions of the installed package at run time \
+(R_GetCCallable), thus it has no copy of the defect."""
+dependents = []
