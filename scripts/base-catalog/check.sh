@@ -474,6 +474,19 @@ check_modes() {
   fi
 }
 
+check_pyc_times() {
+  local name="no source with a .pyc file has lost its time" out rc=0
+  out="$(docker run --rm --user 1000:1000 --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
+    --mount "type=bind,source=${mountpoint},target=/base,readonly" \
+    --mount "type=bind,source=${here},target=/catalog,readonly" \
+    "${builder}" /usr/bin/python3 -I /catalog/pyc-times.py check /base 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 && -z "${out}" ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "the check exited ${rc}: $(tr '\n' ';' <<<"${out}")"
+  fi
+}
+
 check_readable() {
   local name="uid 1000 can read each regular file and each directory of the image" out rc=0
   # A symlink of `pkg-cache/` can point into a prefix (`_openmp_mutex` does), thus
@@ -554,6 +567,7 @@ check_base_lock
 check_manifest
 check_links
 check_readable
+check_pyc_times
 check_load_check
 check_warm_cache
 
