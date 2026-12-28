@@ -9,7 +9,7 @@ mod common;
 mod json;
 mod random;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use common::{write_executable, write_file};
 use inflexa_pkg::extract::sha256_hex;
 use json::{JsonRun, run_json_in};
-use random::{host_of, recipe, write_recipes};
+use random::{Recipe, host_of, recipe, write_recipes};
 use rattler_conda_types::compression_level::CompressionLevel;
 use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
 use serde_json::{Value, json};
@@ -43,6 +43,7 @@ struct Pkg {
     build: &'static str,
     subdir: &'static str,
     depends: Vec<String>,
+    constrains: Vec<String>,
     purls: Vec<String>,
     files: Vec<(String, String)>,
     /// The packages that its build used, as `rattler-build` writes them, or no such file.
@@ -56,6 +57,7 @@ fn pkg(name: &str, version: &str) -> Pkg {
         build: "0",
         subdir: "noarch",
         depends: Vec::new(),
+        constrains: Vec::new(),
         purls: Vec::new(),
         files: vec![
             (format!("share/{name}/version"), version.to_string()),
@@ -76,6 +78,11 @@ fn used(name: &str, version: &str) -> Value {
 impl Pkg {
     fn depends(mut self, depends: &[&str]) -> Self {
         self.depends = depends.iter().map(ToString::to_string).collect();
+        self
+    }
+
+    fn constrains(mut self, constrains: &[&str]) -> Self {
+        self.constrains = constrains.iter().map(ToString::to_string).collect();
         self
     }
 
@@ -154,6 +161,7 @@ impl Pkg {
             "build_number": self.build.parse::<u64>().unwrap_or(0),
             "subdir": self.subdir,
             "depends": self.depends,
+            "constrains": self.constrains,
             "license": "MIT",
             "purls": self.purls,
         });
@@ -6100,8 +6108,8 @@ fn a_build_does_not_get_a_package_of_the_project_that_a_request_replaces() {
     assert_has(&host_of(&world, "r-demo"), &["r-dep 2.0"]);
 }
 
-#[test]
-fn a_package_of_a_channel_can_need_more_than_its_recipe() {
+/// `r-headers` 2.0 of a channel needs `libz >=2.0`, and the base has 1.0.
+fn world_with_newer_headers(host_of_headers: &[&str]) -> World {
     let mut base = r_base();
     base.push(pkg("libz", "1.0"));
     let headers = for_our_r(pkg("r-headers", "2.0").depends(&["libz >=2.0"]));
@@ -6110,15 +6118,550 @@ fn a_package_of_a_channel_can_need_more_than_its_recipe() {
         &world,
         &[
             recipe("r-demo", "1.0", Some("cran"), &["r-headers"], &[]),
-            recipe("r-headers", "2.0", None, &[], &[]),
+            recipe("r-headers", "2.0", None, host_of_headers, &[]),
         ],
     );
+    world
+}
+
+fn assert_that_headers_come_from_the_channel(world: &World) {
     world.install("one", &["--cran", "demo"]);
-    assert_has(&host_of(&world, "r-demo"), &["r-headers 2.0", "libz 2.0"]);
+    assert_has(&host_of(world, "r-demo"), &["r-headers 2.0", "libz 2.0"]);
     assert_has(
         &world.locked("gen-1/project.lock", "default"),
         &["libz 1.0"],
     );
+}
+
+#[test]
+fn a_package_of_a_channel_that_nothing_can_build_stays_in_host() {
+    let world = world_with_newer_headers(&[]);
+    world.set_report("r-headers", "unmapped", json!(["cuda"]));
+    assert_that_headers_come_from_the_channel(&world);
+}
+
+#[test]
+fn a_package_of_a_channel_whose_build_needs_the_build_after_it_stays_in_host() {
+    assert_that_headers_come_from_the_channel(&world_with_newer_headers(&["r-demo"]));
+}
+
+/// As `mvabund` with `r-rcppgsl` of conda-forge, which needs an older GSL than `r-base` has: the
+/// build of `mvabund` linked the older one, and the package did not load.
+#[test]
+fn a_build_links_the_library_of_the_project() {
+    let mut base = r_base();
+    base.push(pkg("libgsl", "2.8"));
+    let headers = for_our_r(pkg("r-headers", "1.0").depends(&["libgsl >=2.7,<2.8"]));
+    let other = for_our_r(pkg("r-other", "1.0"));
+    let world = World::new(&base, &[headers, other, pkg("libgsl", "2.7")]);
+    let host = &["r-headers", "r-other", "libgsl"][..];
+    write_recipes(
+        &world,
+        &[
+            recipe("r-demo", "1.0", Some("cran"), host, &[]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+            recipe("r-other", "1.0", None, &[], &[]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+    world.install("two", &["--cran", "demo"]);
+    assert_has(&host_of(&world, "r-demo"), &["r-headers 1.0", "libgsl 2.8"]);
+}
+
+/// As `BayesChange`: no `r-base` has the libraries of the two packages of the channel.
+#[test]
+fn a_host_without_a_solution_takes_a_package_from_its_recipe() {
+    let mut base = r_base();
+    base.push(pkg("libgsl", "2.8"));
+    let headers = for_our_r(pkg("r-headers", "1.0").depends(&["libgsl >=2.7,<2.8"]));
+    let other = for_our_r(pkg("r-other", "1.0").depends(&["libgsl >=2.8"]));
+    let world = World::new(&base, &[headers, other, pkg("libgsl", "2.7")]);
+    write_recipes(
+        &world,
+        &[
+            recipe(
+                "r-demo",
+                "1.0",
+                Some("cran"),
+                &["r-headers", "r-other"],
+                &[],
+            ),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+            recipe("r-other", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+}
+
+/// A world whose project has `libgsl` 2.8. The channel has 2.7 and `packages`.
+fn world_with_gsl(packages: &[Pkg], recipes: &[Recipe<'_>]) -> World {
+    let mut base = r_base();
+    base.push(pkg("libgsl", "2.8"));
+    let packages = packages.iter().cloned().map(for_our_r);
+    let channel: Vec<Pkg> = packages.chain([pkg("libgsl", "2.7")]).collect();
+    let world = World::new(&base, &channel);
+    write_recipes(&world, recipes);
+    world
+}
+
+const OLD_GSL: &[&str] = &["libgsl >=2.7,<2.8"];
+
+#[test]
+fn a_package_that_only_a_package_of_a_channel_needs_comes_from_its_recipe() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-mid", "1.0").depends(&["r-headers"]),
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-mid"], &[]),
+            recipe("r-mid", "1.0", None, &[], &["r-headers"]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+    world.install("two", &["--cran", "demo"]);
+    assert_has(&host_of(&world, "r-demo"), &["r-mid 1.0", "libgsl 2.8"]);
+}
+
+/// The build of `r-headers` gets the older library too, through `r-tool`.
+#[test]
+fn a_build_that_a_host_adds_links_the_library_of_the_project_too() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+            pkg("r-tool", "1.0").depends(OLD_GSL),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-headers"], &[]),
+            recipe("r-headers", "1.0", None, &["r-tool"], &["libgsl"]),
+            recipe("r-tool", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-tool", "r-headers", "r-demo"]);
+}
+
+#[test]
+fn a_package_of_a_channel_can_exclude_a_library_that_it_does_not_need() {
+    let world = world_with_gsl(
+        &[pkg("r-headers", "1.0").constrains(&["libgsl <2.8"])],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-headers", "libgsl"], &[]),
+            recipe("r-headers", "1.0", None, &[], &[]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+}
+
+/// The `host` of `r-demo` has an older `r-other`, which uses the library of the project.
+#[test]
+fn a_host_with_the_library_of_the_project_keeps_its_packages_when_another_one_changes() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-other", "1.0").depends(&["libgsl >=2.8"]),
+            pkg("r-other", "2.0").depends(OLD_GSL),
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-other"], &[]),
+            recipe("r-second", "1.0", Some("cran"), &["r-headers"], &[]),
+            recipe("r-other", "2.0", None, &["libgsl"], &["libgsl"]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo", "--cran", "second"]));
+    let names: BTreeSet<&str> = built(&plan).into_iter().collect();
+    assert_eq!(names, BTreeSet::from(["r-demo", "r-headers", "r-second"]));
+}
+
+/// The recipe of `r-headers` needs `r-demo`, thus nothing can build it before `r-demo`.
+#[test]
+fn the_message_is_about_the_request_when_no_recipe_can_help() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+            pkg("r-other", "1.0").depends(&["libgsl >=2.8"]),
+        ],
+        &[
+            recipe(
+                "r-demo",
+                "1.0",
+                Some("cran"),
+                &["r-headers", "r-other"],
+                &[],
+            ),
+            recipe("r-headers", "1.0", None, &["r-demo"], &["libgsl"]),
+            recipe("r-other", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let run = world.plan("one", &["--cran", "demo"]);
+    let message = refused(&run, 1);
+    assert!(
+        message.contains("cannot build `r-demo` 1.0: no packages satisfy its `host`"),
+        "{message}"
+    );
+}
+
+/// An older package of the channel uses the library of the project, thus no other build is
+/// necessary.
+#[test]
+fn a_host_with_the_library_of_the_project_adds_no_build() {
+    let mut base = r_base();
+    base.push(pkg("libgsl", "2.8"));
+    let world = World::new(
+        &base,
+        &[
+            for_our_r(pkg("r-headers", "1.0").depends(&["libgsl >=2.8"])),
+            for_our_r(pkg("r-headers", "2.0").depends(&["libgsl >=2.7,<2.8"])),
+            pkg("libgsl", "2.7"),
+        ],
+    );
+    write_recipes(
+        &world,
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-headers"], &[]),
+            recipe("r-headers", "2.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+}
+
+/// `r-other` of the channel fits. The solver prefers its recipe, which permits a newer `r-dep`.
+#[test]
+fn a_host_adds_no_build_of_a_package_that_the_channel_gives() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+            pkg("r-other", "1.0").depends(&["r-dep <2.0"]),
+            pkg("r-dep", "1.0"),
+            pkg("r-dep", "2.0"),
+        ],
+        &[
+            recipe(
+                "r-demo",
+                "1.0",
+                Some("cran"),
+                &["r-headers", "r-other"],
+                &[],
+            ),
+            recipe("r-other", "1.0", None, &[], &["r-dep"]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+}
+
+/// `r-other` excludes a library that is in no solution, thus its build changes nothing.
+#[test]
+fn a_constraint_that_does_not_apply_adds_no_build() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+            pkg("r-other", "1.0").constrains(&["libabsent <1.0"]),
+        ],
+        &[
+            recipe(
+                "r-demo",
+                "1.0",
+                Some("cran"),
+                &["r-headers", "r-other"],
+                &[],
+            ),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+            recipe("r-other", "1.0", None, &["r-demo"], &[]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+}
+
+/// Nothing builds `r-first` with the library of the project, because `r-tool` needs the older one and
+/// its recipe has a system requirement with no known package. The `host` of `r-second` keeps its own solution.
+#[test]
+fn a_recipe_that_cannot_link_the_library_of_the_project_does_not_stop_another_host() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-first", "1.0").depends(OLD_GSL),
+            pkg("r-tool", "1.0").depends(OLD_GSL),
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-first"], &[]),
+            recipe("r-second", "1.0", Some("cran"), &["r-headers"], &[]),
+            recipe("r-first", "1.0", None, &["r-tool"], &["libgsl"]),
+            recipe("r-tool", "1.0", None, &[], &[]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    world.set_report("r-tool", "unmapped", json!(["cuda"]));
+    let plan = passed(world.plan("one", &["--cran", "demo", "--cran", "second"]));
+    let names: BTreeSet<&str> = built(&plan).into_iter().collect();
+    assert_eq!(names, BTreeSet::from(["r-demo", "r-headers", "r-second"]));
+}
+
+#[test]
+fn a_recipe_with_an_unknown_requirement_does_not_stop_another_host() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-first", "1.0").depends(OLD_GSL),
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-first"], &[]),
+            recipe("r-second", "1.0", Some("cran"), &["r-headers"], &[]),
+            recipe("r-first", "1.0", None, &[], &[]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    world.set_report("r-first", "unmapped", json!(["cuda"]));
+    let plan = passed(world.plan("one", &["--cran", "demo", "--cran", "second"]));
+    let names: BTreeSet<&str> = built(&plan).into_iter().collect();
+    assert_eq!(names, BTreeSet::from(["r-demo", "r-headers", "r-second"]));
+}
+
+/// Only the package of the channel of `r-mid` needs `r-headers`, and only the recipe of `r-headers`
+/// needs `r-extra`.
+#[test]
+fn a_recipe_behind_a_package_of_a_channel_gets_its_own_requirements() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-mid", "1.0").depends(&["r-headers"]),
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+            pkg("r-extra", "1.0"),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-mid"], &[]),
+            recipe("r-mid", "1.0", None, &[], &[]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["r-extra"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+}
+
+/// The build of `r-first` 2.0 hides the package of the channel that `r-second` needs.
+#[test]
+fn a_recipe_that_stops_another_host_does_not_take_a_good_recipe_away() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-first", "2.0").depends(OLD_GSL),
+            pkg("r-first", "1.0"),
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-first >=2.0"], &[]),
+            recipe("r-second", "1.0", Some("cran"), &["r-first <2.0"], &[]),
+            recipe("r-third", "1.0", Some("cran"), &["r-headers"], &[]),
+            recipe("r-first", "2.0", None, &["libgsl"], &["libgsl"]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let requests = &["--cran", "demo", "--cran", "second", "--cran", "third"];
+    let plan = passed(world.plan("one", requests));
+    let names: BTreeSet<&str> = built(&plan).into_iter().collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["r-demo", "r-headers", "r-second", "r-third"])
+    );
+}
+
+/// The channel has the `r-tool` that the build of `r-first` needs, and nothing can build a newer one.
+#[test]
+fn a_build_that_a_host_adds_takes_its_own_needs_from_the_channel() {
+    let world = world_with_gsl(
+        &[
+            pkg("r-first", "1.0").depends(OLD_GSL),
+            pkg("r-tool", "1.0"),
+            pkg("r-headers", "1.0").depends(OLD_GSL),
+        ],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-first"], &[]),
+            recipe("r-second", "1.0", Some("cran"), &["r-headers"], &[]),
+            recipe("r-first", "1.0", None, &["r-tool"], &["libgsl"]),
+            recipe("r-tool", "2.0", None, &[], &[]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    world.set_report("r-tool", "unmapped", json!(["cuda"]));
+    let plan = passed(world.plan("one", &["--cran", "demo", "--cran", "second"]));
+    let names: BTreeSet<&str> = built(&plan).into_iter().collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["r-demo", "r-first", "r-headers", "r-second"])
+    );
+}
+
+#[test]
+fn a_build_that_a_host_adds_moves_no_package_of_the_project() {
+    let newer = &["r-x >=2.0"][..];
+    for (host, run) in [(newer, &[][..]), (&[][..], newer)] {
+        let mut base = r_base();
+        base.extend([pkg("libgsl", "2.8"), for_our_r(pkg("r-x", "1.0"))]);
+        let headers = for_our_r(pkg("r-headers", "1.0").depends(OLD_GSL));
+        let newer = for_our_r(pkg("r-x", "2.0"));
+        let world = World::new(&base, &[headers, newer, pkg("libgsl", "2.7")]);
+        write_recipes(
+            &world,
+            &[
+                recipe("r-demo", "1.0", Some("cran"), &["r-headers"], &[]),
+                recipe("r-headers", "1.0", None, host, run),
+                recipe("r-x", "2.1", None, &[], &[]),
+            ],
+        );
+        let plan = passed(world.plan("one", &["--cran", "demo"]));
+        assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+        world.install("two", &["--cran", "demo"]);
+        assert_has(&world.locked("gen-1/project.lock", "default"), &["r-x 1.0"]);
+    }
+}
+
+/// The build of `r-headers` fits the library of the project, thus `r-y` 2.0 could go into the project
+/// after it. The plan has `r-y` 1.0.
+#[test]
+fn the_project_does_not_get_a_build_that_only_a_host_needs() {
+    for host in [&["r-headers", "r-y"][..], &["r-headers"]] {
+        let world = world_with_gsl(
+            &[
+                pkg("r-headers", "1.0").depends(OLD_GSL),
+                pkg("r-y", "1.0"),
+                pkg("r-y", "2.0").depends(&["r-headers"]),
+            ],
+            &[
+                recipe("r-demo", "1.0", Some("cran"), host, &["r-y"]),
+                recipe("r-y", "2.0", None, &["r-headers"], &["r-headers"]),
+                recipe("r-headers", "1.0", None, &["libgsl"], &[]),
+            ],
+        );
+        world.install("one", &["--cran", "demo"]);
+        assert_has(&host_of(&world, "r-demo"), &["r-headers 1.0"]);
+        let locked = world.locked("gen-1/project.lock", "default");
+        assert_has(&locked, &["r-y 1.0"]);
+        assert!(!locked.contains(&"r-headers 1.0".to_string()), "{locked:?}");
+    }
+}
+
+/// The generator writes a library into `host` only. Nothing can build `r-other`, which needs the
+/// older `libgsl`, thus a build of `r-headers` with the newer one does not go beside it.
+#[test]
+fn a_host_does_not_mix_a_build_with_another_version_of_its_library() {
+    let mut base = r_base();
+    base.extend([pkg("libgsl", "2.8"), pkg("libicu", "75")]);
+    let old = &["libgsl >=2.7,<2.8", "libicu <74"][..];
+    let headers = for_our_r(pkg("r-headers", "1.0").depends(old));
+    let other = for_our_r(pkg("r-other", "1.0").depends(OLD_GSL));
+    let older = [pkg("libgsl", "2.7"), pkg("libicu", "73")];
+    let world = World::new(&base, &[&[headers, other][..], &older].concat());
+    let host = &["r-headers", "r-other", "libgsl", "libicu"][..];
+    write_recipes(
+        &world,
+        &[
+            recipe("r-demo", "1.0", Some("cran"), host, &[]),
+            recipe("r-headers", "1.0", None, &["libgsl", "libicu"], &[]),
+            recipe("r-other", "1.0", None, &[], &[]),
+        ],
+    );
+    world.set_report("r-other", "unmapped", json!(["cuda"]));
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+}
+
+/// `r-other` needs an older `libicu`, and nothing can build it. `libgsl` stays all the same.
+#[test]
+fn a_library_that_must_move_does_not_move_another_one() {
+    let mut base = r_base();
+    base.extend([pkg("libgsl", "2.8"), pkg("libicu", "75")]);
+    let headers = for_our_r(pkg("r-headers", "1.0").depends(OLD_GSL));
+    let other = for_our_r(pkg("r-other", "1.0").depends(&["libicu <74"]));
+    let older = [pkg("libgsl", "2.7"), pkg("libicu", "73")];
+    let world = World::new(&base, &[&[headers, other][..], &older].concat());
+    let host = &["r-headers", "r-other", "libgsl"][..];
+    write_recipes(
+        &world,
+        &[
+            recipe("r-demo", "1.0", Some("cran"), host, &[]),
+            recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]),
+            recipe("r-other", "1.0", None, &[], &[]),
+        ],
+    );
+    world.set_report("r-other", "unmapped", json!(["cuda"]));
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-headers", "r-demo"]);
+    world.install("two", &["--cran", "demo"]);
+    assert_has(&host_of(&world, "r-demo"), &["libgsl 2.8", "libicu 73"]);
+}
+
+#[test]
+fn a_later_install_can_need_the_package_that_a_host_added() {
+    let headers = || recipe("r-headers", "1.0", None, &["libgsl"], &["libgsl"]);
+    let world = world_with_gsl(
+        &[pkg("r-headers", "1.0").depends(OLD_GSL)],
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-headers"], &[]),
+            headers(),
+        ],
+    );
+    world.install("one", &["--cran", "demo"]);
+    write_recipes(
+        &world,
+        &[
+            recipe("r-second", "1.0", Some("cran"), &["r-headers"], &[]),
+            headers(),
+        ],
+    );
+    world.install("two", &["--cran", "second"]);
+    assert_has(
+        &host_of(&world, "r-second"),
+        &["r-headers 1.0", "libgsl 2.8"],
+    );
+}
+
+/// The build of `r-headers` 2.0 could take the place of the package of the project.
+#[test]
+fn a_host_does_not_build_a_package_that_the_project_has() {
+    let mut base = r_base();
+    base.extend([pkg("libgsl", "2.8"), pkg("r-headers", "1.0")]);
+    let headers = for_our_r(pkg("r-headers", "2.0").depends(OLD_GSL));
+    let world = World::new(&base, &[headers, pkg("libgsl", "2.7")]);
+    write_recipes(
+        &world,
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-headers >=2.0"], &[]),
+            recipe("r-headers", "2.0", None, &["libgsl"], &["libgsl"]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-demo"]);
+    world.install("two", &["--cran", "demo"]);
+    assert_has(
+        &world.locked("gen-1/project.lock", "default"),
+        &["r-headers 1.0"],
+    );
+}
+
+/// The channel has `r-mid` and not `r-dep`, which only `r-mid` needs.
+#[test]
+fn a_package_that_no_channel_has_comes_from_its_recipe() {
+    let world = World::new(
+        &r_base(),
+        &[for_our_r(pkg("r-mid", "1.0").depends(&["r-dep"]))],
+    );
+    write_recipes(
+        &world,
+        &[
+            recipe("r-demo", "1.0", Some("cran"), &["r-mid"], &[]),
+            recipe("r-mid", "1.0", None, &["r-dep"], &["r-dep"]),
+            recipe("r-dep", "1.0", None, &[], &[]),
+        ],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo"]));
+    assert_eq!(built(&plan), ["r-dep", "r-demo"]);
 }
 
 /// `generate` does not say that a package of `Remotes:` is a commit.

@@ -98,7 +98,12 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let project = ProjectFile::read(&generation.join(PROJECT_FILE))?;
     let base = read_lockfile(&request.base_lock)?;
     let mut installed = Installed::read(dir, &plan, &base)?;
-    installed.select(&plan, built_packages(dir, &plan, &built)?);
+    let mut packages = built_packages(dir, &plan, &built)?;
+    packages.retain(|_, package| {
+        let name = package.record.package_record.name.as_normalized();
+        !plan.for_hosts.contains(name)
+    });
+    installed.select(&plan.of_project(), packages);
     let solved = solve_project(solve_request(
         &generation,
         &request.base_lock,
@@ -433,6 +438,7 @@ mod tests {
                 platform: Subdir::Linux64,
                 r2_channel: None,
                 builds: Vec::new(),
+                for_hosts: BTreeSet::new(),
                 moved: BTreeMap::new(),
                 roots: vec![Root {
                     name: "r-demo".to_string(),
