@@ -320,6 +320,7 @@ struct CommandResult {
 
 struct WorkerScratch {
     _root: TempDir,
+    cwd: PathBuf,
     home: PathBuf,
     tmp: PathBuf,
     mpl: PathBuf,
@@ -330,17 +331,19 @@ struct WorkerScratch {
 impl WorkerScratch {
     fn new() -> std::result::Result<Self, String> {
         let root = TempDir::new().map_err(|err| format!("failed to create scratch dir: {err}"))?;
+        let cwd = root.path().join("cwd");
         let home = root.path().join("home");
         let tmp = root.path().join("tmp");
         let mpl = root.path().join("mpl");
         let numba = root.path().join("numba");
         let xdg = root.path().join("xdg");
-        for dir in [&home, &tmp, &mpl, &numba, &xdg] {
+        for dir in [&cwd, &home, &tmp, &mpl, &numba, &xdg] {
             fs::create_dir_all(dir)
                 .map_err(|err| format!("failed to create scratch subdir: {err}"))?;
         }
         Ok(Self {
             _root: root,
+            cwd,
             home,
             tmp,
             mpl,
@@ -370,21 +373,6 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
     let canonical_prefixes = resolve_prefix_dirs(&request.prefixes)?;
     let pkg_cache = resolve_pkg_cache(request.pkg_cache.as_deref(), &canonical_prefixes)?;
     let path_env = production_path(&canonical_prefixes)?;
-    let cwd_dir = TempDir::new().map_err(|source| PkgError::Io {
-        path: "<load-check-cwd>".to_string(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Make the shared empty working directory read-only so subprocesses cannot drop files into CWD.
-        fs::set_permissions(cwd_dir.path(), fs::Permissions::from_mode(0o500)).map_err(
-            |source| PkgError::Io {
-                path: cwd_dir.path().display().to_string(),
-                source,
-            },
-        )?;
-    }
 
     let semaphore = Arc::new(Semaphore::new(request.jobs));
     let mut reports = Vec::with_capacity(canonical_prefixes.len());
@@ -397,7 +385,6 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
                 pkg_cache: pkg_cache.as_deref(),
             },
             &request,
-            cwd_dir.path(),
             &path_env,
             Arc::clone(&semaphore),
         )
@@ -438,13 +425,6 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
             );
         reports.push(report);
         all_failures.extend(failures);
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Restore write permission before TempDir drop removes the directory.
-        fs::set_permissions(cwd_dir.path(), fs::Permissions::from_mode(0o700)).ok();
     }
 
     if !all_failures.is_empty() {
@@ -543,7 +523,6 @@ pub(crate) fn installed_wheel_file(prefix: &Path, dist_info: &Path, path: &str) 
 async fn check_single_prefix(
     roots: Roots<'_>,
     request: &LoadCheckRequest,
-    isolated_cwd: &Path,
     path_env: &OsStr,
     semaphore: Arc<Semaphore>,
 ) -> Result<(PrefixLoadReport, BTreeSet<CheckFailure>)> {
@@ -567,7 +546,6 @@ async fn check_single_prefix(
         roots,
         &targets.modules,
         request,
-        isolated_cwd,
         path_env,
         Arc::clone(&semaphore),
         &mut failures,
@@ -578,7 +556,6 @@ async fn check_single_prefix(
         roots,
         &targets.namespaces,
         request,
-        isolated_cwd,
         path_env,
         Arc::clone(&semaphore),
         &mut failures,
@@ -602,7 +579,6 @@ async fn check_single_prefix(
     let cli_checked = check_cli_binaries(
         roots,
         &targets.programs,
-        isolated_cwd,
         path_env,
         request.cli_timeout,
         semaphore,
@@ -1204,7 +1180,6 @@ async fn check_python_modules(
     roots: Roots<'_>,
     modules: &[String],
     request: &LoadCheckRequest,
-    isolated_cwd: &Path,
     path_env: &OsStr,
     semaphore: Arc<Semaphore>,
     failures: &mut BTreeSet<CheckFailure>,
@@ -1243,7 +1218,6 @@ async fn check_python_modules(
         let python_bin = python_bin.clone();
         let prefix_owned = prefix.to_path_buf();
         let path_env = path_env.to_os_string();
-        let cwd_owned = isolated_cwd.to_path_buf();
 
         async move {
             let of_worker = |detail| worker_failure(&prefix_owned, CheckCategory::Python, detail);
@@ -1263,7 +1237,7 @@ async fn check_python_modules(
                 .arg("-c")
                 .arg(PYTHON_DRIVER_SCRIPT)
                 .arg(&module_owned)
-                .current_dir(&cwd_owned)
+                .current_dir(&scratch.cwd)
                 .env_clear()
                 .env("PATH", &path_env)
                 .env("HOME", &scratch.home)
@@ -1387,7 +1361,6 @@ async fn check_r_namespaces(
     roots: Roots<'_>,
     namespaces: &[String],
     request: &LoadCheckRequest,
-    isolated_cwd: &Path,
     path_env: &OsStr,
     semaphore: Arc<Semaphore>,
     failures: &mut BTreeSet<CheckFailure>,
@@ -1462,7 +1435,6 @@ async fn check_r_namespaces(
         let prefix_owned = prefix.to_path_buf();
         let r_lib_site = r_lib_site.clone();
         let path_env = path_env.to_os_string();
-        let cwd_owned = isolated_cwd.to_path_buf();
 
         async move {
             let mut batch_failures = Vec::new();
@@ -1490,7 +1462,7 @@ async fn check_r_namespaces(
             let mut cmd = Command::new(&rscript_bin);
             cmd.arg("--vanilla")
                 .arg(&r_script_path)
-                .current_dir(&cwd_owned)
+                .current_dir(&scratch.cwd)
                 .env_clear()
                 .env("PATH", &path_env)
                 .env("HOME", &scratch.home)
@@ -1673,7 +1645,6 @@ enum CliCheckOutcome {
 async fn check_cli_binaries(
     roots: Roots<'_>,
     binaries: &BTreeMap<PathBuf, String>,
-    isolated_cwd: &Path,
     path_env: &OsStr,
     timeout: Duration,
     semaphore: Arc<Semaphore>,
@@ -1692,7 +1663,6 @@ async fn check_cli_binaries(
         let rel_owned = rel_path.clone();
         let pkg_owned = pkg_name.clone();
         let path_env = path_env.to_os_string();
-        let cwd_owned = isolated_cwd.to_path_buf();
 
         join_set.spawn(async move {
             let target = cli_target(&rel_owned, &pkg_owned);
@@ -1752,7 +1722,7 @@ async fn check_cli_binaries(
 
             let mut cmd = Command::new(&full_path);
             cmd.arg("--help")
-                .current_dir(&cwd_owned)
+                .current_dir(&scratch.cwd)
                 .env_clear()
                 .env("PATH", &path_env)
                 .env("HOME", &scratch.home)
