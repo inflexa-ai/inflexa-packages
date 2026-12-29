@@ -62,6 +62,9 @@ pub struct PackageFacts<'a> {
 pub struct BuildContext {
     /// The Bioconductor version of the catalog, as `r-sources.toml` names it.
     pub bioc_version: String,
+    /// A license that `map_license` does not know becomes `LicenseRef-<Package>`: an install asks a
+    /// person about it, and the catalog must not have it.
+    pub takes_unknown_license: bool,
 }
 
 /// Drop each spec that adds nothing: a second copy, and a bare name next to a
@@ -251,7 +254,7 @@ fn home(facts: &PackageFacts<'_>) -> String {
 /// A file name with no directory part and no glob character:
 /// `rattler-build` copies each `about.license_file` from the build host into
 /// the package, so `../` or `*` must not reach it.
-fn is_plain_file_name(name: &str) -> bool {
+pub(crate) fn is_plain_file_name(name: &str) -> bool {
     !name.is_empty()
         && !matches!(name, "." | "..")
         && name
@@ -616,7 +619,10 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
     build.extend(mapped.build.iter().cloned());
     let build = dedup(build);
 
-    let (license, license_file) = map_license(facts.license, &package.name)?;
+    let (license, license_file) = match map_license(facts.license, &package.name) {
+        Err(_) if ctx.takes_unknown_license => (format!("LicenseRef-{}", package.name), Vec::new()),
+        mapped => mapped?,
+    };
 
     Ok(Recipe {
         package: PackageHeader {
@@ -665,6 +671,7 @@ mod tests {
     fn context() -> BuildContext {
         BuildContext {
             bioc_version: "3.24".to_string(),
+            takes_unknown_license: false,
         }
     }
 

@@ -19,6 +19,10 @@ usage: scripts/project-install.sh --project <dir> --base <dir> [options] <reques
                              base-tools/, and manifest.json too, the check makes only the new packages
   --cache <dir>              keep the package indexes there for the next install
   --config <file>            the TOML configuration of the channels
+  --attestations <file>      the claims of a person about licenses that are not clear. When an install adds
+                             such a package, it stops before a build with exit code 6, and its --json
+                             result has the text of each license. Only a person can make a claim, and
+                             never an agent: ask the person, and do not write a claim for that person
   --provisioner-image <image>
   --runtime-image <image>
   --json                     print the JSON result of the last step
@@ -55,6 +59,7 @@ project=""
 base=""
 cache=""
 config=""
+attestations=""
 provisioner_image="${PROJECT_PROVISIONER_IMAGE}"
 runtime_image="${PROJECT_RUNTIME_IMAGE}"
 json="false"
@@ -73,6 +78,7 @@ while [[ $# -gt 0 ]]; do
     --base) base="$2" ;;
     --cache) cache="$2" ;;
     --config) config="$2" ;;
+    --attestations) attestations="$2" ;;
     --provisioner-image) provisioner_image="$2" ;;
     --runtime-image) runtime_image="$2" ;;
     --env) requests+=("$1=$2") ;;
@@ -89,6 +95,7 @@ done
   refuse "\`--base ${base}\` has no \`base.lock\` and \`pkg-cache/\`"
 # Docker makes a folder on the host for a mount that is absent.
 [[ -z "${config}" || -f "${config}" ]] || refuse "\`--config ${config}\` is not a file"
+[[ -z "${attestations}" || -f "${attestations}" ]] || refuse "\`--attestations ${attestations}\` is not a file"
 project="$(real_dir "${project}")"
 base="$(real_dir "${base}")"
 
@@ -121,6 +128,13 @@ config_flag=()
 if [[ -n "${config}" ]]; then
   config_mount=(-v "$(real_dir "$(dirname "${config}")")/$(basename "${config}"):/channels.toml:ro")
   config_flag=(--config /channels.toml)
+fi
+
+attestations_mount=()
+attestations_flag=()
+if [[ -n "${attestations}" ]]; then
+  attestations_mount=(-v "$(real_dir "$(dirname "${attestations}")")/$(basename "${attestations}"):/attestations.json:ro")
+  attestations_flag=(--attestations /attestations.json)
 fi
 
 # The limit of processes is for a build that starts them without an end.
@@ -163,8 +177,9 @@ after_mount=()
 while :; do
   step plan "${locked[@]}" --tmpfs /tmp "${proxy[@]}" -e GITHUB_TOKEN \
     -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \
-    ${config_mount[@]+"${config_mount[@]}"} ${after_mount[@]+"${after_mount[@]}"} "${provisioner_image}" -- \
-    "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} "${requests[@]}" ${repairs[@]+"${repairs[@]}"}
+    ${config_mount[@]+"${config_mount[@]}"} ${after_mount[@]+"${after_mount[@]}"} \
+    ${attestations_mount[@]+"${attestations_mount[@]}"} "${provisioner_image}" -- \
+    "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} ${attestations_flag[@]+"${attestations_flag[@]}"} "${requests[@]}" ${repairs[@]+"${repairs[@]}"}
 
   # `/tmp` holds R and the compilers, thus it is a volume on the disk and not a tmpfs.
   if step build "${locked[@]}" "${COMPILER_DOCKER_ARGS[@]}" -v /tmp "${proxy[@]}" -e CPU_COUNT \

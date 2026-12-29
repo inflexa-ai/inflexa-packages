@@ -426,6 +426,10 @@ impl After {
         let context = format!(
             "the build of `{package}` {version} failed{absent}, and the plan with the repair `{repair}` failed too"
         );
+        // The caller asks a person, who needs no history.
+        if let PkgError::NeedsAttestation(_) = err {
+            return err;
+        }
         // The document of a conflict has its own fields.
         if let PkgError::Conflict(mut conflict) = err {
             conflict.reason = format!("{context}: {}", conflict.reason);
