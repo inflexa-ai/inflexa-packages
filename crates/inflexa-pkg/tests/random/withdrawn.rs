@@ -10,8 +10,20 @@ use super::removals::{LIBS, VERSIONS, base, channel, publish_fork, requirement, 
 use super::{Pkg, Random, World, pkg};
 
 /// Without the version of the base (52 to 223), a package stays in the version of a request. In the
-/// others, only a withdrawn archive needs a package of the channel.
-const SEEDS: [u64; 9] = [52, 115, 139, 154, 198, 223, 4398, 6408, 6823];
+/// next ones, only a withdrawn archive needs a package of the channel. In the last one, the version of
+/// the base is in the second channel, and the first one hides it.
+const SEEDS: [u64; 10] = [
+    52,
+    115,
+    139,
+    154,
+    198,
+    223,
+    4398,
+    6408,
+    6823,
+    TWO_CHANNELS + 136,
+];
 
 /// From this seed on, `first` has some of the packages, and it hides those of `forge`.
 const TWO_CHANNELS: u64 = 1 << 32;
