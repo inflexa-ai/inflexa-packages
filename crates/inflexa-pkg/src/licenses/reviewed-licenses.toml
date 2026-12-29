@@ -1,0 +1,882 @@
+# License texts that a review of this repository read. `inflexa_pkg::licenses` has the rules.
+
+[[license]]
+ecosystem = "conda"
+name = "asf_search"
+version = "14.1.3"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://github.com/asfadmin/Discovery-asf_search/blob/v14.1.3/LICENSE"
+reason = "BSD with three clauses. The package has no license field and no license file."
+
+[[license]]
+ecosystem = "conda"
+name = "asf_search-base"
+version = "14.1.3"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://github.com/asfadmin/Discovery-asf_search/blob/v14.1.3/LICENSE"
+reason = "BSD with three clauses. The package has no license field and no license file."
+
+[[license]]
+ecosystem = "conda"
+name = "bcbio-gff"
+license_sha256 = "db590bea138bc980e6b2d1459a8c85f6da711b866a05df37fe85a8f0633ff5b3"
+proof = "text"
+link = "https://github.com/chapmanb/bcbb/blob/bcbio-gff-v0.7.1/gff/LICENSE"
+reason = "It permits the use, the change, and the distribution for any purpose and without a fee."
+
+[[license]]
+ecosystem = "conda"
+name = "libgles"
+license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+proof = "text"
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[license]]
+ecosystem = "conda"
+name = "libgles-devel"
+license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+proof = "text"
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[license]]
+ecosystem = "conda"
+name = "libglvnd-devel"
+license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+proof = "text"
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[license]]
+ecosystem = "conda"
+name = "libopengl-devel"
+license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+proof = "text"
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[license]]
+ecosystem = "conda"
+name = "libpnetcdf"
+license_sha256 = "48c7064d646610a4ce916a4c0adad07db1ea08ab74a8820131c1689ae86ea0a8"
+proof = "text"
+link = "https://github.com/Parallel-NetCDF/PnetCDF/blob/checkpoint.1.15.1/COPYRIGHT"
+reason = "It permits the use, the change, and the distribution for any purpose and without a fee."
+
+[[license]]
+ecosystem = "conda"
+name = "libptscotch"
+version = "7.0.18"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://gitlab.inria.fr/scotch/scotch/-/blob/v7.0.18/LICENSE_en.txt"
+reason = "CeCILL-C. The package has no license field and no license file."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-aceperl"
+version = "1.92"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/LDS/AcePerl-1.92/source/Ace.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-algorithm-diff"
+version = "1.1903"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ARISTOTLE/Algorithm-Diff-1.1903/source/lib/Algorithm/Diff.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-algorithm-munkres"
+version = "0.08"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/TPEDERSE/Algorithm-Munkres-0.08/source/README"
+reason = "GPL 2 or later."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-apache-test"
+version = "1.43"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SHAY/Apache-Test-1.43/source/LICENSE"
+reason = "Apache License 2.0."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-array-utils"
+version = "0.5"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ZMIJ/Array-Utils-0.5/source/Utils.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-bloom-faster"
+version = "1.7"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/PALVARO/Bloom-Faster-1.7/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-cache-cache"
+version = "2.00"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/RJBS/Cache-Cache-2.00/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-canary-stability"
+version = "2013"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MLEHMANN/Canary-Stability-2013/source/COPYING"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-class-singleton"
+version = "1.6"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SHAY/Class-Singleton-1.6/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-config-simple"
+version = "4.58"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SHERZODR/Config-Simple-4.58/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-crypt-rc4"
+version = "2.02"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SIFUKURT/Crypt-RC4-2.02/source/RC4.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-data-compare"
+version = "1.25"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DCANTRELL/Data-Compare-1.25/source/lib/Data/Compare.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-data-dumper"
+version = "2.183"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/NWCLARK/Data-Dumper-2.183/source/Dumper.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-data-lock"
+version = "1.03"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DANKOGAI/Data-Lock-1.03/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-data-stag"
+version = "0.14"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/CMUNGALL/Data-Stag-0.14/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-data-utilities"
+version = "0.04"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/CORNELIS/Data-Utilities-0.04/source/LICENSE"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-data-walk"
+version = "2.01"
+license_sha256 = "55952387923ce66a66a6bd5955b21d727f1b4eb2e08cdf3b6a7876654f523804"
+proof = "text"
+link = "https://metacpan.org/release/GUIDO/Data-Walk-2.01/source/lib/Data/Walk.pm"
+reason = "LGPL 2 or later."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-devel-checkos"
+version = "1.81"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DCANTRELL/Devel-CheckOS-1.81/source/lib/Devel/CheckOS.pm"
+reason = "GPL 2 or Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-devel-cycle"
+version = "1.12"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/LDS/Devel-Cycle-1.12/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-digest-md5-file"
+version = "0.08"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DMUEY/Digest-MD5-File-0.08/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-digest-perl-md5"
+version = "1.91"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DELTA/Digest-Perl-MD5-1.91/source/README.md"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-exporter-tidy"
+version = "0.08"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/JUERD/Exporter-Tidy-0.08/source/README"
+reason = "Each license that OSI approves."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-extutils-parsexs"
+version = "3.64"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/LEONT/ExtUtils-ParseXS-3.64/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-extutils-pkgconfig"
+version = "1.16"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/XAOC/ExtUtils-PkgConfig-1.16/source/README"
+reason = "LGPL."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-file-grep"
+version = "0.02"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MNEYLON/File-Grep-0.02/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-file-path"
+version = "2.16"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/JKEENAN/File-Path-2.16/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-file-readbackwards"
+version = "1.06"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/PLICEASE/File-ReadBackwards-1.06/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-file-sort"
+version = "1.01"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/CNANDOR/File-Sort-1.01/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-file-tee"
+version = "0.07"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SALVA/File-Tee-0.07/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-gdgraph-histogram"
+version = "1.1"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/WHIZDOG/GDGraph-histogram-1.1/source/LICENSE"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-getopt-long"
+version = "2.58"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/JV/Getopt-Long-2.58/source/README.md"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-graphics-colorobject"
+version = "0.5.0"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/AIZVORSKI/Graphics-ColorObject-0.5.0/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-heap-simple"
+version = "0.13"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/THOSPEL/Heap-Simple-0.13/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-heap-simple-perl"
+version = "0.14"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/THOSPEL/Heap-Simple-Perl-0.14/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-heap-simple-xs"
+version = "0.10"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/THOSPEL/Heap-Simple-XS-0.10/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-html-element-extended"
+version = "1.18"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MSISK/HTML-Element-Extended-1.18/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-html-entities-numbered"
+version = "0.04"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/TANIGUCHI/HTML-Entities-Numbered-0.04/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-html-tableextract"
+version = "2.15"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MSISK/HTML-TableExtract-2.15/source/LICENSE"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-html-tagset"
+version = "3.24"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/PETDANCE/HTML-Tagset-3.24/source/README.md"
+reason = "Artistic License 2.0."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-io-sessiondata"
+version = "1.03"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/PHRED/IO-SessionData-1.03/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-io-string"
+version = "1.08"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/GAAS/IO-String-1.08/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-io-stringy"
+version = "2.111"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DSKOLL/IO-stringy-2.111/source/COPYING"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-ipc-run3"
+version = "0.049"
+license_sha256 = "9c1394acf25941a3db5af11bfec162205bc88d10a6644008330f00a9b72855aa"
+proof = "text"
+link = "https://metacpan.org/release/RJBS/IPC-Run3-0.049/source/LICENSE"
+reason = "BSD, Artistic, or GPL."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-jcode"
+version = "2.07"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DANKOGAI/Jcode-2.07/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-libxml-perl"
+version = "0.08"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/KMACLEOD/libxml-perl-0.08/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-lockfile-simple"
+version = "0.208"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SCHWIGON/LockFile-Simple-0.208/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-log-log4perl"
+version = "1.55"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ETJ/Log-Log4perl-1.55/source/LICENSE"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-math-base-convert"
+version = "0.13"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MIKER/Math-Base-Convert-0.13/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-math-bezier"
+version = "0.01"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ABW/Math-Bezier-0.01/source/Bezier.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-math-combinatorics"
+version = "0.09"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ALLENDAY/Math-Combinatorics-0.09/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-math-matrix"
+version = "0.94"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/PJACKLAM/Math-Matrix-0.94/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-math-random-mt-auto"
+version = "6.23"
+license_sha256 = "9206aee55c15a5a9ecdaea414dd394ee99e4a01fbf0df360e5f9f06dc20ce43c"
+proof = "text"
+link = "https://metacpan.org/release/JDHEDDEN/Math-Random-MT-Auto-6.23/source/README"
+reason = "BSD with three clauses."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-math-round"
+version = "0.07"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/GROMMEL/Math-Round-0.07/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-math-vecstat"
+version = "0.08"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ASPINELLI/Math-VecStat-0.08/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-mldbm-sync"
+version = "0.30"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/CHAMAS/MLDBM-Sync-0.30/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-mozilla-ca"
+version = "20261204"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/LWP/Mozilla-CA-20261204/source/README"
+reason = "Mozilla Public License 2.0."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-padwalker"
+version = "2.5"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ROBIN/PadWalker-2.5/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-par-dist"
+version = "0.49"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/RSCHUPP/PAR-Dist-0.49/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-parse-recdescent"
+version = "1.967015"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/JTBRAUN/Parse-RecDescent-1.967015/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-parse-yapp"
+version = "1.21"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/WBRASWELL/Parse-Yapp-1.21/source/lib/Parse/Yapp.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-pod-coverage"
+version = "0.23"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/RCLAMP/Pod-Coverage-0.23/source/lib/Pod/Coverage.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-pod-parser"
+version = "1.63"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MAREKR/Pod-Parser-1.63/source/README"
+reason = "Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-postscript"
+version = "0.06"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SHAWNPW/PostScript-0.06/source/Metrics.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-set-intspan"
+version = "1.19"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SWMCD/Set-IntSpan-1.19/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-socket6"
+version = "0.29"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/UMEMOTO/Socket6-0.29/source/README"
+reason = "BSD with three clauses."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-statistics-caseresampling"
+version = "0.15"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/SMUELLER/Statistics-CaseResampling-0.15/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-string-approx"
+version = "3.27"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/JHI/String-Approx-3.27/source/README"
+reason = "Artistic License 2.0 or LGPL 2."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-svg-graph"
+version = "0.02"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/ALLENDAY/SVG-Graph-0.02/source/README"
+reason = "Artistic License 2.0."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-test"
+version = "1.26"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/JESSE/Test-1.26/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-test-files"
+version = "0.15"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/JSF/Test-Files-0.15/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-test-memory-cycle"
+version = "1.06"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/PETDANCE/Test-Memory-Cycle-1.06/source/LICENSE"
+reason = "Artistic License 2.0."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-test-most"
+version = "0.42"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/DCANTRELL/Test-Most-0.42/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-test-taint"
+version = "1.08"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/PETDANCE/Test-Taint-1.08/source/Taint.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-text-nsp"
+version = "1.31"
+license_sha256 = "55952387923ce66a66a6bd5955b21d727f1b4eb2e08cdf3b6a7876654f523804"
+proof = "text"
+link = "https://metacpan.org/release/TPEDERSE/Text-NSP-1.31/source/README"
+reason = "GPL 2 or later."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-text-template"
+version = "1.46"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MJD/Text-Template-1.46/source/lib/Text/Template.pm"
+reason = "The author permits the use under the GPL 2 or later, or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-tie-cache"
+version = "0.21"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/CHAMAS/Tie-Cache-0.21/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-tie-refhash-weak"
+version = "0.09"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/NUFFIN/Tie-RefHash-Weak-0.09/source/lib/Tie/RefHash/Weak.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-unicode-map"
+version = "0.112"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MSCHWARTZ/Unicode-Map-0.112/source/COPYING"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-util-properties"
+version = "0.18"
+license_sha256 = "55952387923ce66a66a6bd5955b21d727f1b4eb2e08cdf3b6a7876654f523804"
+proof = "text"
+link = "https://metacpan.org/release/ALEXMASS/Util-Properties-0.18/source/README"
+reason = "GPL."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-xml-dom"
+version = "1.46"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/TJMATHER/XML-DOM-1.46/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-xml-dom-xpath"
+version = "0.14"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MIROD/XML-DOM-XPath-0.14/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-xml-filter-buffertext"
+version = "1.01"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/RBERJON/XML-Filter-BufferText-1.01/source/BufferText.pm"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-xml-regexp"
+version = "0.04"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/TJMATHER/XML-RegExp-0.04/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-xml-sax"
+version = "1.02"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/GRANTM/XML-SAX-1.02/source/LICENSE"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-xml-writer"
+version = "0.900"
+license_sha256 = "9206aee55c15a5a9ecdaea414dd394ee99e4a01fbf0df360e5f9f06dc20ce43c"
+proof = "text"
+link = "https://metacpan.org/release/JOSEPHW/XML-Writer-0.900/source/LICENSE"
+reason = "The author permits the redistribution and the use under any circumstances."
+
+[[license]]
+ecosystem = "conda"
+name = "perl-xml-xpathengine"
+version = "0.14"
+license_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+proof = "text"
+link = "https://metacpan.org/release/MIROD/XML-XPathEngine-0.14/source/README"
+reason = "The author permits the use under the terms of Perl: the GPL or the Artistic License."
+
+[[license]]
+ecosystem = "conda"
+name = "pyopengl"
+license_sha256 = "6d80ddf93af951c6cc90d5740c9c6c363d712a244558a49078a8fe2401fe153c"
+proof = "text"
+link = "https://github.com/mcfletch/pyopengl/blob/b97981ae9bf7e3e408deee82381c009d3b6425f8/license.txt"
+reason = "Each part has a text of the kind of BSD or MIT."
+
+[[license]]
+ecosystem = "conda"
+name = "r-rttf2pt1"
+license_sha256 = "25fc9b2cd6c2b3e64b61dc62d1bc8355df35e13dd6b425b47f79109bfb03eb65"
+proof = "text"
+link = "https://github.com/cran/Rttf2pt1/blob/1.3.14/LICENSE"
+reason = "Each part has a text of the kind of BSD or MIT."
+
+[[license]]
+ecosystem = "conda"
+name = "r-rttf2pt1"
+license_sha256 = "562a16350d94f7cbaa56ce0560cfc6c2a040a2090ed76c11016d1f08b679a36a"
+proof = "text"
+link = "https://github.com/cran/Rttf2pt1/blob/1.3.14/LICENSE"
+reason = "Each part has a text of the kind of BSD or MIT."
+
+[[license]]
+ecosystem = "pypi"
+name = "bcbio-gff"
+license_sha256 = "73efcfb68b4999ac857084ad635615db72aac559f057cfb5cd40493820afa3a7"
+proof = "text"
+link = "https://github.com/chapmanb/bcbb/blob/bcbio-gff-v0.7.1/gff/LICENSE"
+reason = "It permits the use, the change, and the distribution for any purpose and without a fee."
