@@ -943,7 +943,8 @@ fn the_plan_step_gives_one_channel_and_one_lock_to_the_two_commands() {
         for check in ["check-corrections", "check-takedowns"] {
             assert!(at(check) < at(&generate), "{mode} {prefix}: {commands:#?}");
         }
-        let order = [at(&generate), at(&dag_plan)];
+        let licenses = format!("check-licenses --recipes-dir {temp}/recipes");
+        let order = [at(&generate), at(&licenses), at(&dag_plan)];
         assert!(order.is_sorted(), "{mode} {prefix}: {commands:#?}");
         let planned = fs::read_to_string(sandbox.temp("planned")).expect("planned");
         assert!(

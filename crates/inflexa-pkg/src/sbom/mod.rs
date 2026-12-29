@@ -31,12 +31,14 @@ use serde::Serialize;
 
 use crate::error::{PkgError, Result, sanitize_single_line, write_atomic};
 use crate::output::{ErrorReport, Report, serialize_path};
-use crate::sbom::license::{resolve_conda_license, resolve_pypi_license};
+use crate::sbom::license::{
+    is_placeholder_license, licenses_of_wheel, resolve_conda_license, resolve_pypi_license,
+};
 use crate::sbom::pypi::{
-    DEFAULT_PYPI_ORIGIN, PypiArtifactQuery, fetch_pypi_licenses, index_origin_from_url,
+    DEFAULT_PYPI_ORIGIN, Fallback, PypiArtifactQuery, fetch_pypi_licenses, index_origin_from_url,
     read_pypi_licenses_from_pkg_cache, redact_url_for_error, strip_url_for_sbom,
 };
-use crate::solve::{read_lockfile, strip_url_credentials};
+use crate::solve::{Ecosystem, read_lockfile, strip_url_credentials};
 
 #[derive(Debug, Clone)]
 pub struct SbomRequest {
@@ -156,24 +158,11 @@ pub async fn render_sbom_json(
     let (conda_items, pypi_items) =
         collect_artifacts(lock, platform_filter, env_filter, pkg_cache.is_some())?;
 
-    let pypi_queries: Vec<PypiArtifactQuery> = pypi_items
-        .values()
-        .map(|item| PypiArtifactQuery {
-            canonical_location: item.canonical_location.clone(),
-            url: item.url.clone(),
-            name: item.name.clone(),
-            version: item.version.clone(),
-            index_origin: item
-                .index_origin
-                .clone()
-                .unwrap_or_else(|| DEFAULT_PYPI_ORIGIN.to_string()),
-            sha256: item.sha256.clone(),
-        })
-        .collect();
+    let pypi_queries = pypi_queries(&pypi_items);
 
     let pypi_metadata = match pkg_cache {
         Some(cache_dir) => read_pypi_licenses_from_pkg_cache(&pypi_queries, cache_dir)?,
-        None => fetch_pypi_licenses(&pypi_queries).await?,
+        None => fetch_pypi_licenses(&pypi_queries, Fallback::Release).await?,
     };
 
     let mut missing_licenses: Vec<String> = Vec::new();
@@ -265,6 +254,95 @@ pub async fn render_sbom_json(
         .map_err(|err| PkgError::Sbom(format!("invalid UTF-8 in CycloneDX JSON: {err}")))?;
 
     Ok((json, conda_items.len(), pypi_items.len()))
+}
+
+fn pypi_queries(items: &BTreeMap<String, CollectedPypi>) -> Vec<PypiArtifactQuery> {
+    items
+        .values()
+        .map(|item| PypiArtifactQuery {
+            canonical_location: item.canonical_location.clone(),
+            url: item.url.clone(),
+            name: item.name.clone(),
+            version: item.version.clone(),
+            index_origin: item
+                .index_origin
+                .clone()
+                .unwrap_or_else(|| DEFAULT_PYPI_ORIGIN.to_string()),
+            sha256: item.sha256.clone(),
+        })
+        .collect()
+}
+
+/// An archive of a lock, with each license that it states.
+#[derive(Debug, Clone)]
+pub struct StatedLicenses {
+    pub ecosystem: Ecosystem,
+    pub name: String,
+    pub version: String,
+    /// All of them apply. Empty when the package states none.
+    pub licenses: Vec<String>,
+    /// The digest that the lock pins. `None` for a recipe, which has no archive yet.
+    pub sha256: Option<String>,
+}
+
+impl StatedLicenses {
+    pub fn of_conda(
+        name: String,
+        version: String,
+        license: Option<String>,
+        sha256: Option<String>,
+    ) -> Self {
+        Self {
+            ecosystem: Ecosystem::Conda,
+            name,
+            version,
+            licenses: license
+                .filter(|raw| !is_placeholder_license(raw))
+                .into_iter()
+                .collect(),
+            sha256,
+        }
+    }
+}
+
+/// The licenses that each archive of each environment and platform of the lock states. PyPI gives the
+/// ones of a wheel.
+pub async fn stated_licenses(lock: &LockFile) -> Result<Vec<StatedLicenses>> {
+    let (conda_items, pypi_items) = collect_artifacts(lock, None, None, false)?;
+    let metadata = fetch_pypi_licenses(&pypi_queries(&pypi_items), Fallback::Nothing).await?;
+    let mut stated: Vec<StatedLicenses> = conda_items
+        .into_values()
+        .map(|item| {
+            let sha256 = pinned(item.sha256, &item.file_name)?;
+            let (name, version) = (item.name, item.version);
+            Ok(StatedLicenses::of_conda(
+                name,
+                version,
+                item.license,
+                Some(sha256),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    for item in pypi_items.into_values() {
+        let Some(metadata) = metadata.get(&item.canonical_location) else {
+            return Err(PkgError::Network {
+                target: redact_url_for_error(&item.url),
+                detail: "the index has no metadata of this file".to_string(),
+            });
+        };
+        stated.push(StatedLicenses {
+            ecosystem: Ecosystem::Pypi,
+            licenses: licenses_of_wheel(metadata),
+            sha256: Some(pinned(item.sha256, &item.file_name)?),
+            name: item.name,
+            version: item.version,
+        });
+    }
+    Ok(stated)
+}
+
+fn pinned(sha256: Option<String>, file_name: &str) -> Result<String> {
+    sha256.ok_or_else(|| PkgError::Lock(format!("the lock has no SHA-256 for `{file_name}`")))
 }
 
 fn collect_artifacts(

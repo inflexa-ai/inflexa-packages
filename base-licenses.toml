@@ -1,0 +1,466 @@
+# What clears a license of a package that is not an open license of SPDX. `inflexa-catalog check-licenses` reads
+# this file, `pixi.lock`, and the recipes.
+#
+# `open_names` has the names of open licenses that are not ids of SPDX. A row of `reviewed` is the review of one
+# version of a package with one stated license: a new version or another license needs a new review. `license` is
+# a copy of what the check prints, and `sha256` has the archives of `pixi.lock` whose license text a person read. A
+# name, a row, or an archive that no package uses fails the check.
+
+open_names = [
+  "Apache",
+  "Apache 2.0",
+  "Apache License 2.0",
+  "Apache License Version 2.0, January 2004 http://www.apache.org/licenses/",
+  "Apache Software License",
+  "BSD",
+  "BSD 3-Clause",
+  "BSD 3-Clause License",
+  "BSD License",
+  "BSD-3",
+  "GNU General Public License (GPL)",
+  "GNU General Public License v3.0",
+  "GPL",
+  "GPL-3.0",
+  "GPLv2+",
+  "LGPL-3.0",
+  "LicenseRef-Public-Domain",
+  "MIT License",
+  "Public Domain",
+  "The MIT License (MIT)",
+  "The MIT license",
+]
+
+[[reviewed]]
+ecosystem = "conda"
+name = "kernel-headers_linux-64"
+version = "4.18.0"
+license = "LGPL-2.0-or-later AND LGPL-2.0-or-later WITH exceptions AND GPL-2.0-or-later"
+sha256 = ["41557eeadf641de6aeae49486cef30d02a6912d8da98585d687894afd65b356a"]
+link = "https://github.com/torvalds/linux/blob/v4.18/LICENSES/exceptions/Linux-syscall-note"
+reason = "The headers of Linux for programs. They have the GPL-2.0, and the exception says that it does not cover a program that uses the system calls. The license file in the archive is only the one of the recipe of conda-forge."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "kernel-headers_linux-aarch64"
+version = "4.18.0"
+license = "LGPL-2.0-or-later AND LGPL-2.0-or-later WITH exceptions AND GPL-2.0-or-later"
+sha256 = ["5d224bf4df9bac24e69de41897c53756108c5271a0e5d2d2f66fd4e2fbc1d84b"]
+link = "https://github.com/torvalds/linux/blob/v4.18/LICENSES/exceptions/Linux-syscall-note"
+reason = "The headers of Linux for programs. They have the GPL-2.0, and the exception says that it does not cover a program that uses the system calls. The license file in the archive is only the one of the recipe of conda-forge."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libegl"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "909d6507af4ed6740b9d8add26d7e22074b2ff2685d326b68940b5f3d65ec9c1",
+  "af3b6a99742831bb9820d1e073bf2a7bbe6dd4d1878f2683774c0cf8a6a3f82c",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libegl-devel"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "121ed344ccc6116febae2a62a6f8e2788952fd53ff918c93c0a50d598c337f72",
+  "9093a685b4cdb14d7661768c6ea99249fa42979d108942cc2614dc2f950ccaa0",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libgl"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "705d12348deb8e5de30d765ce4895908aca743a5b397901a816c78b1f783e302",
+  "f99e802130f9abffe8bfd0d49a8a6aca4229facfb0ffab4778eb8a46678a814f",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libgl-devel"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "b68137a738b6104b0baed738c641ed6562686dd8a29fc76a4247709c54efd09a",
+  "e75d118d94f7d9e10ec1c0ab805d71c449b71a275e152250288107ea7306f09b",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libglvnd"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "d60736eb86122abe34b414d973058c48093cc4e556ae10cbc77bbd261909cd19",
+  "e31c2436dd5bae4f8f4f0d7ec49915f7da258086f6e021ffca655a34fe03aa8e",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libglx"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "158da6ed76473cc3e54135f8b1cc3bf4720b793c38f70ea7ae06c5a1477eeb7a",
+  "76f17e9cc6990409f5d4ad7aa4e0ace34cdd491070179111ae59df25bfa15123",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libglx-devel"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "421dc650b694fc54d9890bc83d3ef4a38d309a03065241997c325de26d63a6dc",
+  "9ce62d2ecfa3e5d2ae046212706670a8f9ec7fe3d51a8f054a033dbb41be36e8",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libopengl"
+version = "1.7.1"
+license = "LicenseRef-libglvnd"
+sha256 = [
+  "77ab4a9267f16a6cdf6c26364cec596320f7822f5bfe5f6daa3b67e5ee7bc27a",
+  "dd7669a538309ba454d273b78985c9646ae2822f8e595f47cab68b5f7d6a3be0",
+]
+link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
+reason = "The README has the licenses. They are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "libudunits2"
+version = "2.2.28"
+license = "LicenseRef-BSD-UCAR"
+sha256 = [
+  "c4b80ddcddc015ec696e53605e045954e4fe27e79aba65b754803a05ef4e3fe2",
+  "f79f7597f032566e44a8d519b746ef679bf1a554b47f2e008218639697ce4fa1",
+]
+link = "https://github.com/Unidata/UDUNITS-2/blob/v2.2.28/COPYRIGHT"
+reason = "BSD with three clauses, and a fourth one that ends the license for a person who starts an action about a patent."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "qhull"
+version = "2020.2"
+license = "LicenseRef-Qhull"
+sha256 = [
+  "73f730b1d917a365ebd7725c991d528163447d0fe191eaaca74d4864d44cd021",
+  "ef812adb07d76a8b345cb78d4094c5fe035a1871cb90a070ac5c1cb0c83c38f5",
+]
+link = "https://github.com/qhull/qhull/blob/2020.2/COPYING.txt"
+reason = "\"It may be freely copied, modified, and redistributed\" when the notices and this text stay with it. The package has the text."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-boot"
+version = "1.3_32"
+license = "LicenseRef-Unlimited"
+sha256 = ["fdd435070e11fe00d9c92bf5c34cd40281aa765d149ea9816519dbb22465ab0d"]
+link = "https://github.com/cran/boot/blob/1.3-32/DESCRIPTION"
+reason = "The license `Unlimited` of R: \"there are no restrictions on distribution or use other than those imposed by relevant laws\" (Writing R Extensions, section 1.1.2)."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-decoupler"
+version = "2.20.0"
+license = "GPL-3.0-only AND LicenseRef-decoupleR"
+sha256 = ["88a99bf779577be5958fd3ead7866d357ef22673523ea1c91925252992f7fb5d"]
+link = "https://github.com/bioc/decoupleR/blob/c67f906f6ea1b6feeb4593e7ce15980eca8a5fee/LICENSE"
+reason = "The file is the text of the GPL-3."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-dmrcate"
+version = "3.10.0"
+license = "LicenseRef-DMRcate"
+sha256 = ["67b6971eb47ac1272248cd541e029636d8ded13e0901c3b2446fbc4b06803d14"]
+link = "https://github.com/bioc/DMRcate/blob/0e7025ebb38a2f60a57189e7537497c334f4cced/LICENSE"
+reason = "The GPL-3, with terms of CSIRO under its section 7. These terms limit the warranty and the liability."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-fontbitstreamvera"
+version = "0.1.1"
+license = "LicenseRef-fontBitstreamVera"
+sha256 = ["872cab307964dc8912520c21b5f60c427ececc06a6b8e93bd52d8ad5a368b2d3"]
+link = "https://github.com/cran/fontBitstreamVera/blob/0.1.1/LICENCE"
+reason = "\"They can be be bundled, redistributed and sold with any software.\" The fonts cannot be sold alone."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-fontliberation"
+version = "0.1.0"
+license = "LicenseRef-fontLiberation"
+sha256 = ["943abc26c15adbffca8c696053440303c21823186d2cfa96506ab9f2fcc3e6d0"]
+link = "https://github.com/cran/fontLiberation/blob/0.1.0/LICENSE"
+reason = "The file is the SIL Open Font License 1.1."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-kernsmooth"
+version = "2.23_27"
+license = "LicenseRef-Unlimited"
+sha256 = [
+  "8c332b0e7d8584e665332505c32da4a3a04ab37dfe5ee26ee6895713914e158c",
+  "dfd2ecb7e1cc7e3ecc0e44d0b0a4cfe35ecb6e8ccd3130da67c2c27a670a410f",
+]
+link = "https://github.com/cran/KernSmooth/blob/2.23-27/DESCRIPTION"
+reason = "The license `Unlimited` of R: \"there are no restrictions on distribution or use other than those imposed by relevant laws\" (Writing R Extensions, section 1.1.2)."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-projectils"
+version = "3.7.0"
+license = "GPL-3.0-only AND LicenseRef-ProjecTILs"
+sha256 = ["a864350b8b3a9500a7a300b139a97aec0087a58b0e39b4db8b859a4a68cb22cc"]
+link = "https://github.com/carmonalab/ProjecTILs/blob/1159e1778820180fd0233bbfc0d7f296e35bd25f/LICENSE"
+reason = "The file is the text of the GPL-3."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-rtracklayer"
+version = "1.74.1"
+license = "Artistic-2.0 AND LicenseRef-rtracklayer"
+sha256 = [
+  "b8f98f82b572cfe620d81bd5f56c0ccede61188d31dca97ddfa16a78e2104b39",
+  "c98b948a33eb5ae4011642d6af32e7da0b4337c0838691974bb162ac4e951221",
+]
+link = "https://github.com/bioc/rtracklayer/blob/f8c903d319e67d3d032c3cdb68e1560ec196f732/LICENSE"
+reason = "The file is for the code of UCSC in `src/ucsc`. It gives a license for commercial users to `src/lib`, `src/inc`, and `src/utils` of the original source. 85 of the 89 files are from these folders, and the other four are small adapters."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-rtsne"
+version = "0.17"
+license = "LicenseRef-Rtsne"
+sha256 = [
+  "01ba2b811a3ef6c50ffa6dbf4e9753055a85a59bd58a9dab309cbb4e7a1025ff",
+  "62787ffd0e70ab30a0867bc0e2cbcf850a92f9781a6b9a823886a25268ac0f4a",
+]
+link = "https://github.com/cran/Rtsne/blob/0.17/LICENSE"
+reason = "BSD with four clauses, and BSD with two clauses. An advertisement that names the software must name the Delft University of Technology."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-stacas"
+version = "2.4.1"
+license = "GPL-3.0-only AND LicenseRef-STACAS"
+sha256 = ["a61b93d39fdbdd106794c44a89f7bd55be85a019ba9bc17cf56b3b9b769a08ea"]
+link = "https://github.com/carmonalab/STACAS/blob/ea34e824e17df6316823db0a9b6322af0833e501/LICENSE"
+reason = "The file is the text of the GPL-3."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-stringi"
+version = "1.8.9"
+license = "LicenseRef-stringi"
+sha256 = [
+  "96746075a8e166515f36b0101c1da05783eceb9ea8391d65e36fcc0811a193b4",
+  "a54a104d769723ed1a3ae05b682107d9aa85208d2e33b3bc764a8203f3105dc0",
+]
+link = "https://github.com/cran/stringi/blob/1.8.9/LICENSE"
+reason = "BSD with three clauses, the GPL (>= 2) for the word count of LaTeX, and the licenses of ICU."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-ucell"
+version = "2.18.0"
+license = "GPL-3.0-only AND LicenseRef-UCell"
+sha256 = ["32cec067abf71fd50f1e5dbdd6bf5032e012f77e3a2a0be91b59a99d66d0b31a"]
+link = "https://github.com/bioc/UCell/blob/f9951d36520b3736f80fb17e64aa808c13879d6a/LICENSE"
+reason = "The file is the text of the GPL-3."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "r-xcms"
+version = "4.12.0"
+license = "GPL-2.0-or-later AND LicenseRef-xcms"
+sha256 = [
+  "2b43639a8c6f73915cd8ccbfb2309089581127c2b3a56ca2fb03e58ff3afb3c5",
+  "c3965c0f2ba97126e338500a6a90cf4e136e14609160958e52e23d375617f065",
+]
+link = "https://github.com/bioc/xcms/blob/46b5090e54fcc3074ae1b2c2c134f549061fc1f5/LICENSE"
+reason = "The file has the holders of the copyright and the text of the GPL-2."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "sysroot_linux-64"
+version = "2.28"
+license = "LGPL-2.0-or-later AND LGPL-2.0-or-later WITH exceptions AND GPL-2.0-or-later"
+sha256 = ["c47299fe37aebb0fcf674b3be588e67e4afb86225be4b0d452c7eb75c086b851"]
+link = "https://github.com/bminor/glibc/blob/glibc-2.28/LICENSES"
+reason = "The files of glibc. The exceptions are the ones of the GNU C Library, and they only add permissions. The license file in the archive is only the one of the recipe of conda-forge."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "sysroot_linux-aarch64"
+version = "2.28"
+license = "LGPL-2.0-or-later AND LGPL-2.0-or-later WITH exceptions AND GPL-2.0-or-later"
+sha256 = ["1bd2db6b2e451247bab103e4a0128cf6c7595dd72cb26d70f7fadd9edd1d1bc3"]
+link = "https://github.com/bminor/glibc/blob/glibc-2.28/LICENSES"
+reason = "The files of glibc. The exceptions are the ones of the GNU C Library, and they only add permissions. The license file in the archive is only the one of the recipe of conda-forge."
+
+[[reviewed]]
+ecosystem = "conda"
+name = "udunits2"
+version = "2.2.28"
+license = "LicenseRef-BSD-UCAR"
+sha256 = [
+  "6f39edf557ae12d91475cd155e5595a7b1fa773ee0a94a8791e5047b44db9b81",
+  "7beb28a13dd4206c54ed994434d843aabda57fc9e5a0835c2f504c77336a4087",
+]
+link = "https://github.com/Unidata/UDUNITS-2/blob/v2.2.28/COPYRIGHT"
+reason = "BSD with three clauses, and a fourth one that ends the license for a person who starts an action about a patent."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "biopython"
+version = "1.88"
+license = "LicenseRef-Biopython-License-Agreement"
+sha256 = [
+  "9384c30460832926e765319040d732d1252a713a05af1dd4cc8b19cb1d590439",
+  "fe2dccf88e309dc896e7c2cc974a47be7a7b96d59c7f2ffd74ffcc7cfbdebb0c",
+]
+link = "https://github.com/biopython/biopython/blob/biopython-188/LICENSE.rst"
+reason = "It permits the use, the change, and the distribution \"for any purpose and without fee\". Some files have BSD with three clauses as a second choice."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "celltypist"
+version = "1.7.1"
+license = ""
+sha256 = ["3953f96a4476ed1dd2807446d97d3945e8905bbdac6bfef0d20b84a9a00d1101"]
+link = "https://github.com/Teichlab/celltypist/blob/1.7.1/LICENSE"
+reason = "MIT. Only the metadata does not name it."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "jupyter-sphinx"
+version = "0.5.3"
+license = "Copyright (c) 2015-2016, Brian E. Granger and Jake Vanderplas Copyright (c) 2016-2019, Project Jupyter Contributors A..."
+sha256 = ["a67b3208d4da5b3508dbb8260d3b359ae476c36c6c642747b78a2520e5be0b05"]
+link = "https://github.com/jupyter/jupyter-sphinx/blob/v0.5.3/LICENSE"
+reason = "BSD with three clauses."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "kneed"
+version = "0.9.0"
+license = ""
+sha256 = ["db8aa5c3ef69bbf11acedf7427858d5e22a048180c475958aa77c9fdb847696e"]
+link = "https://github.com/arvkevi/kneed/blob/v0.9.0/LICENSE"
+reason = "BSD with three clauses. Only the metadata does not name it."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "mizani"
+version = "0.14.6"
+license = "BSD License; Copyright (c) 2016, Hassan Kibirige All rights reserved."
+sha256 = ["a3d3ec364018efaa0e259d530303576156bac7741faa66167c9b50aaf19c3d73"]
+link = "https://github.com/has2k1/mizani/blob/v0.14.6/LICENSE"
+reason = "BSD with three clauses."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "mofax"
+version = "0.3.7"
+license = ""
+sha256 = ["dd89ba81d111ba24eea432ad504ffd9ac804fbed244cff1f2d2823f2435fd0ea"]
+link = "https://github.com/bioFAM/mofax/blob/e4821fef8b1f9f50afd84a6acb96fcc49445c967/LICENSE"
+reason = "MIT. Only the metadata does not name it."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "ome-zarr-models"
+version = "1.9.1"
+license = "MIT; Copyright 2024 ome-zarr-models-py developers."
+sha256 = ["063fd9b9da6af154340070cf0378afecf2623f232bb0639e6ccd241bc1cf8d2e"]
+link = "https://github.com/ome-zarr-models/ome-zarr-models-py/blob/v1.9.1/LICENSE"
+reason = "The text of the MIT license."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "pathlib-abc"
+version = "0.5.2"
+license = "PSF-2.0; 1. This LICENSE AGREEMENT is between the Python Software Foundation (\"PSF\"), and the Individual or Organization (\"Lic..."
+sha256 = ["4c9d94cf1b23af417ce7c0417b43333b06a106c01000b286c99de230d95eefbb"]
+link = "https://github.com/barneygale/pathlib-abc/blob/0.5.2/LICENSE.txt"
+reason = "The license of Python (PSF-2.0). The `License` field has its text without a title."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "polars"
+version = "1.44.2"
+license = "MIT; Copyright (c) 2025 Ritchie Vink Copyright (c) 2024 (Some portions) NVIDIA CORPORATION & AFFILIATES. All rights reserved."
+sha256 = ["1bb331f17a40d9d931101533dcd33637b66edc61eb377b07020dac16a0f0377b"]
+link = "https://github.com/pola-rs/polars/blob/py-1.44.2/LICENSE"
+reason = "The text of the MIT license."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "rsrc"
+version = "0.1.3"
+license = ""
+sha256 = ["388d8c66b418fac33d19eb610bf40e5b49628b4af87a870b872f8507b4b9897a"]
+link = "https://github.com/lycantropos/rsrc/blob/v0.1.3/LICENSE"
+reason = "MIT. Only the metadata does not name it."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "scikit-image"
+version = "0.26.0"
+license = "BSD License; Files: * Copyright: 2009-2022 the scikit-image team License: BSD-3-Clause"
+sha256 = [
+  "4c717490cec9e276afb0438dd165b7c3072d6c416709cc0f9f5a4c1070d23a44",
+  "7df650e79031634ac90b11e64a9eedaf5a5e06fcd09bcd03a34be01745744466",
+]
+link = "https://github.com/scikit-image/scikit-image/blob/v0.26.0/LICENSE.txt"
+reason = "BSD with three clauses, and files of other projects with licenses of the kind of BSD and MIT."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "scikit-misc"
+version = "0.5.3"
+license = "BSD License; Copyright (c) 2016, Hassan Kibirige All rights reserved."
+sha256 = [
+  "1861b2fa1619dd6645154cdb7d9696d71f0a0e7ef8f5201f1e7bacf21507c858",
+  "62efd5d9bebb330b1aac218745bccd060d0441b2fa0b325f7be7661811a35278",
+]
+link = "https://github.com/has2k1/scikit-misc/blob/v0.5.3/LICENSE"
+reason = "BSD with three clauses."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "scikit-posthocs"
+version = "0.19.0"
+license = "MIT; Copyright (c) 2026 Maksim Terpilovskii"
+sha256 = ["a613d4b6fbba964675f0707f41d73333eb8226ea1ef5e359dc10a9df08f637b4"]
+link = "https://github.com/maximtrp/scikit-posthocs/blob/v0.19.0/LICENSE"
+reason = "The text of the MIT license."
+
+[[reviewed]]
+ecosystem = "pypi"
+name = "sparsecca"
+version = "0.3.1"
+license = ""
+sha256 = ["223cce1a1ce181ec6e84a0e6a2f4ca406c2b023144955678abf104fae7927c5d"]
+link = "https://github.com/teekuningas/sparsecca/blob/5ca2788bf036bdc84440dadc194cd0bb39dd2057/LICENSE"
+reason = "BSD with three clauses. Only the metadata does not name it."
