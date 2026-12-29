@@ -6,9 +6,11 @@ mod build;
 mod channels;
 mod check;
 pub(crate) mod cli;
+mod failure;
 mod jobs;
 mod layer;
 mod lock;
+mod log;
 mod plan;
 mod removed;
 mod sources;
@@ -25,6 +27,7 @@ use serde::{Deserialize, Serialize};
 pub use activate::{ActivateSummary, activate};
 pub use build::{BuildSummary, build};
 pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
+pub use failure::{BuildFailure, Cause, CauseKind, NotBuilt};
 pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
 pub use lock::{LockRequest, LockSummary, lock};
 pub use plan::{PlanRequest, PlanSummary, PlannedRequest, RequestFlag, Requests, plan};
@@ -33,6 +36,7 @@ pub use removed::{ChangedPackage, LeftPackage, LockedPackage, RemovedRequest};
 use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
 use crate::extract::sha256_hex;
 use crate::project::{RequestPlace, Section};
+use crate::repair::Repair;
 use crate::solve::{MAX_SOLVES_FOR_HOLDERS, SolveRequest};
 
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
@@ -106,6 +110,8 @@ pub(crate) struct Plan {
     /// The packages that a build gets in another version than the lock of the plan has, by the name of
     /// the recipe: no solution of its `host` has the version of the lock.
     pub(crate) moved: BTreeMap<String, Vec<MovedForBuild>>,
+    /// The repairs that the recipes of `builds` have.
+    pub(crate) repairs: Vec<Repair>,
     pub(crate) roots: Vec<Root>,
     /// The requests of the active generation that leave.
     pub(crate) removed: BTreeSet<RequestPlace>,
@@ -206,8 +212,16 @@ pub fn active_generation(project: &Path) -> Result<u64> {
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let text = read_file_bounded(path, MAX_DOCUMENT_BYTES)?;
-    serde_json::from_str(&text)
-        .map_err(|err| PkgError::Install(format!("invalid `{}`: {err}", path.display())))
+    // A container that runs code of strangers writes some of these documents, and the text of the
+    // error quotes a document.
+    serde_json::from_str(&text).map_err(|err| {
+        PkgError::Install(format!(
+            "invalid `{}` at line {}, column {}",
+            path.display(),
+            err.line(),
+            err.column()
+        ))
+    })
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {

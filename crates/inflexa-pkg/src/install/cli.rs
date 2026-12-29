@@ -5,8 +5,8 @@ use serde::Serialize;
 
 use super::{
     ActivateSummary, BuildSummary, CheckRequest, CheckSummary, InstallDir, LayerRequest,
-    LayerSummary, LockRequest, LockSummary, PlanRequest, PlanSummary, Requests, activate, build,
-    check, layer, lock, plan,
+    LayerSummary, LockRequest, LockSummary, NotBuilt, PlanRequest, PlanSummary, Requests, activate,
+    build, check, layer, lock, plan,
 };
 use crate::cli::{InstallDirArgs, InstallPlanArgs, InstallStep};
 use crate::config::ChannelConfig;
@@ -23,6 +23,7 @@ use crate::{parse_cli_platform, schema_output};
 pub enum InstallResult {
     Planned(PlanSummary),
     Built(BuildSummary),
+    NotBuilt(NotBuilt),
     Locked(LockSummary),
     Layered(LayerSummary),
     Passed(CheckSummary),
@@ -38,6 +39,7 @@ fn result<T>(summary: fn(T) -> InstallResult) -> impl FnOnce(Result<T>) -> Insta
         Err(PkgError::Conflict(conflict)) => InstallResult::Conflict {
             conflict: *conflict,
         },
+        Err(PkgError::NotBuilt(failure)) => InstallResult::NotBuilt(*failure),
         Err(PkgError::LoadCheck(failure)) => InstallResult::Failed(failure),
         Err(err) => InstallResult::Error {
             error: ErrorReport::from(&err),
@@ -64,7 +66,7 @@ pub(crate) async fn run(step: InstallStep) -> CliOutput {
     let json = output.json;
     match step {
         InstallStep::Plan(args) => {
-            let run = async { plan(plan_request(args)?).await };
+            let run = async { plan(plan_request(*args)?).await };
             finish(json, run.await, InstallResult::Planned)
         }
         InstallStep::Build(args) => {
@@ -142,7 +144,9 @@ fn plan_request(args: InstallPlanArgs) -> Result<PlanRequest> {
             github: args.github,
             remove: args.remove,
             build: args.build,
+            repairs: args.repairs,
         },
+        after: args.after,
     })
 }
 

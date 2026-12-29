@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::archive::OpenArchive;
 use crate::config::ChannelConfig;
-use crate::error::{PkgError, Result, sanitize_single_line};
+use crate::error::{PkgError, Result, sanitize_single_line, write_atomic};
 use crate::fetch::{FetchRequest, FetchSummary, MAX_ARCHIVE_BYTES, fetch_archives};
 use crate::lockfile::{extract_env_records, read_lockfile, require_env_records};
 use crate::materialize::conda::index_custom_conda_archives;
@@ -95,7 +95,8 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let archives = take_built(&dir.build_out(), &built, &plan)?;
 
     let generation = dir.generation();
-    let project = ProjectFile::read(&generation.join(PROJECT_FILE))?;
+    let project_file = generation.join(PROJECT_FILE);
+    let mut project = ProjectFile::read(&project_file)?;
     let base = read_lockfile(&request.base_lock)?;
     let mut installed = Installed::read(dir, &plan, &base)?;
     let mut packages = built_packages(dir, &plan, &built)?;
@@ -122,6 +123,13 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let (base, _) = extract_env_records(&base, "default", plan.platform)?;
     refuse_other_source(&plan, &archives, &records, &base)?;
     refuse_other_version(&plan, &archives, &records)?;
+    let names: BTreeSet<&str> = records
+        .iter()
+        .map(|record| record.package_record.name.as_normalized())
+        .collect();
+    if project.retain_repairs(|name| names.contains(name)) {
+        write_atomic(&project_file, &project.to_toml()?)?;
+    }
     let lowered = match plan.active(dir) {
         Some(active) => lowered(
             &read_environments(&active, plan.platform)?,
@@ -384,7 +392,6 @@ fn lowered(old: &[InstalledEnv], new: &[InstalledEnv]) -> Vec<Lowered> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test code")]
 mod tests {
-    use std::collections::BTreeSet;
 
     use rattler_conda_types::package::DistArchiveIdentifier;
     use rattler_conda_types::{PackageName, PackageRecord, Version};
@@ -440,6 +447,7 @@ mod tests {
                 builds: Vec::new(),
                 for_hosts: BTreeSet::new(),
                 moved: BTreeMap::new(),
+                repairs: Vec::new(),
                 roots: vec![Root {
                     name: "r-demo".to_string(),
                     source,

@@ -12,8 +12,10 @@ use rattler_conda_types::{
 use rattler_digest::{Sha256, compute_bytes_digest};
 use serde::Deserialize;
 
+use super::failure::OfRecipe;
 use super::{PlannedBuild, Source};
 use crate::error::{PkgError, Result};
+use crate::repair::Repair;
 use crate::repodata::records_of;
 
 /// A package of the closure with a recipe, from the report of `inflexa-r-recipes`.
@@ -25,14 +27,25 @@ pub(super) struct Recipe {
     run: Vec<MatchSpec>,
     /// `run` as the recipe has it.
     depends: Vec<String>,
-    /// The system requirements with no known package.
+    /// The system requirements with no known package, each one with the reason.
     unmapped: Vec<String>,
+    pub(super) repairs: Vec<Repair>,
+    pub(super) facts: OfRecipe,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Requirements {
     host: Vec<String>,
     run: Vec<String>,
+}
+
+impl Requirements {
+    /// The conda name of each R package that the package needs at run time.
+    pub(super) fn r_packages(&self) -> BTreeSet<String> {
+        let names = self.run.iter().filter_map(|spec| spec.split(' ').next());
+        let names = names.filter(|name| name.starts_with("r-"));
+        names.map(str::to_string).collect()
+    }
 }
 
 fn parse(requirement: &str) -> Result<MatchSpec> {
@@ -60,6 +73,8 @@ impl Recipe {
         root: Option<Source>,
         requirements: Requirements,
         unmapped: Vec<String>,
+        repairs: Vec<Repair>,
+        facts: OfRecipe,
     ) -> Result<Self> {
         let parse_all = |of: &[String]| of.iter().map(|spec| parse(spec)).collect::<Result<_>>();
         Ok(Self {
@@ -69,6 +84,8 @@ impl Recipe {
             build,
             root,
             unmapped,
+            repairs,
+            facts,
         })
     }
 
@@ -317,7 +334,7 @@ pub(super) fn refuse_unmapped(recipes: &[&Recipe]) -> Result<()> {
         return Ok(());
     }
     Err(PkgError::Usage(format!(
-        "no package of conda-forge is known for these system requirements, thus the build cannot work: {}",
+        "a system requirement has no package of conda-forge that we can use, thus the build cannot work: {}. Look for another package that does the same, or for a version without this requirement, with `--github <owner/repo@ref>`",
         refused.join("; ")
     )))
 }

@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 
 use rattler_conda_types::Subdir;
 use schemars::JsonSchema;
@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use super::channels::local_channel;
+use super::failure::{Knowledge, OfRecipe, SILENCE};
 use super::jobs::{CPU_COUNT, jobs};
+use super::log::{Outcome, run};
 use super::{read_json, write_json};
 use crate::error::{PkgError, Result, canonical_dir, sanitize_single_line};
 use crate::output::Report;
@@ -29,12 +31,15 @@ pub(super) struct BuildInput {
     /// The channels of each recipe, after its own ones: a URL, or a path in the input folder. The
     /// first one has the highest priority.
     pub(super) channels: Vec<String>,
+    /// For the cause of a failure.
+    pub(super) knowledge: Knowledge,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecipeInput {
     pub(super) name: String,
+    pub(super) facts: OfRecipe,
     /// The channels with the `host` that the plan solved, and with nothing else.
     pub(super) channels: Vec<String>,
 }
@@ -70,6 +75,7 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
         platform,
         recipes,
         channels,
+        knowledge,
     } = read_json(&input.join(BUILD_FILE))?;
     let jobs = jobs(std::env::var_os(CPU_COUNT).as_deref())?;
     let work = tempfile::tempdir().map_err(|source| PkgError::Io {
@@ -101,6 +107,7 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
     // channel of each run, thus a build gets the packages before it.
     for RecipeInput {
         name: recipe,
+        facts: about,
         channels: of_recipe,
     } in recipes
     {
@@ -121,7 +128,7 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
                 .join("recipe.yaml")
                 .into(),
         );
-        let run = async |jobs: NonZeroUsize| {
+        let run = async |jobs: NonZeroUsize| -> Result<Outcome> {
             let mut command = Command::new(BUILDER);
             command.args(&args).args(&of_run);
             if jobs > NonZeroUsize::MIN {
@@ -132,31 +139,42 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
                 // `rattler-build` gives it to the script. Without it, a script gets the cores of the
                 // machine.
                 .env(CPU_COUNT, jobs.to_string())
-                .stdin(Stdio::null())
-                // `stdout` of this step holds its own result.
-                .stdout(std::io::stderr())
-                .kill_on_drop(true)
-                .status()
+                .stdin(Stdio::null());
+            // `stdout` of this step holds its own result.
+            run(&mut command, SILENCE, &mut std::io::stderr())
                 .await
                 .map_err(|source| PkgError::Io {
                     path: BUILDER.to_string(),
                     source,
                 })
         };
-        let mut status = run(jobs).await?;
-        // The rules of some packages do not name each file that they need, thus such a package can
-        // build only with one job.
-        if !status.success() && jobs > NonZeroUsize::MIN {
+        let mut jobs = if knowledge.needs_one_job(&recipe) {
+            NonZeroUsize::MIN
+        } else {
+            jobs
+        };
+        let mut builds = 0;
+        loop {
+            builds += 1;
+            let (status, facts) = match run(jobs).await? {
+                Outcome::Ended(status, _) if status.success() => break,
+                Outcome::Ended(status, facts) => (Some(status), Some(facts)),
+                Outcome::Silent => (None, None),
+            };
+            let failure = knowledge.not_built(&recipe, &about, facts.as_ref(), builds);
+            // The rules of some packages do not name each file that they need, thus such a package can
+            // build only with one job.
+            let Some(status) = status
+                .filter(|_: &ExitStatus| jobs > NonZeroUsize::MIN)
+                .filter(|_| failure.can_pass_with_one_job())
+            else {
+                return Err(PkgError::NotBuilt(Box::new(failure)));
+            };
             eprintln!(
                 "the build of `{}` failed with {jobs} jobs ({status}), thus it runs again with one job",
                 sanitize_single_line(&recipe)
             );
-            status = run(NonZeroUsize::MIN).await?;
-        }
-        if !status.success() {
-            return Err(PkgError::Install(format!(
-                "`{BUILDER}` failed for `{recipe}` ({status}): its log is above"
-            )));
+            jobs = NonZeroUsize::MIN;
         }
     }
     let mut archives = Vec::new();
