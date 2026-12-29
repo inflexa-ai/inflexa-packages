@@ -25,6 +25,11 @@ pub(crate) fn is_placeholder_license(raw: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("NULL")
 }
 
+/// If the `License` field of a wheel has a license text and not the name of a license.
+pub(crate) fn is_license_text(license: &str) -> bool {
+    is_multiline(license) || license.chars().count() > MAX_CONCISE_LICENSE_NAME_CHARS
+}
+
 pub(crate) fn resolve_conda_license(raw: Option<&str>) -> Option<Licenses> {
     let value = raw?.trim();
     if is_placeholder_license(value) {
@@ -52,7 +57,7 @@ pub(crate) fn resolve_pypi_license(metadata: &PypiLicenseMetadata) -> Option<Lic
                 return Some(Licenses(vec![choice]));
             }
 
-            if !is_prose(trimmed) {
+            if !is_license_text(trimmed) {
                 if !classifier_licenses.is_empty()
                     && classifier_licenses.iter().all(is_spdx_id_choice)
                 {
@@ -89,11 +94,6 @@ fn is_multiline(license: &str) -> bool {
     license.contains(['\n', '\r'])
 }
 
-/// If the `License` field is a text, and not a name.
-fn is_prose(license: &str) -> bool {
-    is_multiline(license) || license.chars().count() > MAX_CONCISE_LICENSE_NAME_CHARS
-}
-
 /// Each license that a wheel states. The expression, the classifiers, and the `License` field count
 /// together, because one of them can have a limit that the others do not have. Of a `License` field with a
 /// complete text, the first line counts.
@@ -109,7 +109,7 @@ pub(crate) fn licenses_of_wheel(metadata: &PypiLicenseMetadata) -> Vec<String> {
         .chain(classifiers.iter().map(name_of_choice))
         .collect();
     if let Some(license) = stated(&metadata.license) {
-        if parse_spdx(&license).is_some() || !is_prose(&license) {
+        if parse_spdx(&license).is_some() || !is_license_text(&license) {
             licenses.push(license);
         } else {
             // The parser of the metadata joins the lines, and two spaces stay of an empty line.

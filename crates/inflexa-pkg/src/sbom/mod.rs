@@ -1,4 +1,4 @@
-mod license;
+pub(crate) mod license;
 pub(crate) mod pypi;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::error::{PkgError, Result, sanitize_single_line, write_atomic};
+use crate::licenses::Attestations;
 use crate::output::{ErrorReport, Report, serialize_path};
 use crate::sbom::license::{
     is_placeholder_license, licenses_of_wheel, resolve_conda_license, resolve_pypi_license,
@@ -47,6 +48,7 @@ pub struct SbomRequest {
     pub platforms: Option<Vec<Subdir>>,
     pub environments: Option<Vec<String>>,
     pub pkg_cache: Option<PathBuf>,
+    pub attestations: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -131,11 +133,14 @@ struct BuiltComponent {
 
 pub async fn generate_sbom(request: SbomRequest) -> Result<SbomSummary> {
     let lock = read_lockfile(&request.lockfile_path)?;
+    let attestations = request.attestations.as_deref().map(Attestations::read);
+    let attestations = attestations.transpose()?.unwrap_or_default();
     let (rendered, conda_count, pypi_count) = render_sbom_json(
         &lock,
         request.platforms.as_deref(),
         request.environments.as_deref(),
         request.pkg_cache.as_deref(),
+        &attestations,
     )
     .await?;
 
@@ -154,6 +159,7 @@ pub async fn render_sbom_json(
     platform_filter: Option<&[Subdir]>,
     env_filter: Option<&[String]>,
     pkg_cache: Option<&Path>,
+    attestations: &Attestations,
 ) -> Result<(String, usize, usize)> {
     let (conda_items, pypi_items) =
         collect_artifacts(lock, platform_filter, env_filter, pkg_cache.is_some())?;
@@ -170,14 +176,16 @@ pub async fn render_sbom_json(
         Vec::with_capacity(conda_items.len() + pypi_items.len());
 
     for item in conda_items.values() {
-        let Some(licenses) = resolve_conda_license(item.license.as_deref()) else {
+        let claims = claims_of(attestations, Ecosystem::Conda, &item.name);
+        let licenses = resolve_conda_license(item.license.as_deref());
+        if licenses.is_none() && claims.is_empty() {
             missing_licenses.push(format!(
                 "conda {} {} ({})",
                 item.name, item.version, item.canonical_location
             ));
             continue;
-        };
-        built_components.push(build_conda_component(item, licenses)?);
+        }
+        built_components.push(build_conda_component(item, licenses, claims)?);
     }
 
     for item in pypi_items.values() {
@@ -185,7 +193,9 @@ pub async fn render_sbom_json(
             .get(&item.canonical_location)
             .cloned()
             .unwrap_or_default();
-        let Some(licenses) = resolve_pypi_license(&meta) else {
+        let claims = claims_of(attestations, Ecosystem::Pypi, &item.name);
+        let licenses = resolve_pypi_license(&meta);
+        if licenses.is_none() && claims.is_empty() {
             let hint = if pkg_cache.is_none() && item.url.path().ends_with(".whl") {
                 "; `--pkg-cache` also reads the license files of a wheel"
             } else {
@@ -198,8 +208,8 @@ pub async fn render_sbom_json(
                 redact_url_for_error(&item.url)
             ));
             continue;
-        };
-        built_components.push(build_pypi_component(item, licenses)?);
+        }
+        built_components.push(build_pypi_component(item, licenses, claims)?);
     }
 
     if !missing_licenses.is_empty() {
@@ -645,7 +655,22 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn build_conda_component(item: &CollectedConda, licenses: Licenses) -> Result<BuiltComponent> {
+/// One property for each claim of a person about the package.
+fn claims_of(attestations: &Attestations, ecosystem: Ecosystem, name: &str) -> Vec<Property> {
+    let claims = attestations.of_package(ecosystem, name);
+    let properties = claims.map(|claim| {
+        // A claim has only strings.
+        let claim = serde_json::to_string(claim).expect("a claim serializes to JSON");
+        Property::new("inflexa:attestation", &claim)
+    });
+    properties.collect()
+}
+
+fn build_conda_component(
+    item: &CollectedConda,
+    licenses: Option<Licenses>,
+    mut props: Vec<Property>,
+) -> Result<BuiltComponent> {
     let purl_str = build_conda_purl(item)?;
     let purl = Purl::from_str(&purl_str).map_err(|()| {
         PkgError::Sbom(format!(
@@ -662,11 +687,11 @@ fn build_conda_component(item: &CollectedConda, licenses: Licenses) -> Result<Bu
         )])
     });
 
-    let mut props = vec![
+    props.extend([
         Property::new("inflexa:build", &item.build),
         Property::new("inflexa:ecosystem", "conda"),
         Property::new("inflexa:subdir", &item.subdir),
-    ];
+    ]);
     for env in &item.environments {
         props.push(Property::new("inflexa:environment", env));
     }
@@ -678,7 +703,7 @@ fn build_conda_component(item: &CollectedConda, licenses: Licenses) -> Result<Bu
     let mut component = Component::new(Classification::Library, &item.name, &item.version, None);
     component.purl = Some(purl);
     component.hashes = hashes;
-    component.licenses = Some(licenses);
+    component.licenses = licenses;
     component.external_references = external_references;
     component.properties = Some(Properties(props));
 
@@ -699,7 +724,11 @@ fn build_conda_component(item: &CollectedConda, licenses: Licenses) -> Result<Bu
     })
 }
 
-fn build_pypi_component(item: &CollectedPypi, licenses: Licenses) -> Result<BuiltComponent> {
+fn build_pypi_component(
+    item: &CollectedPypi,
+    licenses: Option<Licenses>,
+    mut props: Vec<Property>,
+) -> Result<BuiltComponent> {
     let purl_str = build_pypi_purl(&item.name, &item.version)?;
     let purl = Purl::from_str(&purl_str).map_err(|()| {
         PkgError::Sbom(format!(
@@ -714,7 +743,7 @@ fn build_pypi_component(item: &CollectedPypi, licenses: Licenses) -> Result<Buil
         Uri::new(item.url.as_str()),
     )]));
 
-    let mut props = vec![Property::new("inflexa:ecosystem", "pypi")];
+    props.push(Property::new("inflexa:ecosystem", "pypi"));
     for env in &item.environments {
         props.push(Property::new("inflexa:environment", env));
     }
@@ -726,7 +755,7 @@ fn build_pypi_component(item: &CollectedPypi, licenses: Licenses) -> Result<Buil
     let mut component = Component::new(Classification::Library, &item.name, &item.version, None);
     component.purl = Some(purl);
     component.hashes = hashes;
-    component.licenses = Some(licenses);
+    component.licenses = licenses;
     component.external_references = external_references;
     component.properties = Some(Properties(props));
 

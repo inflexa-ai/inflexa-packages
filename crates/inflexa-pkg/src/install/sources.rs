@@ -15,6 +15,7 @@ use serde::Deserialize;
 use super::failure::OfRecipe;
 use super::{PlannedBuild, Source};
 use crate::error::{PkgError, Result};
+use crate::licenses::RLicense;
 use crate::repair::Repair;
 use crate::repodata::records_of;
 
@@ -31,6 +32,7 @@ pub(super) struct Recipe {
     unmapped: Vec<String>,
     pub(super) repairs: Vec<Repair>,
     pub(super) facts: OfRecipe,
+    pub(super) license: RLicense,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +77,7 @@ impl Recipe {
         unmapped: Vec<String>,
         repairs: Vec<Repair>,
         facts: OfRecipe,
+        license: RLicense,
     ) -> Result<Self> {
         let parse_all = |of: &[String]| of.iter().map(|spec| parse(spec)).collect::<Result<_>>();
         Ok(Self {
@@ -86,6 +89,7 @@ impl Recipe {
             unmapped,
             repairs,
             facts,
+            license,
         })
     }
 

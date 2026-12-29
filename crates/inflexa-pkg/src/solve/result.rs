@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{PkgError, redact_url_userinfo};
 use crate::output::{ErrorReport, Report, serialize_redacted, variant_name};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Ecosystem {
     Conda,

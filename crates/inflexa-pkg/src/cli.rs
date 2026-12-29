@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::error::{
-    EXIT_CONFLICT, EXIT_ERROR, EXIT_NETWORK, EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_REPAIR,
-    EXIT_USAGE, exit_codes_help,
+    EXIT_ATTESTATION, EXIT_CONFLICT, EXIT_ERROR, EXIT_NETWORK, EXIT_NOT_IMPLEMENTED, EXIT_OK,
+    EXIT_REPAIR, EXIT_USAGE, exit_codes_help,
 };
 use crate::load_check::DEFAULT_R_BATCH_SIZE;
 use crate::materialize::{DEFAULT_ENV_PREFIX, TOOLS_ENV_PREFIX};
@@ -16,7 +16,8 @@ use crate::repair::Repair;
     version,
     about = "Static orchestrator binary for Inflexa package environments",
     after_help = exit_codes_help(&[
-        EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT, EXIT_NETWORK, EXIT_NOT_IMPLEMENTED, EXIT_REPAIR,
+        EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT, EXIT_NETWORK, EXIT_NOT_IMPLEMENTED,
+        EXIT_ATTESTATION, EXIT_REPAIR,
     ])
 )]
 pub struct Cli {
@@ -147,6 +148,13 @@ pub struct InstallPlanArgs {
     /// it, and the repairs of that build
     #[arg(long)]
     pub after: Option<PathBuf>,
+
+    /// The claims of a person about each license that is not clear (exit code 6). Only a person can make
+    /// a claim, and never an agent. The JSON file has `schema` 1 and `attestations`, a list with
+    /// `ecosystem`, `name`, and `license_sha256` of the result, `claim` (`owner`, `organization`, or
+    /// `license-permits-use`), `person` (an opaque id), and `date` (YYYY-MM-DD)
+    #[arg(long)]
+    pub attestations: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -287,6 +295,11 @@ pub struct SbomArgs {
     /// Read the metadata and the license files of unpacked PyPI wheels from `pkg-cache/` offline (zero network requests)
     #[arg(long)]
     pub pkg_cache: Option<PathBuf>,
+
+    /// The `attestations.json` of a generation. The SBOM names each claim, and an attested package can
+    /// have no license
+    #[arg(long)]
+    pub attestations: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

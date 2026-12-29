@@ -276,6 +276,19 @@ fn a_plan_that_fails_after_a_repair_names_the_failed_build() {
 }
 
 #[test]
+fn a_license_that_is_not_clear_after_a_repair_asks_a_person() {
+    let world = world();
+    failed_once(&world, NO_LZMA);
+    takes(&world, &[LZMA]);
+    let license = json!({ "stated": "Only for research", "files": [] });
+    world.set_report("r-demo", "license", license);
+    let run = plan_after(&world, "two");
+    assert_eq!(run.code, 6, "{}", run.doc);
+    assert_eq!(run.doc["outcome"], "needs-attestation");
+    assert_eq!(run.doc["packages"][0]["name"], "r-demo");
+}
+
+#[test]
 fn scenario_a_failed_install_stores_nothing() {
     let world = world();
     world.install("zero", &["--conda", "liblzma"]);

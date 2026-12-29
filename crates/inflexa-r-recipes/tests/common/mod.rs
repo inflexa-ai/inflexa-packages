@@ -264,8 +264,8 @@ pub struct FakeFetch {
     /// GitHub sources by `owner/repo@commit`.
     pub github: BTreeMap<String, GithubSource>,
     pub requests: Mutex<Vec<String>>,
-    /// The sources that `has_src` received, in order. `description` does
-    /// not record its source.
+    /// The sources that `has_src` received, in order. `source_file`
+    /// does not record its source.
     pub origins: Mutex<Vec<Origin>>,
     /// The largest count of files in the directory of a download, right
     /// after the download.
@@ -275,7 +275,7 @@ pub struct FakeFetch {
 }
 
 pub struct GithubSource {
-    pub description: Vec<u8>,
+    pub files: BTreeMap<String, Vec<u8>>,
     pub has_src: bool,
 }
 
@@ -340,7 +340,10 @@ impl FakeFetch {
         self.github.insert(
             format!("{repo}@{commit}"),
             GithubSource {
-                description: description.as_bytes().to_vec(),
+                files: BTreeMap::from([(
+                    "DESCRIPTION".to_string(),
+                    description.as_bytes().to_vec(),
+                )]),
                 has_src: false,
             },
         );
@@ -455,16 +458,19 @@ impl Fetch for FakeFetch {
         Ok(())
     }
 
-    async fn description(&self, origin: &Origin) -> Result<Vec<u8>, FetchError> {
+    async fn source_file(&self, origin: &Origin, name: &str) -> Result<Vec<u8>, FetchError> {
         match origin {
-            Origin::GitHub { .. } => Ok(self.github_source(origin)?.description.clone()),
+            Origin::GitHub { .. } => {
+                let files = &self.github_source(origin)?.files;
+                files.get(name).cloned().ok_or(FetchError::NotFound)
+            }
             Origin::Git {
                 url,
                 subdir,
                 commit,
             } => {
                 let repo = self.git_repo(url, commit)?;
-                inflexa_r_recipes::fetch::git_source_description(&repo, subdir.as_deref(), commit)
+                inflexa_r_recipes::fetch::git_source_file(&repo, subdir.as_deref(), commit, name)
                     .await
             }
             Origin::Cran | Origin::Bioc(_) | Origin::CranArchive { .. } => Err(FetchError::Api(

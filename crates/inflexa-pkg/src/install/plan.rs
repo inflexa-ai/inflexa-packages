@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 
@@ -15,6 +15,7 @@ use tokio::process::Command;
 use super::build::{BuildInput, RECIPES_DIR, RecipeInput};
 use super::channels::{Installed, is_own, planned_packages, versions_of, write_build_channels};
 use super::failure::{After, Knowledge, OfRecipe};
+use super::licenses::{LicenseCheck, NamedPackage, named};
 use super::sources::{self, Recipe, Requirements, Sources};
 use super::{
     InstallDir, MovedForBuild, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Root, Source,
@@ -24,6 +25,7 @@ use crate::config::ChannelConfig;
 use crate::error::{
     EXIT_NETWORK, EXIT_USAGE, PkgError, Result, sanitize_single_line, write_atomic,
 };
+use crate::licenses::{Attestations, RLicense};
 use crate::lockfile::{
     extract_env_records, read_lockfile, require_env_records, strip_url_credentials,
 };
@@ -32,8 +34,8 @@ use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::repair::{LibraryNames, Repair};
 use crate::retry::relay_waits;
 use crate::solve::{
-    HostSolveInput, HostSolver, MAX_SEARCHES_FOR_NEWER, Older, SolveConflict, SolveRequest,
-    nullable, solve_project, with_libraries,
+    Ecosystem, HostSolveInput, HostSolver, MAX_SEARCHES_FOR_NEWER, Older, SolveConflict,
+    SolveRequest, nullable, solve_project, with_libraries,
 };
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
@@ -88,6 +90,8 @@ pub struct PlanRequest {
     pub requests: Requests,
     /// The result of the failed `build` of the round before.
     pub after: Option<PathBuf>,
+    /// The file with the claims of a person about licenses that are not clear.
+    pub attestations: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
@@ -145,6 +149,9 @@ pub struct PlanSummary {
     pub repairs: Vec<Repair>,
     /// The new requests whose package is older than the newest one of its channel.
     pub older: Vec<Older>,
+    /// The new packages whose license files or one of whose fields say that they are open, and another field
+    /// does not. The check does not understand each word of a file.
+    pub open_not_stated: Vec<NamedPackage>,
 }
 
 impl Report for PlanSummary {
@@ -166,6 +173,7 @@ impl Report for PlanSummary {
         for repair in &self.repairs {
             out.push_str(&format!("  repair {repair}\n"));
         }
+        out.push_str(&named(&self.open_not_stated));
         out
     }
 }
@@ -174,12 +182,14 @@ pub async fn plan(request: PlanRequest) -> Result<PlanSummary> {
     request.requests.check()?;
     let after = request.after.as_deref().map(After::read).transpose()?;
     let after = after.unwrap_or_default();
+    let given = request.attestations.as_deref().map(Attestations::read);
+    let given = given.transpose()?.unwrap_or_default();
     let root = request.dir.root();
     fs::create_dir(&root).map_err(|source| PkgError::Io {
         path: root.display().to_string(),
         source,
     })?;
-    let result = plan_in(&request, &after).await;
+    let result = plan_in(&request, &after, given).await;
     if result.is_err() {
         // The error of the plan is the one to report. A rest of the folder is not read again.
         fs::remove_dir_all(&root).ok();
@@ -187,7 +197,7 @@ pub async fn plan(request: PlanRequest) -> Result<PlanSummary> {
     result.map_err(|err| after.explain(err))
 }
 
-async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
+async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> Result<PlanSummary> {
     let dir = &request.dir;
     let active = active_generation(&dir.project)?;
     let r2_channel = request.config.default.r2_channel.as_ref();
@@ -210,6 +220,7 @@ async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
         roots: Vec::new(),
         removed: project.remove(environment, &requests.remove)?,
         older: Vec::new(),
+        open_not_stated: Vec::new(),
     };
     let mut knowledge = Knowledge {
         failures: after.failures.clone(),
@@ -355,6 +366,8 @@ async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
         &request.requests.repairs,
         of_builds.values().copied(),
     )?;
+    plan.open_not_stated =
+        check_licenses(dir, &plan, &base_lock, &planned, &of_builds, given).await?;
     let is_of_channel = |record: &&RepoDataRecord| {
         let name = record.package_record.name.as_normalized();
         !sources.builds.iter().any(|of| of.name() == name)
@@ -427,7 +440,43 @@ async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
         builds: plan.builds,
         repairs: plan.repairs,
         older: plan.older,
+        open_not_stated: plan.open_not_stated,
     })
+}
+
+/// Stop at each license that is not clear, and write the claims that the new generation keeps.
+async fn check_licenses(
+    dir: &InstallDir,
+    plan: &Plan,
+    base: &LockFile,
+    locks: &Path,
+    builds: &BTreeMap<&str, &Recipe>,
+    given: Attestations,
+) -> Result<Vec<NamedPackage>> {
+    let mut attestations = plan.active_attestations(dir)?;
+    attestations.extend(given);
+    let builds = builds.values().map(|recipe| {
+        let package = NamedPackage {
+            ecosystem: Ecosystem::Conda,
+            name: recipe.build.name.clone(),
+            version: recipe.build.version.clone(),
+        };
+        (package, &recipe.license)
+    });
+    let open_not_stated = LicenseCheck {
+        dir,
+        plan,
+        base,
+        locks,
+        attestations: &attestations,
+    }
+    .run(&builds.collect::<Vec<_>>())
+    .await?;
+    // Also a claim that `plan` does not need: `lock` can ask for a package that only a built archive names.
+    if !attestations.is_empty() {
+        attestations.write(&dir.attestations())?;
+    }
+    Ok(open_not_stated)
 }
 
 /// A repair that a person or an agent selects must not leave in silence.
@@ -971,6 +1020,7 @@ struct RecipeFacts {
     repairs: Vec<Repair>,
     from_published: Vec<String>,
     libraries: BTreeSet<String>,
+    license: RLicense,
 }
 
 #[derive(Deserialize)]
@@ -1067,6 +1117,7 @@ async fn generate_recipes(
             unmapped,
             facts.repairs,
             of_recipe,
+            facts.license,
         )?);
     }
     let requests = &request.requests;

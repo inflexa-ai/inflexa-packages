@@ -1,5 +1,8 @@
-//! The licenses that are open, and the license texts that a review of this repository read. The catalog
-//! and an install share them.
+//! The licenses that are open, which the catalog and an install share, and the license texts that a review
+//! cleared for an install. `base-licenses.toml` has the reviews of the catalog.
+
+mod attestation;
+mod check;
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -7,6 +10,10 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 
 use crate::solve::Ecosystem;
+
+pub use attestation::{Attestation, Attestations, Claim};
+pub use check::{Decision, LicenseFile, RLicense, Reason, Stated, Unclear, decide, files_in_field};
+pub(crate) use check::{MAX_LICENSE_BYTES, has_license_name, is_list_of_authors};
 
 static OPEN_LICENSES: LazyLock<HashSet<&str>> =
     LazyLock::new(|| include_str!("licenses/open-licenses.txt").lines().collect());
@@ -23,15 +30,6 @@ pub fn is_open(id: &str) -> bool {
     OPEN_LICENSES.contains(id)
 }
 
-/// Where a package goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum For {
-    /// Our public channel.
-    Catalog,
-    /// The project of a user.
-    Install,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Package<'a> {
     pub ecosystem: Ecosystem,
@@ -43,8 +41,8 @@ pub struct Package<'a> {
 /// If a review cleared this license text of the package. `has_terms` says that the text has the terms of
 /// a license file, and not only the name of a license or of the holder of the copyright: only then a
 /// change of the license changes the text.
-pub fn is_reviewed(package: Package<'_>, license_sha256: &str, has_terms: bool, of: For) -> bool {
-    has_row(&REVIEWED, package, license_sha256, has_terms, of)
+pub fn is_reviewed(package: Package<'_>, license_sha256: &str, has_terms: bool) -> bool {
+    has_row(&REVIEWED, package, license_sha256, has_terms)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -52,7 +50,7 @@ pub fn is_reviewed(package: Package<'_>, license_sha256: &str, has_terms: bool, 
 enum Proof {
     /// The words permit the use and the distribution for each person.
     Text,
-    /// The authors gave a permission to us.
+    /// The authors gave a permission to us, and not to the person who installs.
     Permission,
 }
 
@@ -79,7 +77,6 @@ fn has_row(
     package: Package<'_>,
     license_sha256: &str,
     has_terms: bool,
-    of: For,
 ) -> bool {
     rows.iter().any(|row| {
         let is_of_version = match &row.version {
@@ -90,7 +87,7 @@ fn has_row(
             && row.name == package.name
             && is_of_version
             && row.license_sha256 == license_sha256
-            && (row.proof == Proof::Text || of == For::Catalog)
+            && row.proof == Proof::Text
     })
 }
 
@@ -282,32 +279,28 @@ mod tests {
     #[test]
     fn a_row_clears_one_text_of_one_package_for_its_proof() {
         let digest = digest_of("Ask us.");
-        let clears = |proof, package, digest: &str, of| {
-            has_row(&[row(None, "Ask us.", proof)], package, digest, true, of)
+        let clears = |proof, package, digest: &str| {
+            has_row(&[row(None, "Ask us.", proof)], package, digest, true)
         };
-        assert!(clears(Proof::Text, DEMO, &digest, For::Install));
-        assert!(clears(Proof::Text, DEMO, &digest, For::Catalog));
-        assert!(clears(Proof::Permission, DEMO, &digest, For::Catalog));
-        assert!(!clears(Proof::Permission, DEMO, &digest, For::Install));
+        assert!(clears(Proof::Text, DEMO, &digest));
+        assert!(!clears(Proof::Permission, DEMO, &digest));
         let version = Package {
             version: "2.0",
             ..DEMO
         };
-        assert!(clears(Proof::Text, version, &digest, For::Install));
-        for of in [For::Install, For::Catalog] {
-            let changed = digest_of("Ask us first.");
-            assert!(!clears(Proof::Text, DEMO, &changed, of));
-            let name = Package {
-                name: "demo2",
-                ..DEMO
-            };
-            assert!(!clears(Proof::Text, name, &digest, of));
-            let ecosystem = Package {
-                ecosystem: Ecosystem::Pypi,
-                ..DEMO
-            };
-            assert!(!clears(Proof::Text, ecosystem, &digest, of));
-        }
+        assert!(clears(Proof::Text, version, &digest));
+        let changed = digest_of("Ask us first.");
+        assert!(!clears(Proof::Text, DEMO, &changed));
+        let name = Package {
+            name: "demo2",
+            ..DEMO
+        };
+        assert!(!clears(Proof::Text, name, &digest));
+        let ecosystem = Package {
+            ecosystem: Ecosystem::Pypi,
+            ..DEMO
+        };
+        assert!(!clears(Proof::Text, ecosystem, &digest));
     }
 
     #[test]
@@ -317,7 +310,7 @@ mod tests {
             let digest = digest_of(text);
             let clears = |version, package| {
                 let rows = [row(version, text, Proof::Text)];
-                has_row(&rows, package, &digest, false, For::Install)
+                has_row(&rows, package, &digest, false)
             };
             let next = Package {
                 version: "1.1",
@@ -337,7 +330,7 @@ mod tests {
                 name: "perl-io-string",
                 version,
             };
-            is_reviewed(package, &digest_of(""), false, For::Install)
+            is_reviewed(package, &digest_of(""), false)
         };
         assert!(check("1.08"));
         assert!(!check("99"));
@@ -352,7 +345,7 @@ mod tests {
             name: &row.name,
             version: "99",
         };
-        let check = |has_terms| is_reviewed(package, &row.license_sha256, has_terms, For::Catalog);
+        let check = |has_terms| is_reviewed(package, &row.license_sha256, has_terms);
         assert!(check(true));
         assert!(!check(false));
     }

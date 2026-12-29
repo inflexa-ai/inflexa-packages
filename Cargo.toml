@@ -103,3 +103,8 @@ let_underscore_must_use = "deny"
 cast_possible_truncation = "deny"
 cast_sign_loss = "deny"
 cast_possible_wrap = "deny"
+
+# The detection of a license text takes 10 times longer without it, and the tests read each text of SPDX.
+[profile.dev.package]
+regex-automata.opt-level = 3
+spdx.opt-level = 3

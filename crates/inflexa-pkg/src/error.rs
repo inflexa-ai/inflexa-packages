@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 use crate::elf_audit::ElfAuditFailure;
-use crate::install::NotBuilt;
+use crate::install::{NeedsAttestation, NotBuilt};
 use crate::load_check::LoadCheckFailure;
 use crate::solve::SolveConflict;
 
@@ -17,6 +17,7 @@ pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_CONFLICT: u8 = 3;
 pub const EXIT_NETWORK: u8 = 4;
 pub const EXIT_NOT_IMPLEMENTED: u8 = 5;
+pub const EXIT_ATTESTATION: u8 = 6;
 pub const EXIT_REPAIR: u8 = 7;
 
 /// The meaning of each exit code of `inflexa-pkg` and of `inflexa-r-recipes`.
@@ -32,6 +33,10 @@ const EXIT_CODES: &[(u8, &str)] = &[
     (
         EXIT_NOT_IMPLEMENTED,
         "Subcommand reserved for a later issue",
+    ),
+    (
+        EXIT_ATTESTATION,
+        "A person must attest a license, and `install plan --attestations` takes the claim",
     ),
     (
         EXIT_REPAIR,
@@ -96,6 +101,9 @@ pub enum PkgError {
     #[error("install error: {}", Sanitized(.0))]
     Install(String),
 
+    #[error("{0}")]
+    NeedsAttestation(Box<NeedsAttestation>),
+
     #[error("{}", Sanitized(&.0.message))]
     NotBuilt(Box<NotBuilt>),
 
@@ -138,6 +146,7 @@ impl PkgError {
             Self::Conflict { .. } => EXIT_CONFLICT,
             Self::Network { .. } => EXIT_NETWORK,
             Self::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
+            Self::NeedsAttestation(_) => EXIT_ATTESTATION,
             Self::NotBuilt(failure) if failure.repair.is_some() => EXIT_REPAIR,
             Self::AfterRepair { source, .. } => source.code(),
             Self::Io { .. }
@@ -170,6 +179,7 @@ impl PkgError {
             | Self::Extract(_)
             | Self::Fetch(_)
             | Self::Install(_)
+            | Self::NeedsAttestation(_)
             | Self::NotBuilt(_)
             | Self::ProjectChanged
             | Self::MissingLicense(_)

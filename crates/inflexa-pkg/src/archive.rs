@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -9,11 +10,13 @@ use rattler_package_streaming::read::{
     extract_conda_via_streaming, extract_tar_bz2, stream_tar_bz2,
 };
 use uv_extract::dirhash::HashedFile;
+use uv_pypi_types::Metadata23;
 use zip::ZipArchive;
 use zip::read::{ZipFile, read_zipfile_from_stream};
 
 use crate::bounded::{Bounded, PastLimit, TarRefusal, directories_in, refuse_records};
 use crate::error::format_error_chain;
+use crate::licenses::{LicenseFile, MAX_LICENSE_BYTES, has_license_name, is_list_of_authors};
 
 const GIB: usize = 1 << 30;
 
@@ -111,6 +114,85 @@ impl OpenArchive {
         check_conda_size(&mut self.file, format, MAX_UNPACKED_BYTES).map(|_| ())
     }
 
+    /// The files below `info/licenses/`, which can be in each part of a `.conda` archive, and the ones with
+    /// the name of a license file in `info/`, which old archives have. `None` when they have more than
+    /// `MAX_LICENSE_BYTES`.
+    pub(crate) fn conda_licenses(&mut self) -> Result<Option<Vec<LicenseFile>>, String> {
+        self.check_conda()?;
+        self.file.rewind().map_err(|err| err.to_string())?;
+        let format = self.conda_format()?;
+        let mut reader = BufReader::new(&self.file);
+        let mut files = LicenseFiles::default();
+        if format == CondaArchiveType::TarBz2 {
+            files.read_tar(stream_tar_bz2(reader).into_inner())?;
+            return Ok(files.within_limit());
+        }
+        while let Some(entry) =
+            read_zipfile_from_stream(&mut reader).map_err(|err| format_error_chain(&err))?
+        {
+            if tar_part(&entry)?.is_some() {
+                files
+                    .read_tar(zstd::Decoder::new(entry).map_err(|err| format_error_chain(&err))?)?;
+            }
+        }
+        Ok(files.within_limit())
+    }
+
+    /// The metadata of a wheel, and its license files as in `conda_licenses`: each file of
+    /// `*.dist-info/licenses/` but a list of authors, and the ones of `*.dist-info/` that `License-File` or
+    /// their name gives.
+    pub(crate) fn wheel_licenses(
+        &mut self,
+    ) -> Result<(Metadata23, Option<Vec<LicenseFile>>), String> {
+        check_wheel_size(&mut self.file, MAX_UNPACKED_BYTES)?;
+        self.file.rewind().map_err(|err| err.to_string())?;
+        let mut archive =
+            ZipArchive::new(BufReader::new(&self.file)).map_err(|err| format_error_chain(&err))?;
+        let mut metadata = None;
+        let mut others = Vec::new();
+        for idx in 0..archive.len() {
+            let entry = archive
+                .by_index(idx)
+                .map_err(|err| format_error_chain(&err))?;
+            let name = entry.name().map_err(|err| format_error_chain(&err))?;
+            let Some((folder, path)) = name.split_once('/') else {
+                continue;
+            };
+            if !folder.ends_with(".dist-info") || entry.is_dir() {
+                continue;
+            }
+            if path != "METADATA" {
+                others.push((idx, path.to_string()));
+                continue;
+            }
+            let mut content = Vec::new();
+            Bounded::new(entry, MAX_LICENSE_BYTES)
+                .read_to_end(&mut content)
+                .map_err(|err| read_error(&err, MAX_LICENSE_BYTES))?;
+            metadata = Some(Metadata23::parse(&content).map_err(|err| err.to_string())?);
+        }
+        let metadata = metadata.ok_or("it has no `METADATA`")?;
+        let mut files = LicenseFiles::default();
+        // Before the version 2.4 of the metadata, `License-File` is a path in the source, and only its last
+        // part is in the wheel.
+        let named: HashSet<&str> = metadata
+            .license_files
+            .iter()
+            .map(|of| last_part(of))
+            .collect();
+        for (idx, path) in others {
+            let of_folder = path.strip_prefix("licenses/");
+            let is_license =
+                of_folder.is_some() || has_license_name(&path) || named.contains(last_part(&path));
+            if is_license && !is_list_of_authors(&path) {
+                let entry = archive.by_index(idx);
+                let entry = entry.map_err(|err| format_error_chain(&err))?;
+                files.add(of_folder.unwrap_or(&path), entry)?;
+            }
+        }
+        Ok((metadata, files.within_limit()))
+    }
+
     pub(crate) fn unpack_conda(mut self, dest: &Path) -> Result<(), String> {
         let format = self.conda_format()?;
         self.check_conda()?;
@@ -124,6 +206,75 @@ impl OpenArchive {
             return Err("it changed during the extraction".to_string());
         }
         Ok(())
+    }
+}
+
+fn last_part(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+#[derive(Default)]
+struct LicenseFiles {
+    files: Vec<LicenseFile>,
+    bytes: usize,
+}
+
+impl LicenseFiles {
+    /// Nothing is in memory past the limit.
+    fn add(&mut self, name: &str, content: impl Read) -> Result<(), String> {
+        if self.bytes > MAX_LICENSE_BYTES {
+            return Ok(());
+        }
+        self.bytes += name.len();
+        let mut bytes = Vec::new();
+        let left = MAX_LICENSE_BYTES.saturating_sub(self.bytes);
+        let limit = u64::try_from(left).unwrap_or(u64::MAX).saturating_add(1);
+        content
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|err| err.to_string())?;
+        self.bytes += bytes.len();
+        self.files.push(LicenseFile {
+            name: name.to_string(),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        });
+        Ok(())
+    }
+
+    fn read_tar(&mut self, part: impl Read) -> Result<(), String> {
+        for entry in tar::Archive::new(part)
+            .entries()
+            .map_err(|err| err.to_string())?
+        {
+            let entry = entry.map_err(|err| err.to_string())?;
+            let path = entry.path().map_err(|err| err.to_string())?.into_owned();
+            let path = path.strip_prefix(".").unwrap_or(&path);
+            let Ok(path) = path.strip_prefix("info") else {
+                continue;
+            };
+            let is_of_info =
+                || path.components().count() == 1 && has_license_name(&path.to_string_lossy());
+            let name = match path.strip_prefix("licenses") {
+                Ok(name) => name,
+                Err(_) if is_of_info() => path,
+                Err(_) => continue,
+            };
+            let name = name.to_string_lossy();
+            let kind = entry.header().entry_type();
+            if kind.is_file() {
+                self.add(&name, entry)?;
+            } else if !kind.is_dir() {
+                // The check knows no such text, thus a person looks at it.
+                let target = entry.link_name().map_err(|err| err.to_string())?;
+                let target = target.unwrap_or_default().display().to_string();
+                self.add(&name, format!("A link to `{target}`.\n").as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn within_limit(self) -> Option<Vec<LicenseFile>> {
+        (self.bytes <= MAX_LICENSE_BYTES).then_some(self.files)
     }
 }
 
@@ -307,14 +458,164 @@ mod tests {
     }
 
     fn conda(path: &Path, info_tar: &[u8]) {
+        conda_parts(path, &[("info", info_tar)]);
+    }
+
+    fn conda_parts(path: &Path, parts: &[(&str, &[u8])]) {
         let mut zip = zip::ZipWriter::new(File::create(path).expect("create .conda"));
         let stored =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        zip.start_file("info-demo-1-0.tar.zst", stored)
-            .expect("start entry");
-        zip.write_all(&zstd::encode_all(info_tar, 1).expect("compress"))
-            .expect("write entry");
+        for (part, tar) in parts {
+            zip.start_file(format!("{part}-demo-1-0.tar.zst"), stored)
+                .expect("start entry");
+            zip.write_all(&zstd::encode_all(*tar, 1).expect("compress"))
+                .expect("write entry");
+        }
         zip.finish().expect("finish .conda");
+    }
+
+    fn licenses(files: &[(&str, &str)]) -> Vec<LicenseFile> {
+        let files = files.iter().map(|(name, text)| LicenseFile {
+            name: name.to_string(),
+            text: text.to_string(),
+        });
+        files.collect()
+    }
+
+    #[test]
+    fn the_license_files_of_a_conda_archive_are_in_each_part() {
+        let part = |files: &[(&str, &str)]| {
+            tar_with(|tar| {
+                for (path, text) in files {
+                    let header = tar_header(tar::EntryType::Regular, path, text.len() as u64);
+                    tar.append(&header, text.as_bytes()).expect("append");
+                }
+            })
+        };
+        let of = |path: &Path| OpenArchive::open(path).expect("open").conda_licenses();
+        let info = part(&[
+            ("info/index.json", "{}"),
+            ("info/licenses/LICENSE", "in info"),
+        ]);
+        let pkg = part(&[
+            ("./info/licenses/part/COPYING", "in pkg"),
+            ("lib/info/licenses/LICENSE", "of the content"),
+        ]);
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("demo-1-0.conda");
+        conda_parts(&path, &[("info", &info), ("pkg", &pkg)]);
+        let both = licenses(&[("LICENSE", "in info"), ("part/COPYING", "in pkg")]);
+        assert_eq!(of(&path), Ok(Some(both)));
+
+        let folder = tmp.path().join("demo");
+        fs::create_dir_all(folder.join("info/licenses")).expect("folder");
+        let file = folder.join("info/licenses/LICENSE");
+        fs::write(&file, "in bz2").expect("write");
+        let path = tmp.path().join("demo-1-0.tar.bz2");
+        write_tar_bz2_package(
+            File::create(&path).expect("create .tar.bz2"),
+            &folder,
+            &[file],
+            CompressionLevel::Default,
+            None,
+            None,
+        )
+        .expect("write .tar.bz2");
+        assert_eq!(of(&path), Ok(Some(licenses(&[("LICENSE", "in bz2")]))));
+
+        // The limit is for the two parts together, with the names `A` and `B`.
+        let half = "a".repeat(MAX_LICENSE_BYTES / 2 - 1);
+        for (more, has_files) in [("", true), ("b", false)] {
+            let first = part(&[("info/licenses/A", &half)]);
+            let second = part(&[("info/licenses/B", &format!("{half}{more}"))]);
+            let path = tmp.path().join("large-1-0.conda");
+            conda_parts(&path, &[("info", &first), ("pkg", &second)]);
+            assert_eq!(of(&path).expect("files").is_some(), has_files);
+        }
+    }
+
+    #[test]
+    fn the_names_of_license_files_have_the_limit_too() {
+        let mut files = LicenseFiles::default();
+        for _ in 0..8 {
+            let name = "a".repeat(MAX_LICENSE_BYTES / 2);
+            files.add(&name, io::empty()).expect("a file");
+        }
+        assert_eq!(files.files.len(), 3);
+        assert_eq!(files.within_limit(), None);
+    }
+
+    #[test]
+    fn an_old_archive_and_a_link_give_a_license_file() {
+        let archive = tar_with(|tar| {
+            for (path, text) in [("info/LICENSE.txt", "old"), ("info/index.json", "{}")] {
+                let header = tar_header(tar::EntryType::Regular, path, text.len() as u64);
+                tar.append(&header, text.as_bytes()).expect("append");
+            }
+            let folder = tar_header(tar::EntryType::Directory, "info/licenses/", 0);
+            tar.append(&folder, io::empty()).expect("append");
+            let mut link = tar_header(tar::EntryType::Symlink, "info/licenses/COPYING", 0);
+            link.set_link_name("../../share/COPYING").expect("a target");
+            link.set_cksum();
+            tar.append(&link, io::empty()).expect("append");
+        });
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("demo-1-0.conda");
+        conda_parts(&path, &[("info", &archive)]);
+        let files = OpenArchive::open(&path).expect("open").conda_licenses();
+        let expected = licenses(&[
+            ("LICENSE.txt", "old"),
+            ("COPYING", "A link to `../../share/COPYING`.\n"),
+        ]);
+        assert_eq!(files, Ok(Some(expected)));
+    }
+
+    #[test]
+    fn the_license_files_of_a_wheel_are_in_its_metadata_folder() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("demo.whl");
+        let mut zip = zip::ZipWriter::new(File::create(&path).expect("create wheel"));
+        for (name, text) in [
+            ("demo/LICENSE", "of a module"),
+            ("demo-1.dist-info/licenses/LICENSE.txt", "terms"),
+            ("demo-1.dist-info/NOTICE", "notice"),
+            // A name of the folder `licenses/` says nothing, but for a list of authors.
+            ("demo-1.dist-info/licenses/deep/VENDOR_TERMS.md", "eula"),
+            ("demo-1.dist-info/licenses/AUTHORS.md", "Ann"),
+            ("demo-1.dist-info/TERMS", "named"),
+            ("demo-1.dist-info/AUTHORS", "Ann"),
+            ("demo-1.dist-info/BUSL-1.1.txt", "of a folder"),
+            ("demo-1.dist-info/license_files/EXTRA", "of Windows"),
+            ("demo-1.dist-info/entry_points.txt", "[console_scripts]"),
+            (
+                "demo-1.dist-info/METADATA",
+                "Metadata-Version: 2.1\nName: demo\nVersion: 1\nLicense: ours\nLicense-File: TERMS\nLicense-File: AUTHORS\nLicense-File: LICENSES/BUSL-1.1.txt\nLicense-File: legal\\EXTRA\n",
+            ),
+            ("demo-1.dist-info/RECORD", "record"),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())
+                .expect("start entry");
+            zip.write_all(text.as_bytes()).expect("write entry");
+        }
+        zip.finish().expect("finish wheel");
+        let (metadata, files) = OpenArchive::open(&path)
+            .expect("open")
+            .wheel_licenses()
+            .expect("read");
+        assert_eq!(metadata.license.as_deref(), Some("ours"));
+        let expected = licenses(&[
+            ("LICENSE.txt", "terms"),
+            ("NOTICE", "notice"),
+            ("deep/VENDOR_TERMS.md", "eula"),
+            ("TERMS", "named"),
+            ("BUSL-1.1.txt", "of a folder"),
+            ("license_files/EXTRA", "of Windows"),
+        ]);
+        assert_eq!(files, Some(expected));
+
+        wheel(&path, b"no metadata");
+        let of = OpenArchive::open(&path).expect("open").wheel_licenses();
+        assert_eq!(of.err().as_deref(), Some("it has no `METADATA`"));
     }
 
     /// `(name, tar stream, expected error)`, with a limit of 1 MiB.
