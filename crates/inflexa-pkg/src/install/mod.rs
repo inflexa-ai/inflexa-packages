@@ -30,7 +30,7 @@ pub use build::{BuildSummary, build};
 pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
 pub use failure::{BuildFailure, Cause, CauseKind, NotBuilt};
 pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
-pub use licenses::{NamedPackage, NeedsAttestation, UnclearPackage};
+pub use licenses::{LeftOut, NamedPackage, NeedsAttestation, UnclearPackage};
 pub use lock::{LockRequest, LockSummary, lock};
 pub use plan::{PlanRequest, PlanSummary, PlannedRequest, RequestFlag, Requests, plan};
 pub use removed::{ChangedPackage, LeftPackage, LockedPackage, RemovedRequest};
@@ -128,6 +128,8 @@ pub(crate) struct Plan {
     pub(crate) older: Vec<Older>,
     /// The packages that the result of `activate` names. `lock` solves again and corrects it.
     pub(crate) open_not_stated: Vec<NamedPackage>,
+    /// As `open_not_stated`.
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

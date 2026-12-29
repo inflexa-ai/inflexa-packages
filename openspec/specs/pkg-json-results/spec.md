@@ -215,7 +215,7 @@ When the recipe generator does not name the package of each request, `plan` SHAL
 - `text`: the text that a person reads and attests. It SHALL have each field and each file that is not open. When a file is there, only these SHALL stay out: the `file X` of R, and an expression in which each term is open or is a `LicenseRef-` with no limit and no addition. With more than one part, each part SHALL be a line `==> <name> <==`, the text, and a line end if the text has none
 - `license_sha256`: the SHA-256 of the UTF-8 bytes of `text`, in lower-case hex
 
-`planned`, `locked`, and `activated` SHALL also have `open_not_stated`, each new package that its license files or one field cleared beside another field that is not open or has a license text, one time, with `ecosystem`, `name`, and `version`.
+`planned`, `locked`, and `activated` SHALL also have `open_not_stated`, each new package that its license files or one field cleared beside another field that is not open or has a license text, one time, with `ecosystem`, `name`, and `version`. They SHALL also have `left_out`, each package that a named environment does not get, because no request needs it and a license is not clear, sorted by `environment`, `ecosystem`, `name`, and `version`. An entry SHALL have these fields and `needs`: null when the license of the package is not clear, or else the package of `left_out` that it needs, with `ecosystem`, `name`, and `version`.
 
 #### Scenario: The digest is the one of the text
 - **WHEN** a caller computes the SHA-256 of `text` of an entry

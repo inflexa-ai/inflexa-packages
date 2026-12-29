@@ -10,7 +10,9 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::channels::{Installed, built_packages, is_own, read_environments, versions_of};
-use super::licenses::{LicenseCheck, NamedPackage, checked_dir, named};
+use super::licenses::{
+    Checked, LeftOut, LicenseCheck, NamedPackage, checked_dir, named, warnings_of,
+};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MAX_DOCUMENT_BYTES, MovedForBuild, PROJECT_FILE,
     PROJECT_LOCK, Plan, PlannedBuild, Source, create_dir, read_attestations, solve_request,
@@ -20,7 +22,7 @@ use crate::archive::OpenArchive;
 use crate::config::ChannelConfig;
 use crate::error::{PkgError, Result, sanitize_single_line, write_atomic};
 use crate::fetch::{FetchRequest, FetchSummary, MAX_ARCHIVE_BYTES, fetch_archives};
-use crate::lockfile::{extract_env_records, read_lockfile, require_env_records};
+use crate::lockfile::{extract_env_records, read_lockfile, require_env_records, without_packages};
 use crate::materialize::conda::index_custom_conda_archives;
 use crate::output::Report;
 use crate::project::ProjectFile;
@@ -44,6 +46,8 @@ pub struct LockSummary {
     pub lowered: Vec<Lowered>,
     /// As in the result of `plan`, for the packages of the new lockfiles.
     pub open_not_stated: Vec<NamedPackage>,
+    /// As in the result of `plan`. The new lockfiles do not have them.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// A conda package that has a lower version than in the active generation.
@@ -83,6 +87,7 @@ impl Report for LockSummary {
             ));
         }
         out.push_str(&named(&self.open_not_stated));
+        out.push_str(&warnings_of(&self.left_out));
         out
     }
 
@@ -110,7 +115,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         !plan.for_hosts.contains(name)
     });
     installed.select(&plan.of_project(), packages);
-    let solved = solve_project(solve_request(
+    let mut solved = solve_project(solve_request(
         &generation,
         &request.base_lock,
         project.manifest()?,
@@ -136,7 +141,10 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         write_atomic(&project_file, &project.to_toml()?)?;
     }
     let attestations = dir.attestations();
-    let open_not_stated = LicenseCheck {
+    let Checked {
+        open_not_stated,
+        left_out,
+    } = LicenseCheck {
         dir,
         plan: &plan,
         base: &base_lock,
@@ -151,6 +159,24 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     plan.open_not_stated.retain(is_build);
     plan.open_not_stated.extend(open_not_stated);
     plan.open_not_stated.sort();
+    let is_left = |environment: &str, ecosystem: Ecosystem, name: &str| {
+        left_out.iter().any(|of| {
+            let package = &of.package;
+            of.environment == environment && package.ecosystem == ecosystem && package.name == name
+        })
+    };
+    let environments: BTreeSet<&str> = left_out.iter().map(|of| &*of.environment).collect();
+    for name in environments {
+        let path = generation.join(ENVS_DIR).join(format!("{name}.lock"));
+        let lock = without_packages(&read_lockfile(&path)?, |ecosystem, of| {
+            is_left(name, ecosystem, of)
+        })?;
+        write_atomic(&path, &lock)?;
+    }
+    solved
+        .moved
+        .retain(|of| !is_left(&of.environment, of.to_ecosystem, &of.to_package));
+    plan.left_out = left_out;
     write_json(&dir.plan_file(), &plan)?;
     let lowered = match plan.active(dir) {
         Some(active) => lowered(
@@ -197,6 +223,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         dropped: solved.dropped,
         lowered,
         open_not_stated: plan.open_not_stated,
+        left_out: plan.left_out,
     })
 }
 
@@ -481,6 +508,7 @@ mod tests {
                 removed: BTreeSet::new(),
                 older: Vec::new(),
                 open_not_stated: Vec::new(),
+                left_out: Vec::new(),
             };
             let archive = BuiltArchive {
                 sha256: Some(Sha256Hash::from([9; 32])),

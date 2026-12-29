@@ -1,5 +1,7 @@
 //! The stop of an install at a license that is not clear, and the claims of a person.
 
+mod left_out;
+
 use super::*;
 
 const TERMS: &str = "Only for research.\n";

@@ -39,6 +39,21 @@ impl ProjectManifest {
         Self::from_raw(&parse_raw(content)?)
     }
 
+    /// The requests of one environment, for conda and for PyPI.
+    pub(crate) fn requests_of(
+        &self,
+        environment: &str,
+    ) -> (&[MatchSpec], &[pep508_rs::Requirement]) {
+        match environment {
+            "default" => (&self.default_conda, &self.default_pypi),
+            "tools" => (&self.tools_conda, &[]),
+            name => {
+                let of = self.envs.get(name);
+                of.map_or((&[], &[]), |of| (&of.conda, &of.pypi))
+            }
+        }
+    }
+
     fn from_raw(raw: &RawProjectManifest) -> Result<Self> {
         let platforms = match &raw.platforms {
             None => None,

@@ -117,7 +117,7 @@ The check does not understand each word of a license file. Thus the results of `
 - **THEN** version `1.0` is clear, and version `1.1` is not
 
 ### Requirement: An install stops at each license that is not clear
-`install plan` SHALL examine each archive that the new locks have and that the base and the active generation do not have, in each environment, and each package that the install builds. Before the build, it SHALL stop with `needs-attestation` and exit code `6` when a license is not clear and has no attestation. One result SHALL name all of these packages. The project SHALL have the same content as before. `install lock` SHALL do the same for its own locks, except for the packages that the install built. The stop SHALL not depend on a repair: also `plan --after` SHALL exit `6`.
+`install plan` SHALL examine each archive that the new locks have and that the base and the active generation do not have, in each environment, and each package that the install builds. Before the build, it SHALL stop with `needs-attestation` and exit code `6` when a license is not clear and has no attestation, except for a package that a named environment leaves out. One result SHALL name all of these packages. The project SHALL have the same content as before. `install lock` SHALL do the same for its own locks, except for the packages that the install built. The stop SHALL not depend on a repair: also `plan --after` SHALL exit `6`.
 
 #### Scenario: Three sources in one install
 - **WHEN** an install requests an R, a conda, and a PyPI package with a license that is not clear
@@ -138,6 +138,41 @@ The check does not understand each word of a license file. Thus the results of `
 #### Scenario: The channel changes between plan and lock
 - **WHEN** a channel gets a new version with another license text after `plan`, and `lock` takes it
 - **THEN** `lock` exits `6`, and the project has no new generation
+
+### Requirement: A named environment leaves out a package that no request needs
+A named environment is a copy of the base, and a request can move its packages to other versions. When the license of a package that an install adds to a named environment is not clear and has no attestation, and no request of this environment needs the package, `plan` SHALL not ask for it. The new generation SHALL not have the package in this environment, and also not each package of this environment that needs it. The solver SHALL not run again for this. `default` and `tools` SHALL not leave out a package, and an install SHALL ask for each package that it builds.
+
+A request SHALL need a package when it names the package, or when the requirements of the lock lead from the request to it. An earlier request of the environment SHALL count as a new one. A request or a requirement that names an extra SHALL need the package and what the extra adds. One that does not name the extra SHALL need only the package, also when another package of the environment names it. The lock does not tell what an extra of a conda package adds, thus such an extra SHALL need only the package. Each wheel SHALL need the Python of its environment. Each environment SHALL decide alone: when one environment needs the package, the install SHALL ask.
+
+The next install SHALL decide again. The results of `plan`, `lock`, and `activate` SHALL name each package that is left out, and the text report SHALL have one warning for each environment, with the number of the packages, their names, and the request that gives one back. `moved` of `lock` and `open_not_stated` SHALL not name a package that no environment gets.
+
+#### Scenario: A package that is there only because of the base
+- **WHEN** a request of a named environment moves a wheel of the base to a version whose license is not clear, no request needs the wheel, and another wheel of the base needs it
+- **THEN** the install activates a generation whose environment has none of the two, and the results of `plan`, `lock`, and `activate` name the two in `left_out`
+
+#### Scenario: A request needs the package
+- **WHEN** a new or an earlier request of the named environment is the package, needs it through another package, or names the extra that needs it
+- **THEN** `plan` exits `6`, and the result names the package
+
+#### Scenario: An extra that nobody names
+- **WHEN** a request is for a wheel that needs the package only for an extra, and no request and no requirement names this extra
+- **THEN** the install does not ask, the wheel stays, and the package is left out
+
+#### Scenario: An extra that only another package names
+- **WHEN** a wheel of the base that no request needs names the extra, and a request needs the wheel with this extra but does not name the extra
+- **THEN** the install does not ask. The package and the wheel that names the extra are left out, and the wheel with the extra stays
+
+#### Scenario: A later request for the package
+- **WHEN** an environment is without a package, and a later install requests it or a package that needs it
+- **THEN** `plan` exits `6`, and with an attestation the environment gets the package
+
+#### Scenario: Two environments with one archive
+- **WHEN** two named environments have the same archive with a license that is not clear, and a request of one of them needs it
+- **THEN** `plan` exits `6`
+
+#### Scenario: The same request in default
+- **WHEN** a request of `default` moves a package of the base to a version whose license is not clear
+- **THEN** `plan` exits `6`
 
 ### Requirement: A person attests a text
 `install plan --attestations <file>` SHALL read a JSON document with `schema` 1 and `attestations`. An entry SHALL have `ecosystem`, `name`, `license_sha256`, `claim`, `person`, and `date`. `claim` SHALL be `owner`, `organization`, or `license-permits-use`. `person` SHALL have 1 to 128 ASCII letters, digits, `-`, `_`, or `.`. `license_sha256` SHALL have 64 lower-case hex digits. `date` SHALL be a day of the calendar in the form `YYYY-MM-DD`. Another field, schema, or value, and two entries for one text of one package, SHALL stop the install with exit code `2`. An entry SHALL clear only its text of its package. An entry that no package needs SHALL have no effect on an install. The message of the stop, `--help`, and README SHALL say that only a person makes a claim and never an agent. The message and README SHALL say that the file keeps the claims of an earlier stop until the install activates.
