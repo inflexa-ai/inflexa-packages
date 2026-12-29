@@ -160,6 +160,7 @@ impl World {
             cran_roots: Vec::new(),
             bioc_roots: Vec::new(),
             github_roots: Vec::new(),
+            repairs: Vec::new(),
             channel: None,
             corrections_path: None,
             out_dir: self.out(),
@@ -177,6 +178,15 @@ impl World {
         cran: &[&str],
         github: &[&str],
     ) -> Result<GenerateReport, RecipeError> {
+        self.ad_hoc_with(cran, github, &[]).await
+    }
+
+    async fn ad_hoc_with(
+        &self,
+        cran: &[&str],
+        github: &[&str],
+        repairs: &[&str],
+    ) -> Result<GenerateReport, RecipeError> {
         let names = |roots: &[&str]| roots.iter().map(ToString::to_string).collect();
         let request = GenerateRequest {
             sources_path: None,
@@ -184,6 +194,10 @@ impl World {
             cran_roots: names(cran),
             bioc_roots: Vec::new(),
             github_roots: names(github),
+            repairs: repairs
+                .iter()
+                .map(|of| of.parse().expect("a repair"))
+                .collect(),
             channel: None,
             corrections_path: None,
             out_dir: self.out(),
@@ -1961,6 +1975,10 @@ async fn an_ad_hoc_package_takes_the_newest_published_recipe() {
             ["cuda"]
         ])
     );
+    assert_eq!(
+        json["reasons"],
+        serde_json::json!({ "cuda": "the packages build for the CPU only" })
+    );
     let text = report.to_string();
     assert!(!text.contains("includes headers"), "{text}");
     for needle in [
@@ -1998,4 +2016,285 @@ async fn an_ad_hoc_package_refuses_another_archive_than_its_pin() {
         assert!(matches!(err, RecipeError::Source(_)), "{err:?}");
         assert!(err.to_string().contains(needle), "{needle:?} in: {err}");
     }
+}
+
+const DEMO_URL: &str = "{{ cran_mirror }}/src/contrib/demo_{{ version }}.tar.gz";
+
+/// The recipe of `r-demo` brings `Makevars` and needs `libsodium`. `demo` declares nothing.
+fn demo_with_an_old_file() -> World {
+    let template = Template {
+        requirements: "  host:\n    - r-base\n    - libsodium\n  run:\n    - r-base\n",
+        ..cran_template(DEMO_URL, "1.0")
+    };
+    let script = "cp ${RECIPE_DIR}/Makevars src\n$R CMD INSTALL --build .\n";
+    let files = [
+        ("build.sh", script),
+        LICENSE,
+        ("Makevars", "PKG_LIBS = -lold\n"),
+        ("activate.sh", ""),
+    ];
+    let extra = Source {
+        files: &[],
+        ..compiled("Extra", "2.0")
+    };
+    catalog(
+        &[compiled("demo", "1.0"), extra],
+        &[(
+            "conda-forge",
+            "linux-64",
+            "r-demo",
+            "1.0",
+            0,
+            named_archive("r-demo", "1.0", &template.text(), &files),
+        )],
+    )
+}
+
+fn package_of(report: &GenerateReport, name: &str) -> serde_json::Value {
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    let packages = json["packages"].as_array().expect("the packages");
+    let package = packages.iter().find(|package| package["name"] == name);
+    package.expect("the package").clone()
+}
+
+#[tokio::test]
+async fn a_repair_takes_the_script_of_the_generator() {
+    let world = demo_with_an_old_file();
+    let report = world.ad_hoc(&["demo"]).await.expect("generates");
+    let before = package_of(&report, "r-demo");
+    assert_eq!(before["from_published"], serde_json::json!(["Makevars"]));
+    assert_eq!(before["repairs"], serde_json::json!([]));
+    let text = report.to_string();
+    let note = "note demo: the published recipe changes its source or its build: Makevars\n";
+    assert!(text.contains(note), "{text}");
+    assert!(world.out().join("r-demo/Makevars").exists());
+
+    let world = demo_with_an_old_file();
+    let repairs = ["r-demo=script"];
+    let report = world.ad_hoc_with(&["demo"], &[], &repairs).await;
+    let report = report.expect("generates");
+    let after = package_of(&report, "r-demo");
+    assert_eq!(after["repairs"], serde_json::json!(repairs));
+    assert_eq!(after["from_published"], serde_json::json!([]));
+    assert_eq!(after["requirements"], before["requirements"]);
+    assert!(!world.out().join("r-demo/Makevars").exists());
+    let recipe = std::fs::read_to_string(world.out().join("r-demo/recipe.yaml")).expect("recipe");
+    assert!(recipe.contains("R CMD INSTALL --build ."), "{recipe}");
+}
+
+#[tokio::test]
+async fn a_repair_adds_a_library_to_a_published_recipe() {
+    let world = demo_with_an_old_file();
+    let repairs = ["r-demo=library:liblzma"];
+    let report = world.ad_hoc_with(&["demo"], &[], &repairs).await;
+    let package = package_of(&report.expect("generates"), "r-demo");
+    assert_eq!(package["repairs"], serde_json::json!(repairs));
+    let host = package["requirements"]["host"].to_string();
+    assert!(
+        host.contains("\"xz\"") && host.contains("\"libsodium\""),
+        "{host}"
+    );
+    assert_eq!(
+        package["libraries"],
+        serde_json::json!(["liblzma", "libsodium"])
+    );
+    assert!(world.out().join("r-demo/Makevars").exists());
+}
+
+#[tokio::test]
+async fn a_repair_adds_an_r_package_and_its_recipe() {
+    let world = demo_with_an_old_file();
+    let repairs = ["r-demo=package:r-extra"];
+    let report = world.ad_hoc_with(&["demo"], &[], &repairs).await;
+    let report = report.expect("generates");
+    let package = package_of(&report, "r-demo");
+    assert_eq!(package["repairs"], serde_json::json!(repairs));
+    for section in ["host", "run"] {
+        let names = package["requirements"][section].to_string();
+        assert!(names.contains("\"r-extra\""), "{section}: {names}");
+    }
+    assert_eq!(package_of(&report, "r-extra")["version"], "2.0");
+}
+
+#[tokio::test]
+async fn a_repair_without_effect_is_a_line_of_the_report() {
+    let before = demo_with_an_old_file();
+    let unchanged = before.ad_hoc(&["demo"]).await.expect("generates");
+    let world = demo_with_an_old_file();
+    let repairs = [
+        "r-demo=library:unknown",
+        "r-demo=package:r-absent",
+        "r-demo=package:r-demo",
+        "r-other=script",
+    ];
+    let report = world.ad_hoc_with(&["demo"], &[], &repairs).await;
+    let report = report.expect("generates");
+    assert_eq!(
+        package_of(&report, "r-demo"),
+        package_of(&unchanged, "r-demo")
+    );
+    let text = report.to_string();
+    for repair in repairs {
+        let line = format!("note {repair}: this repair has no effect\n");
+        assert!(text.contains(&line), "{line}: {text}");
+    }
+    // `repairs` of each package says it there.
+    let json = report.to_json();
+    assert!(!json.contains("no effect"), "{json}");
+}
+
+/// A recipe takes no repair that changes none of its requirements.
+#[tokio::test]
+async fn a_repair_that_the_recipe_has_has_no_effect() {
+    let template = Template {
+        requirements: "  host:\n    - r-base\n    - xz >=5\n  run:\n    - r-base\n",
+        ..cran_template(DEMO_URL, "1.0")
+    };
+    let world = || {
+        let extra = Source {
+            files: &[],
+            ..compiled("Extra", "2.0")
+        };
+        let demo = Source {
+            fields: "Imports: Extra (>= 1.0)\n",
+            ..compiled("demo", "1.0")
+        };
+        let files = [("build.sh", "$R CMD INSTALL --build .\n"), LICENSE];
+        catalog(
+            &[demo, extra, compiled("plain", "1.0")],
+            &[(
+                "conda-forge",
+                "linux-64",
+                "r-demo",
+                "1.0",
+                0,
+                named_archive("r-demo", "1.0", &template.text(), &files),
+            )],
+        )
+    };
+    let roots = ["demo", "plain"];
+    let before = world().ad_hoc(&roots).await.expect("generates");
+    assert_eq!(
+        package_of(&before, "r-demo")["libraries"],
+        serde_json::json!(["liblzma"])
+    );
+    let repairs = [
+        "r-demo=library:liblzma",
+        "r-demo=package:r-extra",
+        "r-plain=library:zlib",
+    ];
+    let after = world().ad_hoc_with(&roots, &[], &repairs).await;
+    let after = after.expect("generates");
+    let without_effect: Vec<String> = after
+        .without_effect
+        .iter()
+        .map(|of| of.to_string())
+        .collect();
+    assert_eq!(without_effect, repairs);
+    assert_eq!(after.packages, before.packages);
+}
+
+/// Spec: "The report names what a published recipe changes".
+#[tokio::test]
+async fn a_patch_of_a_published_recipe_is_a_change() {
+    let template = Template {
+        source: "  patches:\n    - fix.patch\n",
+        ..cran_template(DEMO_URL, "1.0")
+    };
+    let files = [
+        ("build.sh", "# ${RECIPE_DIR}\n$R CMD INSTALL --build .\n"),
+        LICENSE,
+        ("fix.patch", FIX),
+        ("activate.sh", ""),
+    ];
+    let archive = named_archive("r-demo", "1.0", &template.text(), &files);
+    let world = catalog(
+        &[compiled("demo", "1.0")],
+        &[("conda-forge", "linux-64", "r-demo", "1.0", 0, archive)],
+    );
+    let repairs = ["r-demo=script"];
+    let report = world.ad_hoc(&["demo"]).await.expect("generates");
+    assert_eq!(
+        package_of(&report, "r-demo")["from_published"],
+        serde_json::json!(["fix.patch"])
+    );
+    let report = world.ad_hoc_with(&["demo"], &[], &repairs).await;
+    let package = package_of(&report.expect("generates"), "r-demo");
+    assert_eq!(package["repairs"], serde_json::json!(repairs));
+    assert_eq!(world.recipe("r-demo")["source"][0].get("patches"), None);
+}
+
+/// Spec: "The report names what a published recipe changes".
+#[tokio::test]
+async fn only_a_path_below_the_recipe_folder_names_a_file() {
+    for (script, expected) in [
+        ("cp ${RECIPE_DIR}/Makevars src", &["Makevars"][..]),
+        ("cp \"${RECIPE_DIR}\"/Makevars src", &["Makevars"]),
+        ("cp \"$RECIPE_DIR/Makevars\" src;", &["Makevars"]),
+        ("cp $RECIPE_DIR/new/a.R R", &["new/a.R"]),
+        ("cp -r $RECIPE_DIR/new R", &["new/a.R", "new/b.R"]),
+        ("cp $RECIPE_DIR/new/*.R R", &["new/a.R", "new/b.R"]),
+        (
+            "cp -r $RECIPE_DIR/. src",
+            &[
+                "Makevars",
+                "new/a.R",
+                "new/b.R",
+                "recipe-scripts-license.txt",
+            ],
+        ),
+        // The file of the source has the name of a file that the script does not use.
+        ("echo ${RECIPE_DIR}\nsed -i s/a/b/ src/Makevars", &[]),
+        ("cp $RECIPE_DIR/Makevars.in src", &[]),
+        ("cp $RECIPE_DIR/${NAME}.R R", &[]),
+    ] {
+        let script = format!("{script}\n$R CMD INSTALL --build .\n");
+        let files = [
+            ("build.sh", script.as_str()),
+            LICENSE,
+            ("Makevars", "PKG_LIBS = -lold\n"),
+            ("new/a.R", "a <- 1\n"),
+            ("new/b.R", "b <- 1\n"),
+        ];
+        let template = cran_template(DEMO_URL, "1.0");
+        let archive = named_archive("r-demo", "1.0", &template.text(), &files);
+        let world = catalog(
+            &[compiled("demo", "1.0")],
+            &[("conda-forge", "linux-64", "r-demo", "1.0", 0, archive)],
+        );
+        let report = world.ad_hoc(&["demo"]).await.expect("generates");
+        let package = package_of(&report, "r-demo");
+        assert_eq!(
+            package["from_published"],
+            serde_json::json!(expected),
+            "{script}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_report_has_the_names_that_find_a_repair() {
+    let world = demo_with_an_old_file();
+    let report = world.ad_hoc(&["demo"]).await.expect("generates");
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    assert_eq!(json["known"], serde_json::json!(["r-demo", "r-extra"]));
+    let libraries = json["libraries"].as_array().expect("the libraries");
+    let of = |rule: &str| libraries.iter().find(|library| library["rule"] == rule);
+    assert_eq!(
+        of("liblzma").expect("the library"),
+        &serde_json::json!({
+            "rule": "liblzma",
+            "headers": ["lzma.h"],
+            "links": ["lzma"],
+            "modules": ["liblzma"],
+        })
+    );
+    let headers = |rule: &str| of(rule).expect("the library")["headers"].to_string();
+    assert_eq!(headers("openmpi"), r#"["mpi.h"]"#);
+    for (rule, header) in [("gsl", "RcppGSL.h"), ("x11", "\"X11/\"")] {
+        assert!(!headers(rule).contains(header), "{}", headers(rule));
+    }
+    let rules: Vec<&serde_json::Value> = libraries.iter().map(|library| &library["rule"]).collect();
+    assert!(rules.contains(&&serde_json::json!("fftw3")), "{rules:?}");
+    assert!(!rules.contains(&&serde_json::json!("pandoc")), "{rules:?}");
 }

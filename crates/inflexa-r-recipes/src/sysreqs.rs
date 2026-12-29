@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use inflexa_pkg::repair::LibraryNames;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 
+use crate::includes::headers_of;
 use crate::recipe::Source;
 
 static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+static LIBRARIES: OnceLock<Vec<LibraryNames>> = OnceLock::new();
 
 /// The upstream rule files, combined by rule name (`RULES_SOURCE.txt`).
 static RULES_JSON: &str = include_str!("sysreqs/rules.json");
+
+/// The names of `-l` and of `pkg-config` of the packages of each rule (`RULES_SOURCE.txt`).
+static LINKS_JSON: &str = include_str!("sysreqs/links.json");
 
 #[derive(Debug, Deserialize)]
 struct RuleFile {
@@ -370,9 +376,66 @@ impl Mapped {
         added
     }
 
+    /// Add the packages of the library `rule`. Returns whether `library_names` has it.
+    pub(crate) fn add_library(&mut self, rule: &str) -> bool {
+        let is_known = library_names().iter().any(|of| of.rule == rule);
+        let known = COUNTERPARTS.iter().find(|(name, _)| *name == rule);
+        if let Some((_, counterpart)) = known.filter(|_| is_known) {
+            self.add(counterpart, true);
+        }
+        is_known
+    }
+
     pub fn needs_rust(&self) -> bool {
         self.build.iter().any(|package| package == RUST_COMPILER)
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Links {
+    links: Vec<String>,
+    modules: Vec<String>,
+}
+
+/// Each rule with a library, and the names of its files.
+pub fn library_names() -> &'static [LibraryNames] {
+    LIBRARIES.get_or_init(|| {
+        let mut links: BTreeMap<String, Links> =
+            serde_json::from_str(LINKS_JSON).expect("the vendored table of links must deserialize");
+        COUNTERPARTS
+            .iter()
+            .filter_map(|(rule, _)| {
+                let headers: Vec<String> = headers_of(rule).map(str::to_string).collect();
+                let of_rule = links.remove(*rule);
+                if headers.is_empty() && of_rule.is_none() {
+                    return None;
+                }
+                let Links { links, modules } = of_rule.unwrap_or_default();
+                Some(LibraryNames {
+                    rule: rule.to_string(),
+                    headers,
+                    links,
+                    modules,
+                })
+            })
+            .collect()
+    })
+}
+
+/// The rules of `library_names` whose packages `host` has.
+pub(crate) fn libraries_in(host: &[String]) -> Vec<&'static str> {
+    fn name(spec: &str) -> &str {
+        spec.split_once(' ').map_or(spec, |(name, _)| name)
+    }
+    let known: BTreeSet<&str> = library_names().iter().map(|of| of.rule.as_str()).collect();
+    let host: BTreeSet<&str> = host.iter().map(|of| name(of)).collect();
+    COUNTERPARTS
+        .iter()
+        .filter(|(rule, _)| known.contains(rule))
+        .filter(|(_, counterpart)| counterpart.host.iter().all(|of| host.contains(name(of))))
+        .map(|(rule, _)| *rule)
+        .collect()
 }
 
 /// Why no recipe has a package for `rule`, one of `Mapped::unmapped`.
@@ -719,6 +782,37 @@ mod tests {
         assert!(!rules().is_empty());
         for rule in rules() {
             assert!(!rule.patterns.is_empty(), "{}", rule.name);
+        }
+    }
+
+    #[test]
+    fn each_row_of_the_table_of_links_has_a_package() {
+        let links: BTreeMap<String, Links> = serde_json::from_str(LINKS_JSON).expect("the table");
+        for rule in links.keys() {
+            let has_host = |(name, of): &(&str, Counterpart)| name == rule && !of.host.is_empty();
+            assert!(COUNTERPARTS.iter().any(has_host), "{rule}");
+        }
+        let names = library_names();
+        let mut seen = BTreeSet::new();
+        for name in names.iter().flat_map(|of| &of.links) {
+            assert!(seen.insert(name), "two rules give -l{name}");
+        }
+    }
+
+    #[test]
+    fn a_header_has_one_library() {
+        let names = library_names();
+        let all = names.iter().flat_map(|of| &of.headers);
+        for header in all {
+            let of = |of: &&LibraryNames| {
+                let is_start = |other: &&String| {
+                    header.starts_with(other.as_str()) && other.ends_with(['/', '_'])
+                };
+                of.headers.iter().any(|other| other == header)
+                    || of.headers.iter().any(|o| is_start(&o))
+            };
+            let rules: Vec<&str> = names.iter().filter(of).map(|of| of.rule.as_str()).collect();
+            assert_eq!(rules.len(), 1, "{header}: {rules:?}");
         }
     }
 

@@ -29,8 +29,11 @@ use crate::recipe::{Recipe, SolverRequirements};
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
-use crate::sysreqs::{Mapped, Patch, map_system_requirements, reason_unmapped};
+use crate::sysreqs::{
+    Mapped, Patch, libraries_in, library_names, map_system_requirements, reason_unmapped,
+};
 use inflexa_catalog::r_sources::is_valid_r_name;
+use inflexa_pkg::repair::{Change, Repair};
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
 use tempfile::TempPath;
@@ -53,6 +56,8 @@ pub struct GenerateRequest {
     pub bioc_roots: Vec<String>,
     /// `owner/repo[/subdir][@ref]`.
     pub github_roots: Vec<String>,
+    /// They go with ad hoc roots only.
+    pub repairs: Vec<Repair>,
     /// The channel whose packages are skipped, as a URL.
     pub channel: Option<String>,
     /// `corrections.toml`. Without it, a recipe has the build number 0, and
@@ -109,6 +114,13 @@ pub struct RecipeFacts {
     /// The rules that its `SystemRequirements` matched without a
     /// `conda-forge` counterpart.
     pub unmapped: Vec<String>,
+    /// The ones of the request that changed the recipe.
+    pub repairs: Vec<Repair>,
+    /// The patches of the published recipe, and the files of it that its
+    /// script uses.
+    pub from_published: Vec<String>,
+    /// The rules of `library_names` whose packages the recipe has in `host`.
+    pub libraries: Vec<&'static str>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -132,16 +144,32 @@ pub struct GenerateReport {
     pub resolved: Vec<String>,
     /// `name -> name_version.tar.gz` of each root that came from the CRAN archive.
     pub archives: Vec<String>,
+    /// The repairs of the request with no effect.
+    pub without_effect: Vec<Repair>,
+    /// The conda name of each package that a repair can add: the ones of the indexes and of `--lock`.
+    pub known: BTreeSet<String>,
 }
 
 impl GenerateReport {
     /// The document of `--json`.
     pub fn to_json(&self) -> String {
-        let text = self.to_string();
+        // `repairs` of the packages says which repairs have an effect. An install gives each repair of
+        // its project, also the ones of packages that this run does not have.
+        let text = Self {
+            without_effect: Vec::new(),
+            ..self.clone()
+        }
+        .to_string();
         let lines: Vec<&str> = text.lines().collect();
+        let unmapped = self.unmapped.values().flatten();
+        let reasons: BTreeMap<&String, &str> =
+            unmapped.map(|rule| (rule, reason_unmapped(rule))).collect();
         let document = serde_json::json!({
             "schema": 1,
             "packages": self.packages,
+            "reasons": reasons,
+            "libraries": library_names(),
+            "known": self.known,
             "report": lines,
         });
         format!("{document}\n")
@@ -186,6 +214,9 @@ impl fmt::Display for GenerateReport {
                 rules.join(", ")
             )?;
         }
+        for repair in &self.without_effect {
+            writeln!(f, "note {repair}: this repair has no effect")?;
+        }
         for (package, notes) in &self.published {
             for note in notes {
                 writeln!(f, "note {package}: {}", Sanitized(note))?;
@@ -219,6 +250,8 @@ pub(crate) struct Built {
     files: BTreeMap<String, Vec<u8>>,
     /// What the report tells about the published recipe.
     pub(crate) notes: Vec<String>,
+    repairs: Vec<Repair>,
+    from_published: Vec<String>,
 }
 
 /// What a run knows about a package before it reads the source.
@@ -292,6 +325,9 @@ pub(crate) struct Run<'a> {
     /// The locked packages that left `locked`, and why.
     pub(crate) moved: BTreeMap<String, Moved>,
     corrections: Option<&'a Corrections>,
+    repairs: BTreeSet<Repair>,
+    /// The dependencies that `repairs` give, by lowercase name of the package.
+    undeclared: BTreeMap<String, Vec<Dependency>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +350,8 @@ impl<'a> Run<'a> {
             locked: None,
             moved: BTreeMap::new(),
             corrections: None,
+            repairs: BTreeSet::new(),
+            undeclared: BTreeMap::new(),
         })
     }
 
@@ -371,6 +409,7 @@ pub(crate) fn refuse_duplicate(
 /// effect with an argument that skipped its check.
 #[derive(Debug)]
 pub struct ValidatedRequest {
+    repairs: BTreeSet<Repair>,
     packages: Packages,
     /// The channel, and the label that names it in an error.
     channel: Option<(Url, String)>,
@@ -486,6 +525,7 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
         .map_err(|err| RecipeError::io(request.out_dir.display(), err))?;
     Ok(ValidatedRequest {
         packages,
+        repairs: request.repairs.iter().cloned().collect(),
         channel,
         corrections,
         out_dir: request.out_dir.clone(),
@@ -497,13 +537,12 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
     let mut roots = BTreeMap::new();
     let newest;
     let (mut run, packages) = match &request.packages {
-        Packages::Catalog(lock) => (
-            Run::new(fetch, &lock.bioconductor)?,
-            lock.packages
-                .iter()
-                .map(|row| (row.into(), Known::Row(row)))
-                .collect(),
-        ),
+        Packages::Catalog(lock) => {
+            let mut run = Run::new(fetch, &lock.bioconductor)?;
+            let rows = lock.packages.iter();
+            run.report.known = rows.clone().map(|row| conda_name(&row.name)).collect();
+            (run, rows.map(|row| (row.into(), Known::Row(row))).collect())
+        }
         Packages::AdHoc {
             cran_roots,
             bioc_roots,
@@ -516,6 +555,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                 .map_or(DEFAULT_BIOCONDUCTOR_VERSION, |lock| &lock.bioconductor);
             let mut run = Run::new(fetch, bioc_version)?;
             run.seen = seen.clone();
+            run.repairs = request.repairs.clone();
             run.locked = lock.as_ref().map(|lock| {
                 lock.packages
                     .iter()
@@ -579,6 +619,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
         let key = conda_name.strip_prefix("r-")?;
         roots.get(key).cloned()
     };
+    let mut without_effect = run.repairs.clone();
     for outcome in generate_packages(&run, &channel, packages).await? {
         let built = match outcome {
             Outcome::Built(built) => built,
@@ -614,8 +655,14 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             recipe: Some(RecipeFacts {
                 requirements: built.recipe.requirements.for_solver(),
                 unmapped: built.unmapped.clone(),
+                libraries: libraries_in(&built.recipe.requirements.host),
+                repairs: built.repairs.clone(),
+                from_published: built.from_published.clone(),
             }),
         });
+        for repair in &built.repairs {
+            without_effect.remove(repair);
+        }
         let path = write_recipe(&request.out_dir, &built)?;
         if !built.unmapped.is_empty() {
             run.report
@@ -632,6 +679,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
             path,
         });
     }
+    run.report.without_effect = without_effect.into_iter().collect();
     run.report
         .written
         .sort_by(|a, b| a.conda_name.cmp(&b.conda_name));
@@ -654,6 +702,13 @@ async fn ad_hoc_closure(
     BTreeMap<String, (RootFlag, String)>,
 )> {
     let (cran, bioc) = fetch_indexes(run.fetch, &run.bioc_version).await?;
+    run.report.known = cran
+        .keys()
+        .chain(bioc.keys())
+        .chain(run.locked.iter().flat_map(|locked| locked.keys()))
+        .map(|key| conda_name(key))
+        .collect();
+    run.undeclared = undeclared(run, &cran, &bioc);
     let sources: Vec<ExplicitSource> = github_roots
         .iter()
         .map(|(_, root)| ExplicitSource::AdHocGithub(root.clone()))
@@ -680,6 +735,29 @@ async fn ad_hoc_closure(
         }
     }
     Ok((closure, requests))
+}
+
+/// The dependencies that the repairs of the run give. A package that no source has is not one.
+fn undeclared(run: &Run<'_>, cran: &Index, bioc: &Index) -> BTreeMap<String, Vec<Dependency>> {
+    let mut undeclared: BTreeMap<String, Vec<Dependency>> = BTreeMap::new();
+    for repair in &run.repairs {
+        let Change::Package(needed) = &repair.change else {
+            continue;
+        };
+        let key_of = |name: &str| name.strip_prefix("r-").unwrap_or(name).to_string();
+        let (package, needed) = (key_of(&repair.package), key_of(needed));
+        let of_index = |index: &Index| index.get(&needed).map(|slot| slot.entry.name.clone());
+        let of_lock = run.locked.as_ref().and_then(|locked| locked.get(&needed));
+        let name = of_lock.map(|of| of.name.clone());
+        let name = name.or_else(|| of_index(cran)).or_else(|| of_index(bioc));
+        if let Some(name) = name.filter(|_| package != needed) {
+            undeclared.entry(package).or_default().push(Dependency {
+                name,
+                constraint: None,
+            });
+        }
+    }
+    undeclared
 }
 
 /// Read each CRAN root that the index lacks and that is not locked from the
@@ -926,6 +1004,31 @@ async fn generate_package(
     } else {
         FromPublished::default()
     };
+    let changes: BTreeSet<&Change> = run
+        .repairs
+        .iter()
+        .filter(|repair| repair.package == conda_name)
+        .map(|repair| &repair.change)
+        .collect();
+    let mut taken = taken;
+    let mut repairs = Vec::new();
+    let mut from_published = taken
+        .as_ref()
+        .and_then(|taken| taken.copied.as_ref())
+        .map_or_else(Vec::new, Copied::changes);
+    if changes.contains(&Change::Script)
+        && !from_published.is_empty()
+        && let Some(taken) = &mut taken
+    {
+        taken.copied = None;
+        from_published.clear();
+        repairs.push(Change::Script);
+    } else if !from_published.is_empty() {
+        notes.push(format!(
+            "the published recipe changes its source or its build: {}",
+            from_published.join(", ")
+        ));
+    }
     let mut patches = taken
         .as_ref()
         .and_then(|taken| taken.copied.as_ref())
@@ -972,24 +1075,50 @@ async fn generate_package(
             ));
         }
     }
-    let mut recipe = build_recipe(
-        &PackageFacts {
-            package: &package,
-            sha256: sha256.as_deref(),
-            has_src,
-            needs_compilation: description.needs_compilation,
-            mapped: &rules,
-            published: taken.as_ref(),
-            patches,
-            license: &description.license,
-            title: &description.title,
-            description: &description.description,
-            url: description.url.as_deref(),
-        },
-        &BuildContext {
-            bioc_version: run.bioc_version.clone(),
-        },
-    )?;
+    let recipe_of = |rules: &Mapped, taken: Option<&Taken>| {
+        build_recipe(
+            &PackageFacts {
+                package: &package,
+                sha256: sha256.as_deref(),
+                has_src,
+                needs_compilation: description.needs_compilation,
+                mapped: rules,
+                published: taken,
+                patches: patches.clone(),
+                license: &description.license,
+                title: &description.title,
+                description: &description.description,
+                url: description.url.as_deref(),
+            },
+            &BuildContext {
+                bioc_version: run.bioc_version.clone(),
+            },
+        )
+    };
+    let mut recipe = recipe_of(&rules, taken.as_ref())?;
+    // A library or a package that the recipe has already changes nothing, thus it is no repair.
+    let has = libraries_in(&recipe.requirements.host);
+    for change in changes {
+        let is_change = match change {
+            Change::Library(rule) if compiled && !has.contains(&rule.as_str()) => {
+                let system = taken.as_mut().map_or(&mut rules, |taken| &mut taken.system);
+                system.add_library(rule)
+            }
+            Change::Package(name) => {
+                let is_it =
+                    |of: &Dependency| inflexa_catalog::r_lock::conda_name(&of.name) == *name;
+                let mut declared = package.depends.iter().chain(&package.imports);
+                package.undeclared.iter().any(is_it) && !declared.any(is_it)
+            }
+            Change::Library(_) | Change::Script => false,
+        };
+        if is_change {
+            repairs.push(change.clone());
+        }
+    }
+    if repairs.iter().any(|of| matches!(of, Change::Library(_))) {
+        recipe = recipe_of(&rules, taken.as_ref())?;
+    }
     recipe.build.number = build_number;
     let covered = override_.map_or(&[][..], |override_| override_.covers);
     let unmapped: Vec<String> = rules
@@ -1004,7 +1133,13 @@ async fn generate_package(
     if let Some(patch) = patch {
         files.insert(patch.file.to_string(), patch.text.as_bytes().to_vec());
     }
+    let repairs = repairs.into_iter().map(|change| Repair {
+        package: conda_name.clone(),
+        change,
+    });
     Ok(Outcome::Built(Box::new(Built {
+        repairs: repairs.collect(),
+        from_published,
         conda_name,
         version: package.version.clone(),
         package,
@@ -1666,6 +1801,7 @@ fn resolve_known(
         cran,
         bioc,
         explicit: &run.explicit,
+        undeclared: &run.undeclared,
     };
     resolver.resolve(roots)
 }

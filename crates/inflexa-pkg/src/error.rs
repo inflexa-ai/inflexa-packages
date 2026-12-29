@@ -16,15 +16,36 @@ pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_CONFLICT: u8 = 3;
 pub const EXIT_NETWORK: u8 = 4;
 pub const EXIT_NOT_IMPLEMENTED: u8 = 5;
+pub const EXIT_REPAIR: u8 = 7;
 
-pub const EXIT_CODES_HELP: &str = "\
-Exit codes:
-  0  Success
-  1  General or I/O error
-  2  CLI usage, config, manifest, or lockfile validation error
-  3  Unsatisfiable dependency conflict (Tier 4)
-  4  Network or channel fetch error
-  5  Subcommand reserved for a later issue";
+/// The meaning of each exit code of `inflexa-pkg` and of `inflexa-r-recipes`.
+const EXIT_CODES: &[(u8, &str)] = &[
+    (EXIT_OK, "Success"),
+    (EXIT_ERROR, "General or I/O error"),
+    (
+        EXIT_USAGE,
+        "Usage, config, manifest, lockfile, source, or resolution error",
+    ),
+    (EXIT_CONFLICT, "Unsatisfiable dependency conflict (Tier 4)"),
+    (EXIT_NETWORK, "Network or channel fetch error"),
+    (
+        EXIT_NOT_IMPLEMENTED,
+        "Subcommand reserved for a later issue",
+    ),
+    (
+        EXIT_REPAIR,
+        "A build failed, and `install plan --after` can repair it",
+    ),
+];
+
+/// The help text for the codes of `of`.
+pub fn exit_codes_help(of: &[u8]) -> String {
+    let mut help = "Exit codes:".to_string();
+    for (code, meaning) in EXIT_CODES.iter().filter(|(code, _)| of.contains(code)) {
+        help.push_str(&format!("\n  {code}  {meaning}"));
+    }
+    help
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PkgError {
@@ -423,8 +444,19 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        EXIT_ERROR, PkgError, create_dir_all_with_mode, read_string_bounded, redact_url_userinfo,
+        EXIT_CODES, EXIT_ERROR, PkgError, create_dir_all_with_mode, read_string_bounded,
+        redact_url_userinfo,
     };
+
+    #[test]
+    fn each_exit_code_has_one_meaning() {
+        for (place, (code, meaning)) in EXIT_CODES.iter().enumerate() {
+            for (other, of_other) in &EXIT_CODES[place + 1..] {
+                assert_ne!(code, other, "{meaning}; {of_other}");
+                assert_ne!(meaning, of_other, "{code} and {other}");
+            }
+        }
+    }
 
     #[test]
     fn redact_url_userinfo_replaces_credentials_only() {

@@ -88,6 +88,8 @@ pub struct Package {
     pub depends: Vec<Dependency>,
     pub imports: Vec<Dependency>,
     pub linking_to: Vec<Dependency>,
+    /// The packages that a repair adds to `Imports`. The description does not have them.
+    pub undeclared: Vec<Dependency>,
     pub needed_by: BTreeSet<String>,
 }
 
@@ -109,6 +111,7 @@ impl From<&LockedPackage> for Package {
             depends: row.depends.clone(),
             imports: row.imports.clone(),
             linking_to: row.linking_to.clone(),
+            undeclared: Vec::new(),
             needed_by: BTreeSet::new(),
         }
     }
@@ -140,6 +143,7 @@ impl Package {
             .iter()
             .chain(&self.imports)
             .chain(&self.linking_to)
+            .chain(&self.undeclared)
     }
 }
 
@@ -230,6 +234,8 @@ pub struct Resolver<'a> {
     pub cran: &'a Index,
     pub bioc: &'a Index,
     pub explicit: &'a BTreeMap<String, ExplicitPackage>,
+    /// The dependencies that a repair gives a package.
+    pub undeclared: &'a BTreeMap<String, Vec<Dependency>>,
 }
 
 impl Resolver<'_> {
@@ -332,6 +338,7 @@ impl Resolver<'_> {
             depends: description.depends.clone(),
             imports: description.imports.clone(),
             linking_to: description.linking_to.clone(),
+            undeclared: self.undeclared.get(key).cloned().unwrap_or_default(),
             needed_by: BTreeSet::new(),
         })
     }
@@ -347,6 +354,7 @@ impl Resolver<'_> {
             depends: slot.entry.depends.clone(),
             imports: slot.entry.imports.clone(),
             linking_to: slot.entry.linking_to.clone(),
+            undeclared: self.undeclared.get(key).cloned().unwrap_or_default(),
             needed_by: BTreeSet::new(),
         })
     }
@@ -456,6 +464,7 @@ NeedsCompilation: no
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
+            undeclared: &BTreeMap::new(),
         };
         let closure = resolver
             .resolve(&[
@@ -491,6 +500,7 @@ NeedsCompilation: no
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
+            undeclared: &BTreeMap::new(),
         };
         let closure = resolver
             .resolve(&[Root::Cran("rjags".to_string())])
@@ -510,6 +520,7 @@ NeedsCompilation: no
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
+            undeclared: &BTreeMap::new(),
         };
         let err = resolver
             .resolve(&[
@@ -536,6 +547,7 @@ NeedsCompilation: no
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
+            undeclared: &BTreeMap::new(),
         };
         let err = resolver
             .resolve(&[Root::Bioc("rjags".to_string())])
@@ -563,6 +575,7 @@ NeedsCompilation: no
             cran: &cran,
             bioc: &bioc,
             explicit: &explicit,
+            undeclared: &BTreeMap::new(),
         };
         let err = resolver
             .resolve(&[Root::Cran("onlyexplicit".to_string())])
