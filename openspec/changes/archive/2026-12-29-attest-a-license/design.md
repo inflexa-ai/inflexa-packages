@@ -195,13 +195,13 @@ A package that needs an attestation is in `custom-pkgs/` of its project only. No
 - **Equal scores.** The detection of `spdx` takes one of two licenses with the same score at random. Three runs of the count gave the same answers, but `lock` asks the same question again and can thus, in theory, stop an install that `plan` passed.
 - **`spdx` changes its texts.** `open-licenses.txt` is ours, and `Cargo.lock` has one version. A test compares the text of each license of SPDX with the list, thus an update that changes an answer fails.
 - **Time.** `plan` makes one more request for each new wheel (8 at a time) and downloads the archive of a package that is not clear, which `lock` then does not. The text detection loads in 75 ms, one time, when the first file is read.
-- **Size.** The texts of `spdx` add 6.4 MB to the binary.
+- **Size.** The texts of `spdx` would add 4.3 MB to the binary, which has a limit of 60 MB. Thus `license-limits.json` has only the words of a limit in each open license, and a test compares it with the texts. The store of the detection, 2.1 MB, is in the binary.
 
 ## Responsibility map
 
 | Id | Rule | Enforced at | Test | Findings |
 | --- | --- | --- | --- | --- |
-| B1 | One function decides, with the simple rule, for R, conda, and PyPI. What it does not know asks. | `licenses/check.rs` `decide`, `Stated` | `each_open_license_of_spdx_passes_and_no_other_one`, `the_stated_license_of_a_conda_or_an_r_package`, `the_fields_of_a_wheel_have_one_order`, `each_license_file_must_be_open_when_the_stated_license_is_not`, `the_notice_of_a_license_is_not_its_text`, `a_word_of_a_limit_is_in_no_list_of_open_words` | X2, X4, K1 to K4, K13, K19, R3, T27 |
+| B1 | One function decides, with the simple rule, for R, conda, and PyPI. What it does not know asks. | `licenses/check.rs` `decide`, `Stated` | `each_open_license_of_spdx_passes_and_no_other_one`, `the_stated_license_of_a_conda_or_an_r_package`, `the_fields_of_a_wheel_have_one_order`, `each_license_file_must_be_open_when_the_stated_license_is_not`, `the_notice_of_a_license_is_not_its_text`, `a_word_of_a_limit_is_in_no_list_of_open_words`, `the_file_has_the_words_of_a_limit_of_each_open_license` | X2, X4, K1 to K4, K13, K19, R3, T27 |
 | B11 | Each license file of an archive goes through B1. The folder `licenses/`, the name, or `License-File` makes a file a license file, and no fourth way exists. No such file is ignored in silence but a list of authors. The names count for the limit of 4 MiB. | `archive.rs` `conda_licenses`, `wheel_licenses` | `the_license_files_of_a_conda_archive_are_in_each_part`, `an_old_archive_and_a_link_give_a_license_file`, `the_license_files_of_a_wheel_are_in_its_metadata_folder`, `the_names_of_license_files_have_the_limit_too` | K5, K8, K17, R1, T28 |
 | B2 | Each archive that the new locks have, and the base and the active generation do not have, goes through B1, in each environment, also a dependency. So does each R package of the build. | `install/licenses.rs` `new_archives`, `run` | `scenario_an_install_asks_for_each_license_that_is_not_clear`, `a_wheel_decides_when_the_index_gives_no_metadata` | |
 | B3 | A stop is before the build and changes nothing. One result with exit code 6 has all packages with license, reason, text, and digest. | `plan.rs` `check_licenses`, `failure.rs` `explain` | `scenario_an_install_asks_for_each_license_that_is_not_clear`, `a_license_that_is_not_clear_after_a_repair_asks_a_person` | |
@@ -234,6 +234,7 @@ A package that needs an attestation is in `custom-pkgs/` of its project only. No
 | The file of the caller | ecosystem, name, digest | The caller | One run of an install | A claim for an old text does not match (B4) |
 | `.install-<id>/checked/<env>/` | The SHA-256 of the archive, which `lock` compares | The check | The end of the install deletes the folder | None |
 | `reviewed-licenses.toml` in the binary | ecosystem, name, version if the row has one, digest | A pull request | A release | A review reaches an install with the next release |
+| `license-limits.json` in the binary, from the texts of `spdx` | SPDX id | A pull request | A test compares each line with the text | None |
 
 ### Concurrency
 

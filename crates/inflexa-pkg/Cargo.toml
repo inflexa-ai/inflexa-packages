@@ -38,7 +38,7 @@ reqwest-retry.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-spdx = { workspace = true, features = ["detection-inline-cache", "text"] }
+spdx = { workspace = true, features = ["detection-inline-cache"] }
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -75,6 +75,7 @@ zstd.workspace = true
 [dev-dependencies]
 jsonschema.workspace = true
 rmp-serde.workspace = true
+spdx = { workspace = true, features = ["text"] }
 
 [lints]
 workspace = true
