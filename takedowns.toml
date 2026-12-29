@@ -72,3 +72,50 @@ files = [
 package = "r-somadataio"
 reason = "The terms of the package do not let us distribute it"
 files = ["noarch/r-somadataio-6.6.1-h4616a5c_0.conda"]
+
+[[takedown]]
+package = "r-rprotobuflib"
+reason = "The terms of the package do not let us distribute it"
+files = [
+  "linux-64/r-rprotobuflib-2.26.0-hb0f4dca_0.conda",
+  "linux-aarch64/r-rprotobuflib-2.26.0-he8cfe8b_0.conda",
+]
+
+[[takedown]]
+package = "r-cytolib"
+reason = "It needs r-rprotobuflib"
+files = [
+  "linux-64/r-cytolib-2.26.0-hb0f4dca_0.conda",
+  "linux-aarch64/r-cytolib-2.26.0-he8cfe8b_0.conda",
+]
+
+[[takedown]]
+package = "r-flowcore"
+reason = "It needs r-rprotobuflib and r-cytolib"
+files = [
+  "linux-64/r-flowcore-2.26.0-hb0f4dca_0.conda",
+  "linux-aarch64/r-flowcore-2.26.0-he8cfe8b_0.conda",
+]
+
+[[takedown]]
+package = "r-flowsom"
+reason = "It needs r-flowcore"
+files = [
+  "linux-64/r-flowsom-2.22.0-hb0f4dca_0.conda",
+  "linux-aarch64/r-flowsom-2.22.0-he8cfe8b_0.conda",
+]
+
+[[takedown]]
+package = "r-catalyst"
+reason = "It needs r-flowsom and r-flowcore"
+files = ["noarch/r-catalyst-1.38.0-h4616a5c_0.conda"]
+
+[[takedown]]
+package = "r-diffcyt"
+reason = "It needs r-flowsom and r-flowcore"
+files = ["noarch/r-diffcyt-1.34.0-h4616a5c_0.conda"]
+
+[[takedown]]
+package = "r-cytonorm"
+reason = "It needs r-flowsom and r-flowcore"
+files = ["noarch/r-cytonorm-2.0.13-h4616a5c_0.conda"]

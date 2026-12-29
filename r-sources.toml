@@ -65,6 +65,9 @@ cran = [
   "ontologyIndex",
   "WGCNA", # Weighted gene co-expression network analysis (hosted on CRAN).
 
+  # Least squares with coefficients that are not negative, for example deconvolution
+  "nnls",
+
   # Explicit CRAN dependencies used by Bioconductor packages
   "DBI",
   "RSQLite",
@@ -85,6 +88,9 @@ cran = [
   "survminer",
   "OptimalCutpoints",
   "timeROC",
+
+  # Dose-response curves
+  "drc",
 
   # PK/PD simulation and population modeling
   "mrgsolve",
@@ -164,12 +170,8 @@ bioc = [
   # Spatial
   "BayesSpace",
 
-  # CyTOF / mass cytometry
-  "flowCore",
-  "CATALYST",
-  "FlowSOM",
+  # Consensus clustering
   "ConsensusClusterPlus",
-  "diffcyt",
 
   # Methylation
   "minfi",
@@ -240,11 +242,6 @@ commit = "cec69714e0028a0b46f19b3192c48d26f8eaa177"
 [[github]]
 repo = "dviraran/xCell"
 commit = "20e2919eefd37e15af35f29f4944e30697098a28"
-
-# CyTOF batch correction
-[[github]]
-repo = "saeyslab/CytoNorm"
-commit = "515a4e9106dc166f360ec91c4827dbedee9c0c51"
 
 [[github]]
 repo = "biosurf/cyCombine"
@@ -321,7 +318,8 @@ commit = "7cae8050edf089b1a4dd5c476ed40820736027c9"
 
 [[github]]
 # cytolib 2.26.0 does not compile with BH 1.93: its copy of Boost.Filesystem does not agree with these headers,
-# and GatingHierarchy.cpp does not include boost/foreach.hpp; CRAN mirror at BH 1.90.0-1.
+# and GatingHierarchy.cpp does not include boost/foreach.hpp. A user install of flowCore needs cytolib, and takes BH
+# from our lock; CRAN mirror at BH 1.90.0-1.
 repo = "cran/BH"
 tag = "1.90.0-1"
 commit = "34e2aebf16b25054434503223ae14cffac908a2e"
