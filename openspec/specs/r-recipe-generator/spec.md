@@ -461,7 +461,7 @@ For each other recipe, the generator SHALL write no `files` rule. The rule that 
 - **THEN** each package has the text of its own root in `request`
 
 ### Requirement: An object with a path of the build is computed at its first use
-An object that a package computes from a folder while it installs holds a path of the build machine. The generator SHALL correct such a package with a patch of its own source, which changes the assignment of the object to a `delayedAssign`. The patch SHALL be a file of the generator in the table of overrides, by the name of the package. The generator SHALL write it into the recipe directory as `compute-at-first-use.patch`, and SHALL list it after the patches of the published recipe. The packages are `Azimuth` (`AzimuthUI`), `RcppParallel` (`TBB_LIB`, `TBB_INC`), `infercnv` (`pargs`), and `processx` (`client`).
+An object that a package computes from a folder while it installs holds a path of the build machine. The generator SHALL correct such a package with a patch of its own source, which changes the assignment of the object to a `delayedAssign`. The patch SHALL be a file of the generator in the table of overrides, by the name of the package. The generator SHALL write it into the recipe directory as `compute-at-first-use.patch`, and SHALL list it after the patches of the published recipe. The packages are `Azimuth` (`AzimuthUI`), `RcppParallel` (`TBB_LIB`, `TBB_INC`), and `processx` (`client`).
 
 For a source archive, the generator SHALL make sure that the patch applies after the published patches, with the patcher that reads them. For a git source, it does not read the tree: `rattler-build` applies the patch.
 
