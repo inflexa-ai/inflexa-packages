@@ -255,6 +255,8 @@ cargo run --locked -p inflexa-r-recipes -- lock --update <name>
 cargo run --locked -p inflexa-r-recipes -- lock --update-all
 ```
 
+An update also takes the newest published recipe of a package that keeps its version. CI then stops, because the recipe of a public package changed. Add a row to `corrections.toml` for the package ("Correct a public package"), or take the old line of this package in `r-lock.json` back from git.
+
 To move a `[[github]]` or `[[git]]` package, change its `commit` in `r-sources.toml`, and run `lock`.
 
 A new row can bring a build script, patches, and other files that the build runs, and the diff of the lock shows only their hash. To read them, generate the recipes two times into different directories, and compare the directories with `diff -r`. For the old recipes, take `r-sources.toml` and `r-lock.json` together from the commit before the change, because the lock must agree with `r-sources.toml`. Set `GITHUB_TOKEN` for the two runs, as the part before this one tells.
@@ -478,6 +480,20 @@ A public file never changes, and nobody deletes it. A correction with the same u
 
 When the package gets a new version, delete its row, and its name in `dependents` of each other row: the build number of a new version starts at 0. `check-corrections` stops on a row whose version the catalog does not have. The test suite of a pull request runs the same check.
 
+A pull request fails when it changes a recipe, and the package keeps its version and its build number. The check compares these inputs with the base branch:
+
+- the folder of the package in `python-recipes/`, with each byte
+- the source and the published recipe of the package in `r-lock.json`. If the source of a public package changes, a higher number is not sufficient: the package needs a new version, because `promote.sh` takes one source for one name and version
+- the patch `<name>.patch` of the package in `crates/inflexa-r-recipes/src/sysreqs/`
+
+The number must be higher than the one on the base branch, also when the package is not public yet. The check does not see a different change of the generator, for example an environment variable in `override_for`, or a change of only the dependencies in `r-lock.json`. No published package gets such a change without a row in `corrections.toml`. The check also does not know the versions of the channel. If a package goes back to a version that is public, examine the number yourself. To run the check on your machine, give it a checkout of the base commit:
+
+```bash
+git worktree add --detach target/base "$(git merge-base origin/main HEAD)"
+cargo run --locked -p inflexa-catalog -- check-corrections --base target/base
+git worktree remove target/base
+```
+
 Do not lower a number that is public, and do not delete its row. The next run of `packages.yml` then stops, because the channel has a higher number. The base image and the lock file of a project keep the build that they have, until a new base image or a new solve replaces it.
 
 ### The mark of a defective build
@@ -494,12 +510,12 @@ A mark does not go away, also without its row. If a mark is false, publish one m
 
 1. Make sure that no run of `packages.yml`, `promote.yml`, or `channel-index.yml` is active. Start none before step 6.
 2. Look for the package in the production channel ("Before you delete a package"). If an index of production names it, do not remove it from the test prefix: the corrected package needs a new build number ("Correct a public package"). If no index names it, but a stopped promotion left `<subdir>/<file>.conda` in the bucket, delete it there too, then its `.source.tar.gz`.
-3. Correct the recipe on `main`.
-4. Delete `<test prefix>/<subdir>/<file>.conda` in the bucket, then its `.source.tar.gz`. Do this for each platform. Then purge the URL of each deleted object in the cache of Cloudflare. Without this, the public address can give the old files for hours, and the corrected package has the same file name.
-5. If the package is a correction with `defective = true`, its older builds have a mark in the test prefix, and this mark stays. Thus keep the row, and publish the correction again with the same number before the next promotion and before a new version of the package. Without it, the test prefix has no usable build of this version, and each later promotion stops at its last step.
-6. Dispatch `packages.yml` into the test prefix. When this run is at its end, dispatch it again. The plan reads `repodata.json` and not the bucket. Thus the first run does not build a package that this index still names, and the second run builds it.
+3. Correct the recipe on `main`, with a new build number ("Correct a public package", steps 1 to 4). CI asks for the number, because it does not know that the package is only in the test prefix.
+4. Delete `<test prefix>/<subdir>/<file>.conda` in the bucket, then its `.source.tar.gz`. Do this for each platform. Then purge the URL of each deleted object in the cache of Cloudflare. Without this, the public address can give the old files for hours, and a package that keeps its build number has the same file name.
+5. If the package is a correction with `defective = true`, its older builds have a mark in the test prefix, and this mark stays. Thus keep the row, and publish the correction again with its new number before the next promotion and before a new version of the package. Without it, the test prefix has no usable build of this version, and each later promotion stops at its last step.
+6. Dispatch `packages.yml` into the test prefix. If the package keeps its build number, for example after a change of the generator, dispatch it again when this run is at its end. The plan reads `repodata.json` and not the bucket. Thus the first run does not build a package with a number that this index still names, and the second run builds it.
 
-Each of the two runs uses the builders, and builds each other package that is absent in the test prefix.
+Each run uses the builders, and builds each other package that is absent in the test prefix.
 
 ### Before you delete a package
 

@@ -19,9 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Two commits: the check of the build numbers compares a pull request with the first parent of its merge commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -47,6 +49,12 @@ jobs:
 
       - name: Validate r-sources.toml pins
         run: cargo run --locked -p inflexa-catalog -- check-r-sources --path r-sources.toml
+
+      - name: Check that each changed recipe has a new version or a higher build number
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add --detach "${RUNNER_TEMP}/base" 'HEAD^1'
+          cargo run --locked -p inflexa-catalog -- check-corrections --base "${RUNNER_TEMP}/base"
 
       - name: Check tools environment contains no R packages
         run: cargo run --locked -p inflexa-catalog -- check-lock --path pixi.lock

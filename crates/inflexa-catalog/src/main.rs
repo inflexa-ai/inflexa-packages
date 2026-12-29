@@ -105,6 +105,12 @@ struct MarkDefectsArgs {
 struct RepositoryArgs {}
 
 #[derive(Parser)]
+struct CheckCorrectionsArgs {
+    #[arg(long)]
+    base: Option<PathBuf>,
+}
+
+#[derive(Parser)]
 struct ValidatePrefixArgs {
     prefix: String,
 }
@@ -556,12 +562,15 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             Ok(())
         }
         "check-corrections" => {
-            if parse_sub_args::<RepositoryArgs>(&cmd, args.collect())?.is_none() {
+            let Some(a) = parse_sub_args::<CheckCorrectionsArgs>(&cmd, args.collect())? else {
                 return Ok(());
-            }
+            };
             let path = Path::new("corrections.toml");
-            let r_lock = RLock::read(Path::new("r-lock.json"))?;
-            Corrections::read(path)?.check(&r_lock, Path::new("python-recipes"))?;
+            let corrections = Corrections::read(path)?;
+            corrections.check(Path::new("."))?;
+            if let Some(base) = &a.base {
+                corrections.check_changes(Path::new("."), base)?;
+            }
             println!("corrections valid: {path:?}");
             Ok(())
         }
@@ -1147,7 +1156,7 @@ fn usage() -> String {
     "\
 Usage:
   inflexa-catalog check-r-sources [--path r-sources.toml] [--lock r-lock.json]
-  inflexa-catalog check-corrections
+  inflexa-catalog check-corrections [--base <checkout of the base commit>]
   inflexa-catalog mark-defects --index-dir <dir> --corrections <corrections.toml> --out <new-dir>
   inflexa-catalog check-lock [--path pixi.lock]
   inflexa-catalog channel-packages

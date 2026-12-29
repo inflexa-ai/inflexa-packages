@@ -7,8 +7,11 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+const PATCHES: &str = "crates/inflexa-r-recipes/src/sysreqs";
+
 /// `r-aligned` and `r-second` compile the code of `r-headers`. `r-caller` only imports it.
 fn write_catalog(dir: &Path) {
+    fs::create_dir_all(dir.join(PATCHES)).expect("mkdir");
     let row = |name: &str, version: &str, field: &str| {
         serde_json::json!({
             "name": name, "version": version, "published": null, field: ["Headers"],
@@ -38,9 +41,14 @@ fn write_recipe(dir: &Path, name: &str, build: &str) {
 
 /// Run the command in `dir` on `rows`. The result is its error.
 fn check(dir: &Path, rows: &str) -> Option<String> {
+    check_with(dir, rows, &[])
+}
+
+fn check_with(dir: &Path, rows: &str, args: &[&str]) -> Option<String> {
     fs::write(dir.join("corrections.toml"), rows).expect("corrections.toml");
     let run = Command::new(env!("CARGO_BIN_EXE_inflexa-catalog"))
         .arg("check-corrections")
+        .args(args)
         .current_dir(dir)
         .output()
         .expect("run check-corrections");
@@ -217,5 +225,249 @@ fn a_python_recipe_has_the_number_of_its_row() {
         write_recipe(tmp.path(), "tool", build);
         let case = format!("{build:?} {rows:?}");
         expect(&case, check(tmp.path(), rows), expected);
+    }
+}
+
+/// A repository with the R packages of `write_catalog`, a patch for `caller`, and the recipe `tool`.
+fn write_repository(dir: &Path) {
+    write_catalog(dir);
+    write_recipe(dir, "tool", "build:\n  number: 0\n");
+    change_row(dir, "second", |row| {
+        row["source"] =
+            serde_json::json!({"github": {"repo": "a/second", "commit": "a".repeat(40)}});
+    });
+    fs::write(dir.join(PATCHES).join("caller.patch"), "first").expect("caller.patch");
+    fs::write(dir.join(PATCHES).join("rules.json"), "first").expect("rules.json");
+}
+
+fn change_row(dir: &Path, name: &str, change: impl FnOnce(&mut serde_json::Value)) {
+    let path = dir.join("r-lock.json");
+    let text = fs::read_to_string(&path).expect("r-lock.json");
+    let mut lock: serde_json::Value = serde_json::from_str(&text).expect("a lock");
+    let rows = lock["packages"].as_array_mut().expect("packages");
+    let row = rows.iter_mut().find(|row| row["name"] == name);
+    change(row.expect("a row"));
+    fs::write(&path, lock.to_string()).expect("r-lock.json");
+}
+
+/// Scenarios: "A changed recipe with the same number", "A changed recipe with a higher number", and
+/// "A new version".
+#[test]
+fn a_changed_recipe_has_a_higher_number() {
+    type Change = fn(&Path);
+    let caller = |build| row("r-caller", "1.0", build, "");
+    let tool = |build| row("tool", "2.0", build, "");
+    let stays = |name: &str, version: &str, old: u64, now: u64| {
+        format!(
+            "{name}: its recipe changed, and the version is {version} as before. The build number must be higher than {old}, and it is {now}"
+        )
+    };
+    let patch: Change = |dir| {
+        fs::write(dir.join(PATCHES).join("caller.patch"), "second").expect("caller.patch");
+    };
+    let no_patch: Change = |dir| {
+        fs::remove_file(dir.join(PATCHES).join("caller.patch")).expect("caller.patch");
+    };
+    let source: Change = |dir| {
+        change_row(dir, "caller", |row| {
+            row["source"]["cran"]["sha256"] = "b".repeat(64).into();
+        });
+    };
+    let published: Change = |dir| {
+        change_row(dir, "caller", |row| {
+            row["published"] = serde_json::json!({
+                "url": "https://conda.anaconda.org/conda-forge/linux-64/r-caller-1.0-r45_1.conda",
+                "sha256": "c".repeat(64)
+            });
+        });
+    };
+    let dependency: Change = |dir| {
+        change_row(dir, "caller", |row| row["imports"] = serde_json::json!([]));
+    };
+    let version: Change = |dir| {
+        change_row(dir, "caller", |row| {
+            row["version"] = "1.1".into();
+            row["source"]["cran"]["sha256"] = "b".repeat(64).into();
+        });
+        fs::remove_file(dir.join(PATCHES).join("caller.patch")).expect("caller.patch");
+    };
+    let recipe_version: Change = |dir| {
+        write_recipe(dir, "tool", "build:\n  script: x\n");
+        let path = dir.join("python-recipes/tool/recipe.yaml");
+        let text = fs::read_to_string(&path).expect("recipe.yaml");
+        fs::write(&path, text.replace("2.0", "2.1")).expect("recipe.yaml");
+    };
+    let commit: Change = |dir| {
+        change_row(dir, "second", |row| {
+            row["source"]["github"]["commit"] = "b".repeat(40).into();
+        });
+    };
+    let tag: Change = |dir| {
+        change_row(dir, "second", |row| {
+            row["source"]["github"]["tag"] = "v1.0".into()
+        });
+    };
+    let recipe: Change = |dir| write_recipe(dir, "tool", "build:\n  number: 0\n  script: x\n");
+    let recipe_1: Change = |dir| write_recipe(dir, "tool", "build:\n  number: 1\n  script: x\n");
+    let file: Change = |dir| {
+        fs::write(dir.join("python-recipes/tool/fix.patch"), "a fix").expect("fix.patch");
+    };
+    let folder: Change = |dir| {
+        write_recipe(dir, "tool", "build:\n  number: 0\n  script: x\n");
+        let recipes = dir.join("python-recipes");
+        fs::rename(recipes.join("tool"), recipes.join("tool-2")).expect("rename");
+    };
+    let new_recipe: Change = |dir| write_recipe(dir, "other", "");
+    let generator: Change = |dir| {
+        let rules = "x".repeat(1024 * 1024 + 1);
+        fs::write(dir.join(PATCHES).join("rules.json"), rules).expect("rules.json");
+    };
+    let stray: Change = |dir| {
+        fs::write(dir.join(PATCHES).join("absent.patch"), "a fix").expect("absent.patch");
+    };
+    let nothing: Change = |_| {};
+    let none = String::new;
+    let ok = || "ok".to_string();
+    for (case, change, base_rows, rows, expected) in [
+        ("no change", nothing, none(), none(), ok()),
+        ("a number with no change", nothing, none(), caller(1), ok()),
+        (
+            "a patch",
+            patch,
+            none(),
+            none(),
+            stays("r-caller", "1.0", 0, 0),
+        ),
+        ("a patch and a number", patch, none(), caller(1), ok()),
+        (
+            "a patch after a correction",
+            patch,
+            caller(1),
+            caller(1),
+            stays("r-caller", "1.0", 1, 1),
+        ),
+        ("a second correction", patch, caller(1), caller(2), ok()),
+        (
+            "a lower number",
+            patch,
+            caller(1),
+            none(),
+            stays("r-caller", "1.0", 1, 0),
+        ),
+        (
+            "no patch",
+            no_patch,
+            none(),
+            none(),
+            stays("r-caller", "1.0", 0, 0),
+        ),
+        (
+            "a source",
+            source,
+            none(),
+            none(),
+            stays("r-caller", "1.0", 0, 0),
+        ),
+        (
+            "a published recipe",
+            published,
+            none(),
+            none(),
+            stays("r-caller", "1.0", 0, 0),
+        ),
+        ("a dependency", dependency, none(), none(), ok()),
+        ("a new version", version, caller(1), none(), ok()),
+        ("a new version of a recipe", recipe_version, tool(1), none(), ok()),
+        (
+            "a commit",
+            commit,
+            none(),
+            none(),
+            "r-second: its recipe changed, and the version is 1.0 as before. The build number must be higher than 0, and it is 0 (\"Correct a public package\" in README.md). Its source changed too. If the package is public, it needs a new version".to_string(),
+        ),
+        ("a tag", tag, none(), none(), ok()),
+        (
+            "a recipe",
+            recipe,
+            none(),
+            none(),
+            stays("tool", "2.0", 0, 0),
+        ),
+        ("a recipe and a number", recipe_1, none(), tool(1), ok()),
+        ("a file", file, none(), none(), stays("tool", "2.0", 0, 0)),
+        (
+            "a folder",
+            folder,
+            none(),
+            none(),
+            stays("tool", "2.0", 0, 0),
+        ),
+        ("a new recipe", new_recipe, none(), none(), ok()),
+        ("a rule of the generator", generator, none(), none(), ok()),
+        (
+            "a patch for no package",
+            stray,
+            none(),
+            none(),
+            "there is a patch for r-absent, and r-lock.json does not have this package".to_string(),
+        ),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let (base, head) = (tmp.path().join("base"), tmp.path().join("head"));
+        for dir in [&base, &head] {
+            write_repository(dir);
+        }
+        fs::write(base.join("corrections.toml"), base_rows).expect("corrections.toml");
+        change(&head);
+        expect(
+            case,
+            check_with(&head, &rows, &["--base", "../base"]),
+            &expected,
+        );
+    }
+}
+
+/// The base can have a fault that the pull request repairs.
+#[test]
+fn a_patch_for_no_package_can_go_away() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (base, head) = (tmp.path().join("base"), tmp.path().join("head"));
+    for dir in [&base, &head] {
+        write_repository(dir);
+    }
+    fs::write(base.join("corrections.toml"), "").expect("corrections.toml");
+    fs::write(base.join(PATCHES).join("absent.patch"), "a fix").expect("absent.patch");
+    let case = "a patch for no package on the base";
+    expect(case, check_with(&head, "", &["--base", "../base"]), "ok");
+}
+
+/// `HEAD^1` is the base only in a checkout of the merge commit with its parents.
+#[test]
+fn ci_compares_each_pull_request_with_its_base() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+    let workflow = fs::read_to_string(path).expect("ci.yml");
+    for part in [
+        "fetch-depth: 2",
+        "git worktree add --detach \"${RUNNER_TEMP}/base\" 'HEAD^1'",
+        "check-corrections --base \"${RUNNER_TEMP}/base\"",
+    ] {
+        assert!(workflow.contains(part), "ci.yml has no {part}");
+    }
+}
+
+/// One run names each package, thus a person corrects them together.
+#[test]
+fn a_run_names_each_changed_recipe() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (base, head) = (tmp.path().join("base"), tmp.path().join("head"));
+    for dir in [&base, &head] {
+        write_repository(dir);
+    }
+    fs::write(base.join("corrections.toml"), "").expect("corrections.toml");
+    fs::remove_file(head.join(PATCHES).join("caller.patch")).expect("caller.patch");
+    write_recipe(&head, "tool", "");
+    let error = check_with(&head, "", &["--base", "../base"]).expect("an error");
+    for name in ["r-caller: its recipe changed", "tool: its recipe changed"] {
+        assert!(error.contains(name), "{error}");
     }
 }

@@ -590,4 +590,23 @@ mod tests {
         );
         assert!(override_for("Rcpp").is_none());
     }
+
+    /// `inflexa-catalog check-corrections` takes the package of a patch from the file name.
+    #[test]
+    fn each_patch_file_has_the_name_of_its_package() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/sysreqs");
+        for entry in std::fs::read_dir(dir).expect("read sysreqs") {
+            let path = entry.expect("an entry").path();
+            if path
+                .extension()
+                .is_none_or(|extension| extension != "patch")
+            {
+                continue;
+            }
+            let name = path.file_stem().expect("a name").to_str().expect("UTF-8");
+            let text = std::fs::read_to_string(&path).expect("read the patch");
+            let patch = override_for(name).and_then(|override_| override_.patch);
+            assert_eq!(patch, Some(text.as_str()), "{name}");
+        }
+    }
 }
