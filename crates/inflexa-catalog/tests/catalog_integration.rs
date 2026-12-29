@@ -195,7 +195,7 @@ fn scenario_committed_pixi_manifest_r_sources_and_lockfile_satisfy_contracts() {
         .expect("committed r-sources.toml must validate");
     assert_eq!(sources.bioconductor, "3.24");
     assert!(sources.cran.iter().any(|n| n == "WGCNA"));
-    assert!(sources.bioc.iter().any(|n| n == "GENIE3"));
+    assert!(sources.bioc.iter().any(|n| n == "DESeq2"));
     assert!(!sources.bioc.iter().any(|n| n == "WGCNA"));
     for omitted in ["remotes", "BiocManager", "devtools", "pak"] {
         assert!(
@@ -2131,7 +2131,6 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
     let expected_conda_replacements = [
         "autograd-gamma",
         "blitzgsea",
-        "brain-isotopic-distribution",
         "brotli-python",
         "docrep",
         "ecos",
@@ -2140,8 +2139,6 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
         "loompy",
         "matplotlib-venn",
         "minisom",
-        "ms_deisotope",
-        "ms_peak_picker",
         "nglview",
         "pims",
         "python-annoy",
@@ -2150,11 +2147,14 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
     ];
 
     for plat_name in ["linux-64", "linux-aarch64"] {
-        let conda_names: std::collections::BTreeSet<String> = default_env
+        let conda_packages: Vec<_> = default_env
             .conda_packages_by_platform()
             .find(|(p, _)| p.name().to_string() == plat_name)
             .expect("platform in default conda packages")
             .1
+            .collect();
+        let conda_names: std::collections::BTreeSet<String> = conda_packages
+            .iter()
             .filter(|pkg| {
                 pkg.location()
                     .as_str()
@@ -2183,6 +2183,18 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
             pypi_versions.insert(name, version);
         }
 
+        // Their terms do not let us distribute them, and a row of `takedowns.toml` needs a file of our channel.
+        for removed in ["liana", "ms-deisotope"] {
+            assert!(
+                !pypi_versions.contains_key(removed)
+                    && !conda_packages.iter().any(|pkg| pkg
+                        .name()
+                        .as_normalized()
+                        .replace('_', "-")
+                        == removed),
+                "default ({plat_name}) must not have `{removed}`"
+            );
+        }
         assert!(
             pypi_versions.contains_key("zopfli"),
             "default ({plat_name}) must lock `zopfli` for fonttools[woff]"

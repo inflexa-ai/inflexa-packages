@@ -9,13 +9,12 @@ a pass/fail library validator:
 
 Install: pip install cell2cell   (import name: cell2cell)
 
-Same contract as liana.py: a hard not-installed guard (exit 1), a per-test
-harness that isolates failures, and a PASS/exit-0 vs FAIL/exit-1 summary.
+A hard not-installed guard (exit 1), a per-test harness that isolates failures,
+and a PASS/exit-0 vs FAIL/exit-1 summary.
 
 REAL COMPUTATION, not just an import check. cell2cell is here for exactly one
-capability — factorizing a multi-context communication tensor that liana builds
-via `li.multi.to_tensor_c2c()` — so asserting the import alone would not tell us
-that capability works. The tests below run a real decomposition on a synthetic
+capability — factorizing a multi-context communication tensor — so asserting the
+import alone would not tell us that capability works. The tests below run a real decomposition on a synthetic
 tensor with known low-rank structure and assert the factors come back with the
 right shapes, and that elbow rank selection recovers the rank that was planted.
 

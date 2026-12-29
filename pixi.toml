@@ -91,7 +91,6 @@ flowio = "*"
 loompy = "*"
 matplotlib-venn = "*"
 minisom = "*"
-ms_deisotope = "*"
 nglview = "*"
 pims = "*"
 python-annoy = "*"
@@ -109,6 +108,10 @@ pillow = ">=13"
 statsmodels = ">=0.14.5"
 # The Linux wheels of `xgboost` on PyPI require `nvidia-nccl-cu13`. The images have no GPU.
 xgboost = { version = "*", build = "cpu_*" }
+
+# PyPI has a wheel of `psims` too. With it, pixi also takes `lxml` and `sqlalchemy` from PyPI, and the wheel of `lxml` has
+# its own copy of `libxml2` beside the one of `conda-forge`.
+psims = "*"
 
 # Python analysis packages resolved from PyPI (or satisfied by `conda-forge`
 # when pulled transitively by `[dependencies]`) into `/opt/env`.
@@ -252,17 +255,14 @@ jupytext = "*"
 pypdf = "*"
 python-docx = "*"
 mofapy2 = "*"
+mofax = "*"
+plotnine = "*"
 cell2cell = "*"
 pharmpy-core = "*"
 
-# Arch splits: liana[extras] pulls pyscipopt/SCIP (no linux-aarch64 wheel);
-# snapatac2 publishes manylinux x86_64 wheels only.
+# Arch split: snapatac2 publishes manylinux x86_64 wheels only.
 [target.linux-64.pypi-dependencies]
-liana = { version = "*", extras = ["extras"] }
 snapatac2 = ">=2.7"
-
-[target.linux-aarch64.pypi-dependencies]
-liana = "*"
 
 # Bioinformatics command-line tools isolated into `/opt/tools` (last on `PATH`).
 # Never pull `bioconductor-*` or `r-*` packages here.
@@ -409,8 +409,6 @@ channels = ["https://packages.inflexa.dev", "conda-forge"]
 "r-catalyst" = { version = "==1.38.0", channel = "https://packages.inflexa.dev" }
 "r-catools" = { version = "==1.18.5", channel = "https://packages.inflexa.dev" }
 "r-cellranger" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
-"r-champ" = { version = "==2.44.0", channel = "https://packages.inflexa.dev" }
-"r-champdata" = { version = "==2.46.0", channel = "https://packages.inflexa.dev" }
 "r-charport" = { version = "==0.3.0", channel = "https://packages.inflexa.dev" }
 "r-checkmate" = { version = "==2.3.4", channel = "https://packages.inflexa.dev" }
 "r-chemometrics" = { version = "==1.4.4", channel = "https://packages.inflexa.dev" }
@@ -430,7 +428,6 @@ channels = ["https://packages.inflexa.dev", "conda-forge"]
 "r-coin" = { version = "==1.4_6", channel = "https://packages.inflexa.dev" }
 "r-colorramps" = { version = "==2.3.4", channel = "https://packages.inflexa.dev" }
 "r-colorspace" = { version = "==2.1_4", channel = "https://packages.inflexa.dev" }
-"r-combinat" = { version = "==0.0_9", channel = "https://packages.inflexa.dev" }
 "r-commonmark" = { version = "==2.0.0", channel = "https://packages.inflexa.dev" }
 "r-complexheatmap" = { version = "==2.30.0", channel = "https://packages.inflexa.dev" }
 "r-complexupset" = { version = "==1.3.3", channel = "https://packages.inflexa.dev" }
@@ -548,7 +545,6 @@ channels = ["https://packages.inflexa.dev", "conda-forge"]
 "r-genefilter" = { version = "==1.96.0", channel = "https://packages.inflexa.dev" }
 "r-genelendatabase" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
 "r-generics" = { version = "==0.1.4", channel = "https://packages.inflexa.dev" }
-"r-genie3" = { version = "==1.36.0", channel = "https://packages.inflexa.dev" }
 "r-genomeinfodb" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
 "r-genomicalignments" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
 "r-genomicfeatures" = { version = "==1.66.0", channel = "https://packages.inflexa.dev" }
@@ -625,7 +621,6 @@ channels = ["https://packages.inflexa.dev", "conda-forge"]
 "r-ids" = { version = "==1.0.1", channel = "https://packages.inflexa.dev" }
 "r-ieugwasr" = { version = "==1.2.1", channel = "https://packages.inflexa.dev" }
 "r-igraph" = { version = "==2.3.4", channel = "https://packages.inflexa.dev" }
-"r-illumina450probevariants.db" = { version = "==1.50.0", channel = "https://packages.inflexa.dev" }
 "r-illuminahumanmethylation450kanno.ilmn12.hg19" = { version = "==0.6.1", channel = "https://packages.inflexa.dev" }
 "r-illuminahumanmethylation450kmanifest" = { version = "==0.4.0", channel = "https://packages.inflexa.dev" }
 "r-illuminahumanmethylationepicanno.ilm10b4.hg19" = { version = "==0.6.0", channel = "https://packages.inflexa.dev" }
@@ -818,7 +813,6 @@ channels = ["https://packages.inflexa.dev", "conda-forge"]
 "r-precisesums" = { version = "==0.7", channel = "https://packages.inflexa.dev" }
 "r-preprocesscore" = { version = "==1.76.0", channel = "https://packages.inflexa.dev" }
 "r-presto" = { version = "==1.1.0", channel = "https://packages.inflexa.dev" }
-"r-prettydoc" = { version = "==0.4.1", channel = "https://packages.inflexa.dev" }
 "r-prettygraphs" = { version = "==2.2.0", channel = "https://packages.inflexa.dev" }
 "r-prettyunits" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
 "r-proc" = { version = "==1.19.1", channel = "https://packages.inflexa.dev" }
@@ -950,7 +944,6 @@ channels = ["https://packages.inflexa.dev", "conda-forge"]
 "r-shinybs" = { version = "==0.65.0", channel = "https://packages.inflexa.dev" }
 "r-shinydashboard" = { version = "==0.7.3", channel = "https://packages.inflexa.dev" }
 "r-shinyjs" = { version = "==2.1.1", channel = "https://packages.inflexa.dev" }
-"r-shinythemes" = { version = "==1.2.0", channel = "https://packages.inflexa.dev" }
 "r-shortread" = { version = "==1.72.1", channel = "https://packages.inflexa.dev" }
 "r-siggenes" = { version = "==1.88.0", channel = "https://packages.inflexa.dev" }
 "r-signac" = { version = "==1.16.0", channel = "https://packages.inflexa.dev" }
@@ -964,7 +957,6 @@ channels = ["https://packages.inflexa.dev", "conda-forge"]
 "r-snowballc" = { version = "==0.7.1", channel = "https://packages.inflexa.dev" }
 "r-snowfall" = { version = "==1.84_6.3", channel = "https://packages.inflexa.dev" }
 "r-som" = { version = "==0.3_5.2", channel = "https://packages.inflexa.dev" }
-"r-somadataio" = { version = "==6.6.1", channel = "https://packages.inflexa.dev" }
 "r-soupx" = { version = "==1.6.2", channel = "https://packages.inflexa.dev" }
 "r-sourcetools" = { version = "==0.1.7_2", channel = "https://packages.inflexa.dev" }
 "r-sp" = { version = "==2.2_4", channel = "https://packages.inflexa.dev" }

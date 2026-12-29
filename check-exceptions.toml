@@ -21,15 +21,6 @@ reason = "A link for the linker to `lib/libgfortran.so`. Programs load `lib/libg
 check = "elf-audit"
 platform = "linux-64"
 prefix = "/opt/env"
-package = "highspy"
-file = "lib/python3.12/site-packages/highspy/_core.cpython-312-x86_64-linux-gnu.so"
-failure = "unresolved DT_NEEDED `libz.so.1` (not found in prefix RPATH/RUNPATH or glibc floor)"
-reason = "The `RUNPATH` is only `$ORIGIN`. `python` loads `lib/libz.so.1` at its start, because a `.pth` file of `site-packages` imports `zlib`, and glibc uses a loaded library. In a process without that import, glibc takes `libz.so.1` from the runtime image. An import loads this file, thus the row is correct only while `load-check` imports `highspy` and passes."
-
-[[exception]]
-check = "elf-audit"
-platform = "linux-64"
-prefix = "/opt/env"
 package = "imagecodecs"
 file = "lib/python3.12/site-packages/imagecodecs.libs/liblzokay-c-1ef77e0b.so"
 failure = "unresolved DT_NEEDED `liblzokay-28386b41.so` (not found in prefix RPATH/RUNPATH or glibc floor)"
