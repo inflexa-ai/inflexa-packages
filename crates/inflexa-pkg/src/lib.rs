@@ -15,7 +15,7 @@ pub mod output;
 pub mod project;
 pub mod rendered;
 pub mod repodata;
-mod retry;
+pub mod retry;
 pub mod sbom;
 pub mod solve;
 
