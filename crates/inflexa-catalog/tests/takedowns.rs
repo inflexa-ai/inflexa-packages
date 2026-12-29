@@ -215,6 +215,37 @@ noarch/r-closed-1.0-h1_0.source.tar.gz
     );
 }
 
+/// Scenario: "A file in the other format of conda".
+#[test]
+fn a_row_names_an_archive_in_each_format() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    let rows = ROWS.replace(
+        r#""noarch/r-closed-1.0-h1_0.conda""#,
+        r#""noarch/r-closed-1.0-h1_0.conda", "noarch/r-closed-1.0-h1_0.tar.bz2", "noarch/r-closed-0.9-h1_0.tar.bz2""#,
+    );
+    fs::write(dir.join("takedowns.toml"), rows).expect("rows");
+    let files = "\
+linux-64/r-user-2.0-h1_0.conda
+linux-aarch64/r-user-2.0-h1_0.conda
+noarch/r-closed-0.9-h1_0.tar.bz2
+noarch/r-closed-1.0-h1_0.conda
+noarch/r-closed-1.0-h1_0.tar.bz2
+linux-64/r-user-2.0-h1_0.source.tar.gz
+linux-aarch64/r-user-2.0-h1_0.source.tar.gz
+noarch/r-closed-0.9-h1_0.source.tar.gz
+noarch/r-closed-1.0-h1_0.source.tar.gz
+";
+    assert_eq!(run(dir, &["takedown-files"]).as_deref(), Ok(files));
+    let mut keys: Vec<&str> = files.lines().collect();
+    keys.sort_unstable();
+    fs::write(dir.join("keys"), files).expect("keys");
+    assert_eq!(
+        run(dir, &["takedown-search", "--bucket-keys", "keys"]),
+        Ok(format!("{}\n", keys.join("\n")))
+    );
+}
+
 /// Scenarios: "A test prefix that nobody named" and "The bucket has a file that is not in the list".
 #[test]
 fn the_search_finds_each_file_below_each_prefix() {
@@ -243,6 +274,7 @@ fn the_search_finds_each_file_below_each_prefix() {
         "old/noarch/r-closed-1.0-h2_1.conda",
         "old/noarch/r-closed-0.9-h1_0.source.tar.gz",
         "old/linux-64/r-closed-1.0-h1_0.conda",
+        "old/noarch/r-closed-1.0-h1_0.tar.bz2",
         "r-closed-1.0-h1_0.conda",
     ];
     let keys: Vec<&str> = found.iter().chain(&unnamed).copied().collect();
@@ -384,7 +416,7 @@ fn only_a_complete_list_of_the_bucket_is_read() {
         ("rattler-index", "#!/bin/sh\nexit 1\n"),
         (
             "curl",
-            "#!/bin/sh\nwhile [ \"$1\" != --output ]; do shift; done\nprintf '%s' \"$BODY\" > \"$2\"\nprintf 200\n",
+            "#!/bin/sh\n[ \"$1\" = -q ] || exit 2\nwhile [ \"$1\" != --output ]; do shift; done\nprintf '%s' \"$BODY\" > \"$2\"\nprintf 200\n",
         ),
     ] {
         fs::write(dir.join(name), text).expect("tool");
@@ -434,26 +466,35 @@ fn only_a_complete_list_of_the_bucket_is_read() {
     }
 }
 
-/// Scenarios: "The cache still has a file" and "The data center that the job asks has no file".
-#[test]
-fn only_http_404_says_that_a_file_is_gone() {
+/// Run `check-taken-down.sh` with these options, and with this shell text in place of `curl`. The text
+/// has the URL in `$url` and the output file in `$out`. The result is the text of the errors.
+fn check_taken_down(options: &[&str], curl: &str) -> (bool, String, String) {
     let tmp = TempDir::new().expect("tempdir");
     let dir = tmp.path();
     let takedowns = dir.join("takedowns.toml");
     fs::write(&takedowns, ROWS).expect("rows");
-    let curl = dir.join("curl");
-    let text = r#"#!/bin/sh
-for url; do :; done
-case "$url" in
-  *repodata*) printf 404 ;;
-  *r-closed-1.0-h1_0.conda) printf '%s' "$STATUS"; exit "$EXIT" ;;
-  *) printf 404 ;;
-esac
-"#;
-    fs::write(&curl, text).expect("curl");
-    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).expect("mode");
+    let head =
+        "#!/bin/sh\nfor url; do [ \"$last\" != --output ] || out=\"$url\"; last=\"$url\"; done\n";
+    fs::write(dir.join("curl"), format!("{head}{curl}")).expect("curl");
+    fs::set_permissions(dir.join("curl"), fs::Permissions::from_mode(0o755)).expect("mode");
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").expect("PATH"));
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/dag-ci");
+    let run = Command::new("bash")
+        .arg(script.join("check-taken-down.sh"))
+        .args(["--inflexa-catalog", env!("CARGO_BIN_EXE_inflexa-catalog")])
+        .arg("--takedowns")
+        .arg(&takedowns)
+        .args(options)
+        .env("PATH", &path)
+        .output()
+        .expect("run check-taken-down.sh");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (run.status.success(), text(&run.stdout), text(&run.stderr))
+}
+
+/// Scenarios: "The cache still has a file" and "The data center that the job asks has no file".
+#[test]
+fn only_http_404_says_that_a_file_is_gone() {
     let url = "https://packages.inflexa.dev/a/noarch/r-closed-1.0-h1_0.conda";
     for (status, exit, expected) in [
         ("404", "0", ""),
@@ -462,26 +503,138 @@ esac
         ("403", "0", " answers with HTTP 403"),
         ("404", "18", " answers with HTTP 000"),
     ] {
-        let run = Command::new("bash")
-            .arg(script.join("check-taken-down.sh"))
-            .args(["--inflexa-catalog", env!("CARGO_BIN_EXE_inflexa-catalog")])
-            .arg("--takedowns")
-            .arg(&takedowns)
-            .args(["--prefix", "a"])
-            .env("PATH", &path)
-            .env("STATUS", status)
-            .env("EXIT", exit)
-            .output()
-            .expect("run check-taken-down.sh");
-        let stdout = String::from_utf8_lossy(&run.stdout);
-        let stderr = String::from_utf8_lossy(&run.stderr);
+        let (passed, stdout, stderr) = check_taken_down(
+            &["--prefix", "a"],
+            &format!(
+                "case \"$url\" in\n  *r-closed-1.0-h1_0.conda) printf {status}; exit {exit} ;;\nesac\nprintf 404\n"
+            ),
+        );
         assert!(stdout.lines().any(|line| line == url), "{stdout}");
-        assert_eq!(run.status.success(), expected.is_empty(), "{stderr}");
+        assert_eq!(passed, expected.is_empty(), "{stderr}");
         if !expected.is_empty() {
             let error = format!("error: {url}{expected}");
             assert!(stderr.lines().any(|line| line == error), "{stderr}");
         }
     }
+}
+
+/// Scenario: "The public address does not have the complete index".
+#[test]
+fn each_index_of_a_target_that_has_one_is_read() {
+    let origin = "https://packages.inflexa.dev";
+    let index = r#"{"info": {"subdir": "SUBDIR"}, "packages": {}, "packages.conda": {}}"#;
+    let part = ["linux-64/repodata.json", "linux-64/repodata.json.zst"];
+    let all = [
+        "noarch/repodata.json",
+        "noarch/repodata.json.zst",
+        part[0],
+        part[1],
+        "linux-aarch64/repodata.json",
+        "linux-aarch64/repodata.json.zst",
+    ];
+    let test_prefix: &[&str] = &["--prefix", "a"];
+    for (options, root, absent, expected) in [
+        (test_prefix, "/a", "none", &[][..]),
+        (test_prefix, "/a", "*/noarch/repodata.json", &all[..1]),
+        (test_prefix, "/a", "*/noarch/repodata.json.zst", &all[1..2]),
+        (test_prefix, "/a", "*/linux-64/*", &part[..]),
+        (test_prefix, "/a", "*", &[][..]),
+        (&[], "", "none", &[][..]),
+        (&[], "", "*", &all[..]),
+    ] {
+        let (passed, _, stderr) = check_taken_down(options, &answers(absent, index));
+        let errors: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains(origin))
+            .collect();
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|file| {
+                format!("error: {origin}{root}/{file} answers with HTTP 404, but the target has an index")
+            })
+            .collect();
+        assert_eq!(errors, expected, "{root} {absent}: {stderr}");
+        assert_eq!(passed, expected.is_empty(), "{root} {absent}: {stderr}");
+    }
+    for no_index in [
+        "",
+        "{}",
+        "<html>",
+        &index.replace("SUBDIR", "linux-64"),
+        &index.replace(r#""packages": {}"#, r#""packages": []"#),
+        &format!("{index} and more"),
+    ] {
+        let (passed, _, stderr) = check_taken_down(test_prefix, &answers("none", no_index));
+        assert!(!passed, "{no_index:?}: {stderr}");
+        let error = format!("error: {origin}/a/noarch/repodata.json is not an index");
+        assert!(
+            stderr.lines().any(|line| line == error),
+            "{no_index:?}: {stderr}"
+        );
+    }
+}
+
+/// Scenarios: "The public address does not have the complete index" and "The public address gives
+/// an answer that is not an index".
+#[test]
+fn a_bad_index_hides_no_other_error() {
+    let origin = "https://packages.inflexa.dev/a";
+    let refused = "case \"$url\" in */noarch/repodata.json) printf 403; exit ;; esac\n";
+    let curl = format!("{refused}{}", answers("*/linux-64/*", "no index"));
+    let (passed, _, stderr) = check_taken_down(&["--prefix", "a"], &curl);
+    assert!(!passed, "{stderr}");
+    for error in [
+        "noarch/repodata.json answers with HTTP 403",
+        "noarch/repodata.json.zst is not an index",
+        "linux-aarch64/repodata.json.zst is not an index",
+        "linux-64/repodata.json answers with HTTP 404, but the target has an index",
+        "linux-64/repodata.json.zst answers with HTTP 404, but the target has an index",
+    ] {
+        let error = format!("error: {origin}/{error}");
+        assert!(
+            stderr.lines().any(|line| line == error),
+            "{error}: {stderr}"
+        );
+    }
+}
+
+/// Scenario: "The public address gives an answer that is not an index". The `zstd` of the test gives
+/// 128 MiB, and writes a file when it could write all of them.
+#[test]
+fn the_decompression_of_an_index_stops_at_the_limit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let complete = tmp.path().join("complete");
+    let zstd = format!(
+        "#!/bin/sh\nhead -c 134217728 /dev/zero && touch {}\n",
+        complete.display()
+    );
+    let install = format!(
+        "printf %s '{zstd}' > \"${{0%/*}}/zstd\"; chmod +x \"${{0%/*}}/zstd\"\n{}",
+        r#"case "$url" in
+  *.zst) echo > "$out"; printf 200 ;;
+  *) printf 404 ;;
+esac
+"#
+    );
+    let (passed, _, stderr) = check_taken_down(&["--prefix", "a"], &install);
+    assert!(!passed, "{stderr}");
+    let error = "error: https://packages.inflexa.dev/a/noarch/repodata.json.zst is not an index";
+    assert!(stderr.lines().any(|line| line == error), "{stderr}");
+    assert!(!complete.exists(), "{stderr}");
+}
+
+/// The text of a `curl` that gives 404 for `absent` and for each package, and this text as each
+/// index. `SUBDIR` in it is the subdir of the URL.
+fn answers(absent: &str, index: &str) -> String {
+    let rest = r#"subdir="${url%/*}"
+index="$(printf %s "$index" | sed "s/SUBDIR/${subdir##*/}/")"
+case "$url" in
+  *repodata.json) printf %s "$index" > "$out"; printf 200 ;;
+  *repodata.json.zst) printf %s "$index" | zstd -qc > "$out"; printf 200 ;;
+  *) printf 404 ;;
+esac
+"#;
+    format!("case \"$url\" in\n  {absent}) printf 404; exit ;;\nesac\nindex='{index}'\n{rest}")
 }
 
 /// Only the step that runs `take-down.sh r2` has the credentials. No input reaches a script as text.

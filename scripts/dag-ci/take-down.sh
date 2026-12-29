@@ -69,7 +69,7 @@ answer="${tmp_dir}/answer"
 request() {
   local url="$1" status
   shift
-  status="$(curl --config "${STORE_CURL_CONFIG}" --output "${answer}" --write-out '%{http_code}' "$@" "${url}")" || status="000"
+  status="$(curl -q --config "${STORE_CURL_CONFIG}" --output "${answer}" --write-out '%{http_code}' "$@" "${url}")" || status="000"
   printf '%s' "${status}"
 }
 

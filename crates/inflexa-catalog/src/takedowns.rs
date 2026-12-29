@@ -23,7 +23,7 @@ struct Takedown {
     /// The conda name.
     package: String,
     reason: String,
-    /// `<subdir>/<file>.conda`, without a test prefix.
+    /// `<subdir>/<file>`, without a test prefix.
     files: BTreeSet<String>,
 }
 
@@ -56,7 +56,7 @@ impl Takedowns {
             }
             for file in &row.files {
                 let (subdir, archive) = file.split_once('/').unwrap_or_default();
-                let of = parse_conda_archive_filename(archive, false, "takedowns.toml")?.name;
+                let of = parse_conda_archive_filename(archive, true, "takedowns.toml")?.name;
                 if !is_valid_subdir(subdir) || of != name {
                     let why = format!("{file:?} is not a file of this package");
                     return Err(refuse(&name, &why));
@@ -113,7 +113,7 @@ impl Takedowns {
     /// then the source beside each one.
     pub fn files(&self) -> Vec<String> {
         let archives = self.archives();
-        let sources = archives.iter().map(|archive| source_of(archive));
+        let sources: BTreeSet<_> = archives.iter().map(|archive| source_of(archive)).collect();
         let archives = archives.iter().map(|archive| (*archive).to_string());
         archives.chain(sources).collect()
     }
@@ -121,7 +121,7 @@ impl Takedowns {
     /// The keys of the bucket that are a file of a row, below any prefix. A file of a package of a
     /// row that `files` does not name stops the run, and the error names each such file.
     pub fn search<'a>(&self, keys: impl Iterator<Item = &'a str>) -> Result<BTreeSet<&'a str>> {
-        let archives = self.archives();
+        let files = BTreeSet::from_iter(self.files());
         let mut found = BTreeSet::new();
         let mut unnamed = Vec::new();
         for key in keys {
@@ -130,14 +130,14 @@ impl Takedowns {
                 Some(stem) => format!("{stem}.conda"),
                 None => file.to_string(),
             };
-            let Ok(parsed) = parse_conda_archive_filename(&archive, false, "the bucket") else {
+            let Ok(parsed) = parse_conda_archive_filename(&archive, true, "the bucket") else {
                 continue;
             };
             if !self.0.contains_key(&parsed.name) {
                 continue;
             }
             let subdir = directory.rsplit('/').next().unwrap_or_default();
-            if !archives.contains(format!("{subdir}/{archive}").as_str()) {
+            if !files.contains(&format!("{subdir}/{file}")) {
                 unnamed.push(key);
             } else {
                 found.insert(key);
@@ -248,7 +248,10 @@ pub fn compare_indexes(
 }
 
 fn source_of(archive: &str) -> String {
-    let stem = archive.strip_suffix(".conda").unwrap_or(archive);
+    let stem = archive.strip_suffix(".conda");
+    let stem = stem
+        .or_else(|| archive.strip_suffix(".tar.bz2"))
+        .unwrap_or(archive);
     format!("{stem}.source.tar.gz")
 }
 

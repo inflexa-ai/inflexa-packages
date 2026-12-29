@@ -43,28 +43,46 @@ get() {
 }
 
 failed=false
+indexed=false
+absent=()
 for subdir in noarch linux-64 linux-aarch64; do
   for index in repodata.json repodata.json.zst; do
     url="${channel_root}/${prefix:+${prefix}/}${subdir}/${index}"
     status="$(get "${url}" "${tmp_dir}/index")"
-    # A target without an index names no file.
-    [[ "${status}" != "404" ]] || continue
+    if [[ "${status}" == "404" ]]; then
+      absent+=("${url}")
+      continue
+    fi
     if [[ "${status}" != "200" ]]; then
       echo "error: ${url} answers with HTTP ${status}" >&2
-      exit 1
+      failed=true
+      continue
     fi
-    if [[ "${index}" == *.zst ]]; then
-      zstd -dcq -- "${tmp_dir}/index"
-    else
-      cat -- "${tmp_dir}/index"
-    fi | jq -r --arg root "${prefix:+${prefix}/}${subdir}/" '(.packages + .["packages.conda"]) | keys[] | $root + .' \
-      > "${tmp_dir}/named"
+    indexed=true
+    text=(cat --)
+    [[ "${index}" != *.zst ]] || text=(zstd -dcq --)
+    # `jq` also takes an empty answer and a text that is no index.
+    # The limit is the one of `check-repodata`, which refuses one byte more. A small answer can give a very large text.
+    if ! "${text[@]}" "${tmp_dir}/index" | head -c 67108865 > "${tmp_dir}/repodata.json" ||
+      ! "${inflexa_catalog_bin}" check-repodata --subdir "${subdir}" --path "${tmp_dir}/repodata.json"; then
+      echo "error: ${url} is not an index" >&2
+      failed=true
+      continue
+    fi
+    jq -r --arg root "${prefix:+${prefix}/}${subdir}/" '(.packages + .["packages.conda"]) | keys[] | $root + .' \
+      "${tmp_dir}/repodata.json" > "${tmp_dir}/named"
     if grep -Fx -f "${tmp_dir}/files" "${tmp_dir}/named" >&2; then
       echo "error: ${url} still names these files" >&2
       failed=true
     fi
   done
 done
+# An index run writes each of these files, thus a target has all of them or none, and production has all of them. The cache
+# can keep a 404.
+if [[ ("${indexed}" == true || -z "${prefix}") && ${#absent[@]} -gt 0 ]]; then
+  printf 'error: %s answers with HTTP 404, but the target has an index\n' "${absent[@]}" >&2
+  failed=true
+fi
 
 while IFS= read -r key; do
   # One byte is sufficient: the cache answers a range from the complete file.
