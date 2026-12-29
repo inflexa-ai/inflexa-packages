@@ -407,14 +407,26 @@ case_rust() {
 }
 
 # Without the data of PROJ, `sf` loads and gives a distance in degrees with only a warning.
-case_geospatial() {
-  install geospatial geospatial --conda r-sf
-  use geospatial/gen-1 default Rscript --vanilla -e '
+# uses_sf <generation>
+uses_sf() {
+  use "$1" default Rscript --vanilla -e '
     library(sf)
     points <- st_sfc(st_point(c(0, 0)), st_point(c(1, 0)), crs = 4326)
     distance <- st_distance(points)[1, 2]
     stopifnot(identical(st_crs(points)$input, "EPSG:4326"),
       identical(units::deparse_unit(distance), "m"), abs(as.numeric(distance) - 111195) < 1)'
+}
+
+case_geospatial() {
+  install geospatial geospatial --conda r-sf
+  uses_sf geospatial/gen-1
+}
+
+# `r-sf` of conda-forge can need older libraries than the complete base has. The install then builds `sf`.
+# In CI, `geospatial` has the small base, thus this case runs only with `--base`.
+case_sf() {
+  install sf sf --cran sf
+  uses_sf sf/gen-1
 }
 
 # The base needs the Bioconductor packages of the catalog, thus this case runs only with `--base`.

@@ -111,6 +111,7 @@ fn a_failed_part_does_not_hide_the_later_parts() {
         "load check",
         "install: packages",
         "install: seedmatchr",
+        "install: sf",
         "install: numpy",
         "install: scanpy",
         "install: drop",
@@ -179,7 +180,9 @@ fn a_run_that_passes_names_the_libraries_that_wait() {
         summary.contains("| refused | 97 | 3 | 2 s: **missed** |"),
         "{summary}"
     );
-    assert_eq!(run.read("cases").lines().count(), 5);
+    let cases = summary.matches("| install: ").count();
+    assert!(cases > 0, "{summary}");
+    assert_eq!(run.read("cases").lines().count(), cases);
 }
 
 #[test]

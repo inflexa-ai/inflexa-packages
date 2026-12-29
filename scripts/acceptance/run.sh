@@ -16,7 +16,7 @@ source "${root}/scripts/dag-ci/common.sh"
 # shellcheck source=scripts/project-install/images.sh
 source "${root}/scripts/project-install/images.sh"
 
-readonly CASES=(packages seedmatchr numpy scanpy drop)
+readonly CASES=(packages seedmatchr sf numpy scanpy drop)
 # The issue asks for this time. A slow solve is not a failure of a package, thus it fails no run. A
 # case without an answer at the limit does.
 readonly TARGETS='{"refused": 2}'
