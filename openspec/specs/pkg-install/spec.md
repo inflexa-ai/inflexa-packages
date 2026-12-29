@@ -51,7 +51,7 @@ Defines `inflexa-pkg install` and `scripts/project-install.sh`, which install pa
 - **THEN** `plan` and `lock` succeed, and the two locks have the same version of each package
 
 ### Requirement: The build gets only its recipes and its channels
-`install build --in <dir> --out <dir>` SHALL run `rattler-build` one time for each recipe of `--in`, and one more time only after a failure with more than one job, in the order that `plan` wrote, and SHALL write the archives to `--out`. `--in` SHALL have no credential of a channel URL. The channels of a recipe SHALL be, in this order: the packages that this run of `build` made, the packages of `host` of this recipe that `plan` solved, the packages of `default` of the lock that `plan` solved, and the channels of the configuration. With no recipe, `build` SHALL exit `0`. `plan` SHALL solve `host` of each recipe before the first build, with the packages of the new generation, the packages that the project built before and that no request of the install names, the packages that this install builds, and the channels. A package of `host` SHALL have another version than the lock that `plan` solved only when no solution of this `host` has the version of that lock. When `host` takes the version of that lock for a package that the install builds in another version, `plan` SHALL exit `1`, SHALL name the recipe, the package, and the two versions, and SHALL remove `.install-<id>/`. When `host` has no solution, `plan` SHALL exit `1`, SHALL name the recipe and the reason, and SHALL remove `.install-<id>/`. When an archive says that its build used another version of a package than `default` of the new generation, `lock` SHALL exit `1` and SHALL name the build, the package, and the two versions, unless `plan` found that no solution of this `host` has the version of its lock and the new generation still has that version. When an archive does not say what its build used, `lock` SHALL exit `1` and SHALL name the build. A package that the new generation does not have SHALL be no error. `plan` SHALL write a recipe for each R request, and for each other R package that a written recipe needs, unless one of these gives it: the lock of the R packages, a conda request of the install, `default` of the project in a version that the requirements of each written recipe permit, or a channel. `plan` SHALL also write each recipe that "A build links the libraries of the project" names. The project has a package also when it came from a conda channel or from the base. A recipe SHALL come after the recipe of each package of its solved `host`. When a package that the install builds and a package of the `host` need each other, `plan` SHALL exit `1`, SHALL name the two packages, and SHALL remove `.install-<id>/`.
+`install build --in <dir> --out <dir>` SHALL run `rattler-build` one time for each recipe of `--in`, and one more time only as "A build uses the cores and the memory of its container" says, in the order that `plan` wrote, and SHALL write the archives to `--out`. `--in` SHALL have no credential of a channel URL. The channels of a recipe SHALL be, in this order: the packages that this run of `build` made, the packages of `host` of this recipe that `plan` solved, the packages of `default` of the lock that `plan` solved, and the channels of the configuration. With no recipe, `build` SHALL exit `0`. `plan` SHALL solve `host` of each recipe before the first build, with the packages of the new generation, the packages that the project built before and that no request of the install names, the packages that this install builds, and the channels. A package of `host` SHALL have another version than the lock that `plan` solved only when no solution of this `host` has the version of that lock. When `host` takes the version of that lock for a package that the install builds in another version, `plan` SHALL exit `1`, SHALL name the recipe, the package, and the two versions, and SHALL remove `.install-<id>/`. When `host` has no solution, `plan` SHALL exit `1`, SHALL name the recipe and the reason, and SHALL remove `.install-<id>/`. When an archive says that its build used another version of a package than `default` of the new generation, `lock` SHALL exit `1` and SHALL name the build, the package, and the two versions, unless `plan` found that no solution of this `host` has the version of its lock and the new generation still has that version. When an archive does not say what its build used, `lock` SHALL exit `1` and SHALL name the build. A package that the new generation does not have SHALL be no error. `plan` SHALL write a recipe for each R request, and for each other R package that a written recipe needs, unless one of these gives it: the lock of the R packages, a conda request of the install, `default` of the project in a version that the requirements of each written recipe permit, or a channel. `plan` SHALL also write each recipe that "A build links the libraries of the project" names. The project has a package also when it came from a conda channel or from the base. A recipe SHALL come after the recipe of each package of its solved `host`. When a package that the install builds and a package of the `host` need each other, `plan` SHALL exit `1`, SHALL name the two packages, and SHALL remove `.install-<id>/`.
 
 #### Scenario: The input folder has special characters in its path
 - **WHEN** the path of `--in` has a space, `#`, `?`, or `%41`
@@ -330,7 +330,7 @@ Defines `inflexa-pkg install` and `scripts/project-install.sh`, which install pa
 - **THEN** `activate` makes the generation, and its result has the same warning
 
 ### Requirement: One command runs the steps in two images
-`scripts/project-install.sh --project <dir> --base <dir> [--cache <dir>] [--config <file>] [--provisioner-image <image>] [--runtime-image <image>] [--json] <request>...` SHALL run the steps `plan`, `build`, and `lock` in the provisioner image, and `check` and `activate` in the runtime image. `--base` SHALL have `base.lock` and `pkg-cache/`. Each container SHALL run without capabilities, with a read-only root, and not as root. The container of `build` SHALL mount only `build/in` read-only and `build/out`. The container of `check` SHALL have no network, and the project read-only. `GITHUB_TOKEN` SHALL go to `plan` only. The script SHALL ask no question. Its exit code and its `--json` document SHALL be the ones of the step that ended the install. A wrong argument and a start as root SHALL exit `2` before the first container, with a message and no document. When Docker cannot run a step, the exit code SHALL be the one of Docker, with no document. After a failure, it SHALL remove the `.install-<id>/` that it made.
+`scripts/project-install.sh --project <dir> --base <dir> [--cache <dir>] [--config <file>] [--provisioner-image <image>] [--runtime-image <image>] [--json] <request>...` SHALL run the steps `plan`, `build`, and `lock` in the provisioner image, and `check` and `activate` in the runtime image. When `build` exits `7`, it SHALL run `plan --after` with the result of this `build`, and `build` again, each time with a new `.install-<id>/`. It SHALL run `build` a maximum of 3 times, whatever a result says. `--repair <package>=<repair>` SHALL go to `plan`. `--base` SHALL have `base.lock` and `pkg-cache/`. Each container SHALL run without capabilities, with a read-only root, and not as root. The container of `build` SHALL mount only `build/in` read-only and `build/out`. The container of `check` SHALL have no network, and the project read-only. `GITHUB_TOKEN` SHALL go to `plan` only. The script SHALL ask no question. Its exit code and its `--json` document SHALL be the ones of the step that ended the install, but the exit code SHALL be `1` when the third `build` exits `7`. A wrong argument and a start as root SHALL exit `2` before the first container, with a message and no document. When Docker cannot run a step, the exit code SHALL be the one of Docker, with no document. After a failure, it SHALL remove each `.install-<id>/` that it made.
 
 #### Scenario: A build script leaves a folder without rights
 - **WHEN** a build script makes a folder with the mode 000 in its output
@@ -347,6 +347,10 @@ Defines `inflexa-pkg install` and `scripts/project-install.sh`, which install pa
 #### Scenario: A user installs an R package from GitHub
 - **WHEN** a user runs the script with `--github <owner>/<repo>@<commit>`
 - **THEN** a function of the package runs in the runtime image from the new generation, without a network
+
+#### Scenario: A build script forges the result
+- **WHEN** a build script writes a result that asks for a repair, in each round
+- **THEN** the script ends after the third `build`, and the project has the same content as before
 
 ### Requirement: A channel gives an R package before a build
 `install plan` SHALL write no recipe for a package of CRAN or Bioconductor that a channel of `[default]` has, except for a package that "A build links the libraries of the project" names. A channel has the package when it is the first channel with its name, and the newest version of its records that are for `noarch` or the platform of the install and that name the `r-base` of the base is the version of CRAN or Bioconductor. A package that only packages of the channels need SHALL also come from a channel, in the version that the solver takes. A package that the project built before, and that the install does not request or build, SHALL not hide a newer version of a channel, and the solver SHALL prefer the one of the project. No channel SHALL give such a package in the version that the project has or in an older one, except in the version of the base. When a conflict comes from this rule, and requests `--conda <name>` for such packages solve it, the hint of the conflict SHALL name these requests, and `plan` SHALL have run the install with them. When no such request solves it, the conflict SHALL have no hint of this kind. When the solve then has a conflict, or drops an R package of the base, or moves an R package to a version that is neither the one of the project nor the one of the base, and no conda request and no recipe that the install uses names that package, `plan` SHALL solve one more time and take no package in this way. It SHALL do the same when the lock has a package of a channel in the version of its recipe, and a dependency that a run requirement of the recipe does not permit. When the second solve moves or drops the same packages, `plan` SHALL take the first solve. A `--github` request SHALL always be built. With `--build`, no channel SHALL replace a build.
@@ -408,7 +412,7 @@ Defines `inflexa-pkg install` and `scripts/project-install.sh`, which install pa
 - **THEN** `plan` exits `3`, and the project has the same content as before
 
 ### Requirement: An unknown system requirement stops before the build
-When a compiled package that the install builds has a system requirement with no known package, `install plan` SHALL exit `2`, SHALL name each such package and requirement, and SHALL remove `.install-<id>/`. When the build is only necessary because the solve with the packages of the channels has a conflict, `plan` SHALL exit `3` with that conflict. For a `noarch` package, `plan` SHALL print the requirement on stderr and continue.
+When a compiled package that the install builds has a system requirement with no known package, `install plan` SHALL exit `2`, SHALL name each such package and requirement with the reason and the next step, and SHALL remove `.install-<id>/`. When the build is only necessary because the solve with the packages of the channels has a conflict, `plan` SHALL exit `3` with that conflict. For a `noarch` package, `plan` SHALL print the requirement on stderr and continue.
 
 #### Scenario: A compiled package needs an unknown library
 - **WHEN** a compiled package has a requirement that matches a rule with no `conda-forge` counterpart, and it has no usable published recipe
@@ -622,7 +626,7 @@ The result of `install activate` SHALL have `removed`, with each removed request
 - **THEN** `changed` has the package with its two versions and archives, and the text names it
 
 ### Requirement: A build uses the cores and the memory of its container
-`install build` SHALL run each build with one number of jobs. Without a value in `CPU_COUNT`, this number SHALL be the smaller one of two: the cores that the container can use, with its affinity and its CPU limit, and the 3 GiB parts of the memory that the container can use, after 1 GiB for the other tools. This memory SHALL be the smallest one of the free memory of the machine and of each limit of its cgroup and of the parents of it. The number SHALL be at least one, and SHALL be one when the memory is not known. A number in `CPU_COUNT` SHALL win, an empty value SHALL be no value, and each other value SHALL exit `2` before the first build. The build script of each recipe SHALL get the number in `CPU_COUNT`, and `make` SHALL get it with no change of the recipe. When a build with more than one job fails, `build` SHALL run it one more time with one job and SHALL say so on stderr. The result of the second build SHALL decide. `scripts/project-install.sh` SHALL give `CPU_COUNT` of the caller to `build`.
+`install build` SHALL run each build with one number of jobs. Without a value in `CPU_COUNT`, this number SHALL be the smaller one of two: the cores that the container can use, with its affinity and its CPU limit, and the 3 GiB parts of the memory that the container can use, after 1 GiB for the other tools. This memory SHALL be the smallest one of the free memory of the machine and of each limit of its cgroup and of the parents of it. The number SHALL be at least one, and SHALL be one when the memory is not known. A number in `CPU_COUNT` SHALL win, an empty value SHALL be no value, and each other value SHALL exit `2` before the first build. The build script of each recipe SHALL get the number in `CPU_COUNT`, and `make` SHALL get it with no change of the recipe. When a build with more than one job fails, `build` SHALL run it one more time with one job and SHALL say so on stderr, and the result of the second build SHALL decide. It SHALL not do so when a library of our table is a possible repair, when the build wrote nothing for the limit, or when it was the third build of the package in the rounds where it failed. `scripts/project-install.sh` SHALL give `CPU_COUNT` of the caller to `build`.
 
 #### Scenario: Each form of a recipe gets the jobs
 - **WHEN** a recipe has a `build.sh`, and another one has only the command `R CMD INSTALL --build .`
@@ -642,7 +646,7 @@ The result of `install activate` SHALL have `removed`, with each removed request
 
 #### Scenario: A build fails with one job
 - **WHEN** the second build also fails
-- **THEN** `build` exits `1`, names the recipe, and leaves no archive
+- **THEN** `build` ends with the outcome `not-built`, names the recipe, and leaves no archive
 
 ### Requirement: A build links the libraries of the project
 A library is a package of the lock that `plan` solved and that is no R package. When `host` of a recipe has no solution with the version of the lock for each package of the lock, `plan` SHALL take a solution from the packages of the channels and the recipes of the install that has the version of the lock for a maximal set of libraries, and then for a maximal set of R packages. A set is maximal when no solution also has one more package in the version of the lock. Another maximal set can have more packages. The recipes of the solution SHALL be a minimal set: with one of them absent, the other ones SHALL not be sufficient for these libraries. The set can have more recipes than another minimal set. `plan` SHALL build each recipe of the solution before the recipe that needs it, also when a channel has the package. These builds SHALL move no package of the project. `plan` SHALL write into `plan.json` which builds the solution of a `host` added, and `plan` and `lock` SHALL solve the project without them. A recipe SHALL not be in the solution when one of these is true:
@@ -714,3 +718,133 @@ A `host` that solves with the packages of the lock SHALL add no build. An error 
 #### Scenario: The solver prefers a recipe that is not necessary
 - **WHEN** `host` of a recipe needs `r-headers`, which needs `libgsl <2.8` in its channel, and `r-other`, whose package in the channel fits, and the solver prefers the recipe of `r-other`
 - **THEN** `plan` builds `r-headers`, and takes `r-other` from the channel
+
+### Requirement: A failed build names its cause
+When a build fails, `build` SHALL exit `1` or `7` with the outcome `not-built`, and SHALL leave no archive. The message SHALL name the package, its version, the probable cause, and the next step. `build` SHALL find the cause in the output of the last build of the package, and SHALL still write this output to stderr. The kinds of a cause SHALL be, and the first one with a fact SHALL win:
+
+- `no-output`: the build wrote nothing for 60 minutes. `build` SHALL stop such a build
+- `memory`: the kernel stopped a compiler or a linker, or it got no memory
+- `library`: a header, a name of `-l`, or a module of `pkg-config` is absent, and our table has a library for it
+- `file`: the same, and our table does not have it
+- `r-package`: an R package is absent
+- `compiler`: the compiler gave an error
+- `download`: a source or a package did not download
+- `unknown`: none of these, also an archive with another checksum than the recipe has
+
+The message and the document SHALL have no text of the output, except the name of a file, a library, a module, or an R package. Such a name SHALL have a maximum of 100 characters of `[A-Za-z0-9._+/-]`, else the cause SHALL have no name. `build` SHALL keep a maximum of 4 KiB of one line and of 16 facts. A line of a source that a compiler quotes (`<line> | <source>`) SHALL be no fact.
+
+#### Scenario: The compiler stops
+- **WHEN** the output has an error of the compiler and no absent file
+- **THEN** the cause is `compiler`, and the message names the package and says to look for another source with `--github`
+
+#### Scenario: A download fails
+- **WHEN** `rattler-build` cannot download the source or a package
+- **THEN** the cause is `download`, and the message says to start the install again later
+
+#### Scenario: The output has an instruction
+- **WHEN** a build script writes a line with an instruction for the reader, also in the place of the name of an absent header
+- **THEN** neither the message nor the document has it
+
+#### Scenario: A compiler quotes the source
+- **WHEN** the compiler shows the source line `yyerror (YY_("memory exhausted"));` below a warning, and then a header is absent
+- **THEN** the cause is the absent header
+
+#### Scenario: A line has no end
+- **WHEN** a build writes 1 GiB with no end of a line
+- **THEN** `build` reads it with a constant memory, and the output still goes to stderr
+
+#### Scenario: A build waits without an end
+- **WHEN** a build writes nothing for the limit
+- **THEN** `build` stops it, and the cause is `no-output`
+
+### Requirement: An install repairs one clear failure
+A repair SHALL be `<package>=library:<rule>`, with a rule of the table of the generator, `<package>=package:<name>`, with an R package that the package uses and does not declare, or `<package>=script`, which takes the build command of the generator and no script, file, or patch of the published recipe. The possible repairs of a failed build SHALL be the library of each absent header, name of `-l`, and module of our table, each absent R package that the lock of the R packages, CRAN, or Bioconductor has, and `script` when the published recipe brought a script with a file, or a patch, and the cause is `library`, `file`, `compiler`, or `unknown`. No repair SHALL be possible for the causes `no-output` and `memory`, and `script` SHALL not be possible for an archive with another checksum than the recipe has. A repair that the recipe already has, a library or an R package that the recipe names without a repair, and a library for a `noarch` package SHALL not be possible. The message SHALL name the repairs of this install that the project does not have beside each possible one. When the project has a repair of the package that failed, and no round comes after, the message SHALL name this repair and the way to a build without it. The result SHALL have each possible repair, and `repair`, the one that the next round takes, or null.
+
+`build` SHALL exit `7` only when there is exactly one possible repair, this repair is no R package or the lock that `plan` solved has the R package, the cause is not the one of the last build of the package in the round before, the package had less than 3 builds in the rounds where it failed, and this is not the third round. In each other case it SHALL exit `1`, and `repair` SHALL be null. `plan --after <file>` SHALL plan with the repairs of the active generation, with the ones of such a result, and with `repair`. It SHALL exit `2` for a result without `repair`, or with one for another package than the last failed one. An error for the file SHALL not quote its text. When the plan with a repair of `--after` fails, the message SHALL also name the failed build, the name of its cause, and the repair, for each kind of error. A conflict SHALL have them in `reason`, and its `hint` SHALL stay as the solve gave it. When a package failed two times in one round, its build in the next round SHALL have one job. `plan --repair <package>=<repair>` SHALL plan with the repair of the caller, and SHALL exit `2` when no package that the install builds takes it. `plan --after` SHALL exit `2` when no recipe of the install takes one of the repairs of the result. The recipe SHALL have the library of a repair as one of `SystemRequirements`, thus `plan` and `lock` treat the two in the same way.
+
+#### Scenario: One library is absent
+- **WHEN** a package links `-llzma`, does not declare it, and no `#include` shows it
+- **THEN** the install builds it again with `liblzma`, succeeds, and names the repair
+
+#### Scenario: An old file of a published recipe
+- **WHEN** the published recipe of a package replaces a file of the source, and the package does not compile with it
+- **THEN** the install builds it again with our own build command, succeeds, and names the repair
+
+#### Scenario: The project has an R package that another one does not declare
+- **WHEN** a package uses `ggrepel` and does not declare it, and the base or the project has `r-ggrepel`
+- **THEN** the install builds it again with `package:r-ggrepel`, succeeds, and the archive names `r-ggrepel` in `run`
+
+#### Scenario: The project does not have the R package
+- **WHEN** a package uses `ggrepel` and does not declare it, and neither the base nor the project has it
+- **THEN** the install stops after the first round, the result has `package:r-ggrepel` as a possible repair, and an install with it as `--repair` gets the two packages
+
+#### Scenario: A log names an R package that does not exist
+- **WHEN** the output names an absent R package that neither the lock of the R packages, CRAN, nor Bioconductor has, or a text that is no name
+- **THEN** the result has no possible repair for it, and no round comes after
+
+#### Scenario: Two possible repairs
+- **WHEN** a build fails for an absent library, and its published recipe replaces a file of the source
+- **THEN** the install stops after the first round, the result has the two repairs, and an install with one of them as `--repair` takes it
+
+#### Scenario: The same cause comes back
+- **WHEN** the header is absent also after the repair
+- **THEN** the install stops after the second round, and the project has the same content as before
+
+#### Scenario: The third build fails
+- **WHEN** a package fails with more than one job, with one job, and after its repair
+- **THEN** no fourth build starts, and the install stops
+
+#### Scenario: A result that no round can follow
+- **WHEN** `plan --after` gets the result of a `build` that exited `1`, also one with one possible repair
+- **THEN** it exits `2`, and no build starts
+
+#### Scenario: The file of the result has another text
+- **WHEN** the file for `--after` has a text in the place of a repair, a kind, or a field
+- **THEN** `plan` exits `1` or `2`, and neither stderr nor the document has this text
+
+#### Scenario: The plan with the repair has no solution
+- **WHEN** no channel has a package that the recipe needs after the repair
+- **THEN** `plan --after` exits `1`, and the message names the package, the failed build, its cause, and the repair
+
+#### Scenario: An index does not answer in the round of the repair
+- **WHEN** the generator gets no answer from an index in `plan --after`
+- **THEN** `plan` exits `4`, and the message names the index, the failed build, and the repair
+
+#### Scenario: A result names another package
+- **WHEN** the result of a failed `build` has a repair for a package that no recipe of the install has
+- **THEN** `plan --after` exits `2`, and no build starts
+
+#### Scenario: Another install becomes active between two rounds
+- **WHEN** another install makes a new generation after the first round, and the second round succeeds
+- **THEN** the new generation has the packages of the two installs
+
+#### Scenario: A removal becomes active between two rounds
+- **WHEN** the project keeps a repair of a package, and another install removes the package between two rounds of an install that builds it
+- **THEN** the next round plans without the repair that the project kept
+
+#### Scenario: A repair of the caller has no effect
+- **WHEN** the caller gives a repair for a package that the install does not build, or a rule that the table does not have
+- **THEN** `plan` exits `2` and names the repair
+
+### Requirement: A project keeps its repairs
+`project.toml` of the new generation SHALL have `repairs`: the ones of the active generation, and the ones of this install. Each later `plan` SHALL give them to the generator. A repair that no recipe takes SHALL be no error when it comes from the active generation. `lock` SHALL remove each repair whose package the lock of the new generation does not have, also when no request named the package. Thus a project keeps no repair of a package that only a `host` needs. `planned` and `activated` SHALL name each repair that a recipe of the install took.
+
+#### Scenario: A second install of the package
+- **WHEN** an install repaired a package, and a later install builds the package again
+- **THEN** the later install has one round, and its result names the repair
+
+#### Scenario: A package leaves the project
+- **WHEN** a package with a repair leaves the lock, because a removal names it or because no other package needs it
+- **THEN** `project.toml` of the new generation does not have the repair, and a later install of the package builds without it
+
+#### Scenario: A stored repair makes a build fail
+- **WHEN** a build fails with a repair of the active generation, and no other repair is possible
+- **THEN** the message names the repair and says to remove the package and to install it again
+
+#### Scenario: A failed install stores nothing
+- **WHEN** an install stops after a repair
+- **THEN** `project.toml` of the active generation has no new repair
+
+#### Scenario: A stored repair has no effect any more
+- **WHEN** the active generation has a repair with a rule that the table does not have, or for a package that a channel has now
+- **THEN** the install succeeds without it
