@@ -7,8 +7,8 @@ Defines which license of a package is clear, and how a person attests a license 
 ## ADDED Requirements
 
 ### Requirement: One rule decides if a license is clear
-Only `inflexa_pkg::licenses` SHALL decide if the license of a package is clear, for R, conda, and PyPI. What it does not know SHALL not be clear. `open-licenses.txt` SHALL have the SPDX id of each open license, and no other name. A stated license SHALL be open when it is one of these:
-- an SPDX expression that is true with only open licenses. An exception SHALL be one of SPDX, or `exceptions` after a GPL. The name in a `LicenseRef-` SHALL be read as a text of the next form, and SHALL not be open when it is the name of the package.
+Only `inflexa_pkg::licenses` SHALL decide if the license of a package that an install adds is clear, for R, conda, and PyPI. `catalog-licenses` has the rule for the packages that we publish, and the two SHALL share only the list of the open licenses. What it does not know SHALL not be clear. `open-licenses.txt` SHALL have the SPDX id of each open license, and no other name. A stated license SHALL be open when it is one of these:
+- an SPDX expression that is true with only open licenses. An exception SHALL be one of SPDX, or `exceptions` after a GPL. `freertos-exception-2.0` SHALL be a limit, because it forbids a competitive or comparative use. The name in a `LicenseRef-` SHALL be read as a text of the next form, and SHALL not be open when it is the name of the package.
 - a text in which each word is a name of `license-names.txt`, a number, or a word of `license-words.txt`, with at least one name. No word of the list of limits SHALL be in these two files. `-only` directly after a digit SHALL be a part of the version.
 
 `|` SHALL separate the alternatives of the field of an R or a conda package, and one open alternative SHALL be sufficient. An alternative with `file X` SHALL be open only when its license is `MIT`, `BSD_2_clause`, or `BSD_3_clause`, because R defines this file as the year and the holder of the copyright.
@@ -20,7 +20,7 @@ The fields of a wheel SHALL have one order. A limit in one of them SHALL win. A 
 - **THEN** it is clear, and no license file is read
 
 #### Scenario: A limit in the stated license
-- **WHEN** a package states `CC-BY-NC-4.0`, `CC_BY_NC_4.0`, `Free for academic use`, `MIT AND BUSL-1.1`, `BUSL-1.1 WITH Acme-exception`, or the classifier `Free for non-commercial use` beside a GPL
+- **WHEN** a package states `CC-BY-NC-4.0`, `CC_BY_NC_4.0`, `Free for academic use`, `MIT AND BUSL-1.1`, `BUSL-1.1 WITH Acme-exception`, `GPL-2.0-or-later WITH freertos-exception-2.0`, or the classifier `Free for non-commercial use` beside a GPL
 - **THEN** it is not clear, with the reason `limited`, whatever its license files have
 
 #### Scenario: An expression that is not known
@@ -99,7 +99,7 @@ The check does not understand each word of a license file. Thus the results of `
 - **THEN** the install continues, and the results name the package
 
 ### Requirement: A reviewed text is clear for its package
-`reviewed-licenses.toml` SHALL have one row for each reviewed text, with `ecosystem`, `name`, `license_sha256`, `proof`, `link`, and `reason`, and a `version` if the proof is for one version. A row SHALL clear only this text of this package. A row with a `version` SHALL clear only this version. When the package has no license file with terms, only a row with its version SHALL clear it. `proof` SHALL be `text`, the words permit the use and the distribution for each person, or `permission`, the authors gave a permission to us. A row with `text` SHALL clear the catalog and an install. A row with `permission` SHALL clear only the catalog. A row with an unknown field, a name that is not the normalized name of one package, a version that is not one version, a link that is not a file of a CPAN release or of a commit or a tag with a version on GitHub or GitLab, an empty reason, or an empty text without a `version`, and two equal rows, SHALL fail a test of the repository.
+`reviewed-licenses.toml` SHALL have one row for each reviewed text, with `ecosystem`, `name`, `license_sha256`, `proof`, `link`, and `reason`, and a `version` if the proof is for one version. A row SHALL clear only this text of this package. A row with a `version` SHALL clear only this version. When the package has no license file with terms, only a row with its version SHALL clear it. `proof` SHALL be `text`, the words permit the use and the distribution for each person, or `permission`, the authors gave a permission to us. A row with `text` SHALL clear an install. A row with `permission` SHALL not clear one, because the person who installs does not have the permission. No row SHALL clear a package that we publish: `base-licenses.toml` has these reviews. A row with an unknown field, a name that is not the normalized name of one package, a version that is not one version, a link that is not a file of a CPAN release or of a commit or a tag with a version on GitHub or GitLab, an empty reason, or an empty text without a `version`, and two equal rows, SHALL fail a test of the repository.
 
 #### Scenario: A row with the proof `text`
 - **WHEN** an install adds a package whose text has such a row
@@ -107,11 +107,11 @@ The check does not understand each word of a license file. Thus the results of `
 
 #### Scenario: A row with the proof `permission`
 - **WHEN** an install adds a package whose text has such a row
-- **THEN** the install asks, and the check for the catalog is clear
+- **THEN** the install asks
 
 #### Scenario: A changed text
 - **WHEN** the text of a package with a row changes
-- **THEN** the row does not clear it, for the catalog and for an install
+- **THEN** the row does not clear it
 
 #### Scenario: A later version of a package without a license file
 - **WHEN** a package states no license or only a name, has no license file, and has a row for version `1.0`

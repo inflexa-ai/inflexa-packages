@@ -59,11 +59,11 @@ The conda numbers take the newest build of each dependency and not a solve, thus
 
 ### 1. One module decides, for all sources
 
-`inflexa_pkg::licenses` is the only place that says if a license is clear. It takes what a package states and its license files, and gives `Open`, `OpenNotStated`, or the reason and the text. R, conda, and PyPI go through it.
+`inflexa_pkg::licenses` is the only place that says if the license of a package that an install adds is clear. It takes what a package states and its license files, and gives `Open`, `OpenNotStated`, or the reason and the text. R, conda, and PyPI go through it.
 
 The list of the open licenses is a file beside it, `open-licenses.txt`, with one SPDX id in each line. It started from the licenses that OSI or FSF approves, plus ids such as `CC-BY-3.0`, `PSF-2.0`, and `HDF5`. Each line is an id of SPDX. An id whose text gives no right to distribute an unmodified copy is not in it, for example `EPICS` and `python-ldap`. `LicenseRef-Unlimited` is not in the list, although the generator writes it for the `Unlimited` of R. The check reads the name in a `LicenseRef-` as words, thus `LicenseRef-Unlimited` and `LicenseRef-Public-Domain` are open: about 85 packages of conda-forge would ask without this. One name is no license: the generator writes `LicenseRef-<Package>` for the license file of a package, thus the check does not read the name of the package itself. An old id such as `GPL-2.0+` is not in the list, thus the caller gives `GPL-2.0-or-later`. `CC-BY-NC-*`, `CC-BY-ND-*`, `BUSL-1.1`, `Elastic-2.0`, and the like are not in it. The flags of the crate `spdx` do not decide, thus an update of the crate changes no answer in silence.
 
-A second list, `reviewed-licenses.toml`, has the texts that a review in this repository cleared: the package, the SHA-256 of the text, the proof, a link, and the reason. A row clears this text of this package and no other one. The digest is the one of decision 4. Thus the catalog and an install share one list, and a changed text needs a new review in the two places.
+A second list, `reviewed-licenses.toml`, has the texts that a review in this repository cleared: the package, the SHA-256 of the text, the proof, a link, and the reason. A row clears this text of this package and no other one. The digest is the one of decision 4. A changed text needs a new review. The catalog has its own reviews in `base-licenses.toml`, for the archives of `pixi.lock` (`catalog-licenses`). The two share only the list of the open licenses.
 
 A digest shows a change only when the text comes from a license file. A package with no license file has an empty text, or only the name that it states, and this text stays equal when the license of a new version changes. The same is true for a file with only the holder of the copyright. Thus a row for such a text also names the `version` that its proof is for, and it clears no other version.
 
@@ -71,8 +71,8 @@ The link of a row is a file of a CPAN release, or of a commit or a tag with a ve
 
 A row says what its proof is:
 
-- `text`: the words permit the use and the distribution for each person. The row clears the catalog and an install.
-- `permission`: the authors gave a permission to us. The row clears only the catalog, and an install still asks.
+- `text`: the words permit the use and the distribution for each person. The row clears an install.
+- `permission`: the authors gave a permission to us. An install still asks, because the person who installs does not have it.
 
 The file has the rows of the packages that cause most of the questions and that have a proof, for example the Perl modules with no license field. A package without a proof has no row. A row names one package: no row has a prefix or a pattern.
 
@@ -83,7 +83,7 @@ The file has the rows of the packages that cause most of the questions and that 
 The rule is small, and what it does not know asks:
 
 1. **The stated license is open.** It is an SPDX expression that is true with only open licenses, or each of its words is a name of `license-names.txt`, a number, or a word of `license-words.txt`. One other word, for example `non-commercial`, `Modified`, or `like`, and it is not open. No archive is read. This decides 83,085 of the 85,771 packages.
-2. **A word of a limit** (`commercial`, `academic`, `only`, ...) in a stated license that is not open, or a license of SPDX that is not in the list, always asks. No file clears it. An addition after `WITH` that is not of SPDX does not hide it. No such word is in the two lists of rule 1. `-only` directly after a digit, as in `GPL-3-only`, is a part of the name, and `GPL-3 only` asks: 11 open packages, for example `bowtie`, would ask without this.
+2. **A word of a limit** (`commercial`, `academic`, `only`, ...) in a stated license that is not open, or a license of SPDX that is not in the list, always asks. No file clears it. An addition after `WITH` that is not of SPDX does not hide it. Of the exceptions of SPDX, only `freertos-exception-2.0` limits the use, and it always asks. No such word is in the two lists of rule 1. `-only` directly after a digit, as in `GPL-3-only`, is a part of the name, and `GPL-3 only` asks: 11 open packages, for example `bowtie`, would ask without this.
 3. **Else each license file must be, as a whole, the text of one open license.** The text detection of `spdx` has a score of 0.9 or more for the complete text, and no word of a limit is in the file more often than in the text of that license. One other file, and the package asks. The short notice of a license is not its text, because the count of the words has no measure for it.
 4. **A row of `reviewed-licenses.toml`** has the text.
 
@@ -212,7 +212,7 @@ A package that needs an attestation is in `custom-pkgs/` of its project only. No
 | B8 | `--help`, README, and the message say that only a person attests. Only `plan` gets the file. | `cli.rs`, `NeedsAttestation`, `project-install.sh` | the message in `scenario_an_install_asks_for_each_license_that_is_not_clear`, the case `licenses` of `scripts/project-install/test.sh` | |
 | B9 | `generate --json` gives the stated license and the license files. Without `--sources`, an unknown license is no error. With it, it stays one. | `generate.rs` `license_files`, `builder.rs` | `an_unknown_license_fails_the_catalog_and_not_the_install_of_a_user` | |
 | B10 | A package that only its files cleared, or one field against another one or beside a license text, is named in the results of `plan`, `lock`, and `activate`. `lock` has the last word on the packages of its locks. | `Plan.open_not_stated`, written by `plan.rs` and `lock.rs` | `scenario_an_open_license_does_not_stop_an_install`, `a_package_of_two_environments_is_named_one_time`, `a_wheel_with_the_name_of_a_build_is_named_one_time`, `scenario_a_dependency_that_only_the_built_archive_has_asks_one_time` | X5, X6, T1, K7, K11, K18, R4, O2, X28, T26 |
-| A16 | A row of `reviewed-licenses.toml` clears one text of one package. Without a license file with terms, it clears only the version that it names. The proof `permission` clears only the catalog. | `licenses.rs` `is_reviewed` | the tests of `licenses.rs`, `a_reviewed_text_is_clear` | P1 |
+| A16 | A row of `reviewed-licenses.toml` clears one text of one package. Without a license file with terms, it clears only the version that it names. The proof `permission` does not clear an install. | `licenses.rs` `is_reviewed` | the tests of `licenses.rs`, `a_reviewed_text_is_clear` | P1 |
 | A24 | Each line of `open-licenses.txt` is an id of SPDX, and no id limits the use or the distribution. | `licenses.rs` `is_open` | `each_open_license_is_an_id_of_spdx`, `a_license_that_limits_the_use_is_not_open` | |
 
 ### Access
