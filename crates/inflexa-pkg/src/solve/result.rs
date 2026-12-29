@@ -40,7 +40,7 @@ pub enum MoveSuggestion {
     PinBase,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RequirementSource {
     #[serde(rename = "project")]
     Project,
@@ -49,7 +49,7 @@ pub enum RequirementSource {
 }
 
 /// A direct requirement of the root of a solve, as the solver saw it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Requirement {
     pub name: String,
     pub specifier: String,
@@ -386,6 +386,37 @@ impl MoveAdvice {
     }
 }
 
+/// A conda request without a version whose package is older than the newest one of its channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Older {
+    pub name: String,
+    pub version: String,
+    /// The newest version of the channel.
+    pub newest: String,
+    pub environment: String,
+    pub platform: String,
+    /// A request that gives a newer version and drops no package of the base. It is proved alone, thus
+    /// two of them can exclude each other. Null when `solve` found none, when 10 requests before this
+    /// one had a search, or when the install has an R package.
+    #[schemars(required, schema_with = "nullable::<Requirement>")]
+    pub request: Option<Requirement>,
+}
+
+impl fmt::Display for Older {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` in `{}` ({}) has the version {}, and the channel has {}",
+            self.name, self.environment, self.platform, self.version, self.newest
+        )?;
+        match &self.request {
+            Some(request) => write!(f, "; request `{}` for a newer one", request.text()),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct SolveSummary {
     pub lock: String,
@@ -393,6 +424,7 @@ pub struct SolveSummary {
     pub envs: BTreeMap<String, String>,
     pub dropped: Vec<Dropped>,
     pub moved: Vec<Moved>,
+    pub older: Vec<Older>,
 }
 
 impl Report for SolveSummary {
@@ -413,6 +445,9 @@ impl Report for SolveSummary {
         }
         for moved in &self.moved {
             out.push_str(&format!("{moved}\n"));
+        }
+        for older in &self.older {
+            out.push_str(&format!("{older}\n"));
         }
         out.push_str(&format!("solved lockfile: {}\n", self.lock));
         for (name, path) in &self.envs {

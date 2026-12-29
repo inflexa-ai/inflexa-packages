@@ -5,6 +5,7 @@ mod explain_random;
 mod gives_way;
 mod hint;
 mod host;
+mod older;
 mod openblas;
 mod pypi;
 mod replaced;
@@ -46,9 +47,12 @@ pub(crate) use crate::solve::pypi::{build_target_environment, pypi_names, python
 use crate::solve::replaced::CondaChanges;
 pub(crate) use crate::solve::result::nullable;
 pub use crate::solve::result::{
-    ConflictRoot, Dropped, Ecosystem, Moved, Requirement, RequirementSource, SolveConflict,
+    ConflictRoot, Dropped, Ecosystem, Moved, Older, Requirement, RequirementSource, SolveConflict,
     SolveResult, SolveSummary, Solver, Suggestion,
 };
+/// Each search has at most three solves of its environment, which take 2 s each on the catalog, and a
+/// `project.toml` has no limit for its requests.
+pub const MAX_SEARCHES_FOR_NEWER: usize = 10;
 /// A conda solve of the catalog takes 0.1 s to 0.5 s.
 pub const MAX_SOLVES_FOR_HOLDERS: usize = 40;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -67,6 +71,11 @@ pub struct SolveRequest {
     /// The most solves that find who holds a replaced package down. `0` for a caller that does not
     /// report the moves.
     pub solves_for_holders: usize,
+    /// The requests whose older version the result reports. `None` for each request.
+    pub reports_older_of: Option<BTreeSet<RequestPlace>>,
+    /// The most requests that get a search for a newer version. `0` when the caller does more than this
+    /// solve, because a search proves its result only for one solve.
+    pub searches_for_newer: usize,
 }
 
 /// What earlier installs put into the project. Empty for a solve from the base alone.
@@ -127,6 +136,7 @@ struct SolvedPlatformPackages {
 struct Changes {
     dropped: Vec<Dropped>,
     moved: Vec<Moved>,
+    older: Vec<Older>,
 }
 
 pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
@@ -179,7 +189,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         base_lock.environment("tools").is_some() || !request.manifest.tools_conda.is_empty();
     let tools_solved = if include_tools {
         solver
-            .tools(&request.manifest.tools_conda, Some(&mut changes))
+            .tools(&request.manifest.tools_conda, true, Some(&mut changes))
             .await?
     } else {
         BTreeMap::new()
@@ -213,6 +223,14 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
     }
     let primary_rendered = render_lockfile(&target_platforms, &primary_envs, &request.config)?;
 
+    let mut older = changes.older;
+    if let Some(places) = &request.reports_older_of {
+        older.retain(|of| places.contains(&of.place()));
+    }
+    solver
+        .search_newer(&mut older, request.searches_for_newer)
+        .await;
+
     write_atomic(&request.output_lock_path, &primary_rendered)?;
     let mut envs = BTreeMap::new();
     for (env_name, (path, content)) in rendered_named_locks {
@@ -229,6 +247,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         envs,
         dropped: changes.dropped,
         moved: changes.moved,
+        older,
     })
 }
 
@@ -398,6 +417,7 @@ impl ProjectSolver<'_> {
                 changes.moved.extend(conda_out.moved);
                 changes.moved.extend(replaced);
                 changes.moved.extend(pypi_out.moved);
+                changes.older.extend(conda_out.older);
             }
 
             solved.insert(
@@ -414,6 +434,7 @@ impl ProjectSolver<'_> {
     async fn tools(
         &self,
         requested: &[rattler_conda_types::MatchSpec],
+        may_drop: bool,
         mut changes: Option<&mut Changes>,
     ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
         let mut solved = BTreeMap::new();
@@ -445,7 +466,7 @@ impl ProjectSolver<'_> {
                     released_records: previous.map_or(&[], |env| &env.released),
                     requested,
                     explains: changes.is_some(),
-                    may_drop: true,
+                    may_drop,
                 },
             )
             .await?;
@@ -454,6 +475,7 @@ impl ProjectSolver<'_> {
             if let Some(changes) = &mut changes {
                 changes.dropped.extend(conda_out.dropped);
                 changes.moved.extend(conda_out.moved);
+                changes.older.extend(conda_out.older);
             }
 
             solved.insert(

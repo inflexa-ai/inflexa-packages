@@ -8435,6 +8435,237 @@ fn the_hint_names_only_the_old_requests_that_the_base_refuses() {
     );
 }
 
+#[test]
+fn the_hint_names_the_old_request_in_each_place() {
+    for (flag, environment, place) in [
+        ("--tool", &[][..], "tool:old"),
+        ("--pypi", &[], "pypi:old"),
+        ("--conda", &["--env", "legacy"], "conda:old"),
+        ("--pypi", &["--env", "legacy"], "pypi:old"),
+    ] {
+        let (world, routes) = world_with_index(&[python()], &[]);
+        publish_wheels(&routes, "old", &["1.0"], &[]);
+        publish_wheels(&routes, "extra", &["1.0"], &[]);
+        for package in [pkg("old", "1.0"), pkg("extra", "1.0")] {
+            world.publish("forge", &package);
+            world.publish("tools", &package);
+        }
+        let old = [&[flag, "old <2", flag, "extra"][..], environment].concat();
+        world.install("one", &old);
+        let project = world.text("project/gen-1/project.toml");
+        let refused_now = project.replace("\"<2\"", "\"one or two\"");
+        assert_ne!(refused_now, project);
+        write_file(&world.path("project/gen-1/project.toml"), refused_now);
+        let requests = [&["--remove", "extra", flag, "old"][..], environment].concat();
+        let run = world.plan("no", &requests);
+        let hint = format!("add `--remove {place}` to the install");
+        let message = refused(&run, 2);
+        assert!(message.contains(&hint), "{message}");
+    }
+}
+
+/// `old` 2.0 needs `lib <2`, and the base has `lib` 2.0. The versions of `more` are in the channel too.
+fn world_with_an_old_version(more: &[&str]) -> World {
+    let forge = || {
+        let more = more
+            .iter()
+            .map(|version| pkg("old", version).depends(&["absent"]));
+        [
+            pkg("old", "1.0"),
+            pkg("old", "2.0").depends(&["lib <2"]),
+            pkg("lib", "1.0"),
+            pkg("tiny", "1.0"),
+        ]
+        .into_iter()
+        .chain(more)
+        .collect::<Vec<_>>()
+    };
+    let world = World::new(&[pkg("lib", "2.0")], &forge());
+    world.set_base(&[pkg("lib", "2.0")], &[pkg("lib", "2.0")]);
+    for package in forge() {
+        world.publish("tools", &package);
+    }
+    world
+}
+
+#[test]
+fn an_older_version_of_a_request_names_the_newest_one_and_its_request() {
+    for (more, newest) in [(&[][..], "2.0"), (&["3.0"][..], "3.0")] {
+        for (arguments, environment) in [
+            (&["--tool"][..], "tools"),
+            (&["--conda"], "default"),
+            (&["--env", "x", "--conda"], "x"),
+        ] {
+            let world = world_with_an_old_version(more);
+            let locked = |generation: &str| {
+                let named = format!("{generation}/envs/x.lock");
+                let primary = format!("{generation}/project.lock");
+                let lock = if environment == "x" { named } else { primary };
+                world.locked(&lock, environment)
+            };
+            let plan = passed(world.plan("one", &[arguments, &["old"]].concat()));
+            let expected = json!([{
+                "name": "old",
+                "version": "1.0",
+                "newest": newest,
+                "environment": environment,
+                "platform": PLATFORM,
+                "request": { "name": "old", "specifier": ">=2.0", "source": "project" },
+            }]);
+            assert_eq!(plan.doc["older"], expected, "{}", plan.doc);
+            passed(world.build("one"));
+            passed(world.lock("one"));
+            passed(world.check("one"));
+            let active = passed(world.activate("one"));
+            assert_eq!(active.doc["older"], expected, "{}", active.doc);
+            let line = format!(
+                "`old` in `{environment}` ({PLATFORM}) has the version 1.0, and the channel has {newest}; request `old >=2.0` for a newer one\n"
+            );
+            for run in [&plan, &active] {
+                assert!(run.stderr.contains(&line), "{}", run.stderr);
+            }
+            assert_has(&locked("gen-1"), &["old 1.0", "lib 2.0"]);
+
+            let requests = [arguments, &["old >=2.0"]].concat();
+            world.prepare("two", &requests);
+            let active = passed(world.activate("two"));
+            assert_has(&locked("gen-2"), &["old 2.0", "lib 1.0"]);
+            // A request with a version has no entry.
+            assert_eq!(active.doc["older"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn a_newer_version_that_drops_a_package_of_the_base_has_no_request() {
+    let base = [pkg("lib", "2.0"), pkg("core", "1.0").depends(&["lib >=2"])];
+    let more = [
+        pkg("old", "1.0"),
+        pkg("old", "2.0").depends(&["lib <2"]),
+        pkg("lib", "1.0"),
+    ];
+    for (flag, channel) in [("--conda", "forge"), ("--tool", "tools")] {
+        let world = World::new(&base, &[]);
+        world.set_base(&base, &base);
+        for package in &more {
+            world.publish(channel, package);
+        }
+        let plan = passed(world.plan("one", &[flag, "old"]));
+        let older = plan.doc["older"].as_array().expect("older");
+        assert_eq!(older.len(), 1, "{older:?}");
+        assert_eq!(older[0]["newest"], "2.0");
+        assert!(older[0]["request"].is_null(), "{older:?}");
+    }
+}
+
+#[test]
+fn only_the_first_older_versions_get_a_search() {
+    let names: Vec<String> = (10..21).map(|number| format!("old-{number}")).collect();
+    let mut forge = vec![pkg("lib", "1.0")];
+    for name in &names {
+        forge.extend([pkg(name, "1.0"), pkg(name, "2.0").depends(&["lib <2"])]);
+    }
+    let world = World::new(&[pkg("lib", "2.0")], &forge);
+    let requests = names.iter().flat_map(|name| ["--conda", name.as_str()]);
+    let plan = passed(world.plan("one", &requests.collect::<Vec<_>>()));
+    let older = plan.doc["older"].as_array().expect("older");
+    let searched: Vec<bool> = older.iter().map(|of| !of["request"].is_null()).collect();
+    assert_eq!(searched, [&[true; 10][..], &[false]].concat());
+}
+
+#[test]
+fn a_prerelease_is_newer_only_for_a_prerelease() {
+    for (version, newest) in [("1.0", None), ("1.0rc1", Some("2.0rc1"))] {
+        let forge = [
+            pkg("old", version),
+            pkg("old", "2.0rc1").depends(&["lib <2"]),
+            pkg("lib", "1.0"),
+        ];
+        let world = World::new(&[pkg("lib", "2.0")], &forge);
+        let plan = passed(world.plan("one", &["--conda", "old"]));
+        let older = &plan.doc["older"][0]["newest"];
+        assert_eq!(older.as_str(), newest, "{}", plan.doc);
+    }
+}
+
+/// `r-demo` of the channel has no limit, and its release on CRAN needs `lib >=2`. The solve of a trial
+/// has only the first one.
+#[test]
+fn an_older_version_has_no_request_in_an_install_with_an_r_package() {
+    let mut base = r_base();
+    base.retain(|of| of.name != "lib");
+    base.push(pkg("lib", "2.0"));
+    let forge = [
+        pkg("old", "1.0"),
+        pkg("old", "2.0").depends(&["lib <2"]),
+        pkg("lib", "1.0"),
+        for_our_r(pkg("r-demo", "1.0")),
+    ];
+    let world = World::new(&base, &forge);
+    let needs = &["lib >=2"][..];
+    write_recipes(
+        &world,
+        &[recipe("r-demo", "1.0", Some("cran"), needs, needs)],
+    );
+    let plan = passed(world.plan("one", &["--cran", "demo", "--conda", "old"]));
+    assert_eq!(plan.doc["older"][0]["newest"], "2.0", "{}", plan.doc);
+    assert!(plan.doc["older"][0]["request"].is_null(), "{}", plan.doc);
+    let plan = world.plan("two", &["--cran", "demo", "--conda", "old >=2.0"]);
+    assert_eq!(plan.code, 3, "{}", plan.doc);
+}
+
+#[test]
+fn a_request_for_a_newer_version_gives_no_prerelease() {
+    let lib = &["lib <2"][..];
+    for (of_2, more, specifier) in [
+        (lib, "3.0rc1", json!(">=2.0,<=2.0")),
+        (&["absent"], "2.0rc1", Value::Null),
+    ] {
+        let forge = [
+            pkg("old", "1.0"),
+            pkg("old", "2.0").depends(of_2),
+            pkg("old", more).depends(lib),
+            pkg("lib", "1.0"),
+        ];
+        let world = World::new(&[pkg("lib", "2.0")], &forge);
+        let plan = passed(world.plan("one", &["--conda", "old"]));
+        let older = &plan.doc["older"][0];
+        assert_eq!(older["newest"], "2.0", "{}", plan.doc);
+        assert_eq!(older["request"]["specifier"], specifier, "{}", plan.doc);
+        if let Some(specifier) = specifier.as_str() {
+            world.install("two", &["--conda", &format!("old {specifier}")]);
+            assert_has(&world.locked("gen-1/project.lock", "default"), &["old 2.0"]);
+        }
+    }
+}
+
+#[test]
+fn another_spelling_of_a_version_is_not_newer() {
+    let forge = [
+        pkg("old", "1.0"),
+        pkg("old", "1.0.0").depends(&["lib <2"]),
+        pkg("lib", "1.0"),
+    ];
+    let world = World::new(&[pkg("lib", "2.0")], &forge);
+    let plan = passed(world.plan("one", &["--conda", "old"]));
+    assert_eq!(plan.doc["older"], json!([]));
+}
+
+#[test]
+fn a_request_for_a_build_of_each_version_can_have_an_older_version() {
+    let world = world_with_an_old_version(&[]);
+    let plan = passed(world.plan("one", &["--conda", "old * 0"]));
+    assert_eq!(plan.doc["older"][0]["newest"], "2.0", "{}", plan.doc);
+    let request = &plan.doc["older"][0]["request"];
+    let request = format!(
+        "{} {}",
+        text_of(request, "name"),
+        text_of(request, "specifier")
+    );
+    world.install("two", &["--conda", &request]);
+    assert_has(&world.locked("gen-1/project.lock", "default"), &["old 2.0"]);
+}
+
 /// The old request has an exact version, which comes first between two requests of the install.
 #[test]
 fn a_hint_for_an_environment_names_the_request_of_the_install() {
@@ -8519,33 +8750,30 @@ fn a_long_hint_stops_to_shrink_and_stays_true() {
     );
 }
 
+/// Strict channel priority: no request can give a version of the second channel.
 #[test]
-fn the_hint_names_the_old_request_in_each_place() {
-    for (flag, environment, place) in [
-        ("--tool", &[][..], "tool:old"),
-        ("--pypi", &[], "pypi:old"),
-        ("--conda", &["--env", "legacy"], "conda:old"),
-        ("--pypi", &["--env", "legacy"], "pypi:old"),
-    ] {
-        let (world, routes) = world_with_index(&[python()], &[]);
-        publish_wheels(&routes, "old", &["1.0"], &[]);
-        publish_wheels(&routes, "extra", &["1.0"], &[]);
-        for package in [pkg("old", "1.0"), pkg("extra", "1.0")] {
-            world.publish("forge", &package);
-            world.publish("tools", &package);
+fn the_newest_version_is_the_one_of_the_channel_that_gives_the_package() {
+    for (first, older) in [(&["1.0"][..], json!([])), (&[], json!(["2.0"]))] {
+        let world = world_with_an_old_version(&[]);
+        hide_behind_first(&world, "forge");
+        for version in first {
+            world.publish("first", &pkg("old", version));
         }
-        let old = [&[flag, "old <2", flag, "extra"][..], environment].concat();
-        world.install("one", &old);
-        let project = world.text("project/gen-1/project.toml");
-        let refused_now = project.replace("\"<2\"", "\"one or two\"");
-        assert_ne!(refused_now, project);
-        write_file(&world.path("project/gen-1/project.toml"), refused_now);
-        let requests = [&["--remove", "extra", flag, "old"][..], environment].concat();
-        let run = world.plan("no", &requests);
-        let hint = format!("add `--remove {place}` to the install");
-        let message = refused(&run, 2);
-        assert!(message.contains(&hint), "{message}");
+        let plan = passed(world.plan("one", &["--conda", "old"]));
+        let entries = plan.doc["older"].as_array().expect("older").iter();
+        let newest: Vec<&str> = entries.map(|of| text_of(of, "newest")).collect();
+        assert_eq!(json!(newest), older);
     }
+}
+
+#[test]
+fn only_a_request_of_the_install_names_a_newer_version() {
+    let world = world_with_an_old_version(&[]);
+    world.install("one", &["--conda", "old"]);
+    let plan = passed(world.plan("two", &["--conda", "tiny"]));
+    assert_eq!(plan.doc["older"], json!([]));
+    let plan = passed(world.plan("three", &["--conda", "old"]));
+    assert_eq!(plan.doc["older"][0]["newest"], "2.0", "{}", plan.doc);
 }
 
 /// The project built `r-one` and `r-two`, and a new release has another minor version of R.

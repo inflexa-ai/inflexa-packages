@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use rattler_conda_types::version_spec::{EqualityOperator, RangeOperator};
 use rattler_conda_types::{
-    Channel, GenericVirtualPackage, MatchSpec, Matches, PackageName, RepoDataRecord, Subdir,
-    Version, VersionSpec, VersionWithSource,
+    Channel, GenericVirtualPackage, MatchSpec, Matches, PackageName, PackageRecord, RepoDataRecord,
+    Subdir, Version, VersionSpec, VersionWithSource,
 };
 use rattler_networking::LazyClient;
 use rattler_repodata_gateway::{
@@ -25,9 +25,10 @@ use crate::solve::explain::{
     DropLimit, Facts, Kept, MoveExplanation, Relaxed, RootItem, RootSolver, Settled,
     explain_conflict, limit_error, settle, unexplained_conflict,
 };
+use crate::solve::older::is_newer;
 use crate::solve::pypi::versioned_pypi_names;
 use crate::solve::result::{
-    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion, Requirement,
+    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Older, PackageVersion, Requirement,
     RequirementSource, SolveConflict,
 };
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
@@ -73,6 +74,8 @@ pub struct CondaSolveOutput {
     pub records: Vec<RepoDataRecord>,
     pub dropped: Vec<Dropped>,
     pub moved: Vec<Moved>,
+    /// Without their requests.
+    pub older: Vec<Older>,
     #[cfg_attr(
         not(test),
         expect(
@@ -89,6 +92,7 @@ impl CondaSolveOutput {
             records,
             dropped: Vec::new(),
             moved: Vec::new(),
+            older: Vec::new(),
             relaxed_queries: 0,
         }
     }
@@ -183,6 +187,7 @@ pub async fn solve_conda(
     // Tier 1: pin each base version, else prefer the base versions and report each move.
     if let Some((records, moved)) = settle_base(&base_sorted, &unused_sorted, None).await? {
         return Ok(CondaSolveOutput {
+            older: root.older_in(&records),
             records,
             dropped: Vec::new(),
             moved,
@@ -278,6 +283,7 @@ pub async fn solve_conda(
     };
 
     Ok(CondaSolveOutput {
+        older: root.older_in(&records),
         records,
         dropped,
         moved,
@@ -771,6 +777,49 @@ impl<'a> CondaRoot<'a> {
                 && package.sha256.is_none_or(|sha256| taken.insert(sha256))
         };
         self.stored.iter().copied().filter(is_additional).collect()
+    }
+
+    /// The requests without a version whose package in `records` is older than the newest one that the
+    /// solver could take from the channels.
+    fn older_in(&self, records: &[RepoDataRecord]) -> Vec<Older> {
+        let input = self.input;
+        if !input.explains {
+            return Vec::new();
+        }
+        let specs = input.requested.iter();
+        let specs = specs.filter(|spec| matches!(spec.version, None | Some(VersionSpec::Any)));
+        let names: HashSet<&PackageName> = specs.filter_map(|spec| spec.name.as_exact()).collect();
+        let solved: HashMap<&PackageName, &VersionWithSource> = records
+            .iter()
+            .map(|record| (&record.package_record.name, &record.package_record.version))
+            .filter(|(name, _)| names.contains(name))
+            .collect();
+        let mut channels: HashMap<&PackageName, &Option<String>> = HashMap::new();
+        let mut newest: HashMap<&PackageName, &VersionWithSource> = HashMap::new();
+        for record in self.candidates.repodata.iter().flat_map(RepoData::iter) {
+            let PackageRecord { name, version, .. } = &record.package_record;
+            let Some(solved) = solved.get(name) else {
+                continue;
+            };
+            // Strict channel priority: only the first channel with the name counts.
+            let is_of_channel = self.is_candidate(record)
+                && *channels.entry(name).or_insert(&record.channel) == &record.channel;
+            if is_of_channel && is_newer(version, solved) {
+                let newest = newest.entry(name).or_insert(version);
+                *newest = version.max(newest);
+            }
+        }
+        let older = newest.into_iter().map(|(name, newest)| Older {
+            name: name.as_normalized().to_string(),
+            version: solved[name].to_string(),
+            newest: newest.to_string(),
+            environment: input.environment.to_string(),
+            platform: input.subdir.to_string(),
+            request: None,
+        });
+        let mut older: Vec<Older> = older.collect();
+        older.sort_by(|a, b| a.name.cmp(&b.name));
+        older
     }
 
     fn resolve(

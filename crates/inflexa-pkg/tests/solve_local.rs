@@ -4446,6 +4446,8 @@ packages:
         cache_dir: Some(tmp.path().join("cache-marker")),
         installed: inflexa_pkg::solve::InstalledProject::default(),
         solves_for_holders: inflexa_pkg::solve::MAX_SOLVES_FOR_HOLDERS,
+        reports_older_of: None,
+        searches_for_newer: 0,
     })
     .await
     .expect("marker solve must succeed");
@@ -6754,6 +6756,125 @@ async fn a_request_is_named_when_only_the_base_has_the_other_version() {
     );
 }
 
+/// `old` 2.0 solves with the conda packages alone. It brings a version of `fsspec` that the wheel does
+/// not permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_version_that_a_wheel_excludes_has_no_request() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("lib", "2.0", "h0_0", vec![]),
+            ("lib", "1.0", "h0_0", vec![]),
+            ("fsspec", "2022.11.0", "h0_0", vec!["python"]),
+            ("old", "1.0", "h0_0", vec![]),
+            ("old", "2.0", "h0_0", vec!["lib <2", "fsspec"]),
+        ],
+        &[
+            ("fsspec", "2026.9.0", &[]),
+            ("engine", "1.0", &["fsspec>=2026"]),
+        ],
+        &[("python", "3.12.16", "h0_0"), ("lib", "2.0", "h0_0")],
+        &[],
+        |_| {},
+    )
+    .await;
+    for (wheels, request) in [
+        ("", requirement("old", ">=2.0", "project")),
+        ("[pypi-dependencies]\nengine = '*'", Value::Null),
+    ] {
+        let run = project.solve(&format!("[dependencies]\nold = '*'\n{wheels}"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let old = entry(&run.doc, "older", "old");
+        assert_eq!(old["newest"], "2.0");
+        assert_eq!(old["request"], request, "{wheels}");
+        let line = "`old` in `default` (linux-64) has the version 1.0, and the channel has 2.0";
+        let line = if request.is_null() {
+            format!("{line}\n")
+        } else {
+            format!("{line}; request `old >=2.0` for a newer one\n")
+        };
+        assert!(run.stderr.contains(&line), "{}", run.stderr);
+        let packages = conda_versions_in_lock(&project.lock(), "default");
+        assert_eq!(packages["old"], "1.0");
+        assert_eq!(packages["lib"], "2.0");
+    }
+}
+
+/// One project has one request for all platforms, thus one search is sufficient for them.
+#[test]
+fn one_request_for_a_newer_version_is_for_each_platform() {
+    let tmp = TempDir::new().expect("tempdir");
+    let forge = tmp.path().join("conda-forge");
+    let url = file_channel_url(&forge);
+    let names = [
+        "old-10", "old-11", "old-12", "old-13", "old-14", "old-15", "old-16", "old-17", "old-18",
+        "old-19", "old-20",
+    ];
+    let platforms = [("linux-64", "2.0"), ("linux-aarch64", "3.0")];
+    let mut channel = vec![("noarch", vec![])];
+    let (mut env, mut packages) = (String::new(), String::new());
+    for (subdir, newest) in platforms {
+        let row = |name, version, depends| CondaPkgSpec {
+            name,
+            version,
+            build: "h0_0",
+            subdir,
+            depends,
+        };
+        let mut rows = vec![row("lib", "1.0", vec![]), row("lib", "2.0", vec![])];
+        for name in names {
+            rows.extend([row(name, "1.0", vec![]), row(name, newest, vec!["lib <2"])]);
+        }
+        channel.push((subdir, rows));
+        let lib = format!("{url}{subdir}/lib-2.0-h0_0.conda");
+        env.push_str(&format!("      {subdir}:\n      - conda: {lib}\n"));
+        packages.push_str(&format!(
+            "- conda: {lib}\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n"
+        ));
+    }
+    write_conda_channel(&forge, &channel);
+    let path = |name: &str| tmp.path().join(name);
+    fs::write(
+        path("pixi.lock"),
+        format!(
+            "version: 7\nplatforms:\n- name: linux-64\n- name: linux-aarch64\nenvironments:\n  default:\n    channels:\n    - url: {url}\n    packages:\n{env}packages:\n{packages}"
+        ),
+    )
+    .expect("write base lock");
+    fs::write(
+        path("channels.toml"),
+        format!("[default]\nconda_channels = [\"{url}\"]\npypi_indexes = [\"http://127.0.0.1:1/simple\"]\n\n[tools]\nconda_channels = [\"{url}\"]\n"),
+    )
+    .expect("write channels.toml");
+    let requests = names.map(|name| format!("{name} = '*'\n")).concat();
+    fs::write(path("project.toml"), format!("[dependencies]\n{requests}"))
+        .expect("write project.toml");
+    let run = solve_json(
+        &path("pixi.lock"),
+        &path("project.toml"),
+        &path("channels.toml"),
+        &path("project.lock"),
+        &path("cache"),
+    );
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let older = run.doc["older"].as_array().expect("older");
+    assert_eq!(older.len(), 22);
+    for of in older {
+        let platform = text(&of["platform"]);
+        let (_, newest) = platforms
+            .iter()
+            .find(|of| of.0 == platform)
+            .expect("platform");
+        assert_eq!(of["newest"], *newest);
+        let request = if of["name"] == "old-20" {
+            Value::Null
+        } else {
+            requirement(text(&of["name"]), ">=2.0", "project")
+        };
+        assert_eq!(of["request"], request, "{of}");
+    }
+}
+
 /// The query of the channel does not answer with `lib` 3.0, because the request excludes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reason_of_a_drop_has_each_version_of_the_base_one_time() {
@@ -6841,6 +6962,8 @@ impl LocalProject {
             cache_dir: Some(path("cache")),
             installed: inflexa_pkg::solve::InstalledProject::default(),
             solves_for_holders,
+            reports_older_of: None,
+            searches_for_newer: 0,
         })
         .await
         .expect("the limit stops only the explanation");
