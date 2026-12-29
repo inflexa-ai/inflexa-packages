@@ -18,5 +18,5 @@
 
 ## 3. Proof
 
-- [ ] 3.1 V3: the 156 real requests give the same lockfiles as the base branch. If more than 10 % of them have a message, or the median time grows by more than 5 %, ask first.
-- [ ] 3.2 The real `meme` on the two platforms.
+- [x] 3.1 V3: the 156 real requests give the same lockfiles as the base branch. If more than 10 % of them have a message, or the median time grows by more than 5 %, ask first.
+- [x] 3.2 The real `meme` on the two platforms.
