@@ -1,20 +1,20 @@
 ## ADDED Requirements
 
 ### Requirement: `needs-attestation` names each license that is not clear
-`needs-attestation` SHALL hold only `packages`, one entry for each ecosystem, name, version, and `license_sha256`, sorted by these fields. Two archives of one version with different texts SHALL have two entries. An entry SHALL have:
+`needs-attestation` SHALL hold only `packages`, one entry for each ecosystem, name, version, and `license_sha256`, sorted by these fields. An entry SHALL have:
 - `ecosystem`: `conda` or `pypi`
-- `name`, `version`, and `environments`, the sorted names of the environments that get an archive with this text
+- `name` and `version`
 - `license`: the text that the package states, or null
 - `reason`: `limited`, `unknown`, or `not-stated`
 - `detail`: what the check found, as one line
-- `text`: the text that a person reads and attests. With more than one part, each part SHALL be a line `==> <name> <==`, the text, and a line end if the text has none
+- `text`: the text that a person reads and attests. It SHALL have each field and each file that is not open. When a file is there, only these SHALL stay out: the `file X` of R, and an expression in which each term is open or is a `LicenseRef-` with no limit and no addition. With more than one part, each part SHALL be a line `==> <name> <==`, the text, and a line end if the text has none
 - `license_sha256`: the SHA-256 of the UTF-8 bytes of `text`, in lower-case hex
 
-`planned` SHALL also have `license_notes`, the files of clear packages with terms that the check does not know, each with `ecosystem`, `name`, `version`, and `file`.
+`planned`, `locked`, and `activated` SHALL also have `open_not_stated`, each new package that its license files or one field cleared beside another field that is not open or has a license text, one time, with `ecosystem`, `name`, and `version`.
 
 #### Scenario: The digest is the one of the text
 - **WHEN** a caller computes the SHA-256 of `text` of an entry
-- **THEN** it is equal to `license_sha256`, also for an empty text and for a file with bytes that are not UTF-8
+- **THEN** it is equal to `license_sha256`
 
 #### Scenario: The result validates
 - **WHEN** `install plan --json` stops at a license
@@ -31,7 +31,7 @@ Each result SHALL be a JSON object with the fields `schema` (the number `1`) and
 - `load-check` and `elf-audit`: `passed`, `failed`, or `error`
 - `sbom`: `written` or `error`
 - `install plan`: `planned`, `needs-attestation`, `conflict`, or `error`
-- `install build`: `built` or `error`
+- `install build`: `built`, `not-built`, or `error`
 - `install lock`: `locked`, `needs-attestation`, `conflict`, or `error`
 - `install check`: `passed`, `failed`, or `error`
 - `install activate`: `activated` or `error`
