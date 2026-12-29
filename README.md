@@ -14,8 +14,9 @@ This repository is part of [Inflexa](https://github.com/inflexa-ai/inflexa), an 
 - `r-lock.json`: one row for each R package that the catalog builds, with its version, its source, the SHA-256 of its archive, its dependencies, and its published recipe. Only `inflexa-r-recipes lock` writes it.
 - `takedowns.toml`: each package that the catalog and the channel must not have, with the reason and its public files.
 - `corrections.toml`: the build number of each public package that got a correction with the same version, with the reason.
+- `base-licenses.toml`: the review of each package whose stated license is not an open license of SPDX.
 - `python-recipes/`: one recipe for each Python package that has no Linux wheel and no usable conda-forge package.
-- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), the build numbers of the corrections (`check-corrections`), the packages that are taken down (`check-takedowns`), `pixi.lock` rules (`check-lock`), the packages of our channel in `pixi.toml` (`channel-packages`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
+- `crates/inflexa-catalog`: CI and repository tools for the R sources and their lock (`check-r-sources`), the build numbers of the corrections (`check-corrections`), the packages that are taken down (`check-takedowns`), the license of each package (`check-licenses`), `pixi.lock` rules (`check-lock`), the packages of our channel in `pixi.toml` (`channel-packages`), DAG planning (`dag-plan`), archive pre-caching, the source archives of the packages (`fetch-sources`), the license texts of our programs (`license-texts`), and publish-manifest validation (`verify-manifest`).
 - `crates/inflexa-pkg`: static Rust orchestrator binary (`solve`, `fetch`, `materialize`, `extract`, `load-check`, `elf-audit`, `sbom`, `install`).
 - `crates/inflexa-r-recipes`: R-to-conda recipe generator (`inflexa-r-recipes generate`).
 - `warm/`: one script `<package>.py` for each package whose first calls the base catalog image must prove. The script makes the calls of a first analysis, and the image holds the Numba and Matplotlib caches that they make.
@@ -489,6 +490,33 @@ A public file never changes, and only a take-down deletes it ("Take a package do
 When the package gets a new version, delete its row, and its name in `dependents` of each other row: the build number of a new version starts at 0. `check-corrections` stops on a row whose version the catalog does not have. The test suite of a pull request runs the same check.
 
 Do not lower a number that is public, and do not delete its row. The next run of `packages.yml` then stops, because the channel has a higher number. The base image and the lock file of a project keep the build that they have, until a new base image or a new solve replaces it.
+
+### Clear the license of a package
+
+We publish a package only when its license lets us use it commercially and distribute it. `cargo run --locked -p inflexa-catalog -- check-licenses` names each package that has no open license and no review. It reads the metadata of the wheels from PyPI.
+
+1. Read the complete license text in each archive that the command names, and the notices in the source. If the terms do not let us distribute it, the package cannot enter the catalog.
+2. Add a row to `base-licenses.toml`. `license` is a copy of what the command prints, and it is empty when the package states no license. `sha256` has the archives whose text you read. `link` is the text on GitHub or GitLab, in a commit or in the tag of a version such as `v1.0`, and not in a branch. `reason` is a fact from the text:
+
+   ```toml
+   [[reviewed]]
+   ecosystem = "conda"
+   name = "qhull"
+   version = "2020.2"
+   license = "LicenseRef-Qhull"
+   sha256 = [
+     "73f730b1d917a365ebd7725c991d528163447d0fe191eaaca74d4864d44cd021",
+     "ef812adb07d76a8b345cb78d4094c5fe035a1871cb90a070ac5c1cb0c83c38f5",
+   ]
+   link = "https://github.com/qhull/qhull/blob/2020.2/COPYING.txt"
+   reason = "\"It may be freely copied, modified, and redistributed\" when the notices and this text stay with it."
+   ```
+
+3. The approval of the pull request is the clearance.
+
+A new R package has no archive before its publication, and the pull request that adds it has no recipe. The command then prints `not checked`. Run `inflexa-r-recipes generate`, as in `packages.yml`, and give its folder with `--recipes-dir`. If the command names the package, add the row without `sha256`. The version and the stated license are sufficient for the plan of `packages.yml`. Add the digests in the pull request that brings the package into `pixi.lock`. The command prints them.
+
+A new version or a new build needs a new review: read the text again before you change the row. When a package states an open license, the command reads no more. It does not see a changed text of such a package, or data of another project in a package.
 
 ### Take a package down
 

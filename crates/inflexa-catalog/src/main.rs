@@ -26,6 +26,7 @@ use inflexa_catalog::image_sources::fetch_recipe_sources;
 use inflexa_catalog::license_texts::{
     CRATES_IO, LicenseTextsInput, Program, installed_rust, license_texts,
 };
+use inflexa_catalog::licenses::{BaseLicenses, stated_in_recipes};
 use inflexa_catalog::lock::{
     R2_CHANNEL_URL, gate_requirements, verify_lock_file, write_lock_channel,
 };
@@ -44,6 +45,7 @@ use inflexa_catalog::repodata::{
 use inflexa_catalog::sources::{DEFAULT_FETCH_SOURCES_OPTS, fetch_sources, pair_sources};
 use inflexa_catalog::takedowns::{MAX_KEYS_BYTES, Takedowns, compare_indexes};
 use inflexa_catalog::{CatalogError, Result, read_file_bounded};
+use inflexa_pkg::sbom::stated_licenses;
 
 fn main() -> ExitCode {
     match run(env::args().skip(1)) {
@@ -92,6 +94,19 @@ struct CheckRSourcesArgs {
 /// The command works on the files of the repository, in the current directory.
 #[derive(Parser)]
 struct RepositoryArgs {}
+
+/// Stop when a package of the lock or a recipe has no open license and no review
+#[derive(Parser)]
+struct CheckLicensesArgs {
+    #[arg(long, default_value = "pixi.lock")]
+    lock: PathBuf,
+    #[arg(long, default_value = "r-lock.json")]
+    r_lock: PathBuf,
+    #[arg(long, default_value = "python-recipes")]
+    recipes_dir: PathBuf,
+    #[arg(long, default_value = "base-licenses.toml")]
+    licenses: PathBuf,
+}
 
 #[derive(Parser)]
 struct TakedownFilesArgs {
@@ -601,6 +616,23 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<()> {
             let lock = inflexa_pkg::lockfile::read_lockfile(Path::new("pixi.lock"))?;
             Takedowns::read(path)?.check(&r_lock, Path::new("python-recipes"), &lock)?;
             println!("takedowns valid: {path:?}");
+            Ok(())
+        }
+        "check-licenses" => {
+            let Some(a) = parse_sub_args::<CheckLicensesArgs>(&cmd, args.collect())? else {
+                return Ok(());
+            };
+            let r_lock = RLock::read(&a.r_lock)?;
+            let mut packages = stated_in_recipes(&a.recipes_dir)?;
+            let lock = inflexa_pkg::lockfile::read_lockfile(&a.lock)?;
+            packages.extend(run_async(async { Ok(stated_licenses(&lock).await?) })?);
+            for package in BaseLicenses::read(&a.licenses)?.check(&packages, &r_lock)? {
+                println!(
+                    "not checked: {package} is only in {:?}. Give its recipe with --recipes-dir",
+                    a.r_lock
+                );
+            }
+            println!("licenses valid: {} archives and recipes", packages.len());
             Ok(())
         }
         "takedown-files" => {
@@ -1222,6 +1254,7 @@ Usage:
   inflexa-catalog check-r-sources [--path r-sources.toml] [--lock r-lock.json]
   inflexa-catalog check-corrections
   inflexa-catalog check-takedowns
+  inflexa-catalog check-licenses [--lock <path>] [--r-lock <path>] [--recipes-dir <dir>] [--licenses <path>]
   inflexa-catalog takedown-files [--takedowns takedowns.toml] [--prefix <prefix>] [--index-dir <dir> --bucket-keys <path>]
   inflexa-catalog takedown-compare [--takedowns takedowns.toml] --before <dir> --after <dir>
   inflexa-catalog takedown-search [--takedowns takedowns.toml] --bucket-keys <path>

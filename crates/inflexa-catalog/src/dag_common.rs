@@ -97,6 +97,7 @@ pub struct ParsedRecipeHeader {
     pub build_number: u64,
     pub deps: BTreeSet<String>,
     pub run_constraints: Vec<String>,
+    pub license: Option<String>,
     pub context: BTreeMap<String, String>,
 }
 
@@ -233,6 +234,18 @@ pub fn parse_recipe_header(
         &context,
     );
 
+    let license = match doc_map.get("about").and_then(|about| about.get("license")) {
+        None | Some(yaml_serde::Value::Null) => None,
+        Some(yaml_serde::Value::String(license)) if !license.contains("${{") => {
+            Some(license.clone())
+        }
+        Some(_) => {
+            return Err(CatalogError::Dag(format!(
+                "recipe {source_label} has a license that is not a plain text"
+            )));
+        }
+    };
+
     Ok(ParsedRecipeHeader {
         name,
         version,
@@ -241,6 +254,7 @@ pub fn parse_recipe_header(
         build_number,
         deps,
         run_constraints,
+        license,
         context,
     })
 }

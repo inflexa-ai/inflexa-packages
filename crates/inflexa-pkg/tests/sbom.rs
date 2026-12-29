@@ -785,8 +785,8 @@ async fn scenario_non_404_corrupt_mismatched_and_oversize_pypi_responses_fail_wi
         (500, "text/plain", b"internal server error".to_vec()),
     );
     routes.insert(
-        "/pypi/sdist500/1.0.0/json".to_string(),
-        (500, "text/plain", b"upstream error".to_vec()),
+        "/pypi/sdist403/1.0.0/json".to_string(),
+        (403, "text/plain", b"refused".to_vec()),
     );
     routes.insert(
         "/pypi/badjson/1.0.0/json".to_string(),
@@ -855,7 +855,7 @@ async fn scenario_non_404_corrupt_mismatched_and_oversize_pypi_responses_fail_wi
 
     let cases = [
         ("http500", "http500-1.0.0-py3-none-any.whl", "500"),
-        ("sdist500", "sdist500-1.0.0.tar.gz", "500"),
+        ("sdist403", "sdist403-1.0.0.tar.gz", "403"),
         (
             "badjson",
             "badjson-1.0.0.tar.gz",

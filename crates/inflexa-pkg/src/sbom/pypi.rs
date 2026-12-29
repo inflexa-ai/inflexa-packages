@@ -13,6 +13,7 @@ use crate::error::{
     PkgError, Result, canonical_dir, format_error_chain, read_bytes_bounded, sanitize_single_line,
 };
 use crate::lockfile::wheel_cache_dir_name;
+use crate::retry::{Retry, Transient};
 use crate::sbom::license::{PypiLicenseMetadata, resolve_pypi_license};
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
 
@@ -84,8 +85,18 @@ pub(crate) fn index_origin_from_url(url: &Url) -> Option<String> {
     Some(origin)
 }
 
+/// What gives the metadata when the index has none of the file itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    /// The release. Another file of the release can state another license.
+    Release,
+    Nothing,
+}
+
+/// The result has no entry for a file whose metadata the index does not have.
 pub(crate) async fn fetch_pypi_licenses(
     queries: &[PypiArtifactQuery],
+    fallback: Fallback,
 ) -> Result<BTreeMap<String, PypiLicenseMetadata>> {
     if queries.is_empty() {
         return Ok(BTreeMap::new());
@@ -179,8 +190,10 @@ pub(crate) async fn fetch_pypi_licenses(
                 canonical_location,
                 key,
             } => {
-                unique_json_keys.insert(key.clone());
-                fallback_links.push((canonical_location, key));
+                if fallback == Fallback::Release {
+                    unique_json_keys.insert(key.clone());
+                    fallback_links.push((canonical_location, key));
+                }
             }
         }
     }
@@ -231,17 +244,17 @@ pub(crate) async fn fetch_pypi_licenses(
                                                 detail,
                                             },
                                         )?;
-                                        PypiLicenseMetadata {
+                                        Some(PypiLicenseMetadata {
                                             license_expression: info.license_expression,
                                             license: info.license,
                                             classifiers: info.classifiers.unwrap_or_default(),
                                             license_files: Vec::new(),
-                                        }
+                                        })
                                     }
-                                    None => PypiLicenseMetadata::default(),
+                                    None => None,
                                 }
                             }
-                            None => PypiLicenseMetadata::default(),
+                            None => None,
                         };
                     Ok((key, metadata))
                 }
@@ -255,8 +268,9 @@ pub(crate) async fn fetch_pypi_licenses(
         }
 
         for (canonical_location, key) in fallback_links {
-            let metadata = json_by_key.get(&key).cloned().unwrap_or_default();
-            resolved.insert(canonical_location, metadata);
+            if let Some(Some(metadata)) = json_by_key.get(&key) {
+                resolved.insert(canonical_location, metadata.clone());
+            }
         }
     }
 
@@ -630,57 +644,73 @@ fn build_pypi_json_url(origin: &str, name: &str, version: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// The body of the answer, or `None` for 404.
 async fn fetch_bounded_opt_404(
     client: &reqwest::Client,
     url: &Url,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
-    let target = redact_url_for_error(url);
-    let mut response = client.get(url.clone()).send().await.map_err(|err| {
-        let clean_err = err.without_url();
-        PkgError::Network {
-            target: target.clone(),
-            detail: format_error_chain(&clean_err),
+    let network = |detail| PkgError::Network {
+        target: redact_url_for_error(url),
+        detail,
+    };
+    let mut retry = Retry::default();
+    loop {
+        match try_fetch_bounded(client, url, max_bytes).await {
+            Ok(body) => return Ok(body),
+            Err(Failure::Final(detail)) => return Err(network(detail)),
+            Err(Failure::Transient(transient)) => {
+                let waited = retry.wait(*transient).await;
+                waited.map_err(|gave_up| network(gave_up.to_string()))?;
+            }
         }
-    })?;
+    }
+}
 
+enum Failure {
+    Transient(Box<Transient>),
+    Final(String),
+}
+
+async fn try_fetch_bounded(
+    client: &reqwest::Client,
+    url: &Url,
+    max_bytes: usize,
+) -> std::result::Result<Option<Vec<u8>>, Failure> {
+    let failed = |err: reqwest::Error| match Transient::of_error(&err) {
+        Some(transient) => Failure::Transient(Box::new(transient)),
+        None => Failure::Final(format_error_chain(&err.without_url())),
+    };
+    let too_large = || {
+        Failure::Final(format!(
+            "metadata response exceeds maximum size of {max_bytes} bytes"
+        ))
+    };
+    let mut response = client.get(url.clone()).send().await.map_err(failed)?;
     let status = response.status();
     if status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(PkgError::Network {
-            target,
-            detail: format!("unexpected HTTP status {status}"),
+        return Err(match Transient::of_response(&response) {
+            Some(transient) => Failure::Transient(Box::new(transient)),
+            None => Failure::Final(format!("unexpected HTTP status {status}")),
         });
     }
-
-    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if let Some(len) = response.content_length()
-        && len > max_u64
-    {
-        return Err(PkgError::Network {
-            target,
-            detail: format!("metadata response exceeds maximum size of {max_bytes} bytes"),
-        });
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if response.content_length().is_some_and(|len| len > limit) {
+        return Err(too_large());
     }
-
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        let clean_err = err.without_url();
-        PkgError::Network {
-            target: target.clone(),
-            detail: format_error_chain(&clean_err),
-        }
-    })? {
+    loop {
+        let chunk = response.chunk().await;
+        let chunk = chunk.map_err(|err| failed(err.with_url(response.url().clone())))?;
+        let Some(chunk) = chunk else {
+            return Ok(Some(body));
+        };
         if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(PkgError::Network {
-                target,
-                detail: format!("metadata response exceeds maximum size of {max_bytes} bytes"),
-            });
+            return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
-
-    Ok(Some(body))
 }

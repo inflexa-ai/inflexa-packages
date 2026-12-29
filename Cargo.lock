@@ -2494,6 +2494,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "spdx",
  "tar",
  "tempfile",
  "tokio",

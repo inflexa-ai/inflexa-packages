@@ -54,6 +54,9 @@ jobs:
       - name: Check tools environment contains no R packages
         run: cargo run --locked -p inflexa-catalog -- check-lock --path pixi.lock
 
+      - name: Check that each package has an open license or a review
+        run: cargo run --locked -p inflexa-catalog -- check-licenses
+
   lockfile:
     name: Check multi-arch pixi.lock freshness
     runs-on: ubuntu-latest
