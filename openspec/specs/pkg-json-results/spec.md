@@ -25,7 +25,7 @@ Each result SHALL be a JSON object with the fields `schema` (the number `1`) and
 - `load-check` and `elf-audit`: `passed`, `failed`, or `error`
 - `sbom`: `written` or `error`
 - `install plan`: `planned`, `conflict`, or `error`
-- `install build`: `built` or `error`
+- `install build`: `built`, `not-built`, or `error`
 - `install lock`: `locked`, `conflict`, or `error`
 - `install check`: `passed`, `failed`, or `error`
 - `install activate`: `activated` or `error`
@@ -142,10 +142,14 @@ The `fetch` result with the outcome `fetched` SHALL hold `out` (the path of the 
 - **THEN** `outcome` is `fetched`, `archives` is `2`, `bytes` is the sum of the file sizes, and the document validates against `fetch --json-schema`
 
 ### Requirement: `install` results
-`planned` SHALL have the number of the next generation, `requests` (see its requirement), and the packages to build, each with its name and version. `built` SHALL have the file names of the archives. `locked` SHALL have the environments, each with the count and the bytes of its archives in `custom-pkgs/`, and the `moved` and `dropped` lists of `solve`. `passed` of `install check` SHALL have the packages that the check loaded in each environment, the reports of `load-check`, `content`, the sha256 of the new generation, and `warnings`, the dependencies and the side parts that did not load, each with its environment, its packages, its target, its cause, and `side_part`. `side_part` SHALL be true when the target is a side part of a package that must load. `failed` SHALL be the one of `load-check`, over all environments. `activated` SHALL have the number and the path of the generation, the `warnings` of `passed`, `removed`, the requests that left with their packages that stay, `left`, the other packages that left, and `changed`, the packages with another version, archive, or source. `conflict` SHALL be the one of `solve`. The steps of `install` SHALL have one JSON Schema.
+`planned` SHALL have the number of the next generation, `requests` (see its requirement), and the packages to build, each with its name and version. `planned` and `activated` SHALL have `repairs`, the repairs that the recipes of the install took, each one as the value of `--repair`. `built` SHALL have the file names of the archives. `not-built` SHALL have `failures`, one for each failed round of this install with the package, its version, the kind and the name of the cause, and the count of its builds, the last one at the end. It SHALL also have `candidates`, each possible repair as the value of `--repair`, `repair`, the one of them that `plan --after` takes, or null, `repairs`, the ones of this round that the active generation does not have, and `message`, the text of stderr. `locked` SHALL have the environments, each with the count and the bytes of its archives in `custom-pkgs/`, and the `moved` and `dropped` lists of `solve`. `passed` of `install check` SHALL have the packages that the check loaded in each environment, the reports of `load-check`, `content`, the sha256 of the new generation, and `warnings`, the dependencies and the side parts that did not load, each with its environment, its packages, its target, its cause, and `side_part`. `side_part` SHALL be true when the target is a side part of a package that must load. `failed` SHALL be the one of `load-check`, over all environments. `activated` SHALL have the number and the path of the generation, the `warnings` of `passed`, `removed`, the requests that left with their packages that stay, `left`, the other packages that left, and `changed`, the packages with another version, archive, or source. `conflict` SHALL be the one of `solve`. When `plan --after` ends with a conflict, its `reason` SHALL start with the failed build and the repair, before the derivation of the solver. The steps of `install` SHALL have one JSON Schema.
 
 #### Scenario: Each step validates
 - **WHEN** a test runs each step of an install with `--json`, and `plan` also with a conflict
+- **THEN** each document validates against the schema of `install`
+
+#### Scenario: A failed build validates
+- **WHEN** a build fails with one possible repair, with two, and with none
 - **THEN** each document validates against the schema of `install`
 
 ### Requirement: The JSON Schema states the limit of `pin`
