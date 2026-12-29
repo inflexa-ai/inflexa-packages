@@ -16,7 +16,9 @@ use crate::extract::sha256_hex;
 use crate::fetch::pypi_file_name;
 use crate::lockfile::pypi_sha256;
 use crate::project::{ProjectFile, Section};
-use crate::solve::{InstalledEnv, build_target_environment, nullable, pypi_names};
+use crate::solve::{
+    InstalledEnv, build_target_environment, nullable, pypi_names, python_providers,
+};
 
 /// A package of one environment in one generation.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -203,11 +205,20 @@ impl Packages {
                 }
             }));
         }
-        let mut by_key = HashMap::new();
-        for (index, package) in all.iter().enumerate() {
-            for key in &package.gives {
-                by_key.insert(key.clone(), index);
-            }
+        let own = all.iter().enumerate();
+        let mut by_key: HashMap<Key, usize> = own
+            .map(|(index, package)| (package.gives[0].clone(), index))
+            .collect();
+        for (name, (record, _)) in python_providers(&environment.conda) {
+            let conda = (
+                section,
+                record.package_record.name.as_normalized().to_string(),
+            );
+            let index = by_key[&conda];
+            // A wheel is the package of its name, also beside a conda package that gives it.
+            by_key
+                .entry((Section::Pypi, name.to_string()))
+                .or_insert(index);
         }
         Ok(Self { all, by_key })
     }
@@ -216,11 +227,17 @@ impl Packages {
         self.by_key.get(key).map(|index| &self.all[*index])
     }
 
+    /// The names of `package`, without the ones that another package of the environment gives.
+    fn given_by<'a>(&self, package: &'a Package) -> impl Iterator<Item = &'a Key> {
+        let keys = package.gives.iter();
+        keys.filter(|key| self.get(key).is_some_and(|of| std::ptr::eq(of, package)))
+    }
+
     /// The package that has the place of `package`, which is in `old`. Two conda packages can give one
     /// PyPI name (`matplotlib` and `matplotlib-base`), thus one that `old` has too is no successor.
     fn successor(&self, old: &Self, package: &Package) -> Option<&Package> {
         let own = |of: &Package| of.gives[0].clone();
-        let found = package.gives.iter().find_map(|key| self.get(key))?;
+        let found = old.given_by(package).find_map(|key| self.get(key))?;
         let was_there = |key: &Key| old.get(key).is_some_and(|of| own(of) == *key);
         (own(found) == own(package) || !was_there(&own(found))).then_some(found)
     }
@@ -236,7 +253,7 @@ impl Packages {
         let mut found = HashSet::new();
         let mut next = vec![package];
         while let Some(package) = next.pop() {
-            for key in &package.gives {
+            for key in self.given_by(package) {
                 if found.insert(key) {
                     next.extend(needing.get(key).into_iter().flatten());
                 }
@@ -299,7 +316,11 @@ pub(super) fn changes(dir: &InstallDir, plan: &Plan) -> Result<Changes> {
             let old = old.get(environment)?;
             new.successor(old, old.get(&key)?)
         };
-        let package = new.get(&key).or_else(successor);
+        let package = match place.section {
+            Section::Conda | Section::Tool => new.get(&key).or_else(successor),
+            // Its conda name has no part in the request, and `get` finds each provider.
+            Section::Pypi => new.get(&key),
+        };
         let archives = generation.join(CUSTOM_PKGS_DIR).join(environment);
         let needing = package.map(|package| new.needing(package));
         let needed_by: BTreeSet<String> = requests

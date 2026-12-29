@@ -8495,6 +8495,112 @@ fn the_text_names_the_new_package_when_its_name_is_another_one() {
 }
 
 #[test]
+fn scenario_two_conda_packages_give_the_removed_pypi_package() {
+    let of = |name: &str, version: &str| pkg(name, version).pypi_name("demo");
+    let mut packages = base();
+    packages.push(python());
+    for (first, second) in [("1.0", "2.0"), ("2.0", "1.0")] {
+        let forge = [of("demo", first), of("demo-base", second)];
+        let (world, _) = world_with_index(&packages, &forge);
+        // Only a solver that takes `demo` of conda accepts this request.
+        let request = format!("demo =={first}");
+        let requests = [
+            "--conda",
+            "demo",
+            "--conda",
+            "demo-base",
+            "--pypi",
+            &request,
+        ];
+        world.install("one", &requests);
+        let run = activated(&world, "two", &["--remove", "pypi:demo"]);
+        let package = &run.doc["removed"][0]["package"];
+        assert_eq!(
+            (&package["name"], &package["version"]),
+            (&json!("demo"), &json!(first))
+        );
+    }
+}
+
+#[test]
+fn a_package_that_is_not_the_provider_is_not_needed_by_the_wheel() {
+    let mut packages = base();
+    packages.push(python());
+    let forge = [
+        pkg("demo", "1.0").pypi_name("demo"),
+        pkg("demo-base", "2.0").pypi_name("demo"),
+        pkg("more", "1.0").depends(&["demo-base"]),
+    ];
+    let (world, routes) = world_with_index(&packages, &forge);
+    publish_wheels(&routes, "needs", &["1.0"], &["demo"]);
+    let requests = [
+        "--conda",
+        "demo",
+        "--conda",
+        "demo-base",
+        "--conda",
+        "more",
+        "--pypi",
+        "needs",
+    ];
+    world.install("one", &requests);
+    let run = activated(&world, "two", &["--remove", "demo-base"]);
+    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["conda:more"]));
+    let run = activated(&world, "three", &["--remove", "conda:demo"]);
+    let package = &run.doc["removed"][0]["package"];
+    assert_eq!(package, &Value::Null, "{}", run.doc);
+}
+
+/// The solver takes the wheel, because `9e` is no version of a Python package.
+#[test]
+fn scenario_a_conda_package_without_a_python_version_is_not_the_pypi_package() {
+    let mut packages = base();
+    packages.push(python());
+    let conda = pkg("demo", "9e").pypi_name("demo");
+    let (world, routes) = world_with_index(&packages, &[conda]);
+    publish_wheels(&routes, "demo", &["1.0"], &[]);
+    world.install("one", &["--conda", "demo", "--pypi", "demo"]);
+    let run = activated(&world, "two", &["--remove", "pypi:demo"]);
+    assert_eq!(run.doc["removed"][0]["package"], Value::Null);
+    assert_eq!(run.doc["left"], json!([]));
+}
+
+/// `demo` 1.0 was the PyPI package, and the new version of it is no version of a Python package.
+#[test]
+fn a_conda_package_that_stops_to_be_the_pypi_package_is_not_the_successor() {
+    let mut packages = base();
+    packages.push(python());
+    let forge = ["1.0", "9e"].map(|version| pkg("demo", version).pypi_name("demo"));
+    let (world, _) = world_with_index(&packages, &forge);
+    world.install("one", &["--conda", "demo <2", "--pypi", "demo"]);
+    let requests = ["--remove", "pypi:demo", "--conda", "demo >2"];
+    let run = activated(&world, "two", &requests);
+    assert_eq!(run.doc["removed"][0]["section"], "pypi");
+    assert_eq!(run.doc["removed"][0]["package"], Value::Null, "{}", run.doc);
+}
+
+/// `demo` was the provider, thus the wheel is not the successor of `demo-base`.
+#[test]
+fn only_the_provider_changes_to_the_wheel() {
+    let mut packages = base();
+    packages.push(python());
+    let forge = ["demo", "demo-base"].map(|name| pkg(name, "1.0").pypi_name("demo"));
+    let (world, routes) = world_with_index(&packages, &forge);
+    publish_wheels(&routes, "demo", &["3.0"], &[]);
+    world.install("one", &["--conda", "demo", "--conda", "demo-base"]);
+    let removals = ["--remove", "conda:demo", "--remove", "demo-base"];
+    let run = activated(
+        &world,
+        "two",
+        &[&removals[..], &["--pypi", "demo"]].concat(),
+    );
+    let changed = &run.doc["changed"];
+    assert_eq!(changed.as_array().map(Vec::len), Some(1), "{changed}");
+    assert_eq!(changed[0]["from"]["name"], "demo");
+    assert_eq!(changed[0]["to"]["version"], "3.0");
+}
+
+#[test]
 fn another_commit_with_the_same_version_is_a_change() {
     let (world, _) = project_with_a_commit(&[]);
     world.builds(
