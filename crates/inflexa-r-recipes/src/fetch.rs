@@ -11,6 +11,7 @@ use inflexa_catalog::dag_common::GIT_LOW_SPEED;
 use inflexa_catalog::r_lock::{PUBLISHED_SUBDIRS, published_channel_url};
 use inflexa_pkg::bounded::{Bounded, Budget, PastLimit, TarRefusal, refuse_records};
 use inflexa_pkg::repodata::records_of;
+use inflexa_pkg::retry::{Retry, Transient};
 use rattler_conda_types::{Channel, RepoDataRecord, Subdir, Version};
 use rattler_digest::{Md5, Sha256};
 use reqwest::StatusCode;
@@ -72,6 +73,18 @@ pub enum FetchError {
 }
 
 pub type FetchResult<T> = Result<T, FetchError>;
+
+enum Failure {
+    /// Another attempt can correct it.
+    Transient(Box<Transient>),
+    Final(FetchError),
+}
+
+impl From<FetchError> for Failure {
+    fn from(error: FetchError) -> Self {
+        Self::Final(error)
+    }
+}
 
 impl From<PastLimit> for FetchError {
     fn from(past: PastLimit) -> Self {
@@ -207,6 +220,19 @@ fn check_status(url: &Url, status: StatusCode) -> FetchResult<()> {
     }
 }
 
+/// The server of the response decides, also after a redirect.
+fn check_response(response: &reqwest::Response) -> Result<(), Failure> {
+    let Err(error) = check_status(response.url(), response.status()) else {
+        return Ok(());
+    };
+    // The limit of the GitHub API is for one hour, and its error names the token.
+    let is_api_limit = matches!(error, FetchError::Api(_));
+    match Transient::of_response(response).filter(|_| !is_api_limit) {
+        Some(transient) => Err(Failure::Transient(Box::new(transient))),
+        None => Err(error.into()),
+    }
+}
+
 const GITHUB_RAW: &str = "application/vnd.github.raw";
 
 impl HttpFetch {
@@ -227,16 +253,41 @@ impl HttpFetch {
         })
     }
 
-    /// Send a GET and give each chunk of the body to `sink`, through a
-    /// `Budget`: the one read of an HTTP body.
-    async fn each_chunk(
+    /// Send a GET, and write the body to the output of `open`. Each attempt
+    /// opens it again, thus it has no part of a lost one.
+    async fn fetch_to<W: Write + Send>(
         &self,
         url: &Url,
         max_bytes: usize,
         accept: Option<&str>,
-        mut sink: impl FnMut(&[u8]) -> FetchResult<()>,
-    ) -> FetchResult<()> {
-        let transport = |err: reqwest::Error| FetchError::Transport(err.without_url().to_string());
+        open: impl Fn() -> io::Result<W> + Send + Sync,
+    ) -> FetchResult<W> {
+        let mut retry = Retry::default();
+        loop {
+            let mut out = open().map_err(from_io)?;
+            match self.try_fetch_to(url, max_bytes, accept, &mut out).await {
+                Ok(()) => return Ok(out),
+                Err(Failure::Final(error)) => return Err(error),
+                Err(Failure::Transient(transient)) => {
+                    let gave_up = retry.wait(*transient).await;
+                    gave_up.map_err(|err| FetchError::Transport(err.to_string()))?;
+                }
+            }
+        }
+    }
+
+    /// One attempt, through a `Budget`: the one read of an HTTP body.
+    async fn try_fetch_to<W: Write + Send>(
+        &self,
+        url: &Url,
+        max_bytes: usize,
+        accept: Option<&str>,
+        out: &mut W,
+    ) -> Result<(), Failure> {
+        let transport = |err: reqwest::Error| match Transient::of_error(&err) {
+            Some(transient) => Failure::Transient(Box::new(transient)),
+            None => FetchError::Transport(err.without_url().to_string()).into(),
+        };
         let mut request = self.client.get(url.clone());
         if let Some(accept) = accept {
             request = request.header(reqwest::header::ACCEPT, accept);
@@ -247,18 +298,22 @@ impl HttpFetch {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
         let mut response = request.send().await.map_err(transport)?;
-        check_status(url, response.status())?;
+        check_response(&response)?;
         if let Some(len) = response.content_length()
             && len > max_bytes as u64
         {
-            return Err(FetchError::TooLarge { max_bytes });
+            return Err(FetchError::TooLarge { max_bytes }.into());
         }
         let mut budget = Budget::new(max_bytes);
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            budget.spend(chunk.len())?;
-            sink(&chunk)?;
+        loop {
+            let chunk = response.chunk().await;
+            let chunk = chunk.map_err(|err| transport(err.with_url(response.url().clone())))?;
+            let Some(chunk) = chunk else {
+                return Ok(());
+            };
+            budget.spend(chunk.len()).map_err(FetchError::from)?;
+            out.write_all(&chunk).map_err(from_io)?;
         }
-        Ok(())
     }
 
     async fn get_with(
@@ -270,13 +325,8 @@ impl HttpFetch {
         if url.scheme() == "file" {
             return read_file_bounded(url, max_bytes);
         }
-        let mut body = Vec::new();
-        self.each_chunk(url, max_bytes, accept, |chunk| {
-            body.extend_from_slice(chunk);
-            Ok(())
-        })
-        .await?;
-        Ok(body)
+        self.fetch_to(url, max_bytes, accept, || Ok(Vec::new()))
+            .await
     }
 
     async fn github_file(
@@ -303,13 +353,10 @@ impl Fetch for HttpFetch {
     }
 
     async fn download(&self, url: &Url, max_bytes: usize, dest: &Path) -> FetchResult<()> {
-        let io = |err: io::Error| FetchError::Io(err.to_string());
-        let mut file = File::create(dest).map_err(io)?;
-        self.each_chunk(url, max_bytes, None, |chunk| {
-            file.write_all(chunk).map_err(io)
-        })
-        .await?;
-        file.sync_all().map_err(io)
+        let file = self
+            .fetch_to(url, max_bytes, None, || File::create(dest))
+            .await?;
+        file.sync_all().map_err(from_io)
     }
 
     async fn description(&self, origin: &Origin) -> FetchResult<Vec<u8>> {
@@ -748,6 +795,8 @@ impl ChannelVersions {
 mod tests {
     use std::str::FromStr;
 
+    use reqwest::ResponseBuilderExt;
+
     use super::*;
 
     fn repodata(name: &str, version: &str) -> String {
@@ -783,6 +832,27 @@ mod tests {
             assert!(err.to_string().contains("`GITHUB_TOKEN`"), "{err}");
             let err = check_status(&other, status).expect_err("a refusal");
             assert!(!err.to_string().contains("GITHUB_TOKEN"), "{err}");
+        }
+    }
+
+    /// Spec: "The GitHub API at its limit".
+    #[test]
+    fn the_limit_of_the_github_api_gets_no_other_attempt() {
+        let github = "https://api.github.com/repos/o/r";
+        let other = "https://packages.example.test/x";
+        for (url, status, is_transient) in [
+            (github, StatusCode::FORBIDDEN, false),
+            (github, StatusCode::TOO_MANY_REQUESTS, false),
+            (github, StatusCode::SERVICE_UNAVAILABLE, true),
+            (other, StatusCode::TOO_MANY_REQUESTS, true),
+            (other, StatusCode::FORBIDDEN, false),
+        ] {
+            let url = Url::parse(url).expect("a test URL");
+            let response = http::Response::builder().status(status).url(url.clone());
+            let response = response.body("").expect("a response").into();
+            let failure = check_response(&response).expect_err("a refusal");
+            let found = matches!(failure, Failure::Transient(_));
+            assert_eq!(found, is_transient, "{url} {status}");
         }
     }
 
