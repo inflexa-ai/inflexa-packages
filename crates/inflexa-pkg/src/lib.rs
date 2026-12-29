@@ -8,6 +8,7 @@ pub mod exceptions;
 pub mod extract;
 pub mod fetch;
 pub mod install;
+pub mod licenses;
 pub mod load_check;
 pub mod lockfile;
 pub mod materialize;
