@@ -2,11 +2,14 @@ use std::path::{Component, Path, PathBuf};
 
 use rattler_conda_types::{RepoDataRecord, Subdir};
 use rattler_digest::Sha256Hash;
-use rattler_lock::{CondaPackageData, LockFile, PypiPackageData, UrlOrPath};
+use rattler_lock::{
+    CondaPackageData, LockFile, LockFileBuilder, PlatformData, PypiPackageData, UrlOrPath,
+};
 use url::Url;
 use uv_platform_tags::{Arch, Os, Platform as UvPlatform, Tags, TagsOptions};
 
 use crate::error::{PkgError, Result, read_file_bounded};
+use crate::solve::Ecosystem;
 
 pub const MAX_LOCK_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const DEFAULT_GLIBC_VERSION: (u16, u16) = (2, 28);
@@ -16,6 +19,49 @@ pub struct EnvPlatformRecords {
     pub conda: Vec<RepoDataRecord>,
     pub pypi: Vec<PypiPackageData>,
     pub virtual_packages: Vec<String>,
+}
+
+/// The text of `lock` without the packages that `is_left` names.
+pub(crate) fn without_packages(
+    lock: &LockFile,
+    is_left: impl Fn(Ecosystem, &str) -> bool,
+) -> Result<String> {
+    let failed = |err: rattler_lock::ParseCondaLockError| PkgError::Lock(err.to_string());
+    let platforms = lock.platforms().map(|of| PlatformData {
+        name: of.name().clone(),
+        subdir: of.subdir(),
+        virtual_packages: of.virtual_packages().to_vec(),
+    });
+    let mut builder = LockFileBuilder::new()
+        .with_platforms(platforms.collect())
+        .map_err(failed)?;
+    for (name, environment) in lock.environments() {
+        builder.set_channels(name, environment.channels().to_vec());
+        if let Some(indexes) = environment.pypi_indexes() {
+            builder.set_pypi_indexes(name, indexes.clone());
+        }
+        for (platform, packages) in environment.packages_by_platform() {
+            let platform = platform.name().as_str();
+            builder
+                .add_environment_platform(name, platform)
+                .map_err(failed)?;
+            for package in packages {
+                let is_conda = package.as_conda().is_some();
+                let ecosystem = if is_conda {
+                    Ecosystem::Conda
+                } else {
+                    Ecosystem::Pypi
+                };
+                if !is_left(ecosystem, package.name()) {
+                    builder
+                        .add_package(name, platform, package.clone())
+                        .map_err(failed)?;
+                }
+            }
+        }
+    }
+    let text = builder.finish().render_to_string();
+    text.map_err(|err| PkgError::Lock(err.to_string()))
 }
 
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {

@@ -15,7 +15,7 @@ use tokio::process::Command;
 use super::build::{BuildInput, RECIPES_DIR, RecipeInput};
 use super::channels::{Installed, is_own, planned_packages, versions_of, write_build_channels};
 use super::failure::{After, Knowledge, OfRecipe};
-use super::licenses::{LicenseCheck, NamedPackage, named};
+use super::licenses::{Checked, LeftOut, LicenseCheck, NamedPackage, named, warnings_of};
 use super::sources::{self, Recipe, Requirements, Sources};
 use super::{
     InstallDir, MovedForBuild, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Root, Source,
@@ -152,6 +152,9 @@ pub struct PlanSummary {
     /// The new packages whose license files or one of whose fields say that they are open, and another field
     /// does not. The check does not understand each word of a file.
     pub open_not_stated: Vec<NamedPackage>,
+    /// The packages that a named environment does not get, because no request needs them and a license
+    /// is not clear.
+    pub left_out: Vec<LeftOut>,
 }
 
 impl Report for PlanSummary {
@@ -174,6 +177,7 @@ impl Report for PlanSummary {
             out.push_str(&format!("  repair {repair}\n"));
         }
         out.push_str(&named(&self.open_not_stated));
+        out.push_str(&warnings_of(&self.left_out));
         out
     }
 }
@@ -221,6 +225,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         removed: project.remove(environment, &requests.remove)?,
         older: Vec::new(),
         open_not_stated: Vec::new(),
+        left_out: Vec::new(),
     };
     let mut knowledge = Knowledge {
         failures: after.failures.clone(),
@@ -366,8 +371,9 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         &request.requests.repairs,
         of_builds.values().copied(),
     )?;
-    plan.open_not_stated =
-        check_licenses(dir, &plan, &base_lock, &planned, &of_builds, given).await?;
+    let checked = check_licenses(dir, &plan, &base_lock, &planned, &of_builds, given).await?;
+    plan.open_not_stated = checked.open_not_stated;
+    plan.left_out = checked.left_out;
     let is_of_channel = |record: &&RepoDataRecord| {
         let name = record.package_record.name.as_normalized();
         !sources.builds.iter().any(|of| of.name() == name)
@@ -441,6 +447,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         repairs: plan.repairs,
         older: plan.older,
         open_not_stated: plan.open_not_stated,
+        left_out: plan.left_out,
     })
 }
 
@@ -452,7 +459,7 @@ async fn check_licenses(
     locks: &Path,
     builds: &BTreeMap<&str, &Recipe>,
     given: Attestations,
-) -> Result<Vec<NamedPackage>> {
+) -> Result<Checked> {
     let mut attestations = plan.active_attestations(dir)?;
     attestations.extend(given);
     let builds = builds.values().map(|recipe| {
@@ -463,7 +470,7 @@ async fn check_licenses(
         };
         (package, &recipe.license)
     });
-    let open_not_stated = LicenseCheck {
+    let checked = LicenseCheck {
         dir,
         plan,
         base,
@@ -476,7 +483,7 @@ async fn check_licenses(
     if !attestations.is_empty() {
         attestations.write(&dir.attestations())?;
     }
-    Ok(open_not_stated)
+    Ok(checked)
 }
 
 /// A repair that a person or an agent selects must not leave in silence.

@@ -506,14 +506,7 @@ fn merge(reports: impl Iterator<Item = PrefixLoadReport>) -> Option<PrefixLoadRe
 
 /// The names of the requests for one environment, also of the earlier installs.
 fn requests_of(project: &ProjectManifest, environment: &str) -> BTreeSet<String> {
-    let (conda, pypi) = match environment {
-        "default" => (&project.default_conda[..], &project.default_pypi[..]),
-        "tools" => (&project.tools_conda[..], &[][..]),
-        name => project
-            .envs
-            .get(name)
-            .map_or((&[][..], &[][..]), |of| (&of.conda[..], &of.pypi[..])),
-    };
+    let (conda, pypi) = project.requests_of(environment);
     let conda = conda.iter().filter_map(|spec| spec.name.as_exact());
     let conda = conda.map(|name| name.as_normalized().to_string());
     let pypi = pypi.iter().map(|requirement| requirement.name.to_string());

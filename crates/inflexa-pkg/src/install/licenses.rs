@@ -1,6 +1,6 @@
 //! The stop of an install at each license that is not clear.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -10,9 +10,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::channels::{is_own, read_environments, read_locks};
-use super::{InstallDir, Plan, create_dir};
+use super::removed::{Package as Locked, read};
+use super::{InstallDir, PROJECT_FILE, Plan, create_dir};
 use crate::archive::OpenArchive;
 use crate::error::{PkgError, Result, sanitize_single_line};
+use crate::extract::sha256_hex;
 use crate::fetch::{
     DOWNLOAD_CONCURRENCY_LIMIT, LockedArchive, archives_to_fetch, base_digests, fetch_archive,
     http_client,
@@ -20,8 +22,9 @@ use crate::fetch::{
 use crate::licenses::{Attestations, Decision, Package, RLicense, Stated, Unclear, decide};
 use crate::lockfile::pypi_sha256;
 use crate::output::variant_name;
+use crate::project::{ProjectManifest, Section};
 use crate::sbom::pypi::fetch_wheel_metadata;
-use crate::solve::Ecosystem;
+use crate::solve::{Ecosystem, nullable};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 pub struct NamedPackage {
@@ -73,6 +76,59 @@ impl fmt::Display for NeedsAttestation {
     }
 }
 
+/// A package that a named environment has only because of the base, and that it does not get.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOut {
+    pub environment: String,
+    #[serde(flatten)]
+    pub package: NamedPackage,
+    /// The package whose license is not clear and that it needs. Without one, its own license is not
+    /// clear.
+    #[schemars(required, schema_with = "nullable::<NamedPackage>")]
+    pub needs: Option<NamedPackage>,
+}
+
+/// One line for each environment.
+pub(super) fn warnings_of(left_out: &[LeftOut]) -> String {
+    let mut lines = String::new();
+    for left in left_out.chunk_by(|a, b| a.environment == b.environment) {
+        let (unclear, users): (Vec<_>, Vec<_>) = left.iter().partition(|of| of.needs.is_none());
+        let list = |of: &[&LeftOut]| {
+            let names = of.iter().map(|of| of.package.to_string());
+            names.collect::<Vec<_>>().join(", ")
+        };
+        let users = match &users[..] {
+            [] => String::new(),
+            users => format!(". These need one of them: {}", list(users)),
+        };
+        let Some(LeftOut {
+            environment,
+            package: NamedPackage {
+                ecosystem, name, ..
+            },
+            ..
+        }) = left.iter().min_by_key(|of| of.needs.is_some())
+        else {
+            continue;
+        };
+        lines.push_str(&format!(
+            "warning: packages that `{environment}` leaves out: {}. No request needs them, and a license is not clear: {}{users}. To get one back, request it, for example with `--env {environment} --{} {}`\n",
+            left.len(),
+            list(&unclear),
+            variant_name(ecosystem),
+            sanitize_single_line(name),
+        ));
+    }
+    lines
+}
+
+/// What the check found in an install that does not stop.
+pub(super) struct Checked {
+    /// The packages that are open and do not state it.
+    pub(super) open_not_stated: Vec<NamedPackage>,
+    pub(super) left_out: Vec<LeftOut>,
+}
+
 /// What the check needs from its step.
 pub(super) struct LicenseCheck<'a> {
     pub(super) dir: &'a InstallDir,
@@ -98,16 +154,16 @@ pub(super) fn checked_dir(dir: &InstallDir, environment: &str) -> PathBuf {
 
 impl LicenseCheck<'_> {
     /// Check each archive that the base and the active generation do not have, and each of `builds`.
-    /// The result has the packages that are open and do not state it.
-    pub(super) async fn run(
-        &self,
-        builds: &[(NamedPackage, &RLicense)],
-    ) -> Result<Vec<NamedPackage>> {
+    pub(super) async fn run(&self, builds: &[(NamedPackage, &RLicense)]) -> Result<Checked> {
         let mut decisions = Vec::new();
         for (package, license) in builds {
             let stated = Stated::of_field(&package.name, Some(&license.stated));
             let files = Some(license.files.clone());
-            decisions.push((package.clone(), decide(package.into(), &stated, files)));
+            decisions.push((
+                None,
+                package.clone(),
+                decide(package.into(), &stated, files),
+            ));
         }
         let client = http_client()?;
         let client = &client;
@@ -116,39 +172,102 @@ impl LicenseCheck<'_> {
             .map(|(archive, dir)| async move {
                 let package = NamedPackage::from(archive);
                 let decision = decide_archive(client, archive, dir).await?;
-                Ok::<_, PkgError>((package, decision))
+                Ok::<_, PkgError>((Some(sha256_hex(&archive.sha256)), package, decision))
             })
             .buffer_unordered(DOWNLOAD_CONCURRENCY_LIMIT)
             .try_collect::<Vec<_>>();
         decisions.extend(of_archives.await?);
 
         let mut open_not_stated = Vec::new();
-        let mut unclear = BTreeMap::new();
-        for (package, decision) in decisions {
+        let mut unclear = Vec::new();
+        for (archive, package, decision) in decisions {
             match decision {
                 Decision::Open => {}
-                Decision::OpenNotStated => open_not_stated.push(package),
+                Decision::OpenNotStated => open_not_stated.push((archive, package)),
                 Decision::Unclear(license) => {
                     let sha256 = license.license_sha256.clone();
                     let name = &package.name;
                     let claim = self.attestations.of(package.ecosystem, name, &sha256);
                     if claim.is_none() {
-                        unclear.insert((package, sha256), license);
+                        unclear.push((archive, (package, sha256), license));
                     }
                 }
             }
         }
+        let archives = unclear
+            .iter()
+            .filter_map(|(archive, ..)| archive.as_deref());
+        let (left_out, stays) = self.leave_out(&archives.collect())?;
+        let stays = |archive: &Option<String>| archive.as_ref().is_none_or(|of| stays(of));
+        unclear.retain(|(archive, ..)| stays(archive));
+        open_not_stated.retain(|(archive, _)| stays(archive));
+        let mut open_not_stated: Vec<_> = open_not_stated.into_iter().map(|(_, of)| of).collect();
         open_not_stated.sort();
         // Two environments can have different builds of one version.
         open_not_stated.dedup();
         if unclear.is_empty() {
-            return Ok(open_not_stated);
+            return Ok(Checked {
+                open_not_stated,
+                left_out,
+            });
         }
-        let packages = unclear.into_iter();
+        let packages: BTreeMap<_, _> = unclear.into_iter().map(|(_, key, of)| (key, of)).collect();
+        let packages = packages.into_iter();
         let packages = packages.map(|((package, _), license)| UnclearPackage { package, license });
         Err(PkgError::NeedsAttestation(Box::new(NeedsAttestation {
             packages: packages.collect(),
         })))
+    }
+
+    /// The packages that the named environments do not get, because `unclear` has their archive or the
+    /// one of a package that they need, and no request needs them. The function tells if an archive
+    /// stays in an environment.
+    fn leave_out(
+        &self,
+        unclear: &HashSet<&str>,
+    ) -> Result<(Vec<LeftOut>, impl Fn(&str) -> bool + use<>)> {
+        let mut left_out = Vec::new();
+        let mut gone: HashMap<String, bool> = HashMap::new();
+        let project = ProjectManifest::from_file(&self.dir.generation().join(PROJECT_FILE))?;
+        let environments = if unclear.is_empty() {
+            BTreeMap::new()
+        } else {
+            read(
+                self.locks,
+                self.plan.platform,
+                self.plan.generation,
+                &project,
+            )?
+        };
+        for (environment, packages) in &environments {
+            let mut left = BTreeMap::new();
+            let is_named = !["default", "tools"].contains(&environment.as_str());
+            let archive = |of: &Locked| of.locked.sha256.clone().unwrap_or_default();
+            let is_unclear = |of: &&Locked| is_named && unclear.contains(&*archive(of));
+            for package in packages.all.iter().filter(is_unclear) {
+                let (requests, users) = packages.needing(package);
+                if !requests.is_empty() {
+                    continue;
+                }
+                left.insert(NamedPackage::from(package), None);
+                for user in users {
+                    let needs = || Some(NamedPackage::from(package));
+                    left.entry(NamedPackage::from(user)).or_insert_with(needs);
+                }
+            }
+            for package in &packages.all {
+                let leaves = left.contains_key(&NamedPackage::from(package));
+                *gone.entry(archive(package)).or_insert(true) &= leaves;
+            }
+            left_out.extend(left.into_iter().map(|(package, needs)| LeftOut {
+                environment: environment.clone(),
+                package,
+                needs,
+            }));
+        }
+        Ok((left_out, move |archive: &str| {
+            gone.get(archive) != Some(&true)
+        }))
     }
 
     /// Each archive with the folder for it.
@@ -189,6 +308,19 @@ impl From<&LockedArchive> for NamedPackage {
             ecosystem: archive.ecosystem,
             name: archive.name.clone(),
             version: archive.version.clone(),
+        }
+    }
+}
+
+impl From<&Locked> for NamedPackage {
+    fn from(package: &Locked) -> Self {
+        Self {
+            ecosystem: match package.locked.section {
+                Section::Conda | Section::Tool => Ecosystem::Conda,
+                Section::Pypi => Ecosystem::Pypi,
+            },
+            name: package.locked.name.clone(),
+            version: package.locked.version.clone(),
         }
     }
 }
@@ -247,6 +379,21 @@ async fn decide_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_with_only_users_has_a_warning() {
+        let package = NamedPackage {
+            ecosystem: Ecosystem::Pypi,
+            name: "user".to_string(),
+            version: "1.0".to_string(),
+        };
+        let left_out = LeftOut {
+            environment: "x".to_string(),
+            needs: Some(package.clone()),
+            package,
+        };
+        assert!(warnings_of(&[left_out]).contains("`--env x --pypi user`"));
+    }
 
     #[test]
     fn a_name_of_a_channel_does_not_change_the_line_of_a_result() {

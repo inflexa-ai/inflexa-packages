@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::licenses::{NamedPackage, named};
+use super::licenses::{LeftOut, NamedPackage, named, warnings_of};
 use super::removed::{Changes, changes};
 use super::{
     ChangedPackage, InstallDir, LeftPackage, LoadWarning, Plan, RemovedRequest, active_generation,
@@ -36,6 +36,8 @@ pub struct ActivateSummary {
     pub changed: Vec<ChangedPackage>,
     /// The ones of the result of `lock`.
     pub open_not_stated: Vec<NamedPackage>,
+    /// The ones of the result of `lock`.
+    pub left_out: Vec<LeftOut>,
 }
 
 impl Report for ActivateSummary {
@@ -69,6 +71,7 @@ impl Report for ActivateSummary {
             ));
         }
         out.push_str(&named(&self.open_not_stated));
+        out.push_str(&warnings_of(&self.left_out));
         out.push_str(&format!(
             "activated generation {}: {}\n",
             self.generation,
@@ -134,6 +137,7 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
         left,
         changed,
         open_not_stated: plan.open_not_stated,
+        left_out: plan.left_out,
     })
 }
 

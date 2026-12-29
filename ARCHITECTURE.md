@@ -89,7 +89,7 @@ Each project environment directory holds immutable generations:
 
 ### The license of a new package
 
-`inflexa_pkg::licenses` decides alone if a license is clear, for R, conda, and PyPI. An install asks about each archive that the base and the active generation do not have. The rule is small, and what it does not know is not clear:
+`inflexa_pkg::licenses` decides alone if a license is clear, for R, conda, and PyPI. An install asks about each archive that the base and the active generation do not have. A named environment leaves out a package that no request needs, in place of a question, because a person cannot decide about a package that only the base brings. The rule is small, and what it does not know is not clear:
 
 1. The package states only names of open licenses (`open-licenses.txt`, `license-names.txt`). No archive is read.
 2. Else each license file, also a license text in the metadata of a wheel, is, as a whole, the text of one open license, with no more words of a limit than this text has.

@@ -7525,18 +7525,32 @@ fn scenario_a_conda_package_stays_for_another_one() {
 }
 
 #[test]
-fn a_request_that_needs_a_package_for_an_extra_only_is_not_named() {
+fn scenario_a_request_needs_the_package_through_an_extra() {
+    for (tests, needed_by) in [
+        ("tests", json!(["pypi:needs"])),
+        ("tests[dev]", json!(["pypi:needs", "pypi:tests"])),
+    ] {
+        let (world, routes) = world_with_index(&[python()], &[]);
+        publish_wheels(&routes, "dep", &["1.0"], &[]);
+        publish_wheels(&routes, "needs", &["1.0"], &["dep"]);
+        publish_wheels(&routes, "tests", &["1.0"], &["dep ; extra == \"dev\""]);
+        world.install(
+            "one",
+            &["--pypi", "dep", "--pypi", "needs", "--pypi", tests],
+        );
+        let run = activated(&world, "two", &["--remove", "dep"]);
+        assert_eq!(run.doc["removed"][0]["package"]["version"], "1.0");
+        assert_eq!(run.doc["removed"][0]["needed_by"], needed_by);
+    }
+}
+
+#[test]
+fn a_request_for_a_wheel_needs_python() {
     let (world, routes) = world_with_index(&[python()], &[]);
-    publish_wheels(&routes, "dep", &["1.0"], &[]);
-    publish_wheels(&routes, "needs", &["1.0"], &["dep"]);
-    publish_wheels(&routes, "tests", &["1.0"], &["dep ; extra == \"dev\""]);
-    world.install(
-        "one",
-        &["--pypi", "dep", "--pypi", "needs", "--pypi", "tests"],
-    );
-    let run = activated(&world, "two", &["--remove", "dep"]);
-    assert_eq!(run.doc["removed"][0]["package"]["version"], "1.0");
-    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["pypi:needs"]));
+    publish_wheels(&routes, "demo", &["1.0"], &[]);
+    world.install("one", &["--conda", "python", "--pypi", "demo"]);
+    let run = activated(&world, "two", &["--remove", "python"]);
+    assert_eq!(run.doc["removed"][0]["needed_by"], json!(["pypi:demo"]));
 }
 
 #[test]

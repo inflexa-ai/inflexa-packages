@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+use pep508_rs::{ExtraName, MarkerEnvironment, MarkerTree, Requirement};
 use rattler_conda_types::{PackageName, Subdir};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -15,7 +16,8 @@ use crate::error::{PkgError, Result};
 use crate::extract::sha256_hex;
 use crate::fetch::pypi_file_name;
 use crate::lockfile::pypi_sha256;
-use crate::project::{ProjectFile, Section};
+use crate::output::variant_name;
+use crate::project::{ProjectManifest, Section};
 use crate::solve::{
     InstalledEnv, build_target_environment, nullable, pypi_names, python_providers,
 };
@@ -124,12 +126,42 @@ impl fmt::Display for ChangedPackage {
 /// A name in one name space: a conda package and a wheel can have the same name.
 type Key = (Section, String);
 
-struct Package {
-    locked: LockedPackage,
+/// The record of a lock can have a name with a capital letter, and a requirement has none.
+fn conda_key(section: Section, name: &PackageName) -> Key {
+    (section, name.as_normalized().to_ascii_lowercase())
+}
+
+struct Need {
+    key: Key,
+    extras: Vec<ExtraName>,
+    /// It also tells which extra of the package has this need.
+    marker: MarkerTree,
+}
+
+impl Need {
+    fn new(key: Key) -> Self {
+        Self {
+            key,
+            extras: Vec::new(),
+            marker: MarkerTree::TRUE,
+        }
+    }
+
+    fn of_pypi(requirement: &Requirement) -> Self {
+        Self {
+            key: (Section::Pypi, requirement.name.to_string()),
+            extras: requirement.extras.clone(),
+            marker: requirement.marker.clone(),
+        }
+    }
+}
+
+pub(super) struct Package {
+    pub(super) locked: LockedPackage,
     is_built: bool,
     /// Its own name, and the PyPI names of a conda package, because a wheel requires those.
     gives: Vec<Key>,
-    requires: Vec<Key>,
+    requires: Vec<Need>,
 }
 
 impl Package {
@@ -141,17 +173,21 @@ impl Package {
     }
 }
 
+/// A package by its index, or one of its extras, which needs the package and what the extra adds.
+type Node = (usize, Option<ExtraName>);
+
 /// The packages of one environment.
 #[derive(Default)]
-struct Packages {
-    all: Vec<Package>,
+pub(super) struct Packages {
+    pub(super) all: Vec<Package>,
     by_key: HashMap<Key, usize>,
+    requests: Vec<Need>,
+    /// What needs a node directly.
+    users: HashMap<Node, Vec<Node>>,
 }
 
 impl Packages {
-    /// A requirement of an extra does not count, because the lock does not say which extras are
-    /// active.
-    fn new(environment: &InstalledEnv, generation: u64) -> Result<Self> {
+    fn new(environment: &InstalledEnv, generation: u64, project: &ProjectManifest) -> Result<Self> {
         let section = Section::of_conda(&environment.environment);
         let conda = environment.conda.iter().map(|record| {
             let package = &record.package_record;
@@ -159,10 +195,10 @@ impl Packages {
             let pypi_names = pypi_names(record).into_iter();
             let requires = package.depends.iter().map(|spec| {
                 let name = PackageName::from_matchspec_str_unchecked(spec);
-                (section, name.as_normalized().to_string())
+                Need::new(conda_key(section, &name))
             });
             Package {
-                gives: std::iter::once((section, name.clone()))
+                gives: std::iter::once(conda_key(section, &package.name))
                     .chain(pypi_names.map(|name| (Section::Pypi, name.to_string())))
                     .collect(),
                 requires: requires.collect(),
@@ -177,23 +213,18 @@ impl Packages {
             }
         });
         let mut all: Vec<Package> = conda.collect();
+        let mut of_python = None;
         if !environment.pypi.is_empty() {
-            let markers = markers(environment)?;
+            of_python = markers(environment)?;
             all.extend(environment.pypi.iter().map(|package| {
                 let name = package.name().to_string();
                 let version = package.version().map(ToString::to_string);
-                let requires = package.as_wheel().into_iter();
-                let requires = requires
-                    .flat_map(|wheel| &wheel.requires_dist)
-                    .filter(|of| {
-                        of.marker
-                            .evaluate_optional_environment(markers.as_ref(), &[])
-                    });
+                // No wheel names its Python.
+                let python = Need::new((section, "python".to_string()));
+                let requires = package.requires_dist().iter().map(Need::of_pypi);
                 Package {
                     gives: vec![(Section::Pypi, name.clone())],
-                    requires: requires
-                        .map(|of| (Section::Pypi, of.name.to_string()))
-                        .collect(),
+                    requires: requires.chain([python]).collect(),
                     is_built: false,
                     locked: LockedPackage {
                         section: Section::Pypi,
@@ -210,17 +241,57 @@ impl Packages {
             .map(|(index, package)| (package.gives[0].clone(), index))
             .collect();
         for (name, (record, _)) in python_providers(&environment.conda) {
-            let conda = (
-                section,
-                record.package_record.name.as_normalized().to_string(),
-            );
+            let conda = conda_key(section, &record.package_record.name);
             let index = by_key[&conda];
             // A wheel is the package of its name, also beside a conda package that gives it.
             by_key
                 .entry((Section::Pypi, name.to_string()))
                 .or_insert(index);
         }
-        Ok(Self { all, by_key })
+        let (conda, pypi) = project.requests_of(&environment.environment);
+        let conda = conda.iter().filter_map(|spec| spec.name.as_exact());
+        let conda = conda.map(|name| Need::new(conda_key(section, name)));
+        let mut packages = Self {
+            all,
+            by_key,
+            requests: conda.chain(pypi.iter().map(Need::of_pypi)).collect(),
+            users: HashMap::new(),
+        };
+        packages.add_users(of_python.as_ref());
+        Ok(packages)
+    }
+
+    /// The nodes that `need` names.
+    fn nodes(&self, need: &Need) -> impl Iterator<Item = Node> {
+        let index = self.by_key.get(&need.key).copied();
+        let extras = need.extras.iter().cloned().map(Some);
+        let nodes = std::iter::once(None).chain(extras);
+        nodes.filter_map(move |extra| Some((index?, extra)))
+    }
+
+    fn add_users(&mut self, markers: Option<&MarkerEnvironment>) {
+        let mut next: Vec<Node> = (0..self.all.len()).map(|index| (index, None)).collect();
+        next.extend(self.requests.iter().flat_map(|of| self.nodes(of)));
+        let mut seen = HashSet::new();
+        while let Some(node) = next.pop() {
+            if !seen.insert(node.clone()) {
+                continue;
+            }
+            let (index, extra) = &node;
+            let needs = self.all[*index].requires.iter().filter(|need| {
+                let marker = &need.marker;
+                marker.evaluate_optional_environment(markers, extra.as_slice())
+            });
+            let mut needs: Vec<Node> = needs.flat_map(|need| self.nodes(need)).collect();
+            needs.extend(extra.is_some().then_some((*index, None)));
+            for need in needs {
+                self.users
+                    .entry(need.clone())
+                    .or_default()
+                    .push(node.clone());
+                next.push(need);
+            }
+        }
     }
 
     fn get(&self, key: &Key) -> Option<&Package> {
@@ -242,28 +313,25 @@ impl Packages {
         (own(found) == own(package) || !was_there(&own(found))).then_some(found)
     }
 
-    /// The names of `package` and of each package that needs it, directly or through other ones.
-    fn needing<'a>(&'a self, package: &'a Package) -> HashSet<&'a Key> {
-        let mut needing: HashMap<&Key, Vec<&Package>> = HashMap::new();
-        for package in &self.all {
-            for need in &package.requires {
-                needing.entry(need).or_default().push(package);
-            }
-        }
+    /// The requests that need `package`, and each package that needs it, with itself.
+    pub(super) fn needing(&self, package: &Package) -> (Vec<&Key>, Vec<&Package>) {
         let mut found = HashSet::new();
-        let mut next = vec![package];
-        while let Some(package) = next.pop() {
-            for key in self.given_by(package) {
-                if found.insert(key) {
-                    next.extend(needing.get(key).into_iter().flatten());
-                }
+        let mut next = vec![(self.by_key[&package.gives[0]], None)];
+        while let Some(node) = next.pop() {
+            if !found.contains(&node) {
+                next.extend(self.users.get(&node).into_iter().flatten().cloned());
+                found.insert(node);
             }
         }
-        found
+        let requests = self.requests.iter();
+        let requests = requests.filter(|of| self.nodes(of).any(|node| found.contains(&node)));
+        let packages = found.iter().filter(|(_, extra)| extra.is_none());
+        let packages = packages.map(|(index, _)| &self.all[*index]);
+        (requests.map(|of| &of.key).collect(), packages.collect())
     }
 }
 
-fn markers(environment: &InstalledEnv) -> Result<Option<pep508_rs::MarkerEnvironment>> {
+fn markers(environment: &InstalledEnv) -> Result<Option<MarkerEnvironment>> {
     let mut packages = environment
         .conda
         .iter()
@@ -281,10 +349,20 @@ fn markers(environment: &InstalledEnv) -> Result<Option<pep508_rs::MarkerEnviron
 }
 
 /// The packages of each environment of a generation.
-fn read(folder: &Path, platform: Subdir, generation: u64) -> Result<BTreeMap<String, Packages>> {
+pub(super) fn read(
+    folder: &Path,
+    platform: Subdir,
+    generation: u64,
+    project: &ProjectManifest,
+) -> Result<BTreeMap<String, Packages>> {
     read_environments(folder, platform)?
         .iter()
-        .map(|of| Ok((of.environment.clone(), Packages::new(of, generation)?)))
+        .map(|of| {
+            Ok((
+                of.environment.clone(),
+                Packages::new(of, generation, project)?,
+            ))
+        })
         .collect()
 }
 
@@ -301,9 +379,14 @@ pub(super) fn changes(dir: &InstallDir, plan: &Plan) -> Result<Changes> {
         return Ok(Changes::default());
     };
     let generation = dir.generation();
-    let old = read(&active, plan.platform, plan.generation - 1)?;
-    let new = read(&generation, plan.platform, plan.generation)?;
-    let requests = ProjectFile::read(&generation.join(PROJECT_FILE))?.requests();
+    let project = ProjectManifest::from_file(&generation.join(PROJECT_FILE))?;
+    let old = read(
+        &active,
+        plan.platform,
+        plan.generation - 1,
+        &ProjectManifest::default(),
+    )?;
+    let new = read(&generation, plan.platform, plan.generation, &project)?;
     // The solve omits `tools` when the base has no tools and no request is there.
     let none = Packages::default();
 
@@ -322,16 +405,11 @@ pub(super) fn changes(dir: &InstallDir, plan: &Plan) -> Result<Changes> {
             Section::Pypi => new.get(&key),
         };
         let archives = generation.join(CUSTOM_PKGS_DIR).join(environment);
-        let needing = package.map(|package| new.needing(package));
-        let needed_by: BTreeSet<String> = requests
-            .iter()
-            .map(|(request, _)| request)
-            .filter(|request| request.environment == *environment)
-            .filter(|request| {
-                let key = (request.section, request.name.clone());
-                needing.as_ref().is_some_and(|of| of.contains(&key))
-            })
-            .map(ToString::to_string)
+        let needed_by = package.map(|package| new.needing(package).0);
+        let needed_by: BTreeSet<String> = needed_by
+            .into_iter()
+            .flatten()
+            .map(|(section, name)| format!("{}:{name}", variant_name(section)))
             .collect();
         changes.removed.push(RemovedRequest {
             environment: environment.clone(),
@@ -363,4 +441,48 @@ pub(super) fn changes(dir: &InstallDir, plan: &Plan) -> Result<Changes> {
         }
     }
     Ok(changes)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test code")]
+mod tests {
+    use std::str::FromStr;
+
+    use rattler_conda_types::package::DistArchiveIdentifier;
+    use rattler_conda_types::{PackageRecord, RepoDataRecord, Version};
+    use url::Url;
+
+    use super::*;
+
+    #[test]
+    fn a_package_whose_name_has_a_capital_letter_has_its_users() {
+        let record = |name: &str, depends: &[&str]| {
+            let version = Version::from_str("1.0").expect("version");
+            let build = "0".parse().expect("build");
+            // As the reader of a lock makes it.
+            let of_lock = PackageName::new_unchecked(name);
+            let mut package_record = PackageRecord::new(of_lock, version, build);
+            package_record.depends = depends.iter().map(ToString::to_string).collect();
+            let file = format!("{name}-1.0-0.conda");
+            RepoDataRecord {
+                package_record,
+                identifier: DistArchiveIdentifier::from_str(&file).expect("file name"),
+                url: Url::parse(&format!("https://example.org/noarch/{file}")).expect("URL"),
+                channel: None,
+            }
+        };
+        let environment = InstalledEnv {
+            environment: "x".to_string(),
+            platform: Subdir::Linux64,
+            conda: vec![record("Quiet", &[]), record("user", &["quiet >=1"])],
+            pypi: Vec::new(),
+            released: Vec::new(),
+        };
+        let project = "[envs.x.dependencies]\nuser = \"*\"\n";
+        let project = ProjectManifest::from_toml_str(project).expect("project");
+        let packages = Packages::new(&environment, 1, &project).expect("packages");
+        let (requests, users) = packages.needing(&packages.all[0]);
+        assert_eq!(requests, [&(Section::Conda, "user".to_string())]);
+        assert_eq!(users.len(), 2);
+    }
 }
