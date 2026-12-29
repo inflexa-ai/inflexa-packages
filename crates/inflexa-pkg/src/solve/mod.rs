@@ -11,7 +11,7 @@ mod replaced;
 mod result;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use crate::error::{PkgError, Result, write_atomic};
 pub(crate) use crate::lockfile::strip_url_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
-use crate::project::ProjectManifest;
+use crate::project::{ProjectManifest, RequestPlace};
 use crate::solve::conda::{CondaSolveInput, conda_root, holders, solve_conda};
 pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver, with_libraries};
@@ -82,6 +82,8 @@ pub struct InstalledProject {
     /// The rule of `kept` does not hold: `plan` finds the packages that a request could replace.
     pub are_replaceable: bool,
     pub environments: Vec<InstalledEnv>,
+    /// The requests of the active generation that no removal names.
+    pub requests: BTreeSet<RequestPlace>,
 }
 
 /// The solver prefers each version of these packages to the version of the base.

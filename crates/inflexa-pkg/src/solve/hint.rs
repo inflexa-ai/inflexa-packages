@@ -7,7 +7,7 @@ use rattler_conda_types::{MatchSpec, PackageName, RepoDataRecord};
 use crate::config::is_forbidden_tools_r_package;
 use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
-use crate::project::parse_conda_specs;
+use crate::project::{RequestPlace, Section, parse_conda_specs};
 use crate::solve::ProjectSolver;
 use crate::solve::gives_way::in_pep440;
 use crate::solve::pypi::{depends_on_python, pypi_names};
@@ -101,7 +101,18 @@ impl ProjectSolver<'_> {
                     .await
             }
             (ecosystem, _) => {
-                chain.sort_by_key(|request| !request.exact_pin);
+                // A request that the project already has needs a removal too.
+                let is_old = |request: &Requirement| {
+                    self.installed.requests.contains(&RequestPlace {
+                        environment: env_name.to_string(),
+                        section: match ecosystem {
+                            Ecosystem::Conda => Section::of_conda(env_name),
+                            Ecosystem::Pypi => Section::Pypi,
+                        },
+                        name: request.name.clone(),
+                    })
+                };
+                chain.sort_by_key(|request| (is_old(request), !request.exact_pin));
                 for request in chain.into_iter().take(MAX_ENVIRONMENT_TRIALS) {
                     let trial = match ecosystem {
                         Ecosystem::Conda => {

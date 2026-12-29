@@ -125,7 +125,7 @@ impl Section {
 /// The place of a request in `project.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RequestPlace {
+pub struct RequestPlace {
     pub(crate) environment: String,
     pub(crate) section: Section,
     pub(crate) name: String,

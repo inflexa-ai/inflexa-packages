@@ -46,6 +46,8 @@ pub(super) struct Installed {
     kept: BTreeMap<PackageName, Version>,
     /// A channel can replace the packages of `kept`, as with a request for each one.
     pub(super) are_replaceable: bool,
+    /// The requests of the active generation that stay.
+    requests: BTreeSet<RequestPlace>,
 }
 
 impl Installed {
@@ -90,7 +92,13 @@ impl Installed {
             names,
             kept: BTreeMap::new(),
             are_replaceable: false,
+            requests: BTreeSet::new(),
         };
+        if let Some(active) = plan.active(dir) {
+            let requests = ProjectFile::read(&active.join(PROJECT_FILE))?.requests();
+            let places = requests.into_iter().map(|(place, _)| place);
+            installed.requests = places.filter(|of| !plan.removed.contains(of)).collect();
+        }
         let own: BTreeSet<String> = installed
             .default_records()
             .filter(|record| is_own(&record.url, plan.generation, "default"))
@@ -192,6 +200,7 @@ impl Installed {
             kept: self.kept.clone(),
             are_replaceable: self.are_replaceable,
             environments: self.environments.clone(),
+            requests: self.requests.clone(),
         })
     }
 }
