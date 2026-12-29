@@ -6,7 +6,7 @@ Defines `inflexa-pkg install` and `scripts/project-install.sh`, which install pa
 ## Requirements
 
 ### Requirement: Only the last step of an install changes what is active
-`inflexa-pkg install` SHALL have the steps `plan`, `build`, `lock`, `check`, and `activate`, and the step `layer` before `check`, which an install can leave out. `plan`, `lock`, `layer`, `check`, and `activate` SHALL take `--project <dir>` and `--id <id>`, and SHALL work in `<project>/.install-<id>/`. The active generation of a project SHALL be its directory `gen-<N>` with the highest number. Only `activate` SHALL make a `gen-<N>`, with one rename of a complete directory. A generation SHALL hold `project.toml`, `project.lock`, `envs/<name>.lock` for each named environment, and `custom-pkgs/<env>/` for each environment. No step SHALL change the content of a generation.
+`inflexa-pkg install` SHALL have the steps `plan`, `build`, `lock`, `check`, and `activate`, and the step `layer` before `check`, which an install can leave out. `plan`, `lock`, `layer`, `check`, and `activate` SHALL take `--project <dir>` and `--id <id>`, and SHALL work in `<project>/.install-<id>/`. The active generation of a project SHALL be its directory `gen-<N>` with the highest number. Only `activate` SHALL make a `gen-<N>`, with one rename of a complete directory. A generation SHALL hold `project.toml`, `project.lock`, `envs/<name>.lock` for each named environment, `custom-pkgs/<env>/` for each environment, and `attestations.json` when it has an attestation. No step SHALL change the content of a generation.
 
 #### Scenario: The first install makes the first generation
 - **WHEN** the steps run for a project directory without a generation
@@ -923,3 +923,10 @@ The results of `install plan` and `install activate` SHALL have `older`, as the 
 #### Scenario: Only a request of the install names a newer version
 - **WHEN** the project has the request `old` with an older version than the channel, and an install requests only `tiny`
 - **THEN** `older` is empty, and an install that requests `old` again has the entry of `old`
+
+### Requirement: The script gives the attestations to plan only
+`scripts/project-install.sh --attestations <file>` SHALL mount the file read-only into the container of `plan`, and into no other container. When a step exits `6`, the script SHALL exit `6`, and with `--json` it SHALL print the result of the step. The folder `.install-<id>/` SHALL not stay.
+
+#### Scenario: A stop and the next run
+- **WHEN** an install stops at a license, and the same command runs again with `--attestations`
+- **THEN** the first run exits `6` with the result and the project is empty, and the second run activates a generation
