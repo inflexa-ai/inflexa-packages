@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A package comes back also when no channel gives its archive
-When a channel does not list one archive of a package any more, and the base or the active generation has it, an install SHALL give the same generation as before. A package of the base SHALL also come back when a channel with a higher priority has another version of it. After the removals of an install, only the archives of the base and of the packages that stay SHALL count, as after an install with only the removals.
+When a channel does not list one archive of a package any more, and the base or the active generation has it, an install SHALL give the same generation as before, when the channel still lists another archive of the package that the requests permit. When it lists none, the next channel that has one SHALL count, as in a new project. A package of the base SHALL also come back when a channel with a higher priority has another version of it. In a named environment, a package that the project built for `default` SHALL still come before the one of the base, also when its request leaves. When the project had another version of a package, the version of the base SHALL come back, and its build can be another one of the same version. After the removals of an install, only the archives of the base and of the packages that stay SHALL count, as after an install with only the removals.
 
 #### Scenario: The channel does not have the version of the base
 - **WHEN** the base has `lib` 1.0, a request moved the project to `lib` 2.0, the channel withdraws `lib` 1.0, and an install removes the request
