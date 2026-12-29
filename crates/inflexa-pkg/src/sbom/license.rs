@@ -46,13 +46,13 @@ pub(crate) fn resolve_pypi_license(metadata: &PypiLicenseMetadata) -> Option<Lic
     if let Some(raw_license) = metadata.license.as_deref() {
         let trimmed = raw_license.trim();
         if !is_placeholder_license(trimmed) {
-            let is_multiline = trimmed.contains('\n') || trimmed.contains('\r');
-            if !is_multiline && let Some(choice) = parse_spdx(trimmed) {
+            if !is_multiline(trimmed)
+                && let Some(choice) = parse_spdx(trimmed)
+            {
                 return Some(Licenses(vec![choice]));
             }
 
-            let is_prose = is_multiline || trimmed.chars().count() > MAX_CONCISE_LICENSE_NAME_CHARS;
-            if !is_prose {
+            if !is_prose(trimmed) {
                 if !classifier_licenses.is_empty()
                     && classifier_licenses.iter().all(is_spdx_id_choice)
                 {
@@ -83,6 +83,52 @@ pub(crate) fn resolve_pypi_license(metadata: &PypiLicenseMetadata) -> Option<Lic
         .map(license_with_text)
         .collect();
     (!from_files.is_empty()).then_some(Licenses(from_files))
+}
+
+fn is_multiline(license: &str) -> bool {
+    license.contains(['\n', '\r'])
+}
+
+/// If the `License` field is a text, and not a name.
+fn is_prose(license: &str) -> bool {
+    is_multiline(license) || license.chars().count() > MAX_CONCISE_LICENSE_NAME_CHARS
+}
+
+/// Each license that a wheel states. The expression, the classifiers, and the `License` field count
+/// together, because one of them can have a limit that the others do not have. Of a `License` field with a
+/// complete text, the first line counts.
+pub(crate) fn licenses_of_wheel(metadata: &PypiLicenseMetadata) -> Vec<String> {
+    let stated = |raw: &Option<String>| {
+        let raw = raw.as_deref().map(str::trim);
+        raw.filter(|raw| !is_placeholder_license(raw))
+            .map(str::to_string)
+    };
+    let classifiers = parse_license_classifiers(&metadata.classifiers);
+    let mut licenses: Vec<String> = stated(&metadata.license_expression)
+        .into_iter()
+        .chain(classifiers.iter().map(name_of_choice))
+        .collect();
+    if let Some(license) = stated(&metadata.license) {
+        if parse_spdx(&license).is_some() || !is_prose(&license) {
+            licenses.push(license);
+        } else {
+            // The parser of the metadata joins the lines, and two spaces stay of an empty line.
+            let title = license.split(['\n', '\r']).next().unwrap_or_default();
+            let title = title.split("  ").next().unwrap_or_default();
+            licenses.push(truncate_chars(title, MAX_CONCISE_LICENSE_NAME_CHARS));
+        }
+    }
+    licenses
+}
+
+fn name_of_choice(choice: &LicenseChoice) -> String {
+    match choice {
+        LicenseChoice::Expression(expression) => expression.to_string(),
+        LicenseChoice::License(license) => match &license.license_identifier {
+            LicenseIdentifier::SpdxId(id) => id.to_string(),
+            LicenseIdentifier::Name(name) => name.to_string(),
+        },
+    }
 }
 
 fn license_with_text(text: &str) -> LicenseChoice {

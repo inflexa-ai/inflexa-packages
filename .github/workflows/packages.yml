@@ -412,6 +412,7 @@ jobs:
             --corrections corrections.toml \
             --out "${RUNNER_TEMP}/recipes"
           cp -R python-recipes/. "${RUNNER_TEMP}/recipes/"
+          "${catalog_bin}" check-licenses --recipes-dir "${RUNNER_TEMP}/recipes"
 
           "${catalog_bin}" dag-plan \
             --recipes-dir "${RUNNER_TEMP}/recipes" \
