@@ -1,15 +1,15 @@
 ## ADDED Requirements
 
 ### Requirement: The SBOM names each attestation
-`inflexa-pkg sbom --attestations <file>` SHALL read an `attestations.json` of a generation. A component with the `archive_sha256` of an entry SHALL get the properties `inflexa:attestation:claim`, `inflexa:attestation:person`, `inflexa:attestation:date`, and `inflexa:attestation:license_sha256`. An entry with no component SHALL have no effect. An invalid file SHALL stop the command with exit code `2` before it writes the output.
+`inflexa-pkg sbom --attestations <file>` SHALL read an `attestations.json` of a generation. Each component with the ecosystem and the name of an entry SHALL get one property `inflexa:attestation` for each such entry, with the JSON of the entry as its value. An entry with no component SHALL have no effect. An invalid file SHALL stop the command with exit code `2` before it writes the output.
 
 #### Scenario: An attested package
 - **WHEN** a lockfile has a package with an entry and a package without one
-- **THEN** only the component of the first one has the four properties, and the SBOM is valid CycloneDX 1.6
+- **THEN** only the component of the first one has the property, and the SBOM is valid CycloneDX 1.6
 
 #### Scenario: An attested package that states no license
 - **WHEN** a package states no license and has an entry
-- **THEN** the SBOM has its component with the four properties and no license, and the exit code is `0`
+- **THEN** the SBOM has its component with the property and no license, and the exit code is `0`
 
 ## MODIFIED Requirements
 
