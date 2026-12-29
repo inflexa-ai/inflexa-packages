@@ -615,11 +615,14 @@ pub(crate) fn pypi_names(record: &RepoDataRecord) -> Vec<PackageName> {
     names
 }
 
-/// The conda package that gives each Python package, and its version: the first one whose version is
-/// one of PEP 440. The PyPI solve does not see another one.
+/// The conda package that gives each Python package, and its version. The PyPI solve does not see a
+/// conda package whose version is not one of PEP 440. The order of `records` is another one in a
+/// solution than in its lock, thus the first name in conda decides between two packages.
 pub(crate) fn python_providers(
     records: &[RepoDataRecord],
 ) -> BTreeMap<PackageName, (&RepoDataRecord, Version)> {
+    let mut records: Vec<&RepoDataRecord> = records.iter().collect();
+    records.sort_by_key(|record| record.package_record.name.as_normalized());
     let mut providers = BTreeMap::new();
     for record in records {
         let Ok(version) = Version::from_str(&record.package_record.version.to_string()) else {
