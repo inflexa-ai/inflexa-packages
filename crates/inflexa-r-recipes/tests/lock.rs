@@ -1004,6 +1004,7 @@ async fn the_json_report_has_each_package_of_the_closure() {
                 "repairs": [],
                 "from_published": [],
                 "libraries": [],
+                "license": { "stated": "MIT", "files": [] },
             },
             {
                 "name": "r-mine", "version": "0.1", "kind": "noarch", "root": "github",
@@ -1016,6 +1017,7 @@ async fn the_json_report_has_each_package_of_the_closure() {
                 "repairs": [],
                 "from_published": [],
                 "libraries": [],
+                "license": { "stated": "MIT", "files": [] },
             },
             { "name": "r-root", "version": "1.0_1", "kind": "locked", "root": "cran", "request": "Root" },
         ])

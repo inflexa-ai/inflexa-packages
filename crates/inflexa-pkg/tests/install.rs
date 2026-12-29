@@ -7,6 +7,7 @@
 mod common;
 #[expect(dead_code, reason = "these tests need only `run_json_in`")]
 mod json;
+mod licenses;
 mod random;
 mod repair;
 
@@ -49,6 +50,9 @@ struct Pkg {
     files: Vec<(String, String)>,
     /// The packages that its build used, as `rattler-build` writes them, or no such file.
     host: Option<Vec<Value>>,
+    license: Option<&'static str>,
+    /// The files below `info/licenses/`.
+    licenses: Vec<(&'static str, String)>,
 }
 
 fn pkg(name: &str, version: &str) -> Pkg {
@@ -68,6 +72,8 @@ fn pkg(name: &str, version: &str) -> Pkg {
             ),
         ],
         host: Some(vec![used("host-tool", "1.0")]),
+        license: Some("MIT"),
+        licenses: Vec::new(),
     }
 }
 
@@ -102,6 +108,15 @@ impl Pkg {
     fn origin(mut self, origin: &str) -> Self {
         self.files
             .push((format!("share/{}/origin", self.name), origin.to_string()));
+        self
+    }
+
+    fn license(mut self, license: Option<&'static str>, files: &[(&'static str, &str)]) -> Self {
+        self.license = license;
+        self.licenses = files
+            .iter()
+            .map(|(name, text)| (*name, text.to_string()))
+            .collect();
         self
     }
 
@@ -163,7 +178,7 @@ impl Pkg {
             "subdir": self.subdir,
             "depends": self.depends,
             "constrains": self.constrains,
-            "license": "MIT",
+            "license": self.license,
             "purls": self.purls,
         });
         if self.subdir == "noarch" {
@@ -186,6 +201,11 @@ impl Pkg {
         for (name, content) in info {
             let path = tree.path().join("info").join(name);
             write_file(&path, content.to_string());
+            paths.push(path);
+        }
+        for (name, text) in &self.licenses {
+            let path = tree.path().join("info/licenses").join(name);
+            write_file(&path, text);
             paths.push(path);
         }
         let archive = dir.join(self.subdir).join(self.file_name());
@@ -590,7 +610,10 @@ done
         let mut texts = r_requests(requests);
         let packages = report["packages"].as_array_mut().expect("packages");
         for package in packages.iter_mut().filter(|of| of["kind"] != "locked") {
-            let empty = json!({ "libraries": [], "from_published": [], "repairs": [] });
+            let empty = json!({
+                "libraries": [], "from_published": [], "repairs": [],
+                "license": { "stated": "MIT", "files": [] },
+            });
             add_missing(package, &empty);
         }
         for by_name in [true, false] {
@@ -4787,6 +4810,9 @@ fn another_source_of_an_r_package_replaces_the_earlier_request() {
 
 type Routes = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
+/// A path with this body gives HTTP 500.
+const SERVER_ERROR: &[u8] = b"server error";
+
 /// An HTTP server that gives HTTP 404 for a path that `routes` does not have.
 fn serve(routes: &Routes) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -4803,10 +4829,10 @@ fn serve(routes: &Routes) -> String {
             let head = String::from_utf8_lossy(&head).into_owned();
             let path = head.split(' ').nth(1).unwrap_or_default();
             let body = routes.lock().expect("routes").get(path).cloned();
-            let status = if body.is_some() {
-                "200 OK"
-            } else {
-                "404 Not Found"
+            let status = match body.as_deref() {
+                Some(SERVER_ERROR) => "500 Internal Server Error",
+                Some(_) => "200 OK",
+                None => "404 Not Found",
             };
             let body = body.unwrap_or_default();
             let header = format!(
@@ -4827,6 +4853,17 @@ fn serve(routes: &Routes) -> String {
 /// has the module of `<name>`. The metadata folder of `dash-<name>` keeps the `-`, which the installer
 /// permits.
 fn wheel(name: &str, version: &str, requires: &[&str]) -> (String, Vec<u8>, String) {
+    wheel_with(name, version, requires, "License: MIT\n", "")
+}
+
+/// `license` has the lines of `METADATA`, and `text` is the license file, or empty for no such file.
+fn wheel_with(
+    name: &str,
+    version: &str,
+    requires: &[&str],
+    license: &str,
+    text: &str,
+) -> (String, Vec<u8>, String) {
     let distribution = name.replace('-', "_");
     let module = distribution.trim_end_matches("_headless");
     let folder = if name.starts_with("dash-") {
@@ -4839,6 +4876,16 @@ fn wheel(name: &str, version: &str, requires: &[&str]) -> (String, Vec<u8>, Stri
     for requirement in requires {
         metadata.push_str(&format!("Requires-Dist: {requirement}\n"));
     }
+    metadata.push_str(license);
+    let license_file = format!("{info}/licenses/LICENSE");
+    let (file, row) = if text.is_empty() {
+        (None, String::new())
+    } else {
+        (
+            Some((license_file.clone(), text.to_string())),
+            format!("{license_file},,\n"),
+        )
+    };
     // The same bytes for a version in each call.
     let options =
         zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
@@ -4853,9 +4900,12 @@ fn wheel(name: &str, version: &str, requires: &[&str]) -> (String, Vec<u8>, Stri
         ),
         (
             format!("{info}/RECORD"),
-            format!("{module}.py,,\n{info}/METADATA,,\n{info}/WHEEL,,\n{info}/RECORD,,\n"),
+            format!("{module}.py,,\n{info}/METADATA,,\n{info}/WHEEL,,\n{row}{info}/RECORD,,\n"),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(file)
+    {
         zip.start_file(path, options).expect("start file");
         zip.write_all(content.as_bytes()).expect("write file");
     }
@@ -4869,10 +4919,16 @@ fn wheel(name: &str, version: &str, requires: &[&str]) -> (String, Vec<u8>, Stri
 
 /// Publish the versions of a wheel in the index of `routes`.
 fn publish_wheels(routes: &Routes, project: &str, versions: &[&str], requires: &[&str]) {
+    let wheels = versions
+        .iter()
+        .map(|version| wheel(project, version, requires));
+    publish_files(routes, project, wheels.collect());
+}
+
+fn publish_files(routes: &Routes, project: &str, wheels: Vec<(String, Vec<u8>, String)>) {
     let mut routes = routes.lock().expect("routes");
     let mut files = Vec::new();
-    for version in versions {
-        let (name, bytes, metadata) = wheel(project, version, requires);
+    for (name, bytes, metadata) in wheels {
         let digest = |bytes: &[u8]| hex(&compute_bytes_digest::<Sha256>(bytes));
         files.push(json!({
             "filename": name,

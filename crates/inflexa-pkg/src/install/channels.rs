@@ -388,8 +388,8 @@ fn file_url(path: &Path) -> Result<Url> {
         .map_err(|()| PkgError::Install(format!("`{}` is not an absolute path", path.display())))
 }
 
-/// Each environment of the lockfiles of a generation, by name.
-pub(super) fn read_environments(active: &Path, platform: Subdir) -> Result<Vec<InstalledEnv>> {
+/// The lockfiles of a generation.
+pub(super) fn read_locks(active: &Path) -> Result<Vec<LockFile>> {
     let mut locks = vec![active.join(PROJECT_LOCK)];
     let envs = active.join(ENVS_DIR);
     if envs.is_dir() {
@@ -401,9 +401,13 @@ pub(super) fn read_environments(active: &Path, platform: Subdir) -> Result<Vec<I
             locks.push(entry.map_err(io_error)?.path());
         }
     }
+    locks.iter().map(|path| read_lockfile(path)).collect()
+}
+
+/// Each environment of the lockfiles of a generation, by name.
+pub(super) fn read_environments(active: &Path, platform: Subdir) -> Result<Vec<InstalledEnv>> {
     let mut environments = Vec::new();
-    for path in locks {
-        let lock = read_lockfile(&path)?;
+    for lock in read_locks(active)? {
         for (name, _) in lock.environments() {
             let EnvPlatformRecords { conda, pypi, .. } =
                 require_env_records(&lock, name, platform)?;

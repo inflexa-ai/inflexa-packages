@@ -777,6 +777,104 @@ packages:
     server.abort();
 }
 
+#[test]
+fn scenario_the_sbom_names_the_claims_of_a_person() {
+    let tmp = TempDir::new().expect("tempdir");
+    let place = "https://conda.anaconda.org/conda-forge/linux-64";
+    let mut lock = "version: 7\nplatforms:\n- name: linux-64\n  virtual-packages:\n  - __unix=0\nenvironments:\n  default:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\n    packages:\n      linux-64:\n".to_string();
+    let packages = [
+        ("limited", "  license: LicenseRef-Vendor\n"),
+        ("open", "  license: MIT\n"),
+        ("silent", ""),
+    ];
+    for (name, _) in packages {
+        lock.push_str(&format!("      - conda: {place}/{name}-1.0-0.conda\n"));
+    }
+    lock.push_str("packages:\n");
+    for (name, license) in packages {
+        lock.push_str(&format!(
+            "- conda: {place}/{name}-1.0-0.conda\n  sha256: {SHA256_A}\n{license}"
+        ));
+    }
+    let path = |name: &str| tmp.path().join(name).display().to_string();
+    fs::write(path("lock"), lock).expect("write lock");
+    let claim = |name: &str| {
+        json!({
+            "ecosystem": "conda", "name": name, "license_sha256": SHA256_B,
+            "claim": "owner", "person": "user-17", "date": "2026-12-29",
+        })
+    };
+    let (limited, silent) = (claim("limited"), claim("silent"));
+    let claims = json!({ "schema": 1, "attestations": [limited, silent, claim("absent")] });
+    fs::write(path("claims"), claims.to_string()).expect("write claims");
+
+    let args = ["--lockfile", &path("lock"), "--output", &path("bom")];
+    let run = run_sbom_cli(&args);
+    assert_eq!(run.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("conda silent 1.0"));
+
+    let wrong = claims.to_string().replace("owner", "agent");
+    fs::write(path("wrong"), wrong).expect("write claims");
+    let run = run_sbom_cli(&[&args[..], &["--attestations", &path("wrong")]].concat());
+    assert_eq!(run.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("unknown variant `agent`"));
+    assert!(!tmp.path().join("bom").exists());
+
+    let run = run_sbom_cli(&[&args[..], &["--attestations", &path("claims")]].concat());
+    assert_eq!(run.status.code(), Some(i32::from(EXIT_OK)), "{run:?}");
+    let bom: Value = serde_json::from_slice(&fs::read(path("bom")).expect("read")).expect("JSON");
+    let components = bom["components"].as_array().expect("components").iter();
+    let found: Vec<_> = components
+        .map(|of| {
+            let properties = of["properties"].as_array().expect("properties").iter();
+            let claims = properties.filter(|of| of["name"] == "inflexa:attestation");
+            let claims = claims.map(|of| of["value"].as_str().expect("a text"));
+            let claims = claims.map(|text| serde_json::from_str::<Value>(text).expect("a claim"));
+            (
+                of["name"].clone(),
+                of["licenses"].is_null(),
+                claims.collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let expected = [
+        (json!("limited"), false, vec![limited]),
+        (json!("open"), false, vec![]),
+        (json!("silent"), true, vec![silent]),
+    ];
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn scenario_the_sbom_names_the_claim_for_a_wheel() {
+    let metadata = b"Metadata-Version: 2.1\nName: silent\nVersion: 1.0\n".to_vec();
+    let wheel = "/packages/silent-1.0-py3-none-any.whl";
+    let routes = BTreeMap::from([(format!("{wheel}.metadata"), (200, "text/plain", metadata))]);
+    let (addr, server) = start_test_server(routes).await;
+    let url = format!("http://{addr}{wheel}");
+    let tmp = TempDir::new().expect("tempdir");
+    let path = |name: &str| tmp.path().join(name).display().to_string();
+    let lock = format!(
+        "version: 7\nplatforms:\n- name: linux-64\n  virtual-packages:\n  - __unix=0\nenvironments:\n  default:\n    channels:\n    - url: https://conda.anaconda.org/conda-forge/\n    indexes:\n    - http://{addr}/simple\n    packages:\n      linux-64:\n      - pypi: {url}\npackages:\n- pypi: {url}\n  name: silent\n  version: '1.0'\n  sha256: {SHA256_A}\n"
+    );
+    fs::write(path("lock"), lock).expect("write lock");
+    let args = ["--lockfile", &path("lock"), "--output", &path("bom")];
+    for (ecosystem, code) in [("conda", EXIT_USAGE), ("pypi", EXIT_OK)] {
+        let claim = json!({
+            "ecosystem": ecosystem, "name": "silent", "license_sha256": SHA256_B,
+            "claim": "owner", "person": "user-17", "date": "2026-12-29",
+        });
+        let claims = json!({ "schema": 1, "attestations": [claim] });
+        fs::write(path("claims"), claims.to_string()).expect("write claims");
+        let run =
+            run_sbom_cli_async(&[&args[..], &["--attestations", &path("claims")]].concat()).await;
+        assert_eq!(run.status.code(), Some(i32::from(code)), "{run:?}");
+    }
+    server.abort();
+    let bom = fs::read_to_string(path("bom")).expect("read");
+    assert!(bom.contains("inflexa:attestation"), "{bom}");
+}
+
 #[tokio::test]
 async fn scenario_non_404_corrupt_mismatched_and_oversize_pypi_responses_fail_with_network_code() {
     let mut routes: RouteMap = BTreeMap::new();

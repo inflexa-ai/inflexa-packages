@@ -5,8 +5,8 @@ use serde::Serialize;
 
 use super::{
     ActivateSummary, BuildSummary, CheckRequest, CheckSummary, InstallDir, LayerRequest,
-    LayerSummary, LockRequest, LockSummary, NotBuilt, PlanRequest, PlanSummary, Requests, activate,
-    build, check, layer, lock, plan,
+    LayerSummary, LockRequest, LockSummary, NeedsAttestation, NotBuilt, PlanRequest, PlanSummary,
+    Requests, activate, build, check, layer, lock, plan,
 };
 use crate::cli::{InstallDirArgs, InstallPlanArgs, InstallStep};
 use crate::config::ChannelConfig;
@@ -28,6 +28,7 @@ pub enum InstallResult {
     Layered(LayerSummary),
     Passed(CheckSummary),
     Activated(ActivateSummary),
+    NeedsAttestation(NeedsAttestation),
     Conflict { conflict: SolveConflict },
     Failed(LoadCheckFailure),
     Error { error: ErrorReport },
@@ -39,6 +40,7 @@ fn result<T>(summary: fn(T) -> InstallResult) -> impl FnOnce(Result<T>) -> Insta
         Err(PkgError::Conflict(conflict)) => InstallResult::Conflict {
             conflict: *conflict,
         },
+        Err(PkgError::NeedsAttestation(licenses)) => InstallResult::NeedsAttestation(*licenses),
         Err(PkgError::NotBuilt(failure)) => InstallResult::NotBuilt(*failure),
         Err(PkgError::LoadCheck(failure)) => InstallResult::Failed(failure),
         Err(err) => InstallResult::Error {
@@ -147,6 +149,7 @@ fn plan_request(args: InstallPlanArgs) -> Result<PlanRequest> {
             repairs: args.repairs,
         },
         after: args.after,
+        attestations: args.attestations,
     })
 }
 

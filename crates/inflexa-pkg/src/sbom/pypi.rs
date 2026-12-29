@@ -84,6 +84,40 @@ pub(crate) fn index_origin_from_url(url: &Url) -> Option<String> {
     Some(origin)
 }
 
+/// The metadata that the index has beside a wheel (PEP 658), or `None` when it has none.
+pub(crate) async fn fetch_wheel_metadata(
+    client: &reqwest::Client,
+    wheel: &Url,
+    name: &str,
+    version: &str,
+) -> Result<Option<PypiLicenseMetadata>> {
+    let mut url = strip_url_for_sbom(wheel);
+    url.set_path(&format!("{}.metadata", url.path()));
+    let failed = |detail| PkgError::Network {
+        target: redact_url_for_error(&url),
+        detail,
+    };
+    let Some(bytes) = fetch_bounded_opt_404(client, &url, MAX_PEP658_BYTES).await? else {
+        return Ok(None);
+    };
+    let parsed = Metadata23::parse(&bytes)
+        .map_err(|err| failed(format!("failed to parse PEP 658 wheel METADATA: {err}")))?;
+    let found = (parsed.name.as_str(), parsed.version.as_str());
+    verify_metadata_identity(name, version, found.0, found.1, "remote metadata", failed)?;
+    Ok(Some(parsed.into()))
+}
+
+impl From<Metadata23> for PypiLicenseMetadata {
+    fn from(metadata: Metadata23) -> Self {
+        Self {
+            license_expression: metadata.license_expression,
+            license: metadata.license,
+            classifiers: metadata.classifiers,
+            license_files: Vec::new(),
+        }
+    }
+}
+
 pub(crate) async fn fetch_pypi_licenses(
     queries: &[PypiArtifactQuery],
 ) -> Result<BTreeMap<String, PypiLicenseMetadata>> {
@@ -116,40 +150,15 @@ pub(crate) async fn fetch_pypi_licenses(
         .map(|query| {
             let client = &client;
             async move {
-                if query.url.path().ends_with(".whl") {
-                    let mut meta_url = strip_url_for_sbom(&query.url);
-                    let meta_path = format!("{}.metadata", meta_url.path());
-                    meta_url.set_path(&meta_path);
-                    let redacted_meta_url = redact_url_for_error(&meta_url);
-                    if let Some(bytes) =
-                        fetch_bounded_opt_404(client, &meta_url, MAX_PEP658_BYTES).await?
-                    {
-                        let parsed =
-                            Metadata23::parse(&bytes).map_err(|err| PkgError::Network {
-                                target: redacted_meta_url.clone(),
-                                detail: format!("failed to parse PEP 658 wheel METADATA: {err}"),
-                            })?;
-                        verify_metadata_identity(
-                            &query.name,
-                            &query.version,
-                            parsed.name.as_str(),
-                            parsed.version.as_str(),
-                            "remote metadata",
-                            |detail| PkgError::Network {
-                                target: redacted_meta_url.clone(),
-                                detail,
-                            },
-                        )?;
-                        return Ok(Phase1Outcome::Resolved {
-                            canonical_location: query.canonical_location.clone(),
-                            metadata: PypiLicenseMetadata {
-                                license_expression: parsed.license_expression,
-                                license: parsed.license,
-                                classifiers: parsed.classifiers,
-                                license_files: Vec::new(),
-                            },
-                        });
-                    }
+                if query.url.path().ends_with(".whl")
+                    && let Some(metadata) =
+                        fetch_wheel_metadata(client, &query.url, &query.name, &query.version)
+                            .await?
+                {
+                    return Ok(Phase1Outcome::Resolved {
+                        canonical_location: query.canonical_location.clone(),
+                        metadata,
+                    });
                 }
                 Ok(Phase1Outcome::NeedsJsonFallback {
                     canonical_location: query.canonical_location.clone(),
@@ -414,20 +423,16 @@ fn parse_wheel_metadata(wheel_dir: &Path) -> Result<ParsedWheelMetadata> {
         ))
     })?;
 
-    let mut license = PypiLicenseMetadata {
-        license_expression: parsed.license_expression,
-        license: parsed.license,
-        classifiers: parsed.classifiers,
-        license_files: Vec::new(),
-    };
+    let (name, version) = (parsed.name.clone(), parsed.version.clone());
+    let mut license = PypiLicenseMetadata::from(parsed);
     if resolve_pypi_license(&license).is_none() {
         license.license_files = read_license_files(&dist_info_dir)?;
     }
 
     Ok(ParsedWheelMetadata {
         metadata_path_display,
-        name: parsed.name,
-        version: parsed.version,
+        name,
+        version,
         license,
     })
 }

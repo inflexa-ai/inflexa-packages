@@ -9,6 +9,7 @@ pub(crate) mod cli;
 mod failure;
 mod jobs;
 mod layer;
+mod licenses;
 mod lock;
 mod log;
 mod plan;
@@ -29,18 +30,21 @@ pub use build::{BuildSummary, build};
 pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
 pub use failure::{BuildFailure, Cause, CauseKind, NotBuilt};
 pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
+pub use licenses::{NamedPackage, NeedsAttestation, UnclearPackage};
 pub use lock::{LockRequest, LockSummary, lock};
 pub use plan::{PlanRequest, PlanSummary, PlannedRequest, RequestFlag, Requests, plan};
 pub use removed::{ChangedPackage, LeftPackage, LockedPackage, RemovedRequest};
 
 use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
 use crate::extract::sha256_hex;
+use crate::licenses::Attestations;
 use crate::project::{RequestPlace, Section};
 use crate::repair::Repair;
 use crate::solve::{MAX_SOLVES_FOR_HOLDERS, SolveRequest};
 
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const PROJECT_FILE: &str = "project.toml";
+const ATTESTATIONS_FILE: &str = "attestations.json";
 pub(crate) const PROJECT_LOCK: &str = "project.lock";
 const ENVS_DIR: &str = "envs";
 const CUSTOM_PKGS_DIR: &str = "custom-pkgs";
@@ -85,6 +89,10 @@ impl InstallDir {
         self.root().join("plan.json")
     }
 
+    fn attestations(&self) -> PathBuf {
+        self.generation().join(ATTESTATIONS_FILE)
+    }
+
     fn build_in(&self) -> PathBuf {
         self.root().join("build/in")
     }
@@ -115,6 +123,8 @@ pub(crate) struct Plan {
     pub(crate) roots: Vec<Root>,
     /// The requests of the active generation that leave.
     pub(crate) removed: BTreeSet<RequestPlace>,
+    /// The packages that the result of `activate` names. `lock` solves again and corrects it.
+    pub(crate) open_not_stated: Vec<NamedPackage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,10 +189,26 @@ impl Plan {
         read_json(&dir.plan_file())
     }
 
+    /// The claims of the active generation.
+    fn active_attestations(&self, dir: &InstallDir) -> Result<Attestations> {
+        let active = self
+            .active(dir)
+            .map(|active| active.join(ATTESTATIONS_FILE));
+        read_attestations(active.as_deref())
+    }
+
     fn removes(&self, environment: &str, section: Section, name: &str) -> bool {
         self.removed
             .iter()
             .any(|of| of.environment == environment && of.section == section && of.name == name)
+    }
+}
+
+/// The claims in `path`, or none when a generation has no such file.
+fn read_attestations(path: Option<&Path>) -> Result<Attestations> {
+    match path.filter(|path| path.exists()) {
+        Some(path) => Attestations::read(path),
+        None => Ok(Attestations::default()),
     }
 }
 

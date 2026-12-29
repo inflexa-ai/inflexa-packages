@@ -10,9 +10,11 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::channels::{Installed, built_packages, is_own, read_environments, versions_of};
+use super::licenses::{LicenseCheck, NamedPackage, checked_dir, named};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MAX_DOCUMENT_BYTES, MovedForBuild, PROJECT_FILE,
-    PROJECT_LOCK, Plan, PlannedBuild, Source, create_dir, solve_request,
+    PROJECT_LOCK, Plan, PlannedBuild, Source, create_dir, read_attestations, solve_request,
+    write_json,
 };
 use crate::archive::OpenArchive;
 use crate::config::ChannelConfig;
@@ -23,7 +25,7 @@ use crate::materialize::conda::index_custom_conda_archives;
 use crate::output::Report;
 use crate::project::ProjectFile;
 use crate::rendered::{RENDERED_RECIPE, ResolvedRecord, parse_rendered};
-use crate::solve::{Dropped, InstalledEnv, Moved, solve_project};
+use crate::solve::{Dropped, Ecosystem, InstalledEnv, Moved, solve_project};
 
 #[derive(Debug, Clone)]
 pub struct LockRequest {
@@ -40,6 +42,8 @@ pub struct LockSummary {
     pub dropped: Vec<Dropped>,
     /// The packages that go below their version in the active generation, also to the one of the base.
     pub lowered: Vec<Lowered>,
+    /// As in the result of `plan`, for the packages of the new lockfiles.
+    pub open_not_stated: Vec<NamedPackage>,
 }
 
 /// A conda package that has a lower version than in the active generation.
@@ -78,6 +82,7 @@ impl Report for LockSummary {
                 lowered.name, lowered.from, lowered.to, lowered.environment, lowered.from
             ));
         }
+        out.push_str(&named(&self.open_not_stated));
         out
     }
 
@@ -89,7 +94,7 @@ impl Report for LockSummary {
 /// Solve the project with the packages of the build, and fill the new generation.
 pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let dir = &request.dir;
-    let plan = Plan::read(dir)?;
+    let mut plan = Plan::read(dir)?;
     let built = dir.root().join("built");
     create_dir(&built)?;
     let archives = take_built(&dir.build_out(), &built, &plan)?;
@@ -97,8 +102,8 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let generation = dir.generation();
     let project_file = generation.join(PROJECT_FILE);
     let mut project = ProjectFile::read(&project_file)?;
-    let base = read_lockfile(&request.base_lock)?;
-    let mut installed = Installed::read(dir, &plan, &base)?;
+    let base_lock = read_lockfile(&request.base_lock)?;
+    let mut installed = Installed::read(dir, &plan, &base_lock)?;
     let mut packages = built_packages(dir, &plan, &built)?;
     packages.retain(|_, package| {
         let name = package.record.package_record.name.as_normalized();
@@ -120,7 +125,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let primary = generation.join(PROJECT_LOCK);
     let lock = read_lockfile(&primary)?;
     let records = require_env_records(&lock, "default", plan.platform)?.conda;
-    let (base, _) = extract_env_records(&base, "default", plan.platform)?;
+    let (base, _) = extract_env_records(&base_lock, "default", plan.platform)?;
     refuse_other_source(&plan, &archives, &records, &base)?;
     refuse_other_version(&plan, &archives, &records)?;
     let names: BTreeSet<&str> = records
@@ -130,6 +135,23 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     if project.retain_repairs(|name| names.contains(name)) {
         write_atomic(&project_file, &project.to_toml()?)?;
     }
+    let attestations = dir.attestations();
+    let open_not_stated = LicenseCheck {
+        dir,
+        plan: &plan,
+        base: &base_lock,
+        locks: &generation,
+        attestations: &read_attestations(Some(&attestations))?,
+    }
+    .run(&[])
+    .await?;
+    let is_build = |of: &NamedPackage| {
+        of.ecosystem == Ecosystem::Conda && plan.builds.iter().any(|build| build.name == of.name)
+    };
+    plan.open_not_stated.retain(is_build);
+    plan.open_not_stated.extend(open_not_stated);
+    plan.open_not_stated.sort();
+    write_json(&dir.plan_file(), &plan)?;
     let lowered = match plan.active(dir) {
         Some(active) => lowered(
             &read_environments(&active, plan.platform)?,
@@ -145,9 +167,12 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         let path = generation.join(ENVS_DIR).join(format!("{name}.lock"));
         locks.push((name.clone(), path));
     }
+    let checked = locks.iter().map(|(name, _)| checked_dir(dir, name));
+    let checked: Vec<PathBuf> = checked.collect();
     let mut environments = Vec::new();
     for (name, lock_path) in locks {
         let mut local_dirs = vec![built.clone()];
+        local_dirs.extend(checked.iter().cloned());
         if let Some(active) = plan.active(dir) {
             let archives = active.join(CUSTOM_PKGS_DIR);
             local_dirs.push(archives.join(&name));
@@ -171,6 +196,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         moved: solved.moved,
         dropped: solved.dropped,
         lowered,
+        open_not_stated: plan.open_not_stated,
     })
 }
 
@@ -453,6 +479,7 @@ mod tests {
                     source,
                 }],
                 removed: BTreeSet::new(),
+                open_not_stated: Vec::new(),
             };
             let archive = BuiltArchive {
                 sha256: Some(Sha256Hash::from([9; 32])),

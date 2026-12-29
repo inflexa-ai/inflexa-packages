@@ -31,13 +31,14 @@ rattler_package_streaming.workspace = true
 rattler_repodata_gateway.workspace = true
 rattler_solve.workspace = true
 reflink-copy.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 reqwest-middleware.workspace = true
 reqwest-retry.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-spdx.workspace = true
+spdx = { workspace = true, features = ["detection-inline-cache", "text"] }
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -73,7 +74,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true
-regex.workspace = true
 rmp-serde.workspace = true
 
 [lints]

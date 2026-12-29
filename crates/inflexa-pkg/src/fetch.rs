@@ -27,9 +27,9 @@ use crate::materialize::resolve_target_platform;
 use crate::output::{ErrorReport, Report, serialize_path};
 use crate::retry::{Retry, Transient};
 use crate::sbom::pypi::redact_url_for_error;
-use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
+use crate::solve::{CONNECT_TIMEOUT, Ecosystem, READ_TIMEOUT};
 
-const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
+pub(crate) const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const COPY_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
 
@@ -222,10 +222,15 @@ async fn try_copy_verified(
     Ok(tmp)
 }
 
-struct LockedArchive {
-    file_name: String,
-    url: Url,
-    sha256: Sha256Hash,
+pub(crate) struct LockedArchive {
+    pub(crate) ecosystem: Ecosystem,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    /// The one of a conda record. A lock has none for a PyPI package.
+    pub(crate) license: Option<String>,
+    pub(crate) file_name: String,
+    pub(crate) url: Url,
+    pub(crate) sha256: Sha256Hash,
 }
 
 pub async fn fetch_archives(request: FetchRequest) -> Result<FetchSummary> {
@@ -271,7 +276,7 @@ pub async fn fetch_archives(request: FetchRequest) -> Result<FetchSummary> {
     })
 }
 
-fn http_client() -> Result<reqwest::Client> {
+pub(crate) fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
@@ -283,7 +288,8 @@ fn http_client() -> Result<reqwest::Client> {
         })
 }
 
-async fn fetch_archive(
+/// Put an archive into `dir`: a link to the one of a folder of `local_dirs`, or a download.
+pub(crate) async fn fetch_archive(
     client: &reqwest::Client,
     archive: &LockedArchive,
     local_dirs: &[PathBuf],
@@ -351,7 +357,10 @@ fn link_verified(from: &Path, expected: &Sha256Hash, dest: &Path) -> Result<Opti
     if compute_file_digest::<Sha256>(from).map_err(io_error)? != *expected {
         return Ok(None);
     }
-    link_or_copy(from, dest)?;
+    // An earlier step of an install can have it at its place, and a copy of a file to itself empties it.
+    if from != dest {
+        link_or_copy(from, dest)?;
+    }
     Ok(Some(size))
 }
 
@@ -401,7 +410,7 @@ pub(crate) fn base_digests(
     Ok(conda.chain(pypi.iter().filter_map(pypi_sha256)).collect())
 }
 
-fn archives_to_fetch(
+pub(crate) fn archives_to_fetch(
     lock: &LockFile,
     base: &LockFile,
     environment: &str,
@@ -412,7 +421,13 @@ fn archives_to_fetch(
     // The key is in lower case: on a filesystem that ignores case, two names that differ only in
     // case are one file.
     let mut by_name: BTreeMap<String, LockedArchive> = BTreeMap::new();
-    let mut add = |package: &str, url: Url, sha256: Option<Sha256Hash>, is_pypi: bool| {
+    let mut add = |ecosystem: Ecosystem,
+                   package: &str,
+                   version: String,
+                   license: Option<String>,
+                   url: Url,
+                   sha256: Option<Sha256Hash>| {
+        let is_pypi = ecosystem == Ecosystem::Pypi;
         let sha256 = sha256.ok_or_else(|| {
             PkgError::Lock(format!(
                 "`{package}` in `{environment}` ({platform}) has no sha256"
@@ -439,6 +454,10 @@ fn archives_to_fetch(
             )));
         }
         let archive = LockedArchive {
+            ecosystem,
+            name: package.to_string(),
+            version,
+            license,
             file_name: file_name.clone(),
             url,
             sha256,
@@ -451,11 +470,14 @@ fn archives_to_fetch(
         Ok(())
     };
     for record in &records.conda {
+        let package = &record.package_record;
         add(
-            record.package_record.name.as_normalized(),
+            Ecosystem::Conda,
+            package.name.as_normalized(),
+            package.version.to_string(),
+            package.license.clone(),
             record.url.clone(),
-            record.package_record.sha256,
-            false,
+            package.sha256,
         )?;
     }
     for package in &records.pypi {
@@ -474,7 +496,9 @@ fn archives_to_fetch(
                 ))
             })?,
         };
-        add(&name, url, pypi_sha256(package), true)?;
+        let version = dist.version.to_string();
+        let sha256 = pypi_sha256(package);
+        add(Ecosystem::Pypi, &name, version, None, url, sha256)?;
     }
     Ok(by_name.into_values().collect())
 }

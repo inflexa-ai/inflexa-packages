@@ -29,7 +29,7 @@ reason = "It permits the use, the change, and the distribution for any purpose a
 [[license]]
 ecosystem = "conda"
 name = "libgles"
-license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+license_sha256 = "f84a3eca98cc5bdf5318741124c38c5e877f856df8c7e229ee5065e5c61038c2"
 proof = "text"
 link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
 reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
@@ -37,7 +37,7 @@ reason = "The file is the README. Its licenses are of the kind of MIT and BSD, a
 [[license]]
 ecosystem = "conda"
 name = "libgles-devel"
-license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+license_sha256 = "f84a3eca98cc5bdf5318741124c38c5e877f856df8c7e229ee5065e5c61038c2"
 proof = "text"
 link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
 reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
@@ -45,7 +45,7 @@ reason = "The file is the README. Its licenses are of the kind of MIT and BSD, a
 [[license]]
 ecosystem = "conda"
 name = "libglvnd-devel"
-license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+license_sha256 = "f84a3eca98cc5bdf5318741124c38c5e877f856df8c7e229ee5065e5c61038c2"
 proof = "text"
 link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
 reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
@@ -53,7 +53,7 @@ reason = "The file is the README. Its licenses are of the kind of MIT and BSD, a
 [[license]]
 ecosystem = "conda"
 name = "libopengl-devel"
-license_sha256 = "ffaaca3808814eaf8d7fadf805311389cbbc431ead4b4a98bcad63705434d469"
+license_sha256 = "f84a3eca98cc5bdf5318741124c38c5e877f856df8c7e229ee5065e5c61038c2"
 proof = "text"
 link = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/v1.7.1/README.md"
 reason = "The file is the README. Its licenses are of the kind of MIT and BSD, and the GPL of a build macro has an exception."
@@ -61,7 +61,7 @@ reason = "The file is the README. Its licenses are of the kind of MIT and BSD, a
 [[license]]
 ecosystem = "conda"
 name = "libpnetcdf"
-license_sha256 = "48c7064d646610a4ce916a4c0adad07db1ea08ab74a8820131c1689ae86ea0a8"
+license_sha256 = "907d83460363a61c968c9d27384d09e9009e3ee3288193731cbd1c3eb8fcfbb8"
 proof = "text"
 link = "https://github.com/Parallel-NetCDF/PnetCDF/blob/checkpoint.1.15.1/COPYRIGHT"
 reason = "It permits the use, the change, and the distribution for any purpose and without a fee."
@@ -852,7 +852,7 @@ reason = "The author permits the use under the terms of Perl: the GPL or the Art
 [[license]]
 ecosystem = "conda"
 name = "pyopengl"
-license_sha256 = "6d80ddf93af951c6cc90d5740c9c6c363d712a244558a49078a8fe2401fe153c"
+license_sha256 = "ca2e126953c397b0246fe7c3df5526633e52c0fa5303238946b1c533a4ac0611"
 proof = "text"
 link = "https://github.com/mcfletch/pyopengl/blob/b97981ae9bf7e3e408deee82381c009d3b6425f8/license.txt"
 reason = "Each part has a text of the kind of BSD or MIT."
@@ -880,3 +880,107 @@ license_sha256 = "73efcfb68b4999ac857084ad635615db72aac559f057cfb5cd40493820afa3
 proof = "text"
 link = "https://github.com/chapmanb/bcbb/blob/bcbio-gff-v0.7.1/gff/LICENSE"
 reason = "It permits the use, the change, and the distribution for any purpose and without a fee."
+
+[[license]]
+ecosystem = "conda"
+name = "biopython"
+license_sha256 = "11d1ebcaad2eb9f0f09a3df1deb4aca99a4da366ae9ae70f828c7447a24de453"
+proof = "text"
+link = "https://github.com/biopython/biopython/blob/d7e4b8b19399668b09442a5b35765d9186b5f665/LICENSE.rst"
+reason = "It permits the use, the change, and the distribution for any purpose and without a fee, with the copyright notices."
+
+[[license]]
+ecosystem = "conda"
+name = "mpich"
+license_sha256 = "60fc73dd0d561c98aa1987fcd68c57be2fcb55add62ad69d3a35f42e10967399"
+proof = "text"
+link = "https://github.com/pmodels/mpich/blob/v5.0.3/COPYRIGHT"
+reason = "It permits the use, the reproduction, derivative works, and the distribution to others."
+
+[[license]]
+ecosystem = "conda"
+name = "r-statnet.common"
+license_sha256 = "d6dcb09ab1b8ff50fc315a4ad2b7b7682bde37685fa878b8225d35dfc23237de"
+proof = "text"
+link = "https://github.com/statnet/statnet.common/blob/4.13.0/LICENSE"
+reason = "GPL 3, with a condition of its section 7: a copy or a change keeps and shows the names of the authors."
+
+[[license]]
+ecosystem = "conda"
+name = "r-stringi"
+license_sha256 = "aa2208c8b3d4366266e15f9e7796282175b5fdc3b926808e655e6e60a267f19e"
+proof = "text"
+link = "https://github.com/gagolews/stringi/blob/bc6c1e13ec818e9a0b845c508d2edd84144fa3c3/LICENSE"
+reason = "BSD with three clauses. The terms of its parts (GPL, Unicode and ICU, BSD, the public domain) permit the use and the distribution."
+
+[[license]]
+ecosystem = "conda"
+name = "r-stringi"
+license_sha256 = "f99a435a96f1cda99523594a52745dd6e060f98eb33343b4aacd543118cc0cd1"
+proof = "text"
+link = "https://github.com/gagolews/stringi/blob/bc6c1e13ec818e9a0b845c508d2edd84144fa3c3/LICENSE"
+reason = "BSD with three clauses. The terms of its parts (GPL, Unicode and ICU, BSD, the public domain) permit the use and the distribution."
+
+[[license]]
+ecosystem = "pypi"
+name = "jaxtyping"
+license_sha256 = "c45a9259ad16f80e78f6d4932c6d7a93d744681536266c0f8d96336b7c72478d"
+proof = "text"
+link = "https://github.com/patrick-kidger/jaxtyping/blob/v0.3.11/LICENSE"
+reason = "MIT for the package and for the code from typeguard."
+
+[[license]]
+ecosystem = "pypi"
+name = "jupyterlab-widgets"
+license_sha256 = "2fece1c30785951de553ffeb1ff1833adddfaa76507148202e699abc4a9b8818"
+proof = "text"
+link = "https://github.com/jupyter-widgets/ipywidgets/blob/8.1.8/python/jupyterlab_widgets/LICENSE"
+reason = "BSD with three clauses. The bundled JavaScript packages have MIT, BSD, ISC, and CC0."
+
+[[license]]
+ecosystem = "pypi"
+name = "kiwisolver"
+license_sha256 = "f850674c0f1c422376f1a14818d512d8ce1631756a1eb2ce9fb102238323ea65"
+proof = "text"
+link = "https://github.com/nucleic/kiwi/blob/1.5.1/LICENSE"
+reason = "BSD with three clauses, and a note on the holders of the copyright."
+
+[[license]]
+ecosystem = "pypi"
+name = "libcst"
+license_sha256 = "e076d4a537c4ad857143c351573b611273c16dd3faf4e49be69ff1743fac584f"
+proof = "text"
+link = "https://github.com/Instagram/LibCST/blob/v1.10.0/LICENSE"
+reason = "MIT. Some files have the license of Python or Apache 2.0."
+
+[[license]]
+ecosystem = "pypi"
+name = "matplotlib"
+license_sha256 = "5790e3498e9d3542467541c18148d36958e9567566179bfee85a9c68a462c983"
+proof = "text"
+link = "https://github.com/matplotlib/matplotlib/blob/v3.11.2/LICENSE/LICENSE"
+reason = "It permits the use, the change, and the distribution. The text in the wheel also has the terms of the bundled fonts, colors, and libraries, which permit the same."
+
+[[license]]
+ecosystem = "pypi"
+name = "namex"
+license_sha256 = "29aea94ee8d7f78b22d2f7ea626fa513dce47feb17f86c1430ec0d56e3e40a7f"
+proof = "text"
+link = "https://github.com/fchollet/namex/blob/e769dba3841bcbf7e23f13517a6fe6102a199a88/LICENSE"
+reason = "The notice of Apache 2.0."
+
+[[license]]
+ecosystem = "pypi"
+name = "scikit-image"
+license_sha256 = "1467ee0b06bd8fcb2ae10ce711e298b18dcf88d6deba49859f2124a00485885d"
+proof = "text"
+link = "https://github.com/scikit-image/scikit-image/blob/v0.26.0/LICENSE.txt"
+reason = "BSD with three clauses. Some files have BSD with two clauses or MIT."
+
+[[license]]
+ecosystem = "pypi"
+name = "scipy"
+license_sha256 = "6e8bcda2b6bb5892bdd368fdeb5a9aca2469474c65ff8b333d92f34928c5d96c"
+proof = "text"
+link = "https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt"
+reason = "BSD with three clauses. The text in the wheel also has the terms of the bundled OpenBLAS, LAPACK, and runtime libraries of GCC, which permit the use and the distribution."

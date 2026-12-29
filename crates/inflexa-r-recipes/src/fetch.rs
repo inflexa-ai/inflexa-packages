@@ -159,8 +159,9 @@ pub trait Fetch: Send + Sync {
     /// Download an archive to `dest` with a size limit.
     async fn download(&self, url: &Url, max_bytes: usize, dest: &Path) -> FetchResult<()>;
 
-    /// Read the `DESCRIPTION` of a GitHub or git source at its pinned commit.
-    async fn description(&self, origin: &Origin) -> FetchResult<Vec<u8>>;
+    /// Read the file `name` of the package directory of a GitHub or git source at its pinned
+    /// commit.
+    async fn source_file(&self, origin: &Origin, name: &str) -> FetchResult<Vec<u8>>;
 
     /// Whether a GitHub or git source at its pinned commit has a `src`
     /// entry, of any type, in its package directory.
@@ -359,21 +360,21 @@ impl Fetch for HttpFetch {
         file.sync_all().map_err(from_io)
     }
 
-    async fn description(&self, origin: &Origin) -> FetchResult<Vec<u8>> {
+    async fn source_file(&self, origin: &Origin, name: &str) -> FetchResult<Vec<u8>> {
         match origin {
             Origin::GitHub {
                 repo,
                 subdir,
                 commit,
             } => {
-                self.github_file(repo, subdir.as_deref(), commit, "DESCRIPTION")
+                self.github_file(repo, subdir.as_deref(), commit, name)
                     .await
             }
             Origin::Git {
                 url,
                 subdir,
                 commit,
-            } => git_source_description(url, subdir.as_deref(), commit).await,
+            } => git_source_file(url, subdir.as_deref(), commit, name).await,
             Origin::Cran | Origin::Bioc(_) | Origin::CranArchive { .. } => {
                 Err(not_a_source(origin))
             }
@@ -560,14 +561,15 @@ async fn git_show(dir: &Path, path: &str) -> FetchResult<Vec<u8>> {
     .await
 }
 
-/// The `DESCRIPTION` of a git repository at `commit`.
-pub async fn git_source_description(
+/// A file of the package directory of a git repository at `commit`.
+pub async fn git_source_file(
     url: &str,
     subdir: Option<&str>,
     commit: &str,
+    name: &str,
 ) -> FetchResult<Vec<u8>> {
     let dir = git_fetch(url, commit).await?;
-    git_show(dir.path(), &in_subdir(subdir, "DESCRIPTION")).await
+    git_show(dir.path(), &in_subdir(subdir, name)).await
 }
 
 /// Whether a git repository at `commit` has a `src` entry, of any type, in
@@ -681,6 +683,23 @@ fn package_path(path: &Path) -> Option<String> {
         }
     }
     (parts.len() > 1).then(|| parts[1..].join("/"))
+}
+
+/// The files `names` of the package directory in an archive that `scan_tarball` read before.
+pub fn files_of_tarball(path: &Path, names: &[&str]) -> FetchResult<BTreeMap<String, Vec<u8>>> {
+    let file = File::open(path).map_err(from_io)?;
+    let mut archive = Archive::new(expanded(&file, MAX_EXPANDED_TARBALL_BYTES));
+    let mut files = BTreeMap::new();
+    for entry in archive.entries().map_err(from_io)? {
+        let entry = entry.map_err(from_io)?;
+        let name = package_path(&entry.path().map_err(from_io)?);
+        if let Some(name) = name.filter(|name| names.contains(&name.as_str()))
+            && entry.header().entry_type().is_file()
+        {
+            files.insert(name, read_bounded(entry, MAX_DOCUMENT_BYTES)?);
+        }
+    }
+    Ok(files)
 }
 
 struct Scanned {

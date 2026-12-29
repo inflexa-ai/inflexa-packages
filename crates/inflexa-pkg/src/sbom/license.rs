@@ -25,6 +25,11 @@ pub(crate) fn is_placeholder_license(raw: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("NULL")
 }
 
+/// If the `License` field of a wheel has a license text and not the name of a license.
+pub(crate) fn is_license_text(license: &str) -> bool {
+    license.contains(['\n', '\r']) || license.chars().count() > MAX_CONCISE_LICENSE_NAME_CHARS
+}
+
 pub(crate) fn resolve_conda_license(raw: Option<&str>) -> Option<Licenses> {
     let value = raw?.trim();
     if is_placeholder_license(value) {
@@ -51,8 +56,7 @@ pub(crate) fn resolve_pypi_license(metadata: &PypiLicenseMetadata) -> Option<Lic
                 return Some(Licenses(vec![choice]));
             }
 
-            let is_prose = is_multiline || trimmed.chars().count() > MAX_CONCISE_LICENSE_NAME_CHARS;
-            if !is_prose {
+            if !is_license_text(trimmed) {
                 if !classifier_licenses.is_empty()
                     && classifier_licenses.iter().all(is_spdx_id_choice)
                 {

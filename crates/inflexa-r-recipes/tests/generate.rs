@@ -612,32 +612,82 @@ async fn a_malformed_description_in_an_archive_writes_no_recipe() {
     );
 }
 
-/// Spec: "A license form without an SPDX mapping fails the run": the run
-/// names the package and the form, and writes no recipe.
+/// Spec: "A text that is almost a known license fails the run" and "An unknown text in the install of
+/// a user".
 #[tokio::test]
-async fn a_license_form_without_a_spdx_mapping_writes_no_recipe() {
+async fn an_unknown_license_fails_the_catalog_and_not_the_install_of_a_user() {
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let description = |name: &str, license: &str| {
+        format!("Package: {name}\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: {license}\n")
+    };
     let mut fake = FakeFetch::empty();
-    let beta = common::tarball_gz(
-        "beta",
-        "Package: beta\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: Free for academic use\n",
-        &[],
-    );
-    let beta_md5 = common::md5_hex(&beta);
-    fake.documents.insert(
-        "https://cran.r-project.org/src/contrib/beta_2.0.tar.gz".to_string(),
-        beta,
-    );
-    fake.documents.insert(
-        INDEX_URLS[0].to_string(),
-        common::packages_text(&[("beta", "2.0", false, beta_md5.as_str())]),
-    );
-    let out = out_dir();
-    let err = run(
+    let mut records = Vec::new();
+    for (name, license) in [
+        ("beta", "Free for academic use"),
+        ("named", "GPL-3 + file TERMS"),
+        ("clear", "MIT + file LICENSE"),
+    ] {
+        let files = [
+            ("LICENSE", "Ask us.\n"),
+            ("TERMS", "No war.\n"),
+            ("inst/COPYING", "x"),
+        ];
+        let archive = common::tarball_gz(name, &description(name, license), &files);
+        records.push((name, common::md5_hex(&archive)));
+        let url = format!("https://cran.r-project.org/src/contrib/{name}_2.0.tar.gz");
+        fake.documents.insert(url, archive);
+    }
+    let records: Vec<_> = records
+        .iter()
+        .map(|(name, md5)| (*name, "2.0", false, md5.as_str()))
+        .collect();
+    fake.documents
+        .insert(INDEX_URLS[0].to_string(), common::packages_text(&records));
+    let source = fake.add_github("me/repo", commit, &description("mine", "file COPYING"));
+    source
+        .files
+        .insert("COPYING".to_string(), b"Caf\xe9".to_vec());
+    source
+        .files
+        .insert("LICENSE".to_string(), b"not named".to_vec());
+
+    let report = run(
         &GenerateRequest {
-            cran_roots: vec!["beta".to_string()],
-            out_dir: out.clone(),
+            cran_roots: ["beta", "named", "clear"].map(str::to_string).to_vec(),
+            github_roots: vec![format!("me/repo@{commit}")],
             ..request()
         },
+        &fake,
+    )
+    .await
+    .expect("a person decides");
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    let packages = json["packages"].as_array().expect("packages").iter();
+    let licenses: Vec<_> = packages
+        .map(|of| (of["name"].clone(), of["license"].clone()))
+        .collect();
+    let file = |name: &str, text: &str| serde_json::json!([{ "name": name, "text": text }]);
+    for (name, stated, files) in [
+        (
+            "r-beta",
+            "Free for academic use",
+            file("LICENSE", "Ask us.\n"),
+        ),
+        ("r-clear", "MIT + file LICENSE", serde_json::json!([])),
+        ("r-mine", "file COPYING", file("COPYING", "Caf\u{fffd}")),
+        ("r-named", "GPL-3 + file TERMS", file("TERMS", "No war.\n")),
+    ] {
+        let license = serde_json::json!({ "stated": stated, "files": files });
+        assert!(
+            licenses.contains(&(name.into(), license)),
+            "{name}: {licenses:?}"
+        );
+    }
+    let recipe = parse(&read(&report, "r-beta"));
+    assert_eq!(recipe["about"]["license"], "LicenseRef-beta");
+
+    let err = run_catalog(
+        "bioconductor = \"3.24\"\ncran = [\"beta\"]\nbioc = []\n",
         &fake,
     )
     .await
@@ -646,11 +696,6 @@ async fn a_license_form_without_a_spdx_mapping_writes_no_recipe() {
     assert_eq!(
         err.to_string(),
         "beta: License \"Free for academic use\": \"Free for academic use\" has no SPDX mapping"
-    );
-    assert_eq!(
-        std::fs::read_dir(&out).expect("out dir").count(),
-        0,
-        "no recipe is written"
     );
 }
 
@@ -2043,39 +2088,33 @@ async fn a_remotes_entry_and_a_root_of_one_name_are_refused() {
     );
 }
 
-/// A `+ file X` of `License` that is not a plain file name is refused:
-/// `rattler-build` copies that file from the build host into the package.
+/// `rattler-build` copies a license file from the build host into the package, thus no recipe has the
+/// path of a `+ file X` that is not a plain file name.
 #[tokio::test]
-async fn a_license_file_that_is_not_a_plain_file_name_is_refused() {
+async fn a_license_file_that_is_not_a_plain_file_name_is_not_in_the_recipe() {
     let commit = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
     let mut fake = FakeFetch::empty();
     fake.add_github(
         "example/pkg",
         commit,
-        "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT + file ../../.git/config\n",
+        "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: GPL-3 + file ../../.git/config\n",
     );
-    let out = out_dir();
-    let err = run(
+    let report = run(
         &GenerateRequest {
             github_roots: vec![format!("example/pkg@{commit}")],
-            out_dir: out.clone(),
             ..request()
         },
         &fake,
     )
     .await
-    .expect_err("the license file leaves the package directory");
-    assert_eq!(err.exit_code(), usage(EXIT_USAGE));
-    assert!(
-        err.to_string().contains(
-            "pkg: License \"MIT + file ../../.git/config\": \"../../.git/config\" is not a plain file name"
-        ),
-        "{err}"
-    );
+    .expect("a person decides");
+    let recipe = read(&report, "r-pkg");
+    assert!(!recipe.contains(".git/config"), "{recipe}");
+    assert_eq!(parse(&recipe)["about"]["license"], "LicenseRef-pkg");
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
     assert_eq!(
-        std::fs::read_dir(&out).expect("out dir").count(),
-        0,
-        "no recipe is written"
+        json["packages"][0]["license"]["files"],
+        serde_json::json!([])
     );
 }
 
@@ -2655,8 +2694,10 @@ async fn an_unneeded_remotes_repository_is_not_read_past_its_description() {
         orphan,
         "Package: orphanpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
     );
-    fake.add_github("example/latin", latin, "").description =
-        b"Package: latinpkg\nTitle: Caf\xe9\nVersion: 1.0\n".to_vec();
+    fake.add_github("example/latin", latin, "").files.insert(
+        "DESCRIPTION".to_string(),
+        b"Package: latinpkg\nTitle: Caf\xe9\nVersion: 1.0\n".to_vec(),
+    );
     let report = run(
         &GenerateRequest {
             github_roots: vec![format!("example/root@{commit}")],

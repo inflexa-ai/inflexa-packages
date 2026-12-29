@@ -1,0 +1,48 @@
+0bsd
+afl
+agpl
+agplv
+apache
+artistic
+attribution
+boost
+bsd
+cc by
+cc0
+cecill
+common public
+cpl
+domain
+eclipse
+epl
+eupl
+european union public
+expat
+freebsd
+gnu
+gpl
+gplv
+hpnd
+isc
+iscl
+lgpl
+lgplv
+libpng
+lucent
+mit
+modified bsd
+mozilla
+mpl
+mplv
+ncsa
+ofl
+perl
+postgresql
+psf
+python
+unlicense
+unlimited
+wtfpl
+x11
+zlib
+zpl

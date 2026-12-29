@@ -50,7 +50,7 @@ else
   [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
   readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
 fi
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel jobs repair ready)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel jobs repair licenses ready)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -285,6 +285,7 @@ case_arguments() {
   refused "is not a folder" --project "${dir}/absent" --base "${base}"
   refused "has no \`base.lock\`" --project "${dir}" --base "${dir}"
   refused "is not a file" --project "${dir}" --base "${base}" --config "${dir}/absent.toml"
+  refused "is not a file" --project "${dir}" --base "${base}" --attestations "${dir}/absent.json"
   local flags
   for flags in --build "--env legacy"; do
     # shellcheck disable=SC2086 # A flag and its value.
@@ -578,6 +579,28 @@ case_repair() {
   [[ "${rc}" -eq 1 ]] || fail "a forged result exits ${rc}"
   rounds 3
   [[ -z "$(ls -A "${tmp}/forged")" ]] || fail "a forged result left: $(ls -A "${tmp}/forged")"
+}
+
+# A package of CRAN and one of conda-forge that do not permit commercial use, and a wheel whose license
+# text the check does not know.
+case_licenses() {
+  local rc=0 packages=(--cran fishstat --conda pymixbox --pypi supervisor)
+  install licenses-stop licenses "${packages[@]}" || rc=$?
+  [[ "${rc}" -eq 6 && -z "$(ls -A "${tmp}/licenses")" ]] || fail "exit ${rc}, not 6: $(ls -A "${tmp}/licenses")"
+  ! grep -qx "project-install: build" "${tmp}/install.log" || fail "a build starts before the stop"
+  jq -e '.outcome == "needs-attestation" and ([.packages[] | [.ecosystem, .name, .reason]] ==
+    [["conda", "pymixbox", "limited"], ["conda", "r-fishstat", "limited"], ["pypi", "supervisor", "unknown"]])
+    and all(.packages[]; .text != "")' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
+
+  jq '{schema: 1, attestations: [.packages[] | {ecosystem, name, license_sha256,
+    claim: "license-permits-use", person: "test-person", date: "2026-12-29"}]}' "${tmp}/result.json" >"${tmp}/claims.json"
+  install licenses-attested licenses "${packages[@]}" --attestations "${tmp}/claims.json"
+  use licenses/gen-1 default Rscript --vanilla -e 'stopifnot(nrow(fishstat::species) > 1000)'
+  use licenses/gen-1 default python -c 'import mixbox, supervisor'
+  [[ "$(jq -S . "${tmp}/licenses/gen-1/attestations.json")" == "$(jq -S . "${tmp}/claims.json")" ]] ||
+    fail "the claims of gen-1: $(cat "${tmp}/licenses/gen-1/attestations.json")"
+  install licenses-later licenses --conda r-praise
+  cmp "${tmp}/licenses/gen-1/attestations.json" "${tmp}/licenses/gen-2/attestations.json" || fail "gen-2 has other claims"
 }
 
 case_ready() {

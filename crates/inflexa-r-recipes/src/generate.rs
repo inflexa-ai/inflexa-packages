@@ -14,14 +14,16 @@ use serde::Serialize;
 use serde_json::Value as Json;
 use url::Url;
 
-use crate::builder::{BuildContext, PackageFacts, build_recipe, is_compiled, parse_archive_name};
+use crate::builder::{
+    BuildContext, PackageFacts, build_recipe, is_compiled, is_plain_file_name, parse_archive_name,
+};
 use crate::dcf::{Dependency, Description, IndexEntry, Remote, parse_index};
 use crate::error::{RecipeError, Sanitized};
 use crate::fetch::{
     BIOCONDUCTOR_URL, CRAN_URL, ChannelVersions, Fetch, FetchError, GITHUB_API, GitHubRef,
     MAX_API_BYTES, MAX_DOCUMENT_BYTES, MAX_INDEX_BYTES, MAX_TARBALL_BYTES, TarballFacts,
-    channel_versions, gunzip_bounded, is_commit_sha, map_fetch_error, parse_github_ref,
-    scan_tarball, url,
+    channel_versions, files_of_tarball, gunzip_bounded, is_commit_sha, map_fetch_error,
+    parse_github_ref, scan_tarball, url,
 };
 use crate::published::patch::SourceTree;
 use crate::published::{self, Copied, Published, Taken};
@@ -33,6 +35,7 @@ use crate::sysreqs::{
     Mapped, Patch, libraries_in, library_names, map_system_requirements, reason_unmapped,
 };
 use inflexa_catalog::r_sources::is_valid_r_name;
+use inflexa_pkg::licenses::{LicenseFile, RLicense, Stated, files_in_field};
 use inflexa_pkg::repair::{Change, Repair};
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
@@ -121,6 +124,7 @@ pub struct RecipeFacts {
     pub from_published: Vec<String>,
     /// The rules of `library_names` whose packages the recipe has in `host`.
     pub libraries: Vec<&'static str>,
+    pub license: RLicense,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -252,6 +256,7 @@ pub(crate) struct Built {
     pub(crate) notes: Vec<String>,
     repairs: Vec<Repair>,
     from_published: Vec<String>,
+    license: RLicense,
 }
 
 /// What a run knows about a package before it reads the source.
@@ -658,6 +663,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                 libraries: libraries_in(&built.recipe.requirements.host),
                 repairs: built.repairs.clone(),
                 from_published: built.from_published.clone(),
+                license: built.license.clone(),
             }),
         });
         for repair in &built.repairs {
@@ -1055,6 +1061,16 @@ async fn generate_package(
         }
         None => None,
     };
+    let is_ad_hoc = matches!(known, Known::AdHoc(_));
+    let license = RLicense {
+        // A run for the catalog refuses a license that is not known.
+        files: if is_ad_hoc {
+            license_files(run, &package, &description.license, archive.as_deref()).await?
+        } else {
+            Vec::new()
+        },
+        stated: description.license.clone(),
+    };
     drop(archive);
     let mut rules = match (&taken, requirements) {
         (Some(_), _) | (None, None) => Mapped::default(),
@@ -1066,7 +1082,7 @@ async fn generate_package(
         }
     };
     // The catalog builds and loads each of its packages, thus an include adds nothing that one needs.
-    if taken.is_none() && matches!(known, Known::AdHoc(_)) {
+    if taken.is_none() && is_ad_hoc {
         let undeclared = rules.add_libraries(&libraries);
         if !undeclared.is_empty() {
             notes.push(format!(
@@ -1092,6 +1108,7 @@ async fn generate_package(
             },
             &BuildContext {
                 bioc_version: run.bioc_version.clone(),
+                takes_unknown_license: is_ad_hoc,
             },
         )
     };
@@ -1140,6 +1157,7 @@ async fn generate_package(
     Ok(Outcome::Built(Box::new(Built {
         repairs: repairs.collect(),
         from_published,
+        license,
         conda_name,
         version: package.version.clone(),
         package,
@@ -1150,6 +1168,43 @@ async fn generate_package(
         files,
         notes,
     })))
+}
+
+/// The license files that decide when `field` alone is not clear: the ones that it names, else the ones
+/// with a usual name.
+async fn license_files(
+    run: &Run<'_>,
+    package: &crate::resolve::Package,
+    field: &str,
+    archive: Option<&TempPath>,
+) -> Result<Vec<LicenseFile>> {
+    if Stated::of_field(&package.name, Some(field)).is_open() {
+        return Ok(Vec::new());
+    }
+    let mut names = files_in_field(field);
+    if names.is_empty() {
+        names = vec!["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"];
+    }
+    names.retain(|name| is_plain_file_name(name));
+    let failed = |err| map_fetch_error(&package.name, err);
+    let mut files = match archive {
+        Some(archive) => files_of_tarball(archive, &names).map_err(failed)?,
+        None => BTreeMap::new(),
+    };
+    if archive.is_none() {
+        for name in names {
+            match run.fetch.source_file(&package.origin, name).await {
+                Ok(bytes) => files.insert(name.to_string(), bytes),
+                Err(FetchError::NotFound) => None,
+                Err(err) => return Err(failed(err)),
+            };
+        }
+    }
+    let files = files.into_iter().map(|(name, bytes)| LicenseFile {
+        name,
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+    });
+    Ok(files.collect())
 }
 
 /// Why the patch of an override stays out of the recipe of an ad hoc package, and `None` when it
@@ -1644,7 +1699,7 @@ pub(crate) async fn load_explicit(
         };
         let bytes = run
             .fetch
-            .description(&origin)
+            .source_file(&origin, "DESCRIPTION")
             .await
             .map_err(|err| map_fetch_error(&label, err))?;
         let file = format!("{label}/DESCRIPTION");
@@ -1686,7 +1741,10 @@ pub(crate) async fn load_explicit(
 /// The `DESCRIPTION` and the `src` entry of a git source at its commit.
 async fn read_explicit(fetch: &dyn Fetch, origin: Origin, label: &str) -> Result<ExplicitPackage> {
     let failed = |err| map_fetch_error(label, err);
-    let bytes = fetch.description(&origin).await.map_err(failed)?;
+    let bytes = fetch
+        .source_file(&origin, "DESCRIPTION")
+        .await
+        .map_err(failed)?;
     let file = format!("{label}/DESCRIPTION");
     let description = Description::parse(&text_to_string(&bytes, &file)?, &file)?;
     let has_src = fetch.has_src(&origin).await.map_err(failed)?;
@@ -1855,7 +1913,7 @@ async fn resolve_remotes(run: &mut Run<'_>, unresolved: &Unresolved) -> Result<b
             subdir: None,
             commit: commit.clone(),
         };
-        let bytes = match run.fetch.description(&origin).await {
+        let bytes = match run.fetch.source_file(&origin, "DESCRIPTION").await {
             Ok(bytes) => bytes,
             Err(FetchError::NotFound) => continue,
             Err(err) => return Err(map_fetch_error(&remote.repo, err)),

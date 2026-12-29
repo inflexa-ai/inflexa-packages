@@ -1,12 +1,19 @@
 //! The licenses that are open, and the license texts that a review of this repository read. The catalog
 //! and an install share them.
 
+mod attestation;
+mod check;
+
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use serde::Deserialize;
 
 use crate::solve::Ecosystem;
+
+pub use attestation::{Attestation, Attestations, Claim};
+pub use check::{Decision, LicenseFile, RLicense, Reason, Stated, Unclear, decide, files_in_field};
+pub(crate) use check::{MAX_LICENSE_BYTES, has_license_name, is_list_of_authors};
 
 static OPEN_LICENSES: LazyLock<HashSet<&str>> =
     LazyLock::new(|| include_str!("licenses/open-licenses.txt").lines().collect());
