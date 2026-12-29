@@ -17,7 +17,7 @@
 
 ## 3. The proof
 
-- [ ] 3.1 A mutant for each rule of the map
-- [ ] 3.2 `--cran rstanarm` on `linux-64` and `linux-aarch64`, and a small model fits
-- [ ] 3.3 `aertslab/SCENIC` on the two platforms
-- [ ] 3.4 `Rhpc` and a second install with the stored repair
+- [x] 3.1 A mutant for each rule of the map
+- [x] 3.2 `--cran rstanarm` on `linux-64` and `linux-aarch64`, and a small model fits
+- [x] 3.3 `aertslab/SCENIC` on the two platforms
+- [x] 3.4 `Rhpc` and a second install with the stored repair

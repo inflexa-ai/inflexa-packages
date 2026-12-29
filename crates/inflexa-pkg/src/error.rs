@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 use crate::elf_audit::ElfAuditFailure;
+use crate::install::NotBuilt;
 use crate::load_check::LoadCheckFailure;
 use crate::solve::SolveConflict;
 
@@ -95,6 +96,16 @@ pub enum PkgError {
     #[error("install error: {}", Sanitized(.0))]
     Install(String),
 
+    #[error("{}", Sanitized(&.0.message))]
+    NotBuilt(Box<NotBuilt>),
+
+    /// The plan of a round that repairs the build before it. `context` names the two.
+    #[error("{}: {source}", Sanitized(.context))]
+    AfterRepair {
+        context: String,
+        source: Box<PkgError>,
+    },
+
     #[error("the project changed after `plan`: run this install again")]
     ProjectChanged,
 
@@ -127,12 +138,15 @@ impl PkgError {
             Self::Conflict { .. } => EXIT_CONFLICT,
             Self::Network { .. } => EXIT_NETWORK,
             Self::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
+            Self::NotBuilt(failure) if failure.repair.is_some() => EXIT_REPAIR,
+            Self::AfterRepair { source, .. } => source.code(),
             Self::Io { .. }
             | Self::Solve(_)
             | Self::Materialize(_)
             | Self::Extract(_)
             | Self::Fetch(_)
             | Self::Install(_)
+            | Self::NotBuilt(_)
             | Self::ProjectChanged
             | Self::Sbom(_)
             | Self::ElfAudit(_)
@@ -145,6 +159,7 @@ impl PkgError {
         match self {
             Self::Io { path, .. } => Some(Sanitized(path).to_string()),
             Self::Network { target, .. } => Some(Sanitized(target).to_string()),
+            Self::AfterRepair { source, .. } => source.target(),
             Self::Usage(_)
             | Self::Config(_)
             | Self::Project(_)
@@ -155,6 +170,7 @@ impl PkgError {
             | Self::Extract(_)
             | Self::Fetch(_)
             | Self::Install(_)
+            | Self::NotBuilt(_)
             | Self::ProjectChanged
             | Self::MissingLicense(_)
             | Self::Sbom(_)

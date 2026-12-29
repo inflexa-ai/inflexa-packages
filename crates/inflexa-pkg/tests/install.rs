@@ -8,6 +8,7 @@ mod common;
 #[expect(dead_code, reason = "these tests need only `run_json_in`")]
 mod json;
 mod random;
+mod repair;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -301,7 +302,7 @@ cat "$root/answer.json"
 echo 'a line of the log'
 # One job has no flag.
 echo "$(grep -A1 -x -e --parallel-builds "$root/build.args" | tail -n 1) $CPU_COUNT" >> "$root/build.jobs"
-if [ -e "$root/build.fails" ]; then exit 1; fi
+if [ -e "$root/build.fails" ]; then cat "$root/build.fails" >&2; exit 1; fi
 if [ -e "$root/build.fails-in-parallel" ] && [ "$CPU_COUNT" != 1 ]; then exit 1; fi
 while [ "$1" != --output-dir ]; do shift; done
 out=$2
@@ -584,8 +585,14 @@ done
             return;
         };
         let mut report: Value = serde_json::from_str(&text).expect("parse report");
+        let empty = json!({ "libraries": [], "known": [], "reasons": {} });
+        add_missing(&mut report, &empty);
         let mut texts = r_requests(requests);
         let packages = report["packages"].as_array_mut().expect("packages");
+        for package in packages.iter_mut().filter(|of| of["kind"] != "locked") {
+            let empty = json!({ "libraries": [], "from_published": [], "repairs": [] });
+            add_missing(package, &empty);
+        }
         for by_name in [true, false] {
             for package in packages.iter_mut().filter(|of| of.get("request").is_none()) {
                 let name = package["name"].as_str().expect("name").to_string();
@@ -858,6 +865,14 @@ done
 
     fn project_file(&self, path: &str) -> toml::Value {
         toml::from_str(&self.text(&format!("project/{path}/project.toml"))).expect("project.toml")
+    }
+}
+
+/// Add each field of `fields` that `value` does not have.
+fn add_missing(value: &mut Value, fields: &Value) {
+    let value = value.as_object_mut().expect("an object");
+    for (name, field) in fields.as_object().expect("fields") {
+        value.entry(name).or_insert(field.clone());
     }
 }
 
@@ -1352,7 +1367,8 @@ fn a_failure_of_a_tool_ends_the_step_with_its_error() {
     write_file(&world.path("build.fails"), "");
     passed(world.plan("two", &["--cran", "demo"]));
     let run = world.build("two");
-    assert!(refused(&run, 1).contains("`rattler-build` failed for `r-demo`"));
+    assert_eq!(run.code, 1);
+    assert_eq!(run.doc["outcome"], "not-built");
     assert!(names(&world.install_dir("two").join("build/out")).is_empty());
 }
 
@@ -1421,7 +1437,8 @@ fn scenario_a_build_fails_with_one_job() {
     write_file(&world.path("build.fails"), "");
     for (asked, expected) in [("3", &["1:3 3", " 1"][..]), ("1", &[" 1"])] {
         let (run, jobs) = world.build_with_jobs("one", Some(asked));
-        assert!(refused(&run, 1).contains("`rattler-build` failed for `r-demo`"));
+        assert_eq!(run.code, 1);
+        assert_eq!(run.doc["outcome"], "not-built");
         assert_eq!(jobs, expected);
     }
     assert!(names(&world.install_dir("one").join("build/out")).is_empty());
@@ -4175,6 +4192,7 @@ fn scenario_a_compiled_package_needs_an_unknown_library() {
         world.set_report("r-demo", "unmapped", json!(["rust", "java"]));
         world.set_report("r-more", "unmapped", json!(["perl"]));
         let mut report: Value = serde_json::from_str(&world.text("report.json")).expect("report");
+        report["reasons"] = json!({ "java": "it is a server" });
         report["report"] = json!(["r-demo: `java` has no known package"]);
         write_file(&world.path("report.json"), report.to_string());
 
@@ -4189,7 +4207,11 @@ fn scenario_a_compiled_package_needs_an_unknown_library() {
             continue;
         }
         let message = refused(&run, code);
-        for needs in ["`r-demo` 1.0 needs rust, java", "`r-more` 1.0 needs perl"] {
+        for needs in [
+            "`r-demo` 1.0 needs rust, java (it is a server)",
+            "`r-more` 1.0 needs perl",
+            "with `--github <owner/repo@ref>`",
+        ] {
             assert!(message.contains(needs), "{message}");
         }
         assert!(names(&world.path("project")).is_empty());
