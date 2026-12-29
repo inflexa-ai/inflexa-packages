@@ -239,4 +239,4 @@ The test suite SHALL run `check-corrections` on the files of the repository, and
 
 #### Scenario: The next release
 - **WHEN** the target has a part of the packages with the same bytes
-- **THEN** the promotion writes only the absent packages and their sources, the note, and the index
+- **THEN** the promotion writes only the absent packages and their sources, the note, the index, and each new mark

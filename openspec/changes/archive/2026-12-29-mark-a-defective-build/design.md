@@ -60,7 +60,8 @@ A person can remove a correction from a test prefix before its promotion. The ma
 | --- | --- | --- | --- | --- |
 | `noarch/patches/inflexa.conda` | the channel | `publish.sh`, from `removed` in the store and the rows | a publication with a new mark | none, only the index run reads it |
 | `removed` in the public index | the subdir | `index-channel.sh` | the cache of Cloudflare | about 60 seconds |
-| `<stem>.defective.txt` | the archive | `publish.sh` | none. A later change of `reason` does not change it | none |
+| `<stem>.defective.txt` | the archive | `publish.sh` | none after the mark. Before it, a new publication with another `reason` writes it again | none |
+| `<subdir>/repodata_from_packages.json` | a subdir with a mark | `rattler-index`, the index before the patch, with the marked builds as usual records | each index run | none. Only `rattler-index` reads it, and pixi, rattler, conda, and mamba do not ask for it |
 
 ### Concurrency
 
