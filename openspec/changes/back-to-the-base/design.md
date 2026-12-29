@@ -10,17 +10,22 @@ Issues: #139 and #140.
 | The same, with a new request that needs `lib <2` | exit 3, no candidate for `lib <2` | `lib` 1.0 of the base |
 | A request has another build of the version of the base, the channel withdraws this build, and `--remove` of another request | exit 3, no candidate | the build stays |
 | A request has another version than the base, the channel withdraws it, and `--remove` of another request | the version stays | as now |
+| The base has `lib` 1.0 of a channel, and a channel before it has `lib` 3.0. A request moved the project to 3.0, and `--remove lib` | `lib` 3.0 stays, exit 0 | `lib` 1.0 of the base, as in a new project |
 | Two conda packages give one PyPI name, and the request for this name leaves | `removed` can name the package that the solver does not use | the one of the solver |
 | A conda package with a version outside PEP 440 gives the name of a removed wheel | `removed` names this package | it is not the PyPI package |
 
-The first four are measured with tests in `tests/install.rs`: three fail, and the fourth passes. The last two are by reading.
+Each row is measured with a test in `tests/install.rs`. The fourth one passes on `main`, and each other one fails.
 
 ## The cause of #139
 
-`rattler_solve` takes a record of `locked_packages` as a candidate, and it prefers the last one of a name. `additional_packages` are candidates without a preference (`rattler_solve` 13.0.1, `src/resolvo/mod.rs`). Our code uses only the first list, thus "do not prefer this archive" also means "forget it", when the channel does not list the archive:
+`rattler_solve` takes a record of `locked_packages` as a candidate, and it prefers the last one of a name. `additional_packages` are candidates without a preference (`rattler_solve` 15.0.0, `src/resolvo/mod.rs`). Our code uses only the first list, thus "do not prefer this archive" also means "forget it", when the solver does not take the archive from a channel:
 
 - `preferred_records` (`solve/conda.rs`) leaves out the archive of the base when the project has the name.
 - `forget_archives_of_base_versions` (`install/channels.rs`) takes the archive of the project out, so that the one of the base comes back.
+
+The query of the channels has the same gap: it goes from the archives of a channel to their dependencies, thus a package that only a withdrawn archive needs is no candidate. `main` then takes an older version of the package with exit code 0.
+
+Strict channel priority has the same effect as a withdrawal: the solver takes a package only from the first channel that lists it. The archive of the base from a later channel is a candidate in a new project, because the lock prefers it, and it is no candidate after a request moved the package.
 
 ## The cause of #140
 
@@ -32,13 +37,14 @@ To call `python_providers` in the report is not sufficient. The solver gives it 
 
 | Id | Rule | Enforced by | Test |
 | --- | --- | --- | --- |
-| C1 | Each archive that the base or the generation before the solve has is a candidate, also when no channel lists it. The new requests of an install start from the project after its removals, thus an archive that the removals let go of is no candidate for them. | `stored_records`, `CondaRoot::withdrawn` (`solve/conda.rs`), `InstalledEnv::released` | the version of the base withdrawn, the same with a new request, the build of a request withdrawn in `default`, a named environment, and `tools` |
+| C1 | Each archive that the base or the generation before the solve has is a candidate, also when no channel lists it, or when a channel before its own has the name. The new requests of an install start from the project after its removals, thus an archive that the removals let go of is no candidate for them. | `stored_records`, `CondaRoot::additional` (`solve/conda.rs`), `InstalledEnv::released` | the version of the base withdrawn, the same with a new request, the build of a request withdrawn in `default`, a named environment, and `tools`, a channel that hides the version of the base in `default` and in `tools`, `random_installs_after_a_withdrawal_are_as_before_it` with one and with two channels |
 | C2 | The preference does not change: the archive of the project, else the one of the base. After a removal, the archive of the base comes first for its version. | `preferred_records`, `forget_archives_of_base_versions` | the tests of today, and the build of a request that stays, `random_installs_after_a_withdrawal_are_as_before_it` |
-| C3 | An archive that a channel lists is no additional candidate. Thus, when the channels list each archive, the candidates are the ones of today. | `CondaRoot::withdrawn` | a corrected index of the channel, the comparison with `main` |
-| C4 | A package that the project built hides the archives of its version, as it does for a channel. A package of the private channel hides each other archive too, because strict channel priority does not see an additional candidate. A built package that a removal lets go of is no candidate. | `is_kept`, `CondaRoot::withdrawn`, `forget_archives_of_base_versions` | a removed fork, a fork that no removal names, a new request that only the archive of the base accepts, a built package in a named environment |
-| C5 | An explanation and a hint see the same candidates as the solve. | `CondaRoot::query` gives them with each answer of the channels, thus no solve is without them | a conflict and a move whose cause is the version of the base |
+| C3 | An archive that the solver takes from a channel is no additional candidate. The sha256 tells that it is the same archive, because a mirror has another URL. A version that a request excludes is no candidate. Thus, when one channel lists each archive, the candidates are the ones of `main`. | `CondaRoot::additional` | a corrected index of the channel and of its mirror, `the_reason_of_a_drop_has_each_version_of_the_base_one_time`, the comparison with `main` |
+| C4 | A package that the project built hides the archives of its version, as it does for a channel. A package of the private channel hides each other archive too, because strict channel priority does not see an additional candidate. A built package that a removal lets go of is no candidate. | `is_kept`, `CondaRoot::additional`, `forget_archives_of_base_versions` | a removed fork, a fork that no removal names, a new request that only the archive of the base accepts, a built package in a named environment |
+| C5 | An explanation and a hint see the same candidates as the solve. The solve selects the channel of each requested package, also when only a stored archive fits the request. | `CondaRoot::query` gives them with each answer of the channels, `with_each_version` keeps the channel | a conflict and a move whose cause is the version of the base, a conflict with two channels, with credentials, and beside a built package |
+| C6 | The candidates have each package of a channel that a stored archive needs. The answer to a query has only the dependencies of the archives that a channel lists. | `CondaRoot::query` asks for the names of the stored archives and of their dependencies | only a withdrawn archive needs a package of the channel, and the seeds 4398, 6408, and 6823 of the random test |
 | P1 | One rule tells which conda package gives a PyPI name: its version is one of PEP 440, and between two packages the name in conda decides, not the order. | `python_providers` (`solve/pypi.rs`) | two providers in the two orders |
-| P2 | The report asks `python_providers`, and it has no search of its own. A wheel needs only the provider. | `Packages::new`, `Packages::needing` (`install/removed.rs`) | the two cases of #140, and a wheel that needs the other package |
+| P2 | The report asks `python_providers`, and it has no search of its own. A wheel needs only the provider, only the provider changes to a wheel, and a removed PyPI request names only the provider. | `Packages::new`, `Packages::given_by`, `changes` (`install/removed.rs`) | the two cases of #140, a wheel that needs the other package, a provider that is none after the install, and two packages beside one new wheel |
 
 ### Access
 
@@ -83,12 +89,16 @@ PR 178 changes `install/plan.rs` and `solve/host.rs`. This change does not touch
 
 ## Risks
 
+- **C6 makes the query larger.** It has the names of the stored archives and of their dependencies. After a removal, some of them are names that no request can reach. The solver cannot reach such a candidate, and the times of the comparison with `main` show the cost.
+- **A preferred archive keeps the requirements of the lock.** The archive of the project or of the base is in `locked_packages` with its record of the lock, as on `main`. When a channel corrects the requirements of this archive, the solver sees the two records. A preference for the record of the channel would move packages of the base in each install after such a correction, also when no request needs it.
+- **The channel of a package can change.** When a channel withdraws its last archive of a name, the next channel that has the name counts, as in a new project.
+- **Wheels are not a part of this change.** A wheel of the base that PyPI deletes has no such rule.
 - **P1 can change a solve.** When two providers of one name have different versions, the solver can today take the other one. The comparison with `main` shows each such request.
 - **The archive must be there.** A withdrawn archive of the base is in the image. One of the project is in `custom-pkgs/` of the active generation. The tests load the packages of the new generation, and not only its lock.
 
 ## The proof
 
-The oracle of the random test is not a rule of this change: an install after the withdrawal must give the same files as the install from the channel that still lists the archives. The binary of `main` can do the second install, thus the comparison also shows that nothing else changes.
+The oracle of the random test is not a rule of this change: an install after the withdrawal must give the same files as the install from the channel that still lists the archives. With two channels, the binary of `main` is no reference, because it does not give the package back when a channel hides it. The binary of `main` can do the second install, thus the comparison also shows that nothing else changes.
 
 ## Answers
 

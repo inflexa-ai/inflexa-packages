@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use rattler_conda_types::version_spec::{EqualityOperator, RangeOperator};
 use rattler_conda_types::{
-    Channel, GenericVirtualPackage, MatchSpec, PackageName, RepoDataRecord, Subdir, Version,
-    VersionSpec, VersionWithSource,
+    Channel, GenericVirtualPackage, MatchSpec, Matches, PackageName, RepoDataRecord, Subdir,
+    Version, VersionSpec, VersionWithSource,
 };
 use rattler_networking::LazyClient;
 use rattler_repodata_gateway::{
@@ -30,7 +30,7 @@ use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion, Requirement,
     RequirementSource, SolveConflict,
 };
-use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
+use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
 
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 const MAX_CONCURRENT_IO: usize = 16;
@@ -58,6 +58,8 @@ pub struct CondaSolveInput<'a> {
     pub base_records: &'a [RepoDataRecord],
     /// Each one is preferred to the base record of its name.
     pub previous_records: &'a [RepoDataRecord],
+    /// Candidates without a preference.
+    pub released_records: &'a [RepoDataRecord],
     pub requested: &'a [MatchSpec],
     /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the records and
     /// the outcome are the same.
@@ -133,13 +135,6 @@ pub async fn solve_conda(
     }
 
     let sources = sources_of(gateway, input).await?;
-    let mut requested_names = BTreeSet::new();
-    for spec in input.requested {
-        if let Some(exact) = spec.name.as_exact() {
-            requested_names.insert(exact.clone());
-        }
-    }
-
     let base_versions: BTreeMap<PackageName, VersionWithSource> = input
         .base_records
         .iter()
@@ -151,36 +146,22 @@ pub async fn solve_conda(
         })
         .collect();
     let base_sorted: Vec<PackageName> = base_versions.keys().cloned().collect();
-    let unused_sorted: Vec<PackageName> = base_sorted
-        .iter()
-        .filter(|name| !requested_names.contains(*name))
-        .cloned()
-        .collect();
+    let unused_sorted = unused_of(input);
+    let unused_names: BTreeSet<&PackageName> = unused_sorted.iter().collect();
 
-    let subdirs = [input.subdir, Subdir::NoArch];
-    let repodata = gateway
-        .query(
-            sources.clone(),
-            subdirs,
-            build_specs(input.requested, &unused_sorted),
-        )
-        .channel_relations(ChannelRelationsMode::Disabled)
-        .recursive(true)
-        .await
-        .map_err(|err| map_gateway_error(err, input.environment))?
-        .repodata;
-    let root = CondaRoot {
+    let mut root = CondaRoot {
         selected: BTreeMap::new(),
         gateway,
         sources: &sources,
         input,
         base_versions: &base_versions,
-        unused: &unused_sorted,
-        repodata,
-        relaxed_repodata: tokio::sync::OnceCell::new(),
+        candidates: Candidates::default(),
+        relaxed_candidates: tokio::sync::OnceCell::new(),
         relaxed_queries: AtomicUsize::new(0),
         locked: preferred_records(input),
+        stored: stored_records(input),
     };
+    root.candidates = root.query(input.requested).await?;
     let facts = Facts::new(&root, input.requested.len());
     let project = facts.with_project(&[]);
     let settle_base =
@@ -289,7 +270,7 @@ pub async fn solve_conda(
 
     let final_base: Vec<PackageName> = base_sorted
         .iter()
-        .filter(|name| requested_names.contains(*name) || kept_set.contains(name))
+        .filter(|name| !unused_names.contains(name) || kept_set.contains(name))
         .cloned()
         .collect();
     let Some((records, moved)) = settle_base(&final_base, &kept_unused, r_base).await? else {
@@ -302,6 +283,18 @@ pub async fn solve_conda(
         moved,
         relaxed_queries: root.relaxed_queries.load(Ordering::Relaxed),
     })
+}
+
+/// The names of the base that no request has, in their order.
+fn unused_of(input: &CondaSolveInput<'_>) -> Vec<PackageName> {
+    let requested: HashSet<&PackageName> = input
+        .requested
+        .iter()
+        .filter_map(|spec| spec.name.as_exact())
+        .collect();
+    let base = input.base_records.iter().map(|of| &of.package_record.name);
+    let unused: BTreeSet<&PackageName> = base.filter(|name| !requested.contains(name)).collect();
+    unused.into_iter().cloned().collect()
 }
 
 /// The packages of the base that need `r-base`.
@@ -408,14 +401,14 @@ async fn find_holders(
         sources: &sources,
         input: &of_requests,
         base_versions: &base_versions,
-        unused: &[],
-        repodata: Vec::new(),
-        relaxed_repodata: tokio::sync::OnceCell::new(),
+        candidates: Candidates::default(),
+        relaxed_candidates: tokio::sync::OnceCell::new(),
         relaxed_queries: AtomicUsize::new(0),
         locked: preferred_records(&of_requests),
+        stored: stored_records(input),
     };
     // The channel of each package must be the one of the solution, thus only the requests select it.
-    root.repodata = root.query(input.requested).await?;
+    root.candidates = root.query(input.requested).await?;
     let root = root.with_each_version().await?;
     let facts = Facts::new(&root, input.requested.len()).with_limit(solves.get());
     let explained = explain_lower(&facts, lower, found).await;
@@ -463,6 +456,20 @@ fn preferred_records<'a>(input: &CondaSolveInput<'a>) -> Vec<&'a RepoDataRecord>
         .collect()
 }
 
+/// The archives that the base and the project have.
+fn stored_records<'a>(input: &CondaSolveInput<'a>) -> Vec<&'a RepoDataRecord> {
+    let of_project = input.previous_records.iter().chain(input.released_records);
+    input.base_records.iter().chain(of_project).collect()
+}
+
+/// What the channels answer to one query.
+#[derive(Default)]
+struct Candidates<'a> {
+    repodata: Vec<RepoData>,
+    /// The archives of `CondaRoot::stored` that the solver does not take from `repodata`.
+    additional: Vec<&'a RepoDataRecord>,
+}
+
 /// The conda solve of one environment and platform over root items.
 struct CondaRoot<'a> {
     /// The channel of a requested package in each solve of an explanation. Empty for the solves
@@ -472,13 +479,13 @@ struct CondaRoot<'a> {
     sources: &'a [Source],
     input: &'a CondaSolveInput<'a>,
     base_versions: &'a BTreeMap<PackageName, VersionWithSource>,
-    unused: &'a [PackageName],
-    repodata: Vec<RepoData>,
-    /// The repodata with each version of each relaxable request, which the relaxed solve of
-    /// `pin-base` needs. Only a relaxed solve queries it.
-    relaxed_repodata: tokio::sync::OnceCell<Vec<RepoData>>,
+    candidates: Candidates<'a>,
+    /// The candidates with each version of each relaxable request, which the relaxed solve of
+    /// `pin-base` needs. Only a relaxed solve queries them.
+    relaxed_candidates: tokio::sync::OnceCell<Candidates<'a>>,
     relaxed_queries: AtomicUsize,
     locked: Vec<&'a RepoDataRecord>,
+    stored: Vec<&'a RepoDataRecord>,
 }
 
 impl<'a> CondaRoot<'a> {
@@ -499,6 +506,22 @@ impl<'a> CondaRoot<'a> {
             return kept == Some(version) && record.channel == private;
         }
         kept.is_some_and(|kept| version == kept || (version < kept && !is_of_base()))
+    }
+
+    fn is_candidate(&self, record: &RepoDataRecord) -> bool {
+        let selected = self.selected.get(&record.package_record.name);
+        !self.is_kept(record) && selected.is_none_or(|channel| *channel == record.channel)
+    }
+
+    /// The channel of an archive, from its URL: a record of a lock can be without its channel.
+    fn channel_of(&self, record: &RepoDataRecord) -> Option<String> {
+        let url = strip_url_credentials(&record.url).join("..").ok()?;
+        let input = self.input;
+        let first = input.private_channel.into_iter().chain(input.r2_channel);
+        first
+            .chain(input.channels)
+            .find(|channel| strip_url_credentials(channel.base_url.url()) == url)
+            .map(Channel::canonical_name)
     }
 
     /// The conflict of `items` with `fixed`. When `fixed` is not empty, `items` alone solve, thus `fixed`
@@ -635,43 +658,124 @@ impl<'a> CondaRoot<'a> {
             .filter_map(|spec| spec.name.as_exact())
             .collect();
         let mut selected = BTreeMap::new();
-        for record in self.repodata.iter().flat_map(RepoData::iter) {
+        for record in self.candidates.repodata.iter().flat_map(RepoData::iter) {
             let name = &record.package_record.name;
             if requested.contains(name) && !selected.contains_key(name) && !self.is_kept(record) {
                 selected.insert(name.clone(), record.channel.clone());
             }
         }
-        Ok(CondaRoot {
+        for record in &self.candidates.additional {
+            let name = &record.package_record.name;
+            if requested.contains(name)
+                && !selected.contains_key(name)
+                && let Some(channel) = self.channel_of(record)
+            {
+                selected.insert(name.clone(), Some(channel));
+            }
+        }
+        let mut root = CondaRoot {
             selected,
             gateway: self.gateway,
             sources: self.sources,
             input: self.input,
             base_versions: self.base_versions,
-            unused: self.unused,
-            repodata: self.query(&names).await?,
-            relaxed_repodata: tokio::sync::OnceCell::new(),
+            candidates: Candidates::default(),
+            relaxed_candidates: tokio::sync::OnceCell::new(),
             relaxed_queries: AtomicUsize::new(0),
             locked: self.locked.clone(),
-        })
+            stored: self.stored.clone(),
+        };
+        root.candidates = root.query(&names).await?;
+        Ok(root)
     }
 
-    async fn query(&self, requested: &[MatchSpec]) -> Result<Vec<RepoData>> {
-        self.gateway
+    /// The gateway goes from an archive of a channel to its dependencies, and it does not know the
+    /// stored ones. Thus the query has the names of those too.
+    async fn query(&self, requested: &[MatchSpec]) -> Result<Candidates<'a>> {
+        let of_requests: HashSet<&PackageName> = requested
+            .iter()
+            .filter_map(|spec| spec.name.as_exact())
+            .collect();
+        let packages = self.stored.iter().map(|of| &of.package_record);
+        let depends = packages.clone().flat_map(|package| &package.depends);
+        let names: BTreeSet<PackageName> = depends
+            .map(|spec| PackageName::from_matchspec_str_unchecked(spec))
+            .chain(packages.map(|package| package.name.clone()))
+            .filter(|name| !of_requests.contains(name))
+            .collect();
+        let specs = requested.iter().cloned();
+        let repodata = self
+            .gateway
             .query(
                 self.sources.to_vec(),
                 [self.input.subdir, Subdir::NoArch],
-                build_specs(requested, self.unused),
+                specs.chain(names.into_iter().map(MatchSpec::from)),
             )
             .channel_relations(ChannelRelationsMode::Disabled)
             .recursive(true)
             .await
             .map(|output| output.repodata)
-            .map_err(|err| map_gateway_error(err, self.input.environment))
+            .map_err(|err| map_gateway_error(err, self.input.environment))?;
+        Ok(Candidates {
+            additional: self.additional(requested, &repodata),
+            repodata,
+        })
+    }
+
+    /// The stored archives that no channel lists any more, or that strict channel priority hides in
+    /// `repodata`, the answer for `requested`. The answer also omits each version that a request
+    /// excludes, and such an archive is no candidate. A package of the private channel hides each
+    /// other archive.
+    fn additional(
+        &self,
+        requested: &[MatchSpec],
+        repodata: &[RepoData],
+    ) -> Vec<&'a RepoDataRecord> {
+        let mut requests: HashMap<&PackageName, Vec<&MatchSpec>> = HashMap::new();
+        for spec in requested {
+            if let Some(name) = spec.name.as_exact() {
+                requests.entry(name).or_default().push(spec);
+            }
+        }
+        let is_excluded = |record: &RepoDataRecord| {
+            requests
+                .get(&record.package_record.name)
+                .is_some_and(|specs| !specs.iter().any(|spec| spec.matches(record)))
+        };
+        let names: HashSet<&PackageName> = self
+            .stored
+            .iter()
+            .map(|of| &of.package_record.name)
+            .collect();
+        let mut channels: HashMap<&PackageName, &Option<String>> = HashMap::new();
+        let mut taken = HashSet::new();
+        for record in repodata.iter().flat_map(RepoData::iter) {
+            let package = &record.package_record;
+            if names.contains(&package.name)
+                && self.is_candidate(record)
+                && *channels.entry(&package.name).or_insert(&record.channel) == &record.channel
+            {
+                taken.extend(package.sha256);
+            }
+        }
+        let private = self.input.private_channel;
+        let private = private.map(|channel| channel.base_url.to_string());
+        let is_hidden = |name: &PackageName| {
+            private.is_some() && channels.get(name).is_some_and(|of| **of == private)
+        };
+        let is_additional = |record: &&RepoDataRecord| {
+            let package = &record.package_record;
+            !self.is_kept(record)
+                && !is_excluded(record)
+                && !is_hidden(&package.name)
+                && package.sha256.is_none_or(|sha256| taken.insert(sha256))
+        };
+        self.stored.iter().copied().filter(is_additional).collect()
     }
 
     fn resolve(
         &self,
-        repodata: &[RepoData],
+        candidates: &Candidates<'a>,
         items: &[RootSpec],
         relaxed: Option<&Relaxed>,
     ) -> Result<std::result::Result<Vec<RepoDataRecord>, Vec<String>>> {
@@ -694,24 +798,16 @@ impl<'a> CondaRoot<'a> {
                 RootSpec::Pinned(name) => pinned(name, self.base_versions[name].version()),
             })
             .collect();
-        let is_candidate = |record: &RepoDataRecord| {
-            let package = &record.package_record;
-            !self.is_kept(record)
-                && self
-                    .selected
-                    .get(&package.name)
-                    .is_none_or(|channel| *channel == record.channel)
-        };
         #[cfg(test)]
         SOLVES.set(SOLVES.get() + 1);
         match run_resolvo(
-            repodata,
+            &candidates.repodata,
             &self.locked,
-            &[],
+            &candidates.additional,
             self.input.virtual_packages,
             &specs,
             Vec::new(),
-            is_candidate,
+            |record| self.is_candidate(record),
         ) {
             Ok(records) => Ok(Ok(records)),
             Err(SolveError::Unsolvable(reasons)) => Ok(Err(reasons)),
@@ -734,10 +830,10 @@ impl RootSolver<PackageName> for CondaRoot<'_> {
         items: &[RootSpec],
         relaxed: Option<&Relaxed>,
     ) -> Result<std::result::Result<Vec<RepoDataRecord>, Vec<String>>> {
-        let repodata = match relaxed {
-            None => &self.repodata,
+        let candidates = match relaxed {
+            None => &self.candidates,
             Some(_) => {
-                self.relaxed_repodata
+                self.relaxed_candidates
                     .get_or_try_init(|| async {
                         self.relaxed_queries.fetch_add(1, Ordering::Relaxed);
                         let relaxed: Vec<MatchSpec> = self
@@ -758,7 +854,7 @@ impl RootSolver<PackageName> for CondaRoot<'_> {
                     .await?
             }
         };
-        self.resolve(repodata, items, relaxed)
+        self.resolve(candidates, items, relaxed)
     }
 
     fn derivation(failure: &Vec<String>) -> String {
@@ -1038,15 +1134,6 @@ impl RepoDataSource for SingleSubdirChannelSource {
             Vec::new()
         }
     }
-}
-
-fn build_specs(requested: &[MatchSpec], unused_names: &[PackageName]) -> Vec<MatchSpec> {
-    let mut specs = Vec::with_capacity(requested.len() + unused_names.len());
-    specs.extend(requested.iter().cloned());
-    for name in unused_names {
-        specs.push(MatchSpec::from(name.clone()));
-    }
-    specs
 }
 
 pub(super) fn pinned(name: &PackageName, version: &Version) -> MatchSpec {
@@ -1409,6 +1496,7 @@ mod tests {
                 virtual_packages: &virtual_packages,
                 base_records,
                 previous_records: &[],
+                released_records: &[],
                 requested: &requested,
                 explains,
                 may_drop: true,

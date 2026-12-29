@@ -5455,20 +5455,25 @@ fn requests_of_the_chain(run: &JsonRun) -> Vec<String> {
 
 /// The channels of `[default]` become `first` and `forge`, with these versions of `r-dep`.
 fn publish_dep_in_two_channels(world: &World, first: &[&str], forge: &[&str]) {
-    for subdir in ["noarch", PLATFORM] {
-        world.write_index("first", subdir, serde_json::Map::new());
-    }
+    hide_behind_first(world, "forge");
     for (channel, versions) in [("first", first), ("forge", forge)] {
         for version in versions {
             world.publish(channel, &pkg("r-dep", version).origin("the channel"));
         }
     }
+}
+
+/// The channels of the environment of `channel` become `first`, which is empty, and `channel`.
+fn hide_behind_first(world: &World, channel: &str) {
+    for subdir in ["noarch", PLATFORM] {
+        world.write_index("first", subdir, serde_json::Map::new());
+    }
     let config = world.text("channels.toml");
-    let of_forge = format!("[\"{}\"]", world.url("forge"));
-    let both = format!("[\"{}\", \"{}\"]", world.url("first"), world.url("forge"));
+    let only = format!("[\"{}\"]", world.url(channel));
+    let both = format!("[\"{}\", \"{}\"]", world.url("first"), world.url(channel));
     write_file(
         &world.path("channels.toml"),
-        config.replacen(&of_forge, &both, 1),
+        config.replacen(&only, &both, 1),
     );
 }
 
@@ -6813,16 +6818,24 @@ fn after_two_installs(
     removals: &[&str],
     new: &[&str],
 ) -> Result<[Files; 2], JsonRun> {
+    let outcome = undone(world, || {
+        installed(world, &format!("{id}-removal"), removals)
+            .and_then(|_| installed(world, &format!("{id}-new"), new))
+    });
+    outcome.map(|(_, files)| files)
+}
+
+/// The result of `installs`. The project is as before.
+fn undone<T>(world: &World, installs: impl FnOnce() -> T) -> T {
     let project = world.path("project");
     let before = names(&project);
-    let outcome = installed(world, &format!("{id}-removal"), removals)
-        .and_then(|_| installed(world, &format!("{id}-new"), new));
+    let outcome = installs();
     for name in names(&project) {
         if !before.contains(&name) {
             fs::remove_dir_all(project.join(name)).expect("delete a generation");
         }
     }
-    outcome.map(|(_, files)| files)
+    outcome
 }
 
 /// An install whose two locks are equal. With removals and new requests, it gives the same as two
@@ -6852,14 +6865,18 @@ fn as_two_installs(world: &World, id: &str, requests: &[&str]) -> Result<JsonRun
         (Ok(_), Err(run)) => panic!("only one install passes: {}\n{}", run.doc, run.stderr),
     };
     for (one, two) in one.iter().zip(&two) {
-        let places = |files: &Files| files.keys().cloned().collect::<Vec<_>>();
-        assert_eq!(places(one), places(two));
-        for (place, text) in one {
-            let other = &two[place];
-            assert!(text == other, "{}:\n{text}\n{other}", place.display());
-        }
+        assert_same_files(one, two);
     }
     Ok(run)
+}
+
+fn assert_same_files(one: &Files, two: &Files) {
+    let places = |files: &Files| files.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(places(one), places(two));
+    for (place, text) in one {
+        let other = &two[place];
+        assert!(text == other, "{}:\n{text}\n{other}", place.display());
+    }
 }
 
 fn activated(world: &World, id: &str, requests: &[&str]) -> JsonRun {
@@ -7893,6 +7910,369 @@ fn a_removed_request_leaves_its_version_to_the_package_that_needs_it() {
         activated(&project.world, "two", &project.requests(&["shared"], &[]));
         project.assert_keeps_the_version("gen-2");
     }
+}
+
+/// A project with `lib` 2.0 for a request, where the base has `lib` 1.0.
+fn world_with_a_moved_package() -> World {
+    let forge = [
+        pkg("lib", "2.0"),
+        pkg("extra", "1.0"),
+        pkg("needs-old", "1.0").depends(&["lib <2"]),
+    ];
+    let world = World::new(&[pkg("lib", "1.0")], &forge);
+    world.install("one", &["--conda", "lib >=2", "--conda", "extra"]);
+    world
+}
+
+#[test]
+fn scenario_the_channel_does_not_have_the_version_of_the_base() {
+    let world = world_with_a_moved_package();
+    world.withdraw("forge", &pkg("lib", "1.0"));
+    world.install("two", &["--remove", "lib"]);
+    assert_eq!(default_archives(&world, "gen-2"), ["extra-1.0-0.conda"]);
+}
+
+#[test]
+fn a_new_request_can_need_the_version_of_the_base_that_no_channel_has() {
+    let world = world_with_a_moved_package();
+    world.withdraw("forge", &pkg("lib", "1.0"));
+    world.install("two", &["--remove", "lib", "--conda", "needs-old"]);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        ["extra-1.0-0.conda", "needs-old-1.0-0.conda"]
+    );
+}
+
+#[test]
+fn scenario_the_channel_withdraws_the_version_of_a_request() {
+    let world = world_with_a_moved_package();
+    world.withdraw("forge", &pkg("lib", "2.0"));
+    world.install("two", &["--remove", "extra"]);
+    assert_eq!(default_archives(&world, "gen-2"), ["lib-2.0-0.conda"]);
+}
+
+/// The request needs another build of the version of the base.
+#[test]
+fn scenario_the_channel_withdraws_the_build_of_a_request() {
+    for (environment, channel, name) in [
+        ("default", "forge", "lib"),
+        ("legacy", "forge", "lib"),
+        ("tools", "tools", "base-tool"),
+    ] {
+        let world = World::new(&[pkg("lib", "1.0")], &[]);
+        let other = pkg(name, "1.0").build("other");
+        for package in [&other, &pkg("extra", "1.0")] {
+            world.publish(channel, package);
+        }
+        let request = format!("{name} ==1.0 other");
+        let flag = if channel == "tools" {
+            "--tool"
+        } else {
+            "--conda"
+        };
+        let env = if environment == "legacy" {
+            &["--env", "legacy"][..]
+        } else {
+            &[]
+        };
+        world.install("one", &[&[flag, &request, flag, "extra"], env].concat());
+        world.withdraw(channel, &other);
+        world.install("two", &[&["--remove", "extra"], env].concat());
+        let archives = format!("project/gen-2/custom-pkgs/{environment}");
+        assert_eq!(
+            names(&world.path(&archives)),
+            [other.file_name()],
+            "{environment}"
+        );
+    }
+}
+
+/// In a named environment, a package that the project built for `default` comes before a channel.
+#[test]
+fn a_built_package_comes_before_a_version_of_the_base_that_no_channel_has() {
+    for is_withdrawn in [false, true] {
+        let old = for_our_r(pkg("r-dep", "1.0"));
+        let mut packages = r_base();
+        packages.push(old.clone());
+        let world = World::new(&packages, &[pkg("extra", "1.0")]);
+        world.builds(
+            &[("r-dep", "2.0", "noarch", json!("github"))],
+            &[pkg("r-dep", "2.0")],
+        );
+        world.install("one", &["--github", "me/dep"]);
+        let requests = [
+            "--conda",
+            "r-dep >=2",
+            "--conda",
+            "extra",
+            "--env",
+            "legacy",
+        ];
+        world.install("two", &requests);
+        if is_withdrawn {
+            world.withdraw("forge", &old);
+        }
+        world.install("three", &["--remove", "r-dep", "--env", "legacy"]);
+        let archives = names(&world.path("project/gen-3/custom-pkgs/legacy"));
+        assert_eq!(
+            archives,
+            ["extra-1.0-0.conda", "r-dep-2.0-0.conda"],
+            "{is_withdrawn}"
+        );
+    }
+}
+
+/// Only the fork has the version of the base and accepts `dep` 2.0.
+#[test]
+fn a_removed_fork_in_the_version_of_the_base_does_not_stay_for_a_request() {
+    let of_base = for_our_r(pkg("r-dep", "1.0").depends(&["dep <2"]));
+    let mut packages = r_base();
+    packages.extend([of_base, pkg("dep", "1.0")]);
+    let newer = for_our_r(pkg("r-dep", "3.0").depends(&["dep >=2"]));
+    let world = World::new(&packages, &[pkg("dep", "2.0"), newer]);
+    world.builds(
+        &[("r-dep", "1.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "1.0").origin("the commit")],
+    );
+    world.install("one", &["--github", "me/dep", "--conda", "dep >=2"]);
+    let of = |generation| default_archives(&world, generation);
+    assert_eq!(of("gen-1"), ["dep-2.0-0.conda", "r-dep-1.0-0.conda"]);
+    world.install("two", &["--remove", "r-dep"]);
+    assert_eq!(of("gen-2"), ["dep-2.0-0.conda", "r-dep-3.0-0.conda"]);
+}
+
+/// The archive of the base accepts `dep` 2.0, and the fork does not.
+#[test]
+fn the_base_does_not_replace_a_fork_with_an_archive_that_no_channel_has() {
+    let of_base = for_our_r(pkg("r-dep", "1.0"));
+    let mut packages = r_base();
+    packages.extend([of_base.clone(), pkg("dep", "1.0")]);
+    let world = World::new(&packages, &[pkg("dep", "2.0")]);
+    world.builds(
+        &[("r-dep", "1.0", "noarch", json!("github"))],
+        &[pkg("r-dep", "1.0")
+            .origin("the commit")
+            .depends(&["dep <2"])],
+    );
+    world.install("one", &["--github", "me/dep"]);
+    let request = ["--conda", "dep >=2"];
+    for is_withdrawn in [false, true] {
+        if is_withdrawn {
+            world.withdraw("forge", &of_base);
+        }
+        let run = world.plan("two", &request);
+        let mut chain = requests_of_the_chain(&run);
+        chain.sort();
+        assert_eq!(chain, ["dep >=2", "r-dep ==1.0"], "{is_withdrawn}");
+    }
+}
+
+/// A channel corrects the requirements of an archive in its index only. `mirror` is the same channel at
+/// another URL than the one in the lock of the base.
+#[test]
+fn the_index_of_the_channel_wins_over_the_lock_of_the_base() {
+    for channel in ["forge", "mirror"] {
+        let lib = pkg("lib", "1.0");
+        let forge = [pkg("lib", "2.0"), pkg("helper", "2.0")];
+        let world = World::new(std::slice::from_ref(&lib), &forge);
+        for package in forge.iter().chain([&lib]) {
+            if !world.path("mirror").join(package.subdir).exists() {
+                world.write_index("mirror", package.subdir, serde_json::Map::new());
+            }
+            world.publish("mirror", package);
+        }
+        let config = world.text("channels.toml");
+        let config = config.replacen(&world.url("forge"), &world.url(channel), 1);
+        write_file(&world.path("channels.toml"), config);
+        world.install("one", &["--conda", "lib >=2", "--conda", "helper >=2"]);
+        world.change_index(channel, lib.subdir, |records| {
+            records[&lib.file_name()]["constrains"] = json!(["helper <2"]);
+        });
+        world.install("two", &["--remove", "lib"]);
+        assert_eq!(
+            default_archives(&world, "gen-2"),
+            ["helper-2.0-0.conda", "lib-2.0-0.conda"],
+            "{channel}"
+        );
+    }
+}
+
+/// No archive of the channel needs `helper` now, and `other` only constrains it.
+#[test]
+fn scenario_only_a_withdrawn_archive_needs_a_package_of_the_channel() {
+    let tool = pkg("tool", "2.0").depends(&["helper"]);
+    let other = pkg("other", "1.0");
+    let forge = [
+        pkg("tool", "1.0"),
+        tool.clone(),
+        pkg("helper", "1.0"),
+        pkg("helper", "3.0"),
+        other.clone(),
+    ];
+    let world = World::new(&[pkg("lib", "1.0")], &forge);
+    world.change_index("forge", other.subdir, |records| {
+        records[&other.file_name()]["constrains"] = json!(["helper <3"]);
+    });
+    world.install("one", &["--conda", "tool"]);
+    world.withdraw("forge", &tool);
+    world.install("two", &["--conda", "other"]);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        [
+            "helper-1.0-0.conda",
+            "other-1.0-0.conda",
+            "tool-2.0-0.conda"
+        ]
+    );
+}
+
+/// Strict channel priority hides the archive of the base, because `first` has the name too.
+#[test]
+fn scenario_another_channel_hides_the_version_of_the_base() {
+    for (environment, channel, name, flag) in [
+        ("default", "forge", "lib", "--conda"),
+        ("tools", "tools", "base-tool", "--tool"),
+    ] {
+        for is_withdrawn in [false, true] {
+            let case = format!("{environment}, {is_withdrawn}");
+            let world = World::new(&[pkg("lib", "1.0")], &[]);
+            hide_behind_first(&world, channel);
+            let old = format!("{name} <2");
+            world.publish(channel, &pkg("needs-old", "1.0").depends(&[&old]));
+            world.publish(channel, &pkg("extra", "1.0"));
+            world.publish("first", &pkg(name, "3.0"));
+            // Without a request that stays, the install takes the base and does not solve.
+            world.install("one", &[flag, &format!("{name} >=2"), flag, "extra"]);
+            if is_withdrawn {
+                world.withdraw(channel, &pkg(name, "1.0"));
+            }
+            let requests = ["--remove", name, flag, "needs-old"];
+            let run = activated(&world, "two", &requests);
+            let removed = &run.doc["removed"][0];
+            assert_eq!(removed["package"]["version"], "1.0", "{case}");
+            assert_eq!(removed["is_of_base"], true, "{case}");
+            let archives = format!("project/gen-2/custom-pkgs/{environment}");
+            let archives = names(&world.path(&archives));
+            let expected = ["extra-1.0-0.conda", "needs-old-1.0-0.conda"];
+            assert_eq!(archives, expected, "{case}");
+        }
+    }
+}
+
+/// The request permits no `lib` of `first`, thus `forge` is the channel of `lib`.
+#[test]
+fn a_conflict_has_the_withdrawn_archive_that_the_solve_had() {
+    let conflict = |is_withdrawn: bool| {
+        let needs_new = pkg("needs-new", "1.0").depends(&["lib >=2"]);
+        let world = World::new(&[pkg("lib", "1.0")], &[needs_new]);
+        hide_behind_first(&world, "forge");
+        world.publish("first", &pkg("lib", "3.0"));
+        if is_withdrawn {
+            world.withdraw("forge", &pkg("lib", "1.0"));
+        }
+        let run = world.plan("one", &["--conda", "lib <2", "--conda", "needs-new"]);
+        assert_eq!(requests_of_the_chain(&run), ["needs-new *"]);
+        run.doc["conflict"].clone()
+    };
+    assert_eq!(conflict(true), conflict(false));
+}
+
+/// The lock of the base has the URL of an archive without the credentials of its channel. The channel
+/// has `lib` 2.0 too, thus each of the two requests alone can have its `lib`.
+#[test]
+fn a_conflict_has_the_other_versions_of_a_channel_with_credentials() {
+    for is_withdrawn in [false, true] {
+        let needs_new = pkg("needs-new", "1.0").depends(&["lib >=2"]);
+        let old = pkg("lib", "1.0");
+        let world = World::new(std::slice::from_ref(&old), &[pkg("lib", "2.0"), needs_new]);
+        if is_withdrawn {
+            world.withdraw("forge", &old);
+        }
+        let routes = Routes::default();
+        for subdir in ["noarch", PLATFORM] {
+            let path = format!("forge/{subdir}/repodata.json");
+            let index = world.text(&path).into_bytes();
+            let mut routes = routes.lock().expect("routes");
+            routes.insert(format!("/{path}"), index);
+        }
+        let address = serve(&routes);
+        for (file, channel) in [
+            ("base/base.lock", format!("http://{address}/forge")),
+            (
+                "channels.toml",
+                format!("http://alice:s3cret@{address}/forge"),
+            ),
+        ] {
+            let text = world.text(file).replace(&world.url("forge"), &channel);
+            write_file(&world.path(file), text);
+        }
+        let run = world.plan("one", &["--conda", "lib <2", "--conda", "needs-new"]);
+        let mut chain = requests_of_the_chain(&run);
+        chain.sort();
+        assert_eq!(chain, ["lib <2", "needs-new *"], "{is_withdrawn}");
+    }
+}
+
+/// The project built `r-dep` 2.0 for `default`, and `legacy` has it too.
+#[test]
+fn a_conflict_beside_a_built_package_has_the_withdrawn_archive() {
+    for is_withdrawn in [false, true] {
+        let old = for_our_r(pkg("r-dep", "1.0"));
+        let mut packages = r_base();
+        packages.push(old.clone());
+        let needs_new = pkg("needs-new", "1.0").depends(&["r-dep >=2"]);
+        let world = World::new(&packages, &[needs_new]);
+        world.builds(
+            &[("r-dep", "2.0", "noarch", json!("github"))],
+            &[pkg("r-dep", "2.0")],
+        );
+        world.install("one", &["--github", "me/dep"]);
+        world.install("two", &["--conda", "r-dep >=2", "--env", "legacy"]);
+        if is_withdrawn {
+            world.withdraw("forge", &old);
+        }
+        let requests = ["--conda", "r-dep <2", "--env", "legacy"];
+        let run = world.plan("possible", &requests);
+        assert_eq!(run.code, 0, "{}\n{}", run.doc, run.stderr);
+        let requests = [&requests[..], &["--conda", "needs-new"]].concat();
+        let run = world.plan("conflict", &requests);
+        let mut chain = requests_of_the_chain(&run);
+        chain.sort();
+        assert_eq!(chain, ["needs-new *", "r-dep <2"], "{is_withdrawn}");
+    }
+}
+
+/// The base of the next release has no `helper`, and the project has it only from the old base.
+#[test]
+fn a_withdrawn_archive_can_need_a_package_that_left_the_base() {
+    let tool = pkg("tool", "2.0").depends(&["helper"]);
+    let forge = [pkg("tool", "1.0"), tool.clone(), pkg("other", "1.0")];
+    let world = World::new(&[pkg("lib", "1.0"), pkg("helper", "1.0")], &forge);
+    world.install("one", &["--conda", "tool"]);
+    world.withdraw("forge", &tool);
+    world.set_base(&[pkg("lib", "1.0")], &[pkg("base-tool", "1.0")]);
+    world.install("two", &["--conda", "other"]);
+    assert_eq!(
+        default_archives(&world, "gen-2"),
+        [
+            "helper-1.0-0.conda",
+            "other-1.0-0.conda",
+            "tool-2.0-0.conda"
+        ]
+    );
+}
+
+#[test]
+fn a_conflict_knows_the_version_of_the_base_that_no_channel_has() {
+    let world = world_with_a_moved_package();
+    world.withdraw("forge", &pkg("lib", "1.0"));
+    let run = world.plan("two", &["--conda", "needs-old"]);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let reason = run.doc["conflict"]["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains("lib 1.0, which conflicts with lib >=2"),
+        "{reason}"
+    );
 }
 
 #[test]

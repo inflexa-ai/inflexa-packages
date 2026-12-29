@@ -269,6 +269,7 @@ pub(super) fn environments_to_check(
             platform: plan.platform,
             conda,
             pypi,
+            released: Vec::new(),
         };
         let base = packages_of(&base);
         let base_names = names_of(&base);
