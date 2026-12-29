@@ -1,7 +1,7 @@
 //! If the license of a package is clear. What the check does not know is not clear, and a person decides.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use rattler_digest::{Sha256, compute_bytes_digest};
@@ -33,6 +33,12 @@ static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)commerc\w*|academ\w*|research|educat\w*|personal|evaluat\w*|proprietary|confidential|profit|internal|only|must|not|without|prohibit\w*|forbid\w*|restrict\w*|agreement|fee|pay\w*|(?:^|\P{L})cc\P{L}*by\P{L}*(?:sa\P{L}*)?n[cd]|(?:^|\P{L})nc(?:\P{L}|$)|(?:^|[^\p{L}\p{N}])nd(?:\P{L}|$)",
     )
     .expect("a test uses the expression")
+});
+
+/// The words of a limit in the text of each open license. The texts of `spdx` would add 4 MB to the program,
+/// thus only a test reads them, and compares this file with them.
+static LIMITS_OF_OPEN: LazyLock<HashMap<&str, BTreeMap<&str, usize>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("license-limits.json")).expect("a test reads the file")
 });
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| {
@@ -369,26 +375,29 @@ fn class_of_text(text: &str) -> Class {
         return Class::Unknown;
     }
     // The detection has names such as `GPL-3.0+`.
-    if !is_open(found.name.trim_end_matches('+')) {
+    let id = found.name.trim_end_matches('+');
+    if !is_open(id) {
         return Class::Limited(format!("has the text of `{}`", found.name));
     }
-    let limits = |text: &str| {
-        let mut words = BTreeMap::new();
-        for word in LIMIT.find_iter(text) {
-            let word = word.as_str().trim_matches(|of: char| !of.is_alphanumeric());
-            *words.entry(word.to_lowercase()).or_insert(0) += 1;
-        }
-        words
-    };
-    let of_license = spdx::license_id(found.name).map_or("", |license| license.text());
-    let of_license = limits(of_license);
-    let more = limits(text)
-        .into_iter()
-        .find(|(word, count)| of_license.get(word).is_none_or(|of| count > of));
+    let of_license = LIMITS_OF_OPEN.get(id);
+    let more = limits(text).into_iter().find(|(word, count)| {
+        let of = of_license.and_then(|words| words.get(word.as_str()));
+        of.is_none_or(|of| count > of)
+    });
     match more {
         Some((word, _)) => Class::Limited(format!("adds \"{word}\" to `{}`", found.name)),
         None => Class::Open,
     }
+}
+
+/// How often each word of a limit is in the text.
+fn limits(text: &str) -> BTreeMap<String, usize> {
+    let mut words = BTreeMap::new();
+    for word in LIMIT.find_iter(text) {
+        let word = word.as_str().trim_matches(|of: char| !of.is_alphanumeric());
+        *words.entry(word.to_lowercase()).or_insert(0) += 1;
+    }
+    words
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -594,6 +603,18 @@ mod tests {
         });
         // Its text is too short for the detection.
         assert_eq!(asked, ["FSFAP"]);
+    }
+
+    #[test]
+    fn the_file_has_the_words_of_a_limit_of_each_open_license() {
+        let ids = include_str!("open-licenses.txt").lines();
+        let lines = ids.map(|id| {
+            let limits = serde_json::to_string(&limits(spdx_text(id))).expect("JSON");
+            format!("\"{id}\":{limits}")
+        });
+        let expected = format!("{{\n{}\n}}\n", lines.collect::<Vec<_>>().join(",\n"));
+        let file = include_str!("license-limits.json");
+        assert!(file == expected, "license-limits.json must be:\n{expected}");
     }
 
     #[test]
