@@ -143,7 +143,7 @@ impl ProjectSolver<'_> {
             return None;
         }
         let requested = with_request(&self.manifest.tools_conda, &Requirement::conda(spec))?;
-        let solved = self.tools(&requested, None).await.ok()?;
+        let solved = self.tools(&requested, true, None).await.ok()?;
         // Python of `/opt/env` does not see a library of `/opt/tools`.
         let is_library = solved
             .values()

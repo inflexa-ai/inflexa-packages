@@ -453,6 +453,7 @@ mod tests {
                     source,
                 }],
                 removed: BTreeSet::new(),
+                older: Vec::new(),
             };
             let archive = BuiltArchive {
                 sha256: Some(Sha256Hash::from([9; 32])),

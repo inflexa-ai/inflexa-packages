@@ -13,6 +13,7 @@ use super::{
 use crate::error::{PkgError, Result};
 use crate::output::{Report, serialize_path};
 use crate::repair::Repair;
+use crate::solve::Older;
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ActivateSummary {
@@ -22,6 +23,8 @@ pub struct ActivateSummary {
     pub path: PathBuf,
     /// The repairs that the recipes of this install have.
     pub repairs: Vec<Repair>,
+    /// The ones of the result of `plan`.
+    pub older: Vec<Older>,
     /// The ones of the result of `check`.
     pub warnings: Vec<LoadWarning>,
     /// The requests that left with this install.
@@ -37,6 +40,9 @@ impl Report for ActivateSummary {
         let mut out = String::new();
         for repair in &self.repairs {
             out.push_str(&format!("repaired: {repair}\n"));
+        }
+        for older in &self.older {
+            out.push_str(&format!("{older}\n"));
         }
         for removed in &self.removed {
             out.push_str(&format!("{removed}\n"));
@@ -118,6 +124,7 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
         generation: plan.generation,
         path,
         repairs: plan.repairs,
+        older: plan.older,
         warnings: result.warnings,
         removed,
         left,

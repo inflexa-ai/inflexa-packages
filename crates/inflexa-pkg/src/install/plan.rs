@@ -32,8 +32,8 @@ use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::repair::{LibraryNames, Repair};
 use crate::retry::relay_waits;
 use crate::solve::{
-    HostSolveInput, HostSolver, SolveConflict, SolveRequest, nullable, solve_project,
-    with_libraries,
+    HostSolveInput, HostSolver, MAX_SEARCHES_FOR_NEWER, Older, SolveConflict, SolveRequest,
+    nullable, solve_project, with_libraries,
 };
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
@@ -143,6 +143,8 @@ pub struct PlanSummary {
     pub builds: Vec<PlannedBuild>,
     /// The repairs that the recipes of `builds` have.
     pub repairs: Vec<Repair>,
+    /// The new requests whose package is older than the newest one of its channel.
+    pub older: Vec<Older>,
 }
 
 impl Report for PlanSummary {
@@ -154,6 +156,9 @@ impl Report for PlanSummary {
         );
         for request in &self.requests {
             out.push_str(&format!("  {request}\n"));
+        }
+        for older in &self.older {
+            out.push_str(&format!("  {older}\n"));
         }
         for build in &self.builds {
             out.push_str(&format!("  build {} {}\n", build.name, build.version));
@@ -204,6 +209,7 @@ async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
         repairs: Vec::new(),
         roots: Vec::new(),
         removed: project.remove(environment, &requests.remove)?,
+        older: Vec::new(),
     };
     let mut knowledge = Knowledge {
         failures: after.failures.clone(),
@@ -303,6 +309,7 @@ async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
         plan: plan.clone(),
         project,
         conda,
+        places,
     };
     let decided = inputs.decide(&requests).await;
     if let Some(Refused { err, hint }) = refused {
@@ -331,8 +338,10 @@ async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
         records,
         folder,
         for_hosts,
+        older,
     } = attempt;
     plan.for_hosts = for_hosts;
+    plan.older = older;
     let planned = dir.root().join("planned");
     fs::rename(&folder, &planned).map_err(|source| PkgError::Io {
         path: folder.display().to_string(),
@@ -417,6 +426,7 @@ async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
         requests: planned_requests,
         builds: plan.builds,
         repairs: plan.repairs,
+        older: plan.older,
     })
 }
 
@@ -540,6 +550,8 @@ struct Requested {
     project: ProjectFile,
     /// The names of the requests for `default`.
     conda: BTreeSet<String>,
+    /// The requests whose older version the solve reports.
+    places: BTreeSet<RequestPlace>,
 }
 
 /// What each solve of one install has in common.
@@ -564,6 +576,7 @@ struct Attempt<'a> {
     folder: PathBuf,
     /// The names of the builds that the solution of a `host` added.
     for_hosts: BTreeSet<String>,
+    older: Vec<Older>,
 }
 
 /// One solve of each `host`.
@@ -727,8 +740,15 @@ impl<'a> Inputs<'a> {
             plan.platform,
             for_solver.for_solver(&dir.root().join("private"), plan.platform)?,
         );
-        solve_project(SolveRequest {
+        let solved = solve_project(SolveRequest {
             solves_for_holders: 0,
+            reports_older_of: Some(requests.places.clone()),
+            // With an R package, the install also needs its recipe and the solves of its build.
+            searches_for_newer: if request.requests.has_r() {
+                0
+            } else {
+                MAX_SEARCHES_FOR_NEWER
+            },
             ..solve
         })
         .await?;
@@ -740,6 +760,7 @@ impl<'a> Inputs<'a> {
             records,
             folder,
             for_hosts: BTreeSet::new(),
+            older: solved.older,
         })
     }
 
@@ -751,6 +772,8 @@ impl<'a> Inputs<'a> {
         if is_named || conflict.root.environment != "default" {
             return None;
         }
+        // A hint reads only the packages.
+        requests.places.clear();
         let free = self.select(&requests, false).await.ok()?;
         let generation = requests.plan.generation;
         let is_own = |record: &&RepoDataRecord| is_own(&record.url, generation, "default");

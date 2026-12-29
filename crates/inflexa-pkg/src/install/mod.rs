@@ -37,7 +37,7 @@ use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
 use crate::extract::sha256_hex;
 use crate::project::{RequestPlace, Section};
 use crate::repair::Repair;
-use crate::solve::{MAX_SOLVES_FOR_HOLDERS, SolveRequest};
+use crate::solve::{MAX_SOLVES_FOR_HOLDERS, Older, SolveRequest};
 
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const PROJECT_FILE: &str = "project.toml";
@@ -115,6 +115,9 @@ pub(crate) struct Plan {
     pub(crate) roots: Vec<Root>,
     /// The requests of the active generation that leave.
     pub(crate) removed: BTreeSet<RequestPlace>,
+    /// The new requests whose package is older than the newest one of its channel. No step decides
+    /// with it.
+    pub(crate) older: Vec<Older>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +257,8 @@ fn solve_request(
         cache_dir: Some(cache_dir.join("solve")),
         installed,
         solves_for_holders: MAX_SOLVES_FOR_HOLDERS,
+        reports_older_of: Some(BTreeSet::new()),
+        searches_for_newer: 0,
     }
 }
 
