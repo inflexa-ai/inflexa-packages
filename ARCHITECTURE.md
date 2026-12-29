@@ -165,6 +165,12 @@ Root `Cargo.toml` defines `[workspace.lints]`, and each crate sets `[lints] work
 
 ## Critical traps and invariants
 
+### Merge queue
+
+- `ci.yml`, `dco.yml`, and `version-guard.yml` run on `merge_group`, because the merge queue of `main` waits for each required check. A new required check needs this event too, else no pull request can merge.
+- A run in the queue can read the secrets of the repository, also for a pull request of a fork. Thus a workflow with a secret, a write permission, or a self-hosted builder does not get this event.
+- `dco` and `version-guard` are about the author of a pull request. They run before the queue, and in the queue their jobs pass without them.
+
 ### Public repository hygiene
 
 - `inflexa-ai/inflexa-packages` and `inflexa-ai/inflexa` are public repositories.

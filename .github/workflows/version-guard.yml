@@ -2,10 +2,15 @@ name: Version Guard
 
 # The version field of crates/inflexa-pkg/Cargo.toml is the release trigger for
 # release.yml. This workflow runs on every pull request targeting main with no
-# paths filter so it can serve as a required status check.
+# paths filter so it can serve as a required status check. The rule is about the
+# author of a pull request, which the event `merge_group` does not have. In the
+# merge queue the job passes without the guard: each pull request passed it
+# before the queue.
 on:
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -17,10 +22,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
         with:
           persist-credentials: false
 
       - name: Block unauthorized inflexa-pkg version changes
+        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
