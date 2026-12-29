@@ -21,7 +21,7 @@ put_object() {
   shift 3
   # curl 8.5.0 truncates the output before a retry, and stops when it is /dev/null.
   answer="$(mktemp "${PUBLISH_TMP_DIR}/answer.XXXXXXXXXX")"
-  status="$(curl --config "${STORE_CURL_CONFIG}" --output "${answer}" --write-out '%{http_code}' \
+  status="$(curl -q --config "${STORE_CURL_CONFIG}" --output "${answer}" --write-out '%{http_code}' \
     --header "x-amz-content-sha256: ${sha256}" "$@" \
     --upload-file "${file}" "${STORE_URL}/${key}")" || status="000"
   if [[ "${status}" != "200" && "${status}" != "412" ]]; then
@@ -48,7 +48,7 @@ if [[ "${1:-}" == "_upload" ]]; then
     exit 1
   fi
   stored="$(mktemp "${PUBLISH_TMP_DIR}/stored.XXXXXXXXXX")"
-  status="$(curl --config "${STORE_CURL_CONFIG}" --output "${stored}" --write-out '%{http_code}' \
+  status="$(curl -q --config "${STORE_CURL_CONFIG}" --output "${stored}" --write-out '%{http_code}' \
     "${STORE_URL}/${key}")" || status="000"
   if [[ "${status}" != "200" ]]; then
     rm -f -- "${stored}"

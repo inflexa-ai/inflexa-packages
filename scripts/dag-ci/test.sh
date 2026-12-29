@@ -1986,6 +1986,10 @@ proxy_log="${tmp_root}/proxy.jsonl"
 proxy_faults="${tmp_root}/proxy-faults"
 proxy_port_file="${tmp_root}/proxy.port"
 touch "${proxy_log}"
+# A script that reads the `.curlrc` of its machine sends no request to the store.
+curl_home="${tmp_root}/curl-home"
+mkdir -- "${curl_home}"
+echo 'proxy = "http://127.0.0.1:1"' > "${curl_home}/.curlrc"
 
 if [[ "$(uname -s)" == "Linux" ]]; then
   python3 -I "${SCRIPT_DIR}/strict_s3_proxy.py" \
@@ -2003,6 +2007,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   run_store_script() {
     local script="$1"
     shift
+    CURL_HOME="${curl_home}" \
     S3_ENDPOINT_URL="${proxy_url}" \
     R2_BUCKET="${TEST_BUCKET}" \
     S3_REGION="auto" \
@@ -2040,6 +2045,7 @@ else
       -v "${DAG_CI_REPO_ROOT}/takedowns.toml:/takedowns.toml:ro" \
       -v "${inflexa_catalog_linux_bin}:/usr/local/bin/inflexa-catalog:ro" \
       -v "${tmp_root}:${tmp_root}:rw" \
+      -e "CURL_HOME=${curl_home}" \
       -e "S3_ENDPOINT_URL=${proxy_url}" \
       -e "R2_BUCKET=${TEST_BUCKET}" \
       -e "S3_REGION=auto" \

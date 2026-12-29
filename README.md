@@ -453,6 +453,8 @@ If a run stops, start `promote.yml` again with the same values. It publishes the
 
 If the step `Compare the public index with the tested packages` fails, the packages are public, but the acceptance suite did not start. A line with `>` names a package that is public and that the test prefix does not have. Do not delete it, because a person can have it. Find the run that published it, and start the workflow `Acceptance` by hand on the target. Each later promotion stops at this step too.
 
+If `takedowns.toml` has this package, the failure is correct until the take-down of the target ("Take a package down"). After it, dispatch the promotion again with the same values.
+
 Publish the next packages into the same test prefix, and do not delete it. `packages.yml` builds only the packages that are absent there. A new prefix gets a new build of each package, and `promote.yml` refuses it, because production has these packages with other bytes.
 
 ### Correct a public package
@@ -494,11 +496,11 @@ If we cannot distribute a package that is public, take it down. A deletion has n
    files = ["noarch/r-example-1.2.3-h4616a5c_0.conda"]
    ```
 
-   `files` names each `.conda` file of the package in the index of the channel. The row also blocks the package: `check-takedowns` stops when the catalog has it, and `publish.sh` refuses it, also in a promotion.
+   `files` names each archive of the package in the index of the channel. The row also blocks the package: `check-takedowns` stops when the catalog has it, and `publish.sh` refuses it, also in a promotion.
 3. After the merge, make sure that no run of `packages.yml` or `promote.yml` from an older commit is active, because it has the old list. Do not start such a run again, also later. If a publication to a target stopped, complete it with a new run: a take-down stops while the bucket has a package that the index of the target does not name, because its own index run makes this package public. If the publication that stopped was a promotion, take the test prefix down first (step 5), promote again with its new SHA-256 values, and then take the target of the promotion down: a promotion is refused while the test prefix has a listed package. Rebase each open pull request, because its `pixi.lock` names the files.
 4. Dispatch `take-down.yml` with `target = production` and without `files_sha256`. It deletes nothing. It prints each file of the list that the bucket has below any prefix, and a `files_sha256` for each target. If the bucket has another file of the package, the run stops: add this file to the row.
 5. Get an approval for these files. Then dispatch `take-down.yml` for each test prefix, with its `files_sha256`. Examine the runs. Then dispatch it for `production`.
-6. The job `Print the URLs for the purge, and make sure that the public address gives no file` prints the URL of each deleted file. Purge all of them in the cache of Cloudflare, also when the job passes: each data center has its own cache, and the job asks only one. If the job failed, start "Re-run failed jobs" after the purge, which does only this check again.
+6. The job `Print the URLs for the purge, and make sure that the public address gives no file` prints the URL of each deleted file. Purge all of them in the cache of Cloudflare, also when the job passes: each data center has its own cache, and the job asks only one. If the job failed, purge also the URL of each index that an error names, and then start "Re-run failed jobs", which does only this check again.
 
 A run deletes the archives, then the sources, and then it writes the index. If it stops, start "Re-run failed jobs": it continues.
 
