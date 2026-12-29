@@ -35,9 +35,13 @@ Requests, at least one, each one can repeat:
   --env <name>               put --conda and --pypi into this named environment, and take --remove
                              out of it
   --build                    build each new R package, also when a channel has it
+  --repair <repair>          change the recipe of an R package that this install builds. The result of a
+                             failed build has the possible ones: r-<name>=library:<library>,
+                             r-<name>=package:r-<name>, or r-<name>=script
 
 Set GITHUB_TOKEN for more than a few requests to GitHub. Only the first step gets it.
 A build uses the cores and the memory of the machine. Set CPU_COUNT to give it a number of jobs.
+When a build fails with one clear repair, the install plans and builds again with it, at most two times.
 EOF
   exit 2
 }
@@ -55,6 +59,7 @@ provisioner_image="${PROJECT_PROVISIONER_IMAGE}"
 runtime_image="${PROJECT_RUNTIME_IMAGE}"
 json="false"
 requests=()
+repairs=()
 has_request="false"
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -71,6 +76,7 @@ while [[ $# -gt 0 ]]; do
     --provisioner-image) provisioner_image="$2" ;;
     --runtime-image) runtime_image="$2" ;;
     --env) requests+=("$1=$2") ;;
+    --repair) repairs+=("$1=$2") ;;
     --conda | --pypi | --tool | --cran | --bioc | --github | --remove) requests+=("$1=$2"); has_request="true" ;;
     *) usage ;;
   esac
@@ -90,16 +96,17 @@ work="$(mktemp_dir)"
 # Two hosts can share the project, thus the random part of the name makes the id its own.
 id="$(date -u +%Y%m%d%H%M%S)-${work##*.}"
 install="${project}/.install-${id}"
-cleanup() {
+# delete <folder>...
+delete() {
   # Code of a package can make its folders unreadable. Not `gen/`: it has the inodes of the active
   # generation.
   local dir
   for dir in "${work}" "${install}/build/out"; do
     [[ ! -d "${dir}" ]] || chmod -R u+rwX "${dir}" || :
   done
-  rm -rf -- "${work}" "${install}"
+  rm -rf -- "$@"
 }
-trap cleanup EXIT
+trap 'delete "${work}" "${install}"' EXIT
 # Docker catches Ctrl-C and exits with 130, thus without this line the next command starts.
 trap 'exit 130' INT
 mkdir -- "${work}/env" "${work}/tools" "${work}/cache"
@@ -124,7 +131,14 @@ readonly at=(--project /project --id "${id}")
 # With its path, because a package can bring a program with the same name to the front of `PATH`.
 readonly pkg=/usr/local/bin/inflexa-pkg
 
-# step <name> <docker arguments>... -- <arguments of the step>...
+# With this exit code, the result of `build` has one repair that `plan` can take.
+readonly repairable=7
+# A build script can forge the result of `build`, thus this script has its own limit for the rounds.
+readonly max_rounds=3
+round=1
+
+# step <name> <docker arguments>... -- <arguments of the step>...: exits when the step fails or is the
+# last one. It gives back `repairable` when another round of `plan` and `build` can come.
 step() {
   local name="$1" docker_args=() rc=0
   shift
@@ -135,21 +149,36 @@ step() {
   shift
   echo "project-install: ${name}" >&2
   "${docker_args[@]}" "${pkg}" install "${name}" --json "$@" >"${work}/${name}.json" || rc=$?
+  if [[ "${name}" == build && "${rc}" -eq "${repairable}" ]]; then
+    [[ "${round}" -eq "${max_rounds}" ]] || return "${repairable}"
+    rc=1
+  fi
   if [[ "${rc}" -ne 0 || "${name}" == activate ]]; then
     [[ "${json}" == false ]] || cat -- "${work}/${name}.json"
     exit "${rc}"
   fi
 }
 
-step plan "${locked[@]}" --tmpfs /tmp "${proxy[@]}" -e GITHUB_TOKEN \
-  -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \
-  ${config_mount[@]+"${config_mount[@]}"} "${provisioner_image}" -- \
-  "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} "${requests[@]}"
+after_mount=()
+while :; do
+  step plan "${locked[@]}" --tmpfs /tmp "${proxy[@]}" -e GITHUB_TOKEN \
+    -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \
+    ${config_mount[@]+"${config_mount[@]}"} ${after_mount[@]+"${after_mount[@]}"} "${provisioner_image}" -- \
+    "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} "${requests[@]}" ${repairs[@]+"${repairs[@]}"}
 
-# `/tmp` holds R and the compilers, thus it is a volume on the disk and not a tmpfs.
-step build "${locked[@]}" "${COMPILER_DOCKER_ARGS[@]}" -v /tmp "${proxy[@]}" -e CPU_COUNT \
-  -v "${install}/build/in:/in:ro" -v "${install}/build/out:/out" "${provisioner_image}" -- \
-  --in /in --out /out
+  # `/tmp` holds R and the compilers, thus it is a volume on the disk and not a tmpfs.
+  if step build "${locked[@]}" "${COMPILER_DOCKER_ARGS[@]}" -v /tmp "${proxy[@]}" -e CPU_COUNT \
+    -v "${install}/build/in:/in:ro" -v "${install}/build/out:/out" "${provisioner_image}" -- \
+    --in /in --out /out; then
+    break
+  fi
+  round=$((round + 1))
+  mv -- "${work}/build.json" "${work}/after.json"
+  delete "${install}"
+  after_mount=(-v "${work}/after.json:/after.json:ro")
+  # The result has the repairs of the caller too.
+  repairs=(--after /after.json)
+done
 
 step lock "${locked[@]}" --tmpfs /tmp "${proxy[@]}" \
   -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \

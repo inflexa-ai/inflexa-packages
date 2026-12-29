@@ -8,6 +8,7 @@ use crate::error::{
 };
 use crate::load_check::DEFAULT_R_BATCH_SIZE;
 use crate::materialize::{DEFAULT_ENV_PREFIX, TOOLS_ENV_PREFIX};
+use crate::repair::Repair;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,7 +48,7 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum InstallStep {
     /// Add the requests to the project, solve what needs no build, and write the recipes
-    Plan(InstallPlanArgs),
+    Plan(Box<InstallPlanArgs>),
     /// Build the planned recipes. It runs code of strangers
     Build(InstallBuildArgs),
     /// Solve the project with the built packages, and collect each archive
@@ -135,6 +136,17 @@ pub struct InstallPlanArgs {
     /// Build each new R package, also when a channel has it
     #[arg(long)]
     pub build: bool,
+
+    /// Change the recipe of an R package that this install builds (repeatable):
+    /// `r-<name>=library:<library>`, `r-<name>=package:r-<name>`, or `r-<name>=script`. The result of a
+    /// failed `build` has the possible ones, and the project keeps the ones of a successful install
+    #[arg(long = "repair")]
+    pub repairs: Vec<Repair>,
+
+    /// The result of a failed `build` of the same requests that has one possible repair. The plan takes
+    /// it, and the repairs of that build
+    #[arg(long)]
+    pub after: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

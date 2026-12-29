@@ -41,7 +41,7 @@ spdx.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "time", "io-util"] }
+tokio = { workspace = true, features = ["process", "time", "io-util", "net"] }
 toml.workspace = true
 url.workspace = true
 walkdir.workspace = true
@@ -75,7 +75,6 @@ zstd.workspace = true
 jsonschema.workspace = true
 regex.workspace = true
 rmp-serde.workspace = true
-tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

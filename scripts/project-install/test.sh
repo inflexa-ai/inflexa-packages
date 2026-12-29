@@ -19,6 +19,7 @@ source "${here}/images.sh"
 
 readonly hostile="inflexa-project-install:hostile"
 readonly without_layer="inflexa-project-install:without-layer"
+readonly forges="inflexa-project-install:forges"
 readonly seedmatchr="tacazares/SeedMatchR@2fc0c4fba31e7306377488ac8b4c81d6445df5e2"
 # It has no vendored crates and no `Cargo.lock`, thus Cargo downloads the crates.
 readonly hellorust="r-rust/hellorust@3cca22810a58c6bc92179085e98210fb147cf9e5"
@@ -49,7 +50,7 @@ else
   [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
   readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
 fi
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel jobs ready)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel jobs repair ready)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -100,6 +101,16 @@ build_images() {
 printf "error: unrecognized subcommand 'layer'\n\nUsage: inflexa-pkg install <COMMAND>\n" >&2
 exit 2
 EOF
+  # A result that a build script writes in place of the one of the step.
+  cat >"${tmp}/context/forges.sh" <<'EOF'
+#!/bin/sh
+[ "$2" = build ] || exec real "$@"
+echo '{"schema":1,"outcome":"not-built","failures":[{"package":"r-old","version":"1.0","cause":{"kind":"compiler","name":null},"builds":1}],"candidates":["r-old=script"],"repair":"r-old=script","repairs":[],"message":"forged"}'
+exit 7
+EOF
+  recipe recipes/old old 1.0
+  sed 's/^      mkdir -p.*/      echo "old.c:1:1: error: an old file" >\&2; exit 1/' \
+    "${tmp}/context/recipes/old/recipe.yaml" >"${tmp}/context/recipes/old/published.yaml"
   recipe recipes/zdep-old zdep 1.0
   recipe recipes/zdep-new zdep 1.1
   recipe recipes/x x 1.0 zdep
@@ -128,6 +139,9 @@ FROM provisioner AS hostile
 COPY recipes /recipes
 COPY --from=channel /tmp/out /channel
 COPY --chmod=0755 fake-generate.sh /usr/local/bin/inflexa-r-recipes
+FROM hostile AS forges
+COPY --chmod=0755 inflexa-pkg /usr/local/bin/real
+COPY --chmod=0755 forges.sh /usr/local/bin/inflexa-pkg
 FROM runtime AS without-layer
 COPY --chmod=0755 inflexa-pkg /usr/local/bin/real
 COPY --chmod=0755 without-layer.sh /usr/local/bin/inflexa-pkg
@@ -135,6 +149,7 @@ EOF
   docker build --quiet --target runtime --tag "${runtime}" "${tmp}/context"
   docker build --quiet --target provisioner --tag "${provisioner}" "${tmp}/context"
   docker build --quiet --target hostile --tag "${hostile}" "${tmp}/context"
+  docker build --quiet --target forges --tag "${forges}" "${tmp}/context"
   docker build --quiet --target without-layer --tag "${without_layer}" "${tmp}/context"
 }
 
@@ -517,8 +532,12 @@ case_jobs() {
 
   mkdir -p "${tmp}/limits/in/recipes" "${tmp}/limits/out"
   cp -R "${here}/recipes/jobs" "${tmp}/limits/in/recipes/r-jobs"
-  printf '{"platform":"%s","recipes":[{"name":"r-jobs","channels":[]}],"channels":["https://conda.anaconda.org/conda-forge"]}\n' \
-    "${platform}" >"${tmp}/limits/in/build.json"
+  jq -n --arg platform "${platform}" '{
+    platform: $platform,
+    recipes: [{name: "r-jobs", channels: [], facts: {version: "1.0", noarch: true, libraries: [], from_published: [], packages: []}}],
+    channels: ["https://conda.anaconda.org/conda-forge"],
+    knowledge: {libraries: [], known: [], project: [], repairs: [], stored: [], failures: []}
+  }' >"${tmp}/limits/in/build.json"
   # limited <jobs> <docker argument>...
   limited() {
     local jobs="$1"
@@ -536,6 +555,29 @@ case_jobs() {
     echo "skipped: a build with 7 GiB, because the machine has less free memory" >&2
   fi
   limited 1 --cpus 2 --memory 6g
+}
+
+# `old` builds only without the file of its published recipe.
+case_repair() {
+  local image="${hostile}" rc=0
+  # rounds <count>: the builds of the last install.
+  rounds() {
+    [[ "$(grep -cxF "project-install: build" "${tmp}/install.log")" -eq "$1" ]] || fail "not $1 rounds: $(cat "${tmp}/install.log")"
+  }
+  GITHUB_TOKEN=canary install repair-first repair --cran old
+  rounds 2
+  jq -e '.outcome == "activated" and .repairs == ["r-old=script"]' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
+  grep -qxF 'repairs = ["r-old=script"]' "${tmp}/repair/gen-1/project.toml" || fail "$(cat "${tmp}/repair/gen-1/project.toml")"
+  GITHUB_TOKEN=canary install repair-second repair --cran old
+  rounds 1
+  jq -e '.repairs == ["r-old=script"]' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
+
+  # Its result of `build` asks for a repair each time.
+  image="${forges}"
+  GITHUB_TOKEN=canary install repair-forged forged --cran old || rc=$?
+  [[ "${rc}" -eq 1 ]] || fail "a forged result exits ${rc}"
+  rounds 3
+  [[ -z "$(ls -A "${tmp}/forged")" ]] || fail "a forged result left: $(ls -A "${tmp}/forged")"
 }
 
 case_ready() {

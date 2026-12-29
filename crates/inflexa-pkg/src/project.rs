@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{is_forbidden_tools_r_package, parse_supported_platform};
 use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
 use crate::output::variant_name;
+use crate::repair::Repair;
 
 pub const MAX_PROJECT_BYTES: usize = 1024 * 1024;
 
@@ -231,6 +232,21 @@ impl ProjectFile {
         section.insert(name.clone(), value);
         let environment = environment.unwrap_or("default");
         Ok(RequestPlace::new(environment, Section::Pypi, name))
+    }
+
+    pub(crate) fn repairs(&self) -> &BTreeSet<Repair> {
+        &self.0.repairs
+    }
+
+    pub(crate) fn add_repairs(&mut self, repairs: impl IntoIterator<Item = Repair>) {
+        self.0.repairs.extend(repairs);
+    }
+
+    /// Keep only the repairs of the packages that `is_here` knows. Returns whether one left.
+    pub(crate) fn retain_repairs(&mut self, is_here: impl Fn(&str) -> bool) -> bool {
+        let before = self.0.repairs.len();
+        self.0.repairs.retain(|repair| is_here(&repair.package));
+        self.0.repairs.len() < before
     }
 
     /// Each request, with its value as text.
@@ -557,6 +573,9 @@ fn parse_pypi_specs(
 struct RawProjectManifest {
     #[serde(default)]
     platforms: Option<Vec<String>>,
+    /// Only an install uses them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    repairs: BTreeSet<Repair>,
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
     #[serde(default, rename = "pypi-dependencies")]

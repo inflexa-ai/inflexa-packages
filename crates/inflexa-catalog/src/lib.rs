@@ -97,6 +97,8 @@ impl From<inflexa_pkg::error::PkgError> for CatalogError {
             | PkgError::Sbom(_)
             | PkgError::ElfAudit(_)
             | PkgError::LoadCheck(_)
+            | PkgError::NotBuilt(_)
+            | PkgError::AfterRepair { .. }
             | PkgError::ProjectChanged
             | PkgError::NotImplemented { .. }) => Self::Dag(other.to_string()),
         }

@@ -14,6 +14,7 @@ use tokio::process::Command;
 
 use super::build::{BuildInput, RECIPES_DIR, RecipeInput};
 use super::channels::{Installed, is_own, planned_packages, versions_of, write_build_channels};
+use super::failure::{After, Knowledge, OfRecipe};
 use super::sources::{self, Recipe, Requirements, Sources};
 use super::{
     InstallDir, MovedForBuild, PROJECT_FILE, PROJECT_LOCK, Plan, PlannedBuild, Root, Source,
@@ -28,6 +29,7 @@ use crate::lockfile::{
 };
 use crate::output::{Report, variant_name};
 use crate::project::{ProjectFile, RequestPlace, Section};
+use crate::repair::{LibraryNames, Repair};
 use crate::retry::relay_waits;
 use crate::solve::{
     HostSolveInput, HostSolver, SolveConflict, SolveRequest, nullable, solve_project,
@@ -50,6 +52,7 @@ pub struct Requests {
     pub remove: Vec<String>,
     /// Take no R package of `cran` and `bioc` from a channel.
     pub build: bool,
+    pub repairs: Vec<Repair>,
 }
 
 impl Requests {
@@ -83,6 +86,8 @@ pub struct PlanRequest {
     pub config: ChannelConfig,
     pub platform: Subdir,
     pub requests: Requests,
+    /// The result of the failed `build` of the round before.
+    pub after: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
@@ -136,6 +141,8 @@ pub struct PlanSummary {
     pub generation: u64,
     pub requests: Vec<PlannedRequest>,
     pub builds: Vec<PlannedBuild>,
+    /// The repairs that the recipes of `builds` have.
+    pub repairs: Vec<Repair>,
 }
 
 impl Report for PlanSummary {
@@ -151,26 +158,31 @@ impl Report for PlanSummary {
         for build in &self.builds {
             out.push_str(&format!("  build {} {}\n", build.name, build.version));
         }
+        for repair in &self.repairs {
+            out.push_str(&format!("  repair {repair}\n"));
+        }
         out
     }
 }
 
 pub async fn plan(request: PlanRequest) -> Result<PlanSummary> {
     request.requests.check()?;
+    let after = request.after.as_deref().map(After::read).transpose()?;
+    let after = after.unwrap_or_default();
     let root = request.dir.root();
     fs::create_dir(&root).map_err(|source| PkgError::Io {
         path: root.display().to_string(),
         source,
     })?;
-    let result = plan_in(&request).await;
+    let result = plan_in(&request, &after).await;
     if result.is_err() {
         // The error of the plan is the one to report. A rest of the folder is not read again.
         fs::remove_dir_all(&root).ok();
     }
-    result
+    result.map_err(|err| after.explain(err))
 }
 
-async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
+async fn plan_in(request: &PlanRequest, after: &After) -> Result<PlanSummary> {
     let dir = &request.dir;
     let active = active_generation(&dir.project)?;
     let r2_channel = request.config.default.r2_channel.as_ref();
@@ -189,9 +201,16 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         builds: Vec::new(),
         for_hosts: BTreeSet::new(),
         moved: BTreeMap::new(),
+        repairs: Vec::new(),
         roots: Vec::new(),
         removed: project.remove(environment, &requests.remove)?,
     };
+    let mut knowledge = Knowledge {
+        failures: after.failures.clone(),
+        stored: project.repairs().clone(),
+        ..Knowledge::default()
+    };
+    project.add_repairs(requests.repairs.iter().chain(&after.repairs).cloned());
     let removals = (plan.clone(), project.clone());
     let mut asked = Asked::default();
     for spec in &requests.conda {
@@ -218,10 +237,21 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
     create_dir(&dir.build_in())?;
     create_dir(&dir.build_out())?;
     let recipes = if requests.has_r() {
-        generate_recipes(request, &of_base, &mut plan, &mut project, &mut asked).await?
+        generate_recipes(
+            request,
+            &of_base,
+            &mut plan,
+            &mut project,
+            &mut asked,
+            &mut knowledge,
+        )
+        .await?
     } else {
         Vec::new()
     };
+    // Another install can give the package to the project between two rounds, thus a recipe with no
+    // build is sufficient here.
+    refuse_without_effect("--after", &after.repairs, &recipes)?;
     write_atomic(&dir.generation().join(PROJECT_FILE), &project.to_toml()?)?;
     let Asked {
         places,
@@ -309,6 +339,13 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         source,
     })?;
     plan.builds = sources::build_order(&sources.builds, &hosts)?;
+    let of_builds: BTreeMap<&str, &Recipe> =
+        sources.builds.iter().map(|of| (of.name(), *of)).collect();
+    refuse_without_effect(
+        "--repair",
+        &request.requests.repairs,
+        of_builds.values().copied(),
+    )?;
     let is_of_channel = |record: &&RepoDataRecord| {
         let name = record.package_record.name.as_normalized();
         !sources.builds.iter().any(|of| of.name() == name)
@@ -330,8 +367,11 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         let folder = format!("hosts/{name}");
         let channels =
             write_build_channels(&dir.build_in(), &folder, &host, &for_solver, plan.platform)?;
+        let recipe = of_builds[name.as_str()];
+        plan.repairs.extend(recipe.repairs.iter().cloned());
         of_recipes.push(RecipeInput {
             name: name.clone(),
+            facts: recipe.facts.clone(),
             channels,
         });
     }
@@ -358,10 +398,16 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         for channel in channels {
             channels_of_build.push(strip_url_credentials(channel.base_url.url()).to_string());
         }
+        knowledge.repairs.clone_from(&plan.repairs);
+        knowledge.project = of_lock
+            .into_keys()
+            .filter(|name| name.starts_with("r-"))
+            .collect();
         BuildInput {
             platform: plan.platform,
             recipes: of_recipes,
             channels: channels_of_build,
+            knowledge,
         }
         .write(&dir.build_in())?;
     }
@@ -370,7 +416,29 @@ async fn plan_in(request: &PlanRequest) -> Result<PlanSummary> {
         generation: plan.generation,
         requests: planned_requests,
         builds: plan.builds,
+        repairs: plan.repairs,
     })
+}
+
+/// A repair that a person or an agent selects must not leave in silence.
+fn refuse_without_effect<'a>(
+    flag: &str,
+    repairs: &[Repair],
+    recipes: impl IntoIterator<Item = &'a Recipe>,
+) -> Result<()> {
+    let taken: BTreeSet<&Repair> = recipes.into_iter().flat_map(|of| &of.repairs).collect();
+    let lost: Vec<String> = repairs
+        .iter()
+        .filter(|repair| !taken.contains(repair))
+        .map(|repair| format!("`{repair}`"))
+        .collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(PkgError::Usage(format!(
+        "`{flag}`: no recipe of this install can take {}. A repair is for a package that this install builds (`--build` when a channel has the package), and its library, its R package, or its published recipe must exist",
+        lost.join(", ")
+    )))
 }
 
 /// The removals do not solve alone, and they do when each request that this install replaces leaves too.
@@ -833,6 +901,10 @@ impl Asked {
 #[derive(Deserialize)]
 struct GenerateReport {
     packages: Vec<GeneratedPackage>,
+    libraries: Vec<LibraryNames>,
+    known: BTreeSet<String>,
+    /// Why a rule of `unmapped` has no package.
+    reasons: BTreeMap<String, String>,
     report: Vec<String>,
 }
 
@@ -852,6 +924,9 @@ struct GeneratedPackage {
 struct RecipeFacts {
     requirements: Requirements,
     unmapped: Vec<String>,
+    repairs: Vec<Repair>,
+    from_published: Vec<String>,
+    libraries: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -870,6 +945,7 @@ async fn generate_recipes(
     plan: &mut Plan,
     project: &mut ProjectFile,
     asked: &mut Asked,
+    knowledge: &mut Knowledge,
 ) -> Result<Vec<Recipe>> {
     let mut recipes = Vec::new();
     let mut places = HashMap::new();
@@ -878,7 +954,16 @@ async fn generate_recipes(
             "the report of `{RECIPE_GENERATOR}` has {detail}: use the two programs of one release"
         ))
     };
-    for package in run_generator(request, of_base).await? {
+    let GenerateReport {
+        packages,
+        libraries,
+        known,
+        reasons,
+        ..
+    } = run_generator(request, of_base, project.repairs()).await?;
+    knowledge.libraries = libraries;
+    knowledge.known = known;
+    for package in packages {
         if let Some(source) = package.root {
             let spec = match source {
                 // The recipe pins a commit, thus no other version is the request.
@@ -911,6 +996,21 @@ async fn generate_recipes(
                 package.name
             ))
         })?;
+        let unmapped = facts
+            .unmapped
+            .into_iter()
+            .map(|rule| match reasons.get(&rule) {
+                Some(reason) => format!("{rule} ({reason})"),
+                None => rule,
+            })
+            .collect();
+        let of_recipe = OfRecipe {
+            version: package.version.clone(),
+            noarch,
+            libraries: facts.libraries,
+            from_published: facts.from_published,
+            packages: facts.requirements.r_packages(),
+        };
         let build = PlannedBuild {
             name: package.name,
             version: package.version,
@@ -920,7 +1020,9 @@ async fn generate_recipes(
             build,
             package.root,
             facts.requirements,
-            facts.unmapped,
+            unmapped,
+            facts.repairs,
+            of_recipe,
         )?);
     }
     let requests = &request.requests;
@@ -945,7 +1047,8 @@ async fn generate_recipes(
 async fn run_generator(
     request: &PlanRequest,
     of_base: &BTreeMap<String, Version>,
-) -> Result<Vec<GeneratedPackage>> {
+    repairs: &BTreeSet<Repair>,
+) -> Result<GenerateReport> {
     let mut args: Vec<OsString> = vec!["generate".into(), "--json".into(), "--lock".into()];
     args.push(request.r_lock.clone().into());
     args.push("--out".into());
@@ -961,6 +1064,7 @@ async fn run_generator(
             args.push(format!("{flag}={name}").into());
         }
     }
+    args.extend(repairs.iter().map(|of| format!("--repair={of}").into()));
     let io_error = |source| PkgError::Io {
         path: RECIPE_GENERATOR.to_string(),
         source,
@@ -995,7 +1099,7 @@ async fn run_generator(
     for line in &report.report {
         eprintln!("{}", sanitize_single_line(line));
     }
-    Ok(report.packages)
+    Ok(report)
 }
 
 /// `generate` keeps the versions of `r-lock.json`, and the build gets the versions of the base.
