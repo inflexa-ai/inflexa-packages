@@ -49,3 +49,14 @@ Defines `inflexa-pkg sbom`, which reads a solved `pixi.lock`-format lockfile, re
 #### Scenario: A wheel with a license file and no license metadata
 - **WHEN** `METADATA` of a wheel in `--pkg-cache` names no license or has `License: UNKNOWN`, and `*.dist-info/LICENSE` or `*.dist-info/licenses/LICENSE.txt` has the text of a license
 - **THEN** the SBOM has one license for each license file, in the order of the paths, with the first line that is not empty as `license.name` (120 characters at most) and the complete text, without the white space at its two ends and with `\n` as the end of each line, as `license.text`; AND when `METADATA` names a license, the SBOM has only that license
+
+### Requirement: A lost answer of PyPI is asked again
+Each request for the metadata of a PyPI package SHALL come again after a failure that another attempt can correct, with the same rules as each other download of `inflexa-pkg`. After the last attempt, the error SHALL be a network error that names the address and the cause.
+
+#### Scenario: The index refuses one time
+- **WHEN** the index answers with HTTP 503 one time, and then with the metadata
+- **THEN** the command uses the metadata
+
+#### Scenario: The index does not answer
+- **WHEN** the index answers each attempt with HTTP 503
+- **THEN** the command exits non-zero, names the address and the status, and names no package without a license
