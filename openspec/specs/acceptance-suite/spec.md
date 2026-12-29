@@ -32,7 +32,7 @@ The suite SHALL run each library test in the `runtime` image with no network, as
 - **THEN** each other test still runs, and the run fails
 
 ### Requirement: The installs of a user work on the base
-The suite SHALL run `scripts/project-install.sh` on the base for `SeedMatchR` from source, for `polars` with a newer `numpy`, for a `numpy` of another version than the one of the base, for the scanpy request of the solver fixture, for a conflict in a named environment, for an impossible request, and for a new command-line tool. A base from the channel has no PyPI package, thus the suite SHALL solve the request that drops an unused catalog package with `inflexa-pkg solve` on `pixi.lock`. The suite SHALL print the time of each install and solve, and a slow solve SHALL not fail the run. A case without an answer after 45 minutes SHALL fail the run.
+The suite SHALL run `scripts/project-install.sh` on the base for `SeedMatchR` from source, for `sf` from CRAN with a distance between two points, for `polars` with a newer `numpy`, for a `numpy` of another version than the one of the base, for the scanpy request of the solver fixture, for a conflict in a named environment, for an impossible request, and for a new command-line tool. A base from the channel has no PyPI package, thus the suite SHALL solve the request that drops an unused catalog package with `inflexa-pkg solve` on `pixi.lock`. The suite SHALL print the time of each install and solve, and a slow solve SHALL not fail the run. A case without an answer after 45 minutes SHALL fail the run.
 
 #### Scenario: A request drops an unused catalog package
 - **WHEN** a request conflicts with a catalog package that no request uses
