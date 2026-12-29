@@ -142,6 +142,7 @@ impl Installed {
                 platform: plan.platform,
                 conda: records.collect(),
                 pypi: Vec::new(),
+                released: Vec::new(),
             });
         }
         self.private.extend(new);
@@ -336,12 +337,15 @@ fn forget_archives_of_base_versions(
     let of_base = environment_of_base(&env.environment);
     let (base, _) = extract_env_records(base, of_base, plan.platform)?;
     let base: BTreeMap<String, Version> = versions_of(&base).collect();
-    env.conda.retain(|record| {
+    let is_own = |of: &RepoDataRecord| is_own(&of.url, plan.generation - 1, &env.environment);
+    let records = std::mem::take(&mut env.conda).into_iter();
+    let (stay, leave): (Vec<_>, Vec<_>) = records.partition(|record| {
         let name = record.package_record.name.as_normalized();
         base.get(name) != Some(record.package_record.version.version())
-            || (is_own(&record.url, plan.generation - 1, &env.environment)
-                && !released.contains(name))
+            || (is_own(record) && !released.contains(name))
     });
+    env.conda = stay;
+    env.released = leave.into_iter().filter(|of| !is_own(of)).collect();
     Ok(())
 }
 
@@ -376,8 +380,9 @@ fn keep_archives_of(env: &mut InstalledEnv, archives: &Path) -> Result<()> {
         }
     }
     let has = |name: &str| names.contains(OsStr::new(name));
-    env.conda
-        .retain(|record| has(&record.identifier.to_file_name()));
+    for records in [&mut env.conda, &mut env.released] {
+        records.retain(|record| has(&record.identifier.to_file_name()));
+    }
     env.pypi
         .retain(|package| pypi_file_name(package).is_some_and(|name| has(&name)));
     Ok(())
@@ -412,6 +417,7 @@ pub(super) fn read_environments(active: &Path, platform: Subdir) -> Result<Vec<I
                 platform,
                 conda,
                 pypi,
+                released: Vec::new(),
             });
         }
     }

@@ -24,11 +24,11 @@ const NEW_RELEASE: u64 = 1 << 32;
 /// the base has for another environment.
 const OF_ANOTHER_ENVIRONMENT: [u64; 5] = [0, 33, 129, 139, 258];
 const OTHER_RELEASES: [u64; 8] = [2, 17, 37, 44, 57, 72, 74, 88];
-const VERSIONS: [&str; 3] = ["1.0", "2.0", "3.0"];
+pub(super) const VERSIONS: [&str; 3] = ["1.0", "2.0", "3.0"];
 /// A package needs only packages before it. `World` has `base-tool` 1.0 in `tools` of the base.
-const LIBS: [&str; 5] = ["base-tool", "lib-a", "lib-b", "lib-c", "lib-d"];
+pub(super) const LIBS: [&str; 5] = ["base-tool", "lib-a", "lib-b", "lib-c", "lib-d"];
 
-fn requirement(random: &mut Random, name: &str) -> String {
+pub(super) fn requirement(random: &mut Random, name: &str) -> String {
     match random.below(6) {
         0 | 1 => name.to_string(),
         2 => format!("{name} <2"),
@@ -43,7 +43,7 @@ fn with_depends(package: Pkg, depends: &[String]) -> Pkg {
     package.depends(&depends)
 }
 
-fn channel(random: &mut Random) -> Vec<Pkg> {
+pub(super) fn channel(random: &mut Random) -> Vec<Pkg> {
     let mut packages = Vec::new();
     for (index, name) in LIBS.iter().enumerate() {
         for version in VERSIONS {
@@ -77,7 +77,7 @@ fn channel(random: &mut Random) -> Vec<Pkg> {
 }
 
 /// The packages of `default` of the base, which the channel has too. They need nothing.
-fn base(random: &mut Random, channel: &mut [Pkg]) -> Vec<Pkg> {
+pub(super) fn base(random: &mut Random, channel: &mut [Pkg]) -> Vec<Pkg> {
     let mut base = vec![pkg("r-base", R_BASE)];
     for (name, percent) in [("lib-a", 60), ("lib-b", 30), ("r-x", 30)] {
         let mut versions: Vec<&mut Pkg> = channel.iter_mut().filter(|of| of.name == name).collect();
@@ -91,7 +91,7 @@ fn base(random: &mut Random, channel: &mut [Pkg]) -> Vec<Pkg> {
 }
 
 /// `me/x` of GitHub gives `r-x`, and its build can give the dependency `r-y`.
-fn publish_fork(random: &mut Random, world: &World) {
+pub(super) fn publish_fork(random: &mut Random, world: &World) {
     let version = *random.pick(&VERSIONS);
     let mut depends = vec![requirement(random, "lib-a")];
     let mut report = vec![("r-x", version, "noarch", json!("github"))];
@@ -235,24 +235,24 @@ fn is_compared(seed: u64) -> bool {
 
 #[test]
 fn random_removals_with_new_requests_are_as_two_installs() {
-    let range = std::env::var("REMOVAL_CASES").ok();
-    let cases: Vec<u64> = range.as_ref().map_or_else(
-        || {
-            let releases = OF_ANOTHER_ENVIRONMENT.into_iter().chain(OTHER_RELEASES);
-            let releases = releases.map(|of| NEW_RELEASE + of).collect();
-            [
-                GIVEN_BY_THE_BASE.to_vec(),
-                ONE_SOLVE.to_vec(),
-                OTHERS.to_vec(),
-                releases,
-            ]
-            .concat()
-        },
-        |range| {
-            let (first, last) = range.split_once("..").expect("<first>..<last>");
-            (first.parse().expect("first case")..last.parse().expect("last case")).collect()
-        },
-    );
+    let releases = OF_ANOTHER_ENVIRONMENT.into_iter().chain(OTHER_RELEASES);
+    let releases = releases.map(|of| NEW_RELEASE + of).collect();
+    let cases = [
+        GIVEN_BY_THE_BASE.to_vec(),
+        ONE_SOLVE.to_vec(),
+        OTHERS.to_vec(),
+        releases,
+    ];
+    run_cases("REMOVAL_CASES", cases.concat(), is_compared);
+}
+
+/// `is_compared` gives `false` for a case that proves nothing. `variable` selects other cases.
+pub(super) fn run_cases(variable: &str, cases: Vec<u64>, is_compared: impl Fn(u64) -> bool + Sync) {
+    let range = std::env::var(variable).ok();
+    let cases = range.as_ref().map_or(cases, |range| {
+        let (first, last) = range.split_once("..").expect("<first>..<last>");
+        (first.parse().expect("first case")..last.parse().expect("last case")).collect()
+    });
     let next = AtomicUsize::new(0);
     let (skipped, failed) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     let threads = std::thread::available_parallelism().map_or(2, usize::from);

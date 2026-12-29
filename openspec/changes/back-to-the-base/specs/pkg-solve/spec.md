@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
-### Requirement: An archive that no channel lists stays a candidate
-`solve` SHALL take each conda archive of the base as a candidate, also when no channel lists it any more, and also when the project has another version of the package. An install SHALL do the same with each conda archive of the active generation, in each environment, unless the project built the archive. When a channel lists the archive, only the record of the channel SHALL be the candidate. Such a candidate SHALL have no preference. A package that the project built SHALL hide it in the same way as it hides an archive of a channel. The reason of a conflict, of a move, and of a drop SHALL see the same candidates as the solve.
+### Requirement: The archives of the base and of the project are candidates
+`solve` SHALL take each conda archive of the base as a candidate, also when no channel lists it any more or strict channel priority hides it, and also when the project has another version of the package. An install SHALL do the same with each conda archive of the active generation, in each environment, unless the project built the archive. When the solver takes the archive with the same sha256 from a channel, there SHALL be no second candidate for it. Such a candidate SHALL have no preference. A package that the project built SHALL hide it in the same way as it hides an archive of a channel. `solve` SHALL ask the channels for each package that such an archive needs, also when no archive of a channel needs it. The reason of a conflict, of a move, and of a drop SHALL see the same candidates as the solve.
 
 #### Scenario: Only the base has the version that a request excludes
 - **WHEN** the base has `numpy` 2.0, no channel lists it, and the project requests `numcodecs`, whose newer versions need `numpy >=2`, and `numpy <2`

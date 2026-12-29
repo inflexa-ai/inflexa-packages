@@ -5697,6 +5697,11 @@ impl LocalProject {
         let mut repodata: Value =
             serde_json::from_str(&fs::read_to_string(&repodata_path).expect("read repodata.json"))
                 .expect("parse repodata.json");
+        let records = repodata["packages.conda"].as_object_mut();
+        for (file, record) in records.expect("records") {
+            // The solver knows an archive of the base in a channel by its digest.
+            record["sha256"] = json!(fake_sha256(file));
+        }
         edit(&mut repodata);
         fs::write(&repodata_path, repodata.to_string()).expect("write repodata.json");
 
@@ -5729,7 +5734,8 @@ impl LocalProject {
             assert!(depends.is_array(), "the channel has no {file}");
             lock.push_str(&format!("      - conda: {forge}linux-64/{file}\n"));
             packages.push_str(&format!(
-                "- conda: {forge}linux-64/{file}\n  subdir: linux-64\n  sha256: {SHA256_A}\n  depends: {depends}\n"
+                "- conda: {forge}linux-64/{file}\n  subdir: linux-64\n  sha256: {}\n  depends: {depends}\n",
+                fake_sha256(&file)
             ));
             for field in ["constrains", "purls"] {
                 if record[field].is_array() {
@@ -6721,6 +6727,65 @@ async fn scenario_a_request_that_holds_the_version_down_is_named() {
             requirement("reader", "*", "project"),
             requirement("strict", "*", "project")
         ])
+    );
+}
+
+/// Only the base has `numpy` 2.0, and the request for `numpy` keeps `numcodecs` from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_is_named_when_only_the_base_has_the_other_version() {
+    let project = held_down_project().await;
+    let index = project
+        .tmp
+        .path()
+        .join("conda-forge/linux-64/repodata.json");
+    let mut repodata: Value =
+        serde_json::from_slice(&fs::read(&index).expect("read index")).expect("parse index");
+    let records = repodata["packages.conda"].as_object_mut().expect("records");
+    assert!(records.remove("numpy-2.0-h0_0.conda").is_some());
+    fs::write(&index, repodata.to_string()).expect("write index");
+    let run = project.solve("[dependencies]\nnumcodecs = '*'\nnumpy = '<2'\nchain = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(
+        entry(&run.doc, "moved", "numcodecs")["needed_by"],
+        json!([
+            requirement("numcodecs", "*", "project"),
+            requirement("numpy", "<2", "project")
+        ])
+    );
+}
+
+/// The query of the channel does not answer with `lib` 3.0, because the request excludes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reason_of_a_drop_has_each_version_of_the_base_one_time() {
+    let project = LocalProject::new(
+        &[
+            ("lib", "3.0", "h0_0", vec![]),
+            ("lib", "1.2", "h0_0", vec![]),
+            ("lib", "1.1", "h0_0", vec![]),
+            ("lib", "1.0", "h0_0", vec![]),
+            ("reader", "2.0", "h0_0", vec!["lib >=2", "lib >=1.2,<4"]),
+            ("reader", "1.0", "h0_0", vec!["lib >=2", "lib >=1.1,<4"]),
+        ],
+        &[],
+        &[("lib", "3.0", "h0_0"), ("reader", "2.0", "h0_0")],
+        &[],
+        |_| {},
+    )
+    .await;
+    let run = project.solve("[dependencies]\nlib = '<2'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(
+        text(&entry(&run.doc, "dropped", "reader")["reason"]),
+        "The following packages are incompatible because they require conflicting versions of lib
+├─ (A) lib <2 can be installed with any of the following options:
+│  └─ lib >=1.0,<=1.2
+└─ reader * cannot be installed because there are no viable options:
+   └─ reader 1.0 | 2.0 would require
+      └─ lib >=2, which cannot be installed because there are no viable options:
+         └─ lib 3.0, which conflicts with lib <2 (A)
+The conflict comes from these requested packages:
+└─ reader * conflicts with lib <2
+"
     );
 }
 
