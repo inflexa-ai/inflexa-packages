@@ -643,7 +643,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-64/r-compquadform-1.4.4-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-cplm-0.7_12.1-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-curl-8.3.0-hb0f4dca_0.conda
-      - conda: https://packages.inflexa.dev/linux-64/r-cytolib-2.26.0-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-dada2-1.42.0-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-data.table-1.18.6.1-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-decipher-3.10.0-hb0f4dca_0.conda
@@ -666,7 +665,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-64/r-duckdb-2.0.1-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-e1071-1.7_17-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-edger-5.0.1-hb0f4dca_0.conda
-      - conda: https://packages.inflexa.dev/linux-64/r-emdist-0.3_3-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-energy-1.7_12-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-enrichit-0.2.8-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-envstats-4.0.1-hb0f4dca_0.conda
@@ -681,8 +679,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-64/r-fgsea-1.40.0-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-fields-18.0-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-filelock-1.0.3-hb0f4dca_0.conda
-      - conda: https://packages.inflexa.dev/linux-64/r-flowcore-2.26.0-hb0f4dca_0.conda
-      - conda: https://packages.inflexa.dev/linux-64/r-flowsom-2.22.0-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-fnn-1.1.4.1-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-forecast-9.1.0-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-foreign-0.8_92-hb0f4dca_0.conda
@@ -868,7 +864,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-64/r-rootsolve-1.8.2.4-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-roptim-0.1.7-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-rpart-4.1.27-hb0f4dca_0.conda
-      - conda: https://packages.inflexa.dev/linux-64/r-rprotobuflib-2.26.0-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-rsamtools-2.30.1-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-rspectra-0.16_2-hb0f4dca_0.conda
       - conda: https://packages.inflexa.dev/linux-64/r-rsqlite-3.54.1-hb0f4dca_0.conda
@@ -997,7 +992,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-cardata-3.0_6-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-carnival-2.24.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-carrier-0.4.0-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-catalyst-1.38.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-cellranger-1.1.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-chemometrics-1.4.4-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-chromatograms-1.4.1-h4616a5c_0.conda
@@ -1007,7 +1001,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-clusterprofiler-4.22.1-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-coda-0.19_4.1-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-codetools-0.2_20-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-colorramps-2.3.4-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-complexheatmap-2.30.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-complexupset-1.3.3-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-consensusclusterplus-1.78.0-h4616a5c_0.conda
@@ -1019,7 +1012,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-crayon-1.5.3-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-crosstalk-1.2.2-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-cycombine-0.3.0-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-cytonorm-2.0.13-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dbi-1.4.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dbplyr-2.6.1-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-decontam-1.34.0-h4616a5c_0.conda
@@ -1031,7 +1023,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-dep-1.32.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-diagram-1.6.5-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dichromat-2.0_1-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-diffcyt-1.34.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dir.expiry-1.22.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dmrcate-3.10.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dmrseq-1.34.0-h4616a5c_0.conda
@@ -2164,7 +2155,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-aarch64/r-compquadform-1.4.4-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-cplm-0.7_12.1-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-curl-8.3.0-he8cfe8b_0.conda
-      - conda: https://packages.inflexa.dev/linux-aarch64/r-cytolib-2.26.0-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-dada2-1.42.0-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-data.table-1.18.6.1-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-decipher-3.10.0-he8cfe8b_0.conda
@@ -2187,7 +2177,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-aarch64/r-duckdb-2.0.1-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-e1071-1.7_17-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-edger-5.0.1-he8cfe8b_0.conda
-      - conda: https://packages.inflexa.dev/linux-aarch64/r-emdist-0.3_3-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-energy-1.7_12-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-enrichit-0.2.8-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-envstats-4.0.1-he8cfe8b_0.conda
@@ -2202,8 +2191,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-aarch64/r-fgsea-1.40.0-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-fields-18.0-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-filelock-1.0.3-he8cfe8b_0.conda
-      - conda: https://packages.inflexa.dev/linux-aarch64/r-flowcore-2.26.0-he8cfe8b_0.conda
-      - conda: https://packages.inflexa.dev/linux-aarch64/r-flowsom-2.22.0-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-fnn-1.1.4.1-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-forecast-9.1.0-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-foreign-0.8_92-he8cfe8b_0.conda
@@ -2389,7 +2376,6 @@ environments:
       - conda: https://packages.inflexa.dev/linux-aarch64/r-rootsolve-1.8.2.4-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-roptim-0.1.7-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-rpart-4.1.27-he8cfe8b_0.conda
-      - conda: https://packages.inflexa.dev/linux-aarch64/r-rprotobuflib-2.26.0-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-rsamtools-2.30.1-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-rspectra-0.16_2-he8cfe8b_0.conda
       - conda: https://packages.inflexa.dev/linux-aarch64/r-rsqlite-3.54.1-he8cfe8b_0.conda
@@ -2518,7 +2504,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-cardata-3.0_6-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-carnival-2.24.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-carrier-0.4.0-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-catalyst-1.38.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-cellranger-1.1.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-chemometrics-1.4.4-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-chromatograms-1.4.1-h4616a5c_0.conda
@@ -2528,7 +2513,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-clusterprofiler-4.22.1-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-coda-0.19_4.1-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-codetools-0.2_20-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-colorramps-2.3.4-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-complexheatmap-2.30.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-complexupset-1.3.3-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-consensusclusterplus-1.78.0-h4616a5c_0.conda
@@ -2540,7 +2524,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-crayon-1.5.3-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-crosstalk-1.2.2-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-cycombine-0.3.0-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-cytonorm-2.0.13-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dbi-1.4.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dbplyr-2.6.1-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-decontam-1.34.0-h4616a5c_0.conda
@@ -2552,7 +2535,6 @@ environments:
       - conda: https://packages.inflexa.dev/noarch/r-dep-1.32.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-diagram-1.6.5-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dichromat-2.0_1-h4616a5c_0.conda
-      - conda: https://packages.inflexa.dev/noarch/r-diffcyt-1.34.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dir.expiry-1.22.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dmrcate-3.10.0-h4616a5c_0.conda
       - conda: https://packages.inflexa.dev/noarch/r-dmrseq-1.34.0-h4616a5c_0.conda
@@ -18015,26 +17997,6 @@ packages:
   size: 516467
   timestamp: 1798382113464
   indexed_timestamp: 1798405624702
-- conda: https://packages.inflexa.dev/linux-64/r-cytolib-2.26.0-hb0f4dca_0.conda
-  sha256: e091315189e6b830df7ceb7074301a00e50ee3369ba160947aa56fdb340dbe18
-  md5: eee4d559bbeeac3a7aa954d87ad728d4
-  depends:
-  - r-base ==4.6.2
-  - r-rprotobuflib
-  - libgcc >=16
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - libstdcxx >=16
-  - liblapack >=3.11.0,<3.12.0a0
-  - libblas >=3.11.0,<4.0a0
-  - libzlib >=1.3.2,<2.0a0
-  - liblzma >=5.8.5,<6.0a0
-  - r-base >=4.6,<4.7.0a0
-  license: AGPL-3.0-only
-  purls: []
-  size: 1676653
-  timestamp: 1798387519949
-  indexed_timestamp: 1798405624702
 - conda: https://packages.inflexa.dev/linux-64/r-dada2-1.42.0-hb0f4dca_0.conda
   sha256: 6dd4d5f45e1dd842df72df86b1dafccb5309ae3060fd2e8b04873a8845420d47
   md5: 59ba15b9a4e81d6d624b4991effc4423
@@ -18495,21 +18457,6 @@ packages:
   size: 3032920
   timestamp: 1798385604405
   indexed_timestamp: 1798405624702
-- conda: https://packages.inflexa.dev/linux-64/r-emdist-0.3_3-hb0f4dca_0.conda
-  sha256: 5a51315b1a6836bf1f0ae9da7a27453cb8d5b9cd9a19beb78b157ed6b7e144f8
-  md5: 35f54bdfd88f755bacc852c44f250a12
-  depends:
-  - r-base ==4.6.2
-  - libgcc >=16
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - libstdcxx >=16
-  - r-base >=4.6,<4.7.0a0
-  license: MIT
-  purls: []
-  size: 44088
-  timestamp: 1798382246208
-  indexed_timestamp: 1798405624702
 - conda: https://packages.inflexa.dev/linux-64/r-energy-1.7_12-hb0f4dca_0.conda
   sha256: 1be1c272ac2bd69eb87b84e9b6545006adc30a04e5a7c8d81e7821cba4899778
   md5: 4f0875a87f2953d1eb6619055fdf9c01
@@ -18754,65 +18701,6 @@ packages:
   purls: []
   size: 46043
   timestamp: 1798382381268
-  indexed_timestamp: 1798405624702
-- conda: https://packages.inflexa.dev/linux-64/r-flowcore-2.26.0-hb0f4dca_0.conda
-  sha256: 9b8a8a8e75bfc79a08a53a2267ce8d46f04cead2511f6eb93a913283abf3f862
-  md5: b4c074755c6774095ad2fd8f894e96f0
-  depends:
-  - r-base ==4.6.2
-  - r-biobase
-  - r-biocgenerics >=0.59.5
-  - r-rcpp
-  - r-matrixstats
-  - r-cytolib >=2.13.1
-  - r-s4vectors
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - libgcc >=16
-  - libstdcxx >=16
-  - libzlib >=1.3.2,<2.0a0
-  - liblapack >=3.11.0,<3.12.0a0
-  - liblzma >=5.8.5,<6.0a0
-  - libblas >=3.11.0,<4.0a0
-  - r-base >=4.6,<4.7.0a0
-  license: Artistic-2.0
-  purls: []
-  size: 8563415
-  timestamp: 1798388412716
-  indexed_timestamp: 1798405624702
-- conda: https://packages.inflexa.dev/linux-64/r-flowsom-2.22.0-hb0f4dca_0.conda
-  sha256: 205e9a465177d52fff7ef59edaed8623ec0c70395d5d0b7a7c62556771131abc
-  md5: 7e181f43101c2ac037a66ecc8cadb7d7
-  depends:
-  - r-base ==4.6.2
-  - r-igraph
-  - r-colorramps
-  - r-consensusclusterplus
-  - r-dplyr
-  - r-flowcore
-  - r-ggforce
-  - r-ggnewscale
-  - r-ggplot2
-  - r-ggpubr
-  - r-magrittr
-  - r-rlang
-  - r-rtsne
-  - r-tidyr
-  - r-biocgenerics
-  - r-xml
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - libgcc >=16
-  - libstdcxx >=16
-  - liblzma >=5.8.5,<6.0a0
-  - libblas >=3.11.0,<4.0a0
-  - r-base >=4.6,<4.7.0a0
-  - liblapack >=3.11.0,<3.12.0a0
-  - libzlib >=1.3.2,<2.0a0
-  license: GPL-2.0-or-later
-  purls: []
-  size: 5045215
-  timestamp: 1798393492535
   indexed_timestamp: 1798405624702
 - conda: https://packages.inflexa.dev/linux-64/r-fnn-1.1.4.1-hb0f4dca_0.conda
   sha256: 57f76db03a04fd6c3606c641ab35958ec6d655f50228d34aedf12c486e904599
@@ -22547,25 +22435,6 @@ packages:
   size: 727387
   timestamp: 1798383713422
   indexed_timestamp: 1798405624702
-- conda: https://packages.inflexa.dev/linux-64/r-rprotobuflib-2.26.0-hb0f4dca_0.conda
-  sha256: 8a90a35f21ffa95dfd238aed014d3eac22c2d3fe06d89b45209285a11ab13b84
-  md5: 84b6681170f9d7268467d219d4671f26
-  depends:
-  - r-base ==4.6.2
-  - libstdcxx >=16
-  - libgcc >=16
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - liblzma >=5.8.5,<6.0a0
-  - libblas >=3.11.0,<4.0a0
-  - libzlib >=1.3.2,<2.0a0
-  - r-base >=4.6,<4.7.0a0
-  - liblapack >=3.11.0,<3.12.0a0
-  license: BSD-3-Clause
-  purls: []
-  size: 2452608
-  timestamp: 1798383758447
-  indexed_timestamp: 1798405624702
 - conda: https://packages.inflexa.dev/linux-64/r-rsamtools-2.30.1-hb0f4dca_0.conda
   sha256: 138bdd27b76174a459d527ecf868c3a6a5b10b7f6de040f6f3a2595e32c15aa1
   md5: ff4895a17ffee22b8a9e4b9a703dd5e9
@@ -25658,26 +25527,6 @@ packages:
   size: 519184
   timestamp: 1798394583580
   indexed_timestamp: 1798405678727
-- conda: https://packages.inflexa.dev/linux-aarch64/r-cytolib-2.26.0-he8cfe8b_0.conda
-  sha256: 446e6bf8d0af92a594341c2ecff32080f31ccfd908b29b12fe5a41e374d01958
-  md5: bacd02d44752289b7524efbb8fa189ec
-  depends:
-  - r-base ==4.6.2
-  - r-rprotobuflib
-  - libstdcxx >=16
-  - libgcc >=16
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - liblapack >=3.11.0,<3.12.0a0
-  - libblas >=3.11.0,<4.0a0
-  - r-base >=4.6,<4.7.0a0
-  - liblzma >=5.8.5,<6.0a0
-  - libzlib >=1.3.2,<2.0a0
-  license: AGPL-3.0-only
-  purls: []
-  size: 1767992
-  timestamp: 1798396909639
-  indexed_timestamp: 1798405678727
 - conda: https://packages.inflexa.dev/linux-aarch64/r-dada2-1.42.0-he8cfe8b_0.conda
   sha256: d88ce38e23e9c1665efa66e5160c85b8f72e88c1de40e7ba8f0c3310291c6525
   md5: 519de38fe17404a72384b164e689f9bd
@@ -26138,21 +25987,6 @@ packages:
   size: 3037645
   timestamp: 1798397031291
   indexed_timestamp: 1798405678727
-- conda: https://packages.inflexa.dev/linux-aarch64/r-emdist-0.3_3-he8cfe8b_0.conda
-  sha256: 5ebd4629dc432c5c7a2d92fe18eb2ba6500ad70a5b3906e8dd14095af978f872
-  md5: 93f36c12462756af5d4f2fced6d7e013
-  depends:
-  - r-base ==4.6.2
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - libgcc >=16
-  - libstdcxx >=16
-  - r-base >=4.6,<4.7.0a0
-  license: MIT
-  purls: []
-  size: 44496
-  timestamp: 1798394682029
-  indexed_timestamp: 1798405678727
 - conda: https://packages.inflexa.dev/linux-aarch64/r-energy-1.7_12-he8cfe8b_0.conda
   sha256: a1f77e016fe3af7590fd4aa38bab8cf3e4f0bda507f6cc1f6361372437a4d268
   md5: 8d71dc2de07b1a41ff7d43f64c8e31b5
@@ -26397,65 +26231,6 @@ packages:
   purls: []
   size: 46472
   timestamp: 1798394822537
-  indexed_timestamp: 1798405678727
-- conda: https://packages.inflexa.dev/linux-aarch64/r-flowcore-2.26.0-he8cfe8b_0.conda
-  sha256: 11303f0c5624ae98eb08ccac5505db0422cd6e03458a228b23205de7d45a76fb
-  md5: 1e2511f548bcc7c2f969a2a083ba18b0
-  depends:
-  - r-base ==4.6.2
-  - r-biobase
-  - r-biocgenerics >=0.59.5
-  - r-rcpp
-  - r-matrixstats
-  - r-cytolib >=2.13.1
-  - r-s4vectors
-  - libstdcxx >=16
-  - libgcc >=16
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - liblzma >=5.8.5,<6.0a0
-  - libzlib >=1.3.2,<2.0a0
-  - r-base >=4.6,<4.7.0a0
-  - liblapack >=3.11.0,<3.12.0a0
-  - libblas >=3.11.0,<4.0a0
-  license: Artistic-2.0
-  purls: []
-  size: 8571837
-  timestamp: 1798398211272
-  indexed_timestamp: 1798405678727
-- conda: https://packages.inflexa.dev/linux-aarch64/r-flowsom-2.22.0-he8cfe8b_0.conda
-  sha256: d5e48881db598049e4b494e72e920f82699950f355b22cffa773ea4f6320b014
-  md5: 2af5aa6ef8124bb1cdad4fb0631c1c23
-  depends:
-  - r-base ==4.6.2
-  - r-igraph
-  - r-colorramps
-  - r-consensusclusterplus
-  - r-dplyr
-  - r-flowcore
-  - r-ggforce
-  - r-ggnewscale
-  - r-ggplot2
-  - r-ggpubr
-  - r-magrittr
-  - r-rlang
-  - r-rtsne
-  - r-tidyr
-  - r-biocgenerics
-  - r-xml
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - libgcc >=16
-  - libstdcxx >=16
-  - libzlib >=1.3.2,<2.0a0
-  - liblzma >=5.8.5,<6.0a0
-  - liblapack >=3.11.0,<3.12.0a0
-  - libblas >=3.11.0,<4.0a0
-  - r-base >=4.6,<4.7.0a0
-  license: GPL-2.0-or-later
-  purls: []
-  size: 5046376
-  timestamp: 1798400010202
   indexed_timestamp: 1798405678727
 - conda: https://packages.inflexa.dev/linux-aarch64/r-fnn-1.1.4.1-he8cfe8b_0.conda
   sha256: 67f5f0d411592f4133f3c6b70b5fc5d0f3805cc27f1b51fbb3df3b45cb7f779d
@@ -30190,25 +29965,6 @@ packages:
   size: 732820
   timestamp: 1798395624799
   indexed_timestamp: 1798405678727
-- conda: https://packages.inflexa.dev/linux-aarch64/r-rprotobuflib-2.26.0-he8cfe8b_0.conda
-  sha256: 215b5ac80a5c7b247a36491fc550a20300601f1bfb776ccfa12e2fdc1db9267d
-  md5: c8b616383fbb42424e455f1ddf4ef20f
-  depends:
-  - r-base ==4.6.2
-  - libgfortran5 >=16.2.0
-  - libgfortran
-  - libgcc >=16
-  - libstdcxx >=16
-  - libzlib >=1.3.2,<2.0a0
-  - liblzma >=5.8.5,<6.0a0
-  - r-base >=4.6,<4.7.0a0
-  - liblapack >=3.11.0,<3.12.0a0
-  - libblas >=3.11.0,<4.0a0
-  license: BSD-3-Clause
-  purls: []
-  size: 2751521
-  timestamp: 1798395673798
-  indexed_timestamp: 1798405678727
 - conda: https://packages.inflexa.dev/linux-aarch64/r-rsamtools-2.30.1-he8cfe8b_0.conda
   sha256: c324b7856fb12ce4baed1c79edccd29e93d210f3b797487369dae975caa289c1
   md5: 7e5cdacbb175e20d94d11cdacf66090a
@@ -32711,40 +32467,6 @@ packages:
   size: 47138
   timestamp: 1798385518117
   indexed_timestamp: 1798405572030
-- conda: https://packages.inflexa.dev/noarch/r-catalyst-1.38.0-h4616a5c_0.conda
-  sha256: 86cdf7e7159c888bb65de5f5efa600b3775c71d8ce37944b3569fcde208a8810
-  md5: 274226265d547b72e834fe77dbdc8c6e
-  depends:
-  - r-base ==4.6.2
-  - r-singlecellexperiment
-  - r-circlize
-  - r-complexheatmap
-  - r-consensusclusterplus
-  - r-cowplot
-  - r-dplyr
-  - r-drc
-  - r-flowcore
-  - r-flowsom
-  - r-ggplot2
-  - r-ggrepel
-  - r-ggridges
-  - r-gridextra
-  - r-matrix
-  - r-matrixstats
-  - r-nnls
-  - r-rcolorbrewer
-  - r-reshape2
-  - r-rtsne
-  - r-summarizedexperiment
-  - r-s4vectors
-  - r-scales
-  - r-scater
-  - r-base >=4.6,<4.7.0a0
-  license: GPL-2.0-or-later
-  purls: []
-  size: 12492482
-  timestamp: 1798393627905
-  indexed_timestamp: 1798405572030
 - conda: https://packages.inflexa.dev/noarch/r-cellranger-1.1.0-h4616a5c_0.conda
   sha256: 849eda7ed76c3a51524f778a188be441153df2fbef5e86a5cc6801bcabd50b71
   md5: df42f7ea175fbcec654f4b440d6d8414
@@ -32885,17 +32607,6 @@ packages:
   purls: []
   size: 119556
   timestamp: 1798381983124
-  indexed_timestamp: 1798405572030
-- conda: https://packages.inflexa.dev/noarch/r-colorramps-2.3.4-h4616a5c_0.conda
-  sha256: ae30fc2f7c57ff443809b3a6b5d21610cd216d493609b19681f82a57e663a24d
-  md5: 855010b95e9040d54ac88f9e6e9b6237
-  depends:
-  - r-base ==4.6.2
-  - r-base >=4.6,<4.7.0a0
-  license: GPL-1.0-or-later
-  purls: []
-  size: 59026
-  timestamp: 1798381983128
   indexed_timestamp: 1798405572030
 - conda: https://packages.inflexa.dev/noarch/r-complexheatmap-2.30.0-h4616a5c_0.conda
   sha256: 91a32837db2c0f5d2545d25e133dad75621e74e3c019a998fe81c59083cc643a
@@ -33053,28 +32764,6 @@ packages:
   purls: []
   size: 2090549
   timestamp: 1798391572325
-  indexed_timestamp: 1798405572030
-- conda: https://packages.inflexa.dev/noarch/r-cytonorm-2.0.13-h4616a5c_0.conda
-  sha256: 0db09be3ec952cc89c6f8d09af60cf1f984c6d4a777f59a256ce54188b82749e
-  md5: e34ee816c0eeeba0a931bf49ff22cd08
-  depends:
-  - r-base ==4.6.2
-  - r-flowcore
-  - r-flowsom
-  - r-emdist
-  - r-dplyr
-  - r-stringr
-  - r-pheatmap
-  - r-ggplot2 >=3.5.1
-  - r-ggpubr
-  - r-gridextra
-  - r-ggridges
-  - r-tidyr
-  - r-base >=4.6,<4.7.0a0
-  license: GPL-2.0-or-later
-  purls: []
-  size: 1241040
-  timestamp: 1798393627906
   indexed_timestamp: 1798405572030
 - conda: https://packages.inflexa.dev/noarch/r-dbi-1.4.0-h4616a5c_0.conda
   sha256: 1e526826bcbde125d417c112f34cebf3a8c41e6947b6ecd1764635c7e90321d5
@@ -33268,31 +32957,6 @@ packages:
   purls: []
   size: 175842
   timestamp: 1798382159127
-  indexed_timestamp: 1798405572030
-- conda: https://packages.inflexa.dev/noarch/r-diffcyt-1.34.0-h4616a5c_0.conda
-  sha256: 29a1e8b2db1e0189ca3228ffdade6530ee36e433b52e11a240343ab0aebae7af
-  md5: d5761729d6cb66d22d3d60f0c87b388e
-  depends:
-  - r-base ==4.6.2
-  - r-flowcore
-  - r-flowsom
-  - r-summarizedexperiment
-  - r-s4vectors
-  - r-limma
-  - r-edger
-  - r-lme4
-  - r-multcomp
-  - r-dplyr
-  - r-tidyr
-  - r-reshape2
-  - r-magrittr
-  - r-complexheatmap
-  - r-circlize
-  - r-base >=4.6,<4.7.0a0
-  license: MIT
-  purls: []
-  size: 939038
-  timestamp: 1798393627907
   indexed_timestamp: 1798405572030
 - conda: https://packages.inflexa.dev/noarch/r-dir.expiry-1.22.0-h4616a5c_0.conda
   sha256: 8fd542f30ef6b9ac166f45a7c8c7f3f5941e41a16cee553e1adb4bfbc4daaa4e
