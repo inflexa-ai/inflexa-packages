@@ -158,6 +158,48 @@ pub struct Copied {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
+impl Copied {
+    /// The patches, and the files of the recipe directory that the script names. A package with
+    /// such a file can fail because the file is for another version.
+    pub fn changes(&self) -> Vec<String> {
+        let script = self
+            .files
+            .get(SCRIPT)
+            .map(|text| String::from_utf8_lossy(text));
+        let script = script.unwrap_or_default();
+        let named = below_recipe_dir(&script);
+        let is_named = |path: &str| path != SCRIPT && named.iter().any(|of| has_path(of, path));
+        let is_change = |path: &&String| self.patches.contains(path) || is_named(path);
+        self.files.keys().filter(is_change).cloned().collect()
+    }
+}
+
+/// Each path of `script` below `RECIPE_DIR`. A path with another variable is not known.
+fn below_recipe_dir(script: &str) -> Vec<String> {
+    let paths = script.split("RECIPE_DIR").skip(1).filter_map(|rest| {
+        let rest = rest
+            .trim_start_matches(['}', '"', '\''])
+            .strip_prefix('/')?;
+        let ends = |of: char| of.is_whitespace() || ";|&()<>".contains(of);
+        let path = rest.split(ends).next().unwrap_or(rest);
+        let path = path.replace(['"', '\''], "");
+        (!path.contains('$')).then(|| path.trim_start_matches("./").to_string())
+    });
+    paths.collect()
+}
+
+/// Whether `named` is `path`, a folder above it, or a pattern for one of the two.
+fn has_path(named: &str, path: &str) -> bool {
+    if let Some((start, _)) = named.split_once(['*', '?', '[']) {
+        return path.starts_with(start);
+    }
+    let folder = named.trim_end_matches(['/', '.']);
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Download the archive of `pin` to `path` and read its recipe. No part of
 /// the archive is read before its sha256 agrees.
 pub async fn fetch_recipe(

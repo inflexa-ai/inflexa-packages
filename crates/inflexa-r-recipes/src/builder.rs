@@ -566,6 +566,7 @@ fn dependency_specs(package: &Package, include_linking_to: bool) -> Vec<String> 
         .depends
         .iter()
         .chain(&package.imports)
+        .chain(&package.undeclared)
         .filter_map(spec)
         .collect();
     if include_linking_to {
@@ -684,6 +685,7 @@ mod tests {
             depends: Vec::new(),
             imports: Vec::new(),
             linking_to: Vec::new(),
+            undeclared: Vec::new(),
             needed_by: BTreeSet::new(),
         }
     }
@@ -1617,6 +1619,7 @@ mod tests {
             cran: &BTreeMap::new(),
             bioc: &BTreeMap::new(),
             explicit: &BTreeMap::from([("numbat".to_string(), explicit)]),
+            undeclared: &BTreeMap::new(),
         }
         .resolve(&[crate::resolve::Root::Explicit("numbat".to_string())])
         .expect("resolves")

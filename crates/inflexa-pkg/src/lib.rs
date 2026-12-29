@@ -15,6 +15,7 @@ pub mod materialize;
 pub mod output;
 pub mod project;
 pub mod rendered;
+pub mod repair;
 pub mod repodata;
 pub mod retry;
 pub mod sbom;

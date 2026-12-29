@@ -28,6 +28,7 @@ fn request() -> GenerateRequest {
         cran_roots: Vec::new(),
         bioc_roots: Vec::new(),
         github_roots: Vec::new(),
+        repairs: Vec::new(),
         channel: None,
         corrections_path: None,
         out_dir: out_dir(),
@@ -1781,7 +1782,7 @@ async fn a_header_that_the_archive_has_gives_no_library() {
         &[
             (
                 "src/a.c",
-                "#include <lzma.h>\n#include <gsl/gsl>\n#include <openssl/ssl.h>\n#include <cairo.h>\n",
+                "#include <lzma.h>\n#include <gsl/gsl>\n#include <openssl/ssl.h>\n#include <cairo.h>\n#include <zlib.h>\n",
             ),
             ("src/xz/api/lzma.h", ""),
             ("src/cairo/cairo.h", ""),
