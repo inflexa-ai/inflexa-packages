@@ -12,15 +12,15 @@ With only `dco` and `version-guard` as required checks, the queue would test not
 
 A run of `merge_group` can read the secrets of the repository, also for a pull request of a fork. The three workflows have no secret, no environment, no write permission, and no self-hosted runner. The ref of the run is a branch of the queue and not `main`, thus also a condition of a publication is false there.
 
-`release.yml` waits for the two jobs of `ci.yml` on its commit, and takes the newest run of each. With the queue, the run before the merge has the same commit, thus it is a correct proof.
+`release.yml` waits for the two jobs of `ci.yml` on its commit, and takes the newest run of each.
 
 ## Responsibility map
 
 | Id | Rule | Enforced by | Test | Findings |
 | --- | --- | --- | --- | --- |
 | Q1 | Each required check reports a result for `merge_group` | the triggers of `ci.yml`, `dco.yml`, `version-guard.yml` | `only_the_workflows_of_the_required_checks_run_in_the_queue` | T25 |
-| Q2 | No other workflow runs in the queue, and none of the three has a secret, a write permission, or a builder | the same | the same test | T25, G25 |
+| Q2 | No other workflow runs in the queue, and none of the three has a secret, a write permission, or a builder | the same | the same test | T25, G25, T28 |
 | Q3 | The queue tests the code: no step of `ci.yml` has a condition or `continue-on-error` | `ci.yml` | `only_the_checks_of_an_author_skip_their_steps_in_the_queue` | T26, G26 |
-| Q4 | A pull request still runs the two checks of its author | the conditions in `dco.yml` and `version-guard.yml` | the same test, and the checks of this pull request | G27 |
+| Q4 | A pull request still runs the two checks of its author | the conditions in `dco.yml` and `version-guard.yml` | the same test, and the checks of this pull request | G27, G28 |
 
 Not provable before the setting: a real run of `merge_group`. The first pull request in the queue is the proof.
