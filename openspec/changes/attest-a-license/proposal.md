@@ -6,9 +6,8 @@ An install reads almost no license. A package with only `file LICENSE` installs 
 
 ## What Changes
 
-- `install plan` reads the license of each package that the install adds, also of each dependency, for R, conda, and PyPI.
-- A license of the list of the open licenses is clear. A license file with the text of an open license is clear too. `reviewed-licenses.toml` clears single texts that a review of this repository read.
-- A file beside an open license with terms that we do not know gives a warning.
+- `install plan` checks the license of each package that the install adds, also of each dependency, for R, conda, and PyPI.
+- A license of the list of the open licenses is clear. A package without one is clear when each of its license files is the text of an open license, and the result names it. `reviewed-licenses.toml` clears single texts that a review of this repository read.
 - For each other package, `plan` stops before a build, changes nothing, and names all of these packages in one result, `needs-attestation`, with exit code `6`.
 - `--attestations <file>` gives the claims of a person. Then the same install continues.
 - The new generation keeps the claims in `attestations.json`, and `inflexa-pkg sbom --attestations` names them.
@@ -22,7 +21,7 @@ An install reads almost no license. A package with only `file LICENSE` installs 
 
 ### Modified Capabilities
 
-- `pkg-install`: `plan` and `lock` stop at a license that is not clear, and a generation has `attestations.json`.
+- `pkg-install`: the script takes `--attestations`, and a generation has `attestations.json`.
 - `pkg-json-results`: the outcome `needs-attestation` of `install plan` and `install lock`.
 - `pkg-sbom`: the claims in the SBOM.
 - `pkg-cli-frame`: exit code `6`.
@@ -30,4 +29,4 @@ An install reads almost no license. A package with only `file LICENSE` installs 
 
 ## Impact
 
-`crates/inflexa-pkg` (`licenses.rs`, `install/`, `sbom/`, `output.rs`, `error.rs`), `crates/inflexa-r-recipes` (`builder.rs`, `generate.rs`), `scripts/project-install.sh`, `README.md`, `ARCHITECTURE.md`. One feature of the crate `spdx`, which the program already has.
+`crates/inflexa-pkg` (`licenses/`, `archive.rs`, `install/`, `sbom/`, `error.rs`), `crates/inflexa-r-recipes` (`builder.rs`, `generate.rs`), `scripts/project-install.sh`, `README.md`, `ARCHITECTURE.md`. Two features of the crate `spdx`, which the program already has.
