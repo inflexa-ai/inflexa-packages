@@ -1,0 +1,1477 @@
+{
+  "Abseil": {
+    "links": [
+      "absl_base",
+      "absl_city",
+      "absl_civil_time",
+      "absl_clock_interface",
+      "absl_cord",
+      "absl_cord_internal",
+      "absl_cordz_functions",
+      "absl_cordz_handle",
+      "absl_cordz_info",
+      "absl_cordz_sample_token",
+      "absl_crc32c",
+      "absl_crc_cord_state",
+      "absl_crc_cpu_detect",
+      "absl_crc_internal",
+      "absl_debugging_internal",
+      "absl_decode_rust_punycode",
+      "absl_demangle_internal",
+      "absl_demangle_rust",
+      "absl_die_if_null",
+      "absl_examine_stack",
+      "absl_exponential_biased",
+      "absl_failure_signal_handler",
+      "absl_flags_commandlineflag",
+      "absl_flags_commandlineflag_internal",
+      "absl_flags_config",
+      "absl_flags_internal",
+      "absl_flags_marshalling",
+      "absl_flags_parse",
+      "absl_flags_private_handle_accessor",
+      "absl_flags_program_name",
+      "absl_flags_reflection",
+      "absl_flags_usage",
+      "absl_flags_usage_internal",
+      "absl_generic_printer_internal",
+      "absl_graphcycles_internal",
+      "absl_hash",
+      "absl_hashtable_profiler",
+      "absl_hashtablez_sampler",
+      "absl_int128",
+      "absl_kernel_timeout_internal",
+      "absl_leak_check",
+      "absl_log_entry",
+      "absl_log_flags",
+      "absl_log_globals",
+      "absl_log_initialize",
+      "absl_log_internal_check_op",
+      "absl_log_internal_conditions",
+      "absl_log_internal_fnmatch",
+      "absl_log_internal_format",
+      "absl_log_internal_globals",
+      "absl_log_internal_log_sink_set",
+      "absl_log_internal_message",
+      "absl_log_internal_nullguard",
+      "absl_log_internal_proto",
+      "absl_log_internal_structured_proto",
+      "absl_log_severity",
+      "absl_log_sink",
+      "absl_malloc_internal",
+      "absl_periodic_sampler",
+      "absl_poison",
+      "absl_profile_builder",
+      "absl_random_distributions",
+      "absl_random_internal_distribution_test_util",
+      "absl_random_internal_entropy_pool",
+      "absl_random_internal_platform",
+      "absl_random_internal_randen",
+      "absl_random_internal_randen_hwaes",
+      "absl_random_internal_randen_hwaes_impl",
+      "absl_random_internal_randen_slow",
+      "absl_random_internal_seed_material",
+      "absl_random_seed_gen_exception",
+      "absl_random_seed_sequences",
+      "absl_raw_hash_set",
+      "absl_raw_logging_internal",
+      "absl_scoped_set_env",
+      "absl_source_location",
+      "absl_spinlock_wait",
+      "absl_stacktrace",
+      "absl_status",
+      "absl_status_builder",
+      "absl_statusor",
+      "absl_str_format_internal",
+      "absl_strerror",
+      "absl_strings",
+      "absl_strings_internal",
+      "absl_symbolize",
+      "absl_synchronization",
+      "absl_throw_delegate",
+      "absl_time",
+      "absl_time_zone",
+      "absl_tracing_internal",
+      "absl_utf8_for_code_point",
+      "absl_vlog_config_internal"
+    ],
+    "modules": [
+      "absl_absl_check",
+      "absl_absl_log",
+      "absl_absl_vlog_is_on",
+      "absl_algorithm",
+      "absl_algorithm_container",
+      "absl_any",
+      "absl_any_invocable",
+      "absl_any_span",
+      "absl_atomic_hook",
+      "absl_bad_any_cast",
+      "absl_bad_optional_access",
+      "absl_bad_variant_access",
+      "absl_base",
+      "absl_base_internal",
+      "absl_bind_back",
+      "absl_bind_front",
+      "absl_bits",
+      "absl_bounded_utf8_length_sequence",
+      "absl_btree",
+      "absl_charset",
+      "absl_check",
+      "absl_chunked_queue",
+      "absl_city",
+      "absl_civil_time",
+      "absl_cleanup",
+      "absl_cleanup_internal",
+      "absl_clock_interface",
+      "absl_common_policy_traits",
+      "absl_compare",
+      "absl_compressed_tuple",
+      "absl_config",
+      "absl_constexpr_testing_internal",
+      "absl_container_common",
+      "absl_container_memory",
+      "absl_cord",
+      "absl_cord_internal",
+      "absl_cordz_functions",
+      "absl_cordz_handle",
+      "absl_cordz_info",
+      "absl_cordz_sample_token",
+      "absl_cordz_statistics",
+      "absl_cordz_update_scope",
+      "absl_cordz_update_tracker",
+      "absl_core_headers",
+      "absl_crc32c",
+      "absl_crc_cord_state",
+      "absl_crc_cpu_detect",
+      "absl_crc_internal",
+      "absl_debugging",
+      "absl_debugging_internal",
+      "absl_decode_rust_punycode",
+      "absl_demangle_internal",
+      "absl_demangle_rust",
+      "absl_die_if_null",
+      "absl_dynamic_annotations",
+      "absl_endian",
+      "absl_errno_saver",
+      "absl_examine_stack",
+      "absl_exponential_biased",
+      "absl_failure_signal_handler",
+      "absl_fast_type_id",
+      "absl_fixed_array",
+      "absl_flags",
+      "absl_flags_commandlineflag",
+      "absl_flags_commandlineflag_internal",
+      "absl_flags_config",
+      "absl_flags_internal",
+      "absl_flags_marshalling",
+      "absl_flags_parse",
+      "absl_flags_path_util",
+      "absl_flags_private_handle_accessor",
+      "absl_flags_program_name",
+      "absl_flags_reflection",
+      "absl_flags_usage",
+      "absl_flags_usage_internal",
+      "absl_flat_hash_map",
+      "absl_flat_hash_set",
+      "absl_function_ref",
+      "absl_generic_printer_internal",
+      "absl_graphcycles_internal",
+      "absl_hardening",
+      "absl_has_ostream_operator",
+      "absl_hash",
+      "absl_hash_container_defaults",
+      "absl_hash_function_defaults",
+      "absl_hash_policy_traits",
+      "absl_hashtable_control_bytes",
+      "absl_hashtable_debug",
+      "absl_hashtable_debug_hooks",
+      "absl_hashtable_profiler",
+      "absl_hashtablez_sampler",
+      "absl_inlined_vector",
+      "absl_inlined_vector_internal",
+      "absl_int128",
+      "absl_internal_optional_ref",
+      "absl_iterator_traits_internal",
+      "absl_iterator_traits_test_helper_internal",
+      "absl_kernel_timeout_internal",
+      "absl_layout",
+      "absl_leak_check",
+      "absl_linked_hash_map",
+      "absl_linked_hash_set",
+      "absl_log",
+      "absl_log_entry",
+      "absl_log_flags",
+      "absl_log_globals",
+      "absl_log_initialize",
+      "absl_log_internal_append_truncated",
+      "absl_log_internal_check_impl",
+      "absl_log_internal_check_op",
+      "absl_log_internal_conditions",
+      "absl_log_internal_config",
+      "absl_log_internal_container",
+      "absl_log_internal_flags",
+      "absl_log_internal_fnmatch",
+      "absl_log_internal_format",
+      "absl_log_internal_globals",
+      "absl_log_internal_log_impl",
+      "absl_log_internal_log_sink_set",
+      "absl_log_internal_message",
+      "absl_log_internal_nullguard",
+      "absl_log_internal_nullstream",
+      "absl_log_internal_proto",
+      "absl_log_internal_strip",
+      "absl_log_internal_structured",
+      "absl_log_internal_structured_proto",
+      "absl_log_internal_voidify",
+      "absl_log_severity",
+      "absl_log_sink",
+      "absl_log_sink_registry",
+      "absl_log_streamer",
+      "absl_log_structured",
+      "absl_malloc_internal",
+      "absl_memory",
+      "absl_meta",
+      "absl_no_destructor",
+      "absl_node_hash_map",
+      "absl_node_hash_set",
+      "absl_node_slot_policy",
+      "absl_non_temporal_arm_intrinsics",
+      "absl_non_temporal_memcpy",
+      "absl_nullability",
+      "absl_nullability_traits_internal",
+      "absl_numeric",
+      "absl_numeric_representation",
+      "absl_optional",
+      "absl_overload",
+      "absl_periodic_sampler",
+      "absl_poison",
+      "absl_prefetch",
+      "absl_pretty_function",
+      "absl_profile_builder",
+      "absl_random_bit_gen_ref",
+      "absl_random_distributions",
+      "absl_random_internal_distribution_caller",
+      "absl_random_internal_distribution_test_util",
+      "absl_random_internal_entropy_pool",
+      "absl_random_internal_fast_uniform_bits",
+      "absl_random_internal_fastmath",
+      "absl_random_internal_generate_real",
+      "absl_random_internal_iostream_state_saver",
+      "absl_random_internal_mock_helpers",
+      "absl_random_internal_nonsecure_base",
+      "absl_random_internal_pcg_engine",
+      "absl_random_internal_platform",
+      "absl_random_internal_randen",
+      "absl_random_internal_randen_engine",
+      "absl_random_internal_randen_hwaes",
+      "absl_random_internal_randen_hwaes_impl",
+      "absl_random_internal_randen_slow",
+      "absl_random_internal_salted_seed_seq",
+      "absl_random_internal_seed_material",
+      "absl_random_internal_traits",
+      "absl_random_internal_uniform_helper",
+      "absl_random_internal_wide_multiply",
+      "absl_random_mocking_access",
+      "absl_random_random",
+      "absl_random_seed_gen_exception",
+      "absl_random_seed_sequences",
+      "absl_raw_hash_map",
+      "absl_raw_hash_set",
+      "absl_raw_hash_set_resize_impl",
+      "absl_raw_logging_internal",
+      "absl_requires_internal",
+      "absl_sample_recorder",
+      "absl_scoped_set_env",
+      "absl_source_location",
+      "absl_span",
+      "absl_spinlock_wait",
+      "absl_stacktrace",
+      "absl_status",
+      "absl_status_builder",
+      "absl_status_macros",
+      "absl_statusor",
+      "absl_str_format",
+      "absl_str_format_internal",
+      "absl_strerror",
+      "absl_string_view",
+      "absl_stringify_stream",
+      "absl_strings",
+      "absl_strings_append_and_overwrite",
+      "absl_strings_internal",
+      "absl_strings_resize_and_overwrite",
+      "absl_symbolize",
+      "absl_synchronization",
+      "absl_throw_delegate",
+      "absl_time",
+      "absl_time_zone",
+      "absl_tracing_internal",
+      "absl_type_traits",
+      "absl_utf8_for_code_point",
+      "absl_utility",
+      "absl_variant",
+      "absl_vlog_config_internal",
+      "absl_vlog_is_on",
+      "absl_weakly_mixed_integer"
+    ]
+  },
+  "QuantLib": {
+    "links": [
+      "QuantLib"
+    ],
+    "modules": [
+      "quantlib"
+    ]
+  },
+  "apparmor": {
+    "links": [
+      "apparmor"
+    ],
+    "modules": [
+      "libapparmor"
+    ]
+  },
+  "arpack": {
+    "links": [
+      "arpack",
+      "parpack"
+    ],
+    "modules": [
+      "arpack",
+      "parpack"
+    ]
+  },
+  "atk": {
+    "links": [
+      "atk-1.0"
+    ],
+    "modules": [
+      "atk"
+    ]
+  },
+  "berkeleydb": {
+    "links": [
+      "db",
+      "db-6",
+      "db-6.2",
+      "db_cxx",
+      "db_cxx-6",
+      "db_cxx-6.2",
+      "db_stl",
+      "db_stl-6",
+      "db_stl-6.2"
+    ],
+    "modules": []
+  },
+  "blosc": {
+    "links": [
+      "blosc"
+    ],
+    "modules": [
+      "blosc"
+    ]
+  },
+  "boost": {
+    "links": [
+      "boost_atomic",
+      "boost_charconv",
+      "boost_chrono",
+      "boost_cobalt",
+      "boost_cobalt_io",
+      "boost_cobalt_io_ssl",
+      "boost_context",
+      "boost_contract",
+      "boost_coroutine",
+      "boost_date_time",
+      "boost_exception",
+      "boost_fiber",
+      "boost_filesystem",
+      "boost_graph",
+      "boost_iostreams",
+      "boost_json",
+      "boost_locale",
+      "boost_log",
+      "boost_log_setup",
+      "boost_math_c99",
+      "boost_math_c99f",
+      "boost_math_c99l",
+      "boost_math_tr1",
+      "boost_math_tr1f",
+      "boost_math_tr1l",
+      "boost_nowide",
+      "boost_prg_exec_monitor",
+      "boost_process",
+      "boost_program_options",
+      "boost_random",
+      "boost_regex",
+      "boost_serialization",
+      "boost_stacktrace_addr2line",
+      "boost_stacktrace_basic",
+      "boost_stacktrace_dump",
+      "boost_stacktrace_from_exception",
+      "boost_stacktrace_noop",
+      "boost_test_exec_monitor",
+      "boost_thread",
+      "boost_timer",
+      "boost_type_erasure",
+      "boost_unit_test_framework",
+      "boost_url",
+      "boost_wave",
+      "boost_wserialization"
+    ],
+    "modules": []
+  },
+  "cairo": {
+    "links": [
+      "cairo",
+      "cairo-gobject",
+      "cairo-script-interpreter"
+    ],
+    "modules": [
+      "cairo",
+      "cairo-fc",
+      "cairo-ft",
+      "cairo-gobject",
+      "cairo-pdf",
+      "cairo-png",
+      "cairo-ps",
+      "cairo-script",
+      "cairo-script-interpreter",
+      "cairo-svg",
+      "cairo-tee",
+      "cairo-xcb",
+      "cairo-xcb-shm",
+      "cairo-xlib",
+      "cairo-xlib-xcb",
+      "cairo-xlib-xrender"
+    ]
+  },
+  "coin-or-clp": {
+    "links": [
+      "Clp",
+      "ClpSolver",
+      "OsiClp"
+    ],
+    "modules": [
+      "clp",
+      "osi-clp"
+    ]
+  },
+  "expat": {
+    "links": [
+      "expat"
+    ],
+    "modules": [
+      "expat"
+    ]
+  },
+  "faiss": {
+    "links": [
+      "faiss"
+    ],
+    "modules": []
+  },
+  "fftw3": {
+    "links": [
+      "fftw3",
+      "fftw3_omp",
+      "fftw3_threads",
+      "fftw3f",
+      "fftw3f_omp",
+      "fftw3f_threads",
+      "fftw3l",
+      "fftw3l_omp",
+      "fftw3l_threads"
+    ],
+    "modules": [
+      "fftw3",
+      "fftw3f",
+      "fftw3l"
+    ]
+  },
+  "flint": {
+    "links": [
+      "flint"
+    ],
+    "modules": [
+      "flint"
+    ]
+  },
+  "fluidsynth": {
+    "links": [
+      "fluidsynth"
+    ],
+    "modules": [
+      "fluidsynth"
+    ]
+  },
+  "fontconfig": {
+    "links": [
+      "fontconfig"
+    ],
+    "modules": [
+      "fontconfig"
+    ]
+  },
+  "freetype": {
+    "links": [
+      "freetype"
+    ],
+    "modules": [
+      "freetype2"
+    ]
+  },
+  "fribidi": {
+    "links": [
+      "fribidi"
+    ],
+    "modules": [
+      "fribidi"
+    ]
+  },
+  "gdal": {
+    "links": [
+      "gdal"
+    ],
+    "modules": [
+      "gdal"
+    ]
+  },
+  "geos": {
+    "links": [
+      "geos",
+      "geos_c"
+    ],
+    "modules": [
+      "geos"
+    ]
+  },
+  "glib": {
+    "links": [
+      "gio-2.0",
+      "girepository-2.0",
+      "glib-2.0",
+      "gmodule-2.0",
+      "gobject-2.0",
+      "gthread-2.0"
+    ],
+    "modules": [
+      "gio-2.0",
+      "gio-unix-2.0",
+      "girepository-2.0",
+      "glib-2.0",
+      "gmodule-2.0",
+      "gmodule-export-2.0",
+      "gmodule-no-export-2.0",
+      "gobject-2.0",
+      "gthread-2.0"
+    ]
+  },
+  "glpk": {
+    "links": [
+      "glpk"
+    ],
+    "modules": []
+  },
+  "glu": {
+    "links": [
+      "GLU"
+    ],
+    "modules": [
+      "glu"
+    ]
+  },
+  "gmp": {
+    "links": [
+      "gmp",
+      "gmpxx"
+    ],
+    "modules": [
+      "gmp",
+      "gmpxx"
+    ]
+  },
+  "gpgme": {
+    "links": [
+      "gpgme"
+    ],
+    "modules": [
+      "gpgme",
+      "gpgme-glib"
+    ]
+  },
+  "grpcpp": {
+    "links": [
+      "address_sorting",
+      "gpr",
+      "grpc",
+      "grpc++",
+      "grpc++_alts",
+      "grpc++_error_details",
+      "grpc++_reflection",
+      "grpc_authorization_provider",
+      "grpc_plugin_support",
+      "grpcpp_channelz"
+    ],
+    "modules": [
+      "gpr",
+      "grpc",
+      "grpc++"
+    ]
+  },
+  "gsl": {
+    "links": [
+      "gsl",
+      "gslcblas"
+    ],
+    "modules": [
+      "gsl"
+    ]
+  },
+  "gtk": {
+    "links": [
+      "gailutil",
+      "gdk-x11-2.0",
+      "gtk-x11-2.0"
+    ],
+    "modules": [
+      "gail",
+      "gdk-2.0",
+      "gdk-x11-2.0",
+      "gtk+-2.0",
+      "gtk+-unix-print-2.0",
+      "gtk+-x11-2.0"
+    ]
+  },
+  "harfbuzz": {
+    "links": [
+      "harfbuzz",
+      "harfbuzz-cairo",
+      "harfbuzz-gobject",
+      "harfbuzz-gpu",
+      "harfbuzz-icu",
+      "harfbuzz-raster",
+      "harfbuzz-subset",
+      "harfbuzz-vector"
+    ],
+    "modules": [
+      "harfbuzz",
+      "harfbuzz-cairo",
+      "harfbuzz-gobject",
+      "harfbuzz-gpu",
+      "harfbuzz-icu",
+      "harfbuzz-raster",
+      "harfbuzz-subset",
+      "harfbuzz-vector"
+    ]
+  },
+  "hdf5": {
+    "links": [
+      "hdf5",
+      "hdf5_cpp",
+      "hdf5_f90cstub",
+      "hdf5_fortran",
+      "hdf5_hl",
+      "hdf5_hl_cpp",
+      "hdf5_hl_f90cstub",
+      "hdf5_hl_fortran",
+      "hdf5_tools"
+    ],
+    "modules": [
+      "hdf5",
+      "hdf5_cpp",
+      "hdf5_fortran",
+      "hdf5_hl",
+      "hdf5_hl_cpp",
+      "hdf5_hl_fortran"
+    ]
+  },
+  "hiredis": {
+    "links": [
+      "hiredis"
+    ],
+    "modules": [
+      "hiredis"
+    ]
+  },
+  "hwloc": {
+    "links": [
+      "hwloc"
+    ],
+    "modules": [
+      "hwloc"
+    ]
+  },
+  "imagemagick": {
+    "links": [
+      "Magick++-7.Q16HDRI",
+      "MagickCore-7.Q16HDRI",
+      "MagickWand-7.Q16HDRI"
+    ],
+    "modules": [
+      "ImageMagick",
+      "ImageMagick-7.Q16HDRI",
+      "Magick++",
+      "Magick++-7.Q16HDRI",
+      "MagickCore",
+      "MagickCore-7.Q16HDRI",
+      "MagickWand",
+      "MagickWand-7.Q16HDRI"
+    ]
+  },
+  "jags": {
+    "links": [
+      "jags",
+      "jrmath"
+    ],
+    "modules": [
+      "jags"
+    ]
+  },
+  "jansson": {
+    "links": [
+      "jansson"
+    ],
+    "modules": [
+      "jansson"
+    ]
+  },
+  "leptonica": {
+    "links": [
+      "leptonica"
+    ],
+    "modules": [
+      "lept"
+    ]
+  },
+  "libarchive": {
+    "links": [
+      "archive"
+    ],
+    "modules": [
+      "libarchive"
+    ]
+  },
+  "libavfilter": {
+    "links": [
+      "avcodec",
+      "avdevice",
+      "avfilter",
+      "avformat",
+      "avutil",
+      "swresample",
+      "swscale"
+    ],
+    "modules": [
+      "libavcodec",
+      "libavdevice",
+      "libavfilter",
+      "libavformat",
+      "libavutil",
+      "libswresample",
+      "libswscale"
+    ]
+  },
+  "libavif": {
+    "links": [
+      "avif"
+    ],
+    "modules": [
+      "libavif"
+    ]
+  },
+  "libbz2": {
+    "links": [
+      "bz2"
+    ],
+    "modules": []
+  },
+  "libcurl": {
+    "links": [
+      "curl"
+    ],
+    "modules": [
+      "libcurl"
+    ]
+  },
+  "libdeflate": {
+    "links": [
+      "deflate"
+    ],
+    "modules": [
+      "libdeflate"
+    ]
+  },
+  "libgit2": {
+    "links": [
+      "git2"
+    ],
+    "modules": [
+      "libgit2"
+    ]
+  },
+  "libicu": {
+    "links": [
+      "icudata",
+      "icui18n",
+      "icuio",
+      "icutest",
+      "icutu",
+      "icuuc"
+    ],
+    "modules": [
+      "icu-i18n",
+      "icu-io",
+      "icu-uc"
+    ]
+  },
+  "libidn2": {
+    "links": [
+      "idn2"
+    ],
+    "modules": [
+      "libidn2"
+    ]
+  },
+  "libjpeg": {
+    "links": [
+      "jpeg",
+      "turbojpeg"
+    ],
+    "modules": [
+      "libjpeg",
+      "libturbojpeg"
+    ]
+  },
+  "libjq": {
+    "links": [
+      "jq"
+    ],
+    "modules": [
+      "libjq"
+    ]
+  },
+  "liblzma": {
+    "links": [
+      "lzma"
+    ],
+    "modules": [
+      "liblzma"
+    ]
+  },
+  "libmagic": {
+    "links": [
+      "magic"
+    ],
+    "modules": [
+      "libmagic"
+    ]
+  },
+  "libmysqlclient": {
+    "links": [
+      "mysqlclient",
+      "mysqlservices"
+    ],
+    "modules": [
+      "mysqlclient"
+    ]
+  },
+  "libpng": {
+    "links": [
+      "png",
+      "png16"
+    ],
+    "modules": [
+      "libpng",
+      "libpng16"
+    ]
+  },
+  "libprotobuf": {
+    "links": [
+      "protobuf",
+      "protobuf-lite",
+      "protoc",
+      "upb",
+      "utf8_range",
+      "utf8_validity"
+    ],
+    "modules": [
+      "protobuf",
+      "protobuf-lite",
+      "upb",
+      "utf8_range"
+    ]
+  },
+  "librsvg2": {
+    "links": [
+      "rsvg-2"
+    ],
+    "modules": [
+      "librsvg-2.0"
+    ]
+  },
+  "libsecret": {
+    "links": [
+      "secret-1"
+    ],
+    "modules": [
+      "libsecret-1",
+      "libsecret-unstable"
+    ]
+  },
+  "libsndfile": {
+    "links": [
+      "sndfile"
+    ],
+    "modules": [
+      "sndfile"
+    ]
+  },
+  "libsodium": {
+    "links": [
+      "sodium"
+    ],
+    "modules": [
+      "libsodium"
+    ]
+  },
+  "libssh": {
+    "links": [
+      "ssh"
+    ],
+    "modules": [
+      "libssh"
+    ]
+  },
+  "libssh2": {
+    "links": [
+      "ssh2"
+    ],
+    "modules": [
+      "libssh2"
+    ]
+  },
+  "libtiff": {
+    "links": [
+      "tiff",
+      "tiffxx"
+    ],
+    "modules": [
+      "libtiff-4"
+    ]
+  },
+  "libunwind": {
+    "links": [
+      "unwind",
+      "unwind-coredump",
+      "unwind-generic",
+      "unwind-ptrace",
+      "unwind-setjmp",
+      "unwind-x86_64"
+    ],
+    "modules": [
+      "libunwind",
+      "libunwind-coredump",
+      "libunwind-generic",
+      "libunwind-ptrace",
+      "libunwind-setjmp"
+    ]
+  },
+  "libuv": {
+    "links": [
+      "uv"
+    ],
+    "modules": [
+      "libuv"
+    ]
+  },
+  "libwebp": {
+    "links": [
+      "sharpyuv",
+      "webp",
+      "webpdecoder",
+      "webpdemux",
+      "webpmux"
+    ],
+    "modules": [
+      "libsharpyuv",
+      "libwebp",
+      "libwebpdecoder",
+      "libwebpdemux",
+      "libwebpmux"
+    ]
+  },
+  "libxcrypt": {
+    "links": [
+      "crypt"
+    ],
+    "modules": [
+      "libcrypt",
+      "libxcrypt"
+    ]
+  },
+  "libxml2": {
+    "links": [
+      "xml2"
+    ],
+    "modules": [
+      "libxml-2.0"
+    ]
+  },
+  "libxslt": {
+    "links": [
+      "exslt",
+      "xslt"
+    ],
+    "modules": [
+      "libexslt",
+      "libxslt"
+    ]
+  },
+  "libzstd": {
+    "links": [
+      "zstd"
+    ],
+    "modules": [
+      "libzstd"
+    ]
+  },
+  "lz4": {
+    "links": [
+      "lz4"
+    ],
+    "modules": [
+      "liblz4"
+    ]
+  },
+  "mbedtls": {
+    "links": [
+      "mbedcrypto",
+      "mbedtls",
+      "mbedx509",
+      "tfpsacrypto"
+    ],
+    "modules": [
+      "mbedcrypto",
+      "mbedtls",
+      "mbedx509",
+      "tfpsacrypto"
+    ]
+  },
+  "mpfr": {
+    "links": [
+      "mpfr"
+    ],
+    "modules": [
+      "mpfr"
+    ]
+  },
+  "ncurses": {
+    "links": [
+      "form",
+      "formw",
+      "menu",
+      "menuw",
+      "ncurses",
+      "ncurses++",
+      "ncurses++w",
+      "ncursesw",
+      "panel",
+      "panelw",
+      "tinfo",
+      "tinfow"
+    ],
+    "modules": [
+      "form",
+      "formw",
+      "menu",
+      "menuw",
+      "ncurses",
+      "ncurses++",
+      "ncurses++w",
+      "ncursesw",
+      "panel",
+      "panelw",
+      "tinfo",
+      "tinfow"
+    ]
+  },
+  "netcdf4": {
+    "links": [
+      "netcdf"
+    ],
+    "modules": [
+      "netcdf"
+    ]
+  },
+  "nlopt": {
+    "links": [
+      "nlopt"
+    ],
+    "modules": [
+      "nlopt"
+    ]
+  },
+  "odbc": {
+    "links": [
+      "odbc",
+      "odbccr",
+      "odbcinst"
+    ],
+    "modules": [
+      "odbc",
+      "odbccr",
+      "odbcinst"
+    ]
+  },
+  "openbabel": {
+    "links": [
+      "inchi",
+      "openbabel"
+    ],
+    "modules": [
+      "openbabel-3"
+    ]
+  },
+  "opencl": {
+    "links": [
+      "OpenCL"
+    ],
+    "modules": [
+      "OpenCL",
+      "OpenCL-Headers",
+      "ocl-icd"
+    ]
+  },
+  "opencv": {
+    "links": [
+      "opencv_alphamat",
+      "opencv_aruco",
+      "opencv_bgsegm",
+      "opencv_bioinspired",
+      "opencv_calib3d",
+      "opencv_ccalib",
+      "opencv_core",
+      "opencv_datasets",
+      "opencv_dnn",
+      "opencv_dnn_objdetect",
+      "opencv_dnn_superres",
+      "opencv_dpm",
+      "opencv_face",
+      "opencv_features2d",
+      "opencv_flann",
+      "opencv_freetype",
+      "opencv_fuzzy",
+      "opencv_gapi",
+      "opencv_hdf",
+      "opencv_hfs",
+      "opencv_highgui",
+      "opencv_img_hash",
+      "opencv_imgcodecs",
+      "opencv_imgproc",
+      "opencv_intensity_transform",
+      "opencv_line_descriptor",
+      "opencv_mcc",
+      "opencv_ml",
+      "opencv_objdetect",
+      "opencv_optflow",
+      "opencv_phase_unwrapping",
+      "opencv_photo",
+      "opencv_plot",
+      "opencv_quality",
+      "opencv_rapid",
+      "opencv_reg",
+      "opencv_rgbd",
+      "opencv_saliency",
+      "opencv_shape",
+      "opencv_signal",
+      "opencv_stereo",
+      "opencv_stitching",
+      "opencv_structured_light",
+      "opencv_superres",
+      "opencv_surface_matching",
+      "opencv_text",
+      "opencv_tracking",
+      "opencv_video",
+      "opencv_videoio",
+      "opencv_videostab",
+      "opencv_wechat_qrcode",
+      "opencv_xfeatures2d",
+      "opencv_ximgproc",
+      "opencv_xobjdetect",
+      "opencv_xphoto"
+    ],
+    "modules": [
+      "opencv4"
+    ]
+  },
+  "opengl": {
+    "links": [
+      "GL",
+      "GLX",
+      "GLdispatch"
+    ],
+    "modules": [
+      "gl",
+      "glx"
+    ]
+  },
+  "openjpeg": {
+    "links": [
+      "openjp2"
+    ],
+    "modules": [
+      "libopenjp2"
+    ]
+  },
+  "openmpi": {
+    "links": [
+      "mpi",
+      "mpi_mpifh",
+      "mpi_usempi_ignore_tkr",
+      "mpi_usempif08",
+      "open-pal",
+      "oshmem",
+      "prrte"
+    ],
+    "modules": [
+      "ompi",
+      "ompi-c",
+      "ompi-cxx",
+      "ompi-f77",
+      "ompi-f90",
+      "ompi-fort",
+      "oshmem",
+      "oshmem-c",
+      "oshmem-cxx",
+      "oshmem-fort"
+    ]
+  },
+  "openssl": {
+    "links": [
+      "crypto",
+      "ssl"
+    ],
+    "modules": [
+      "libcrypto",
+      "libssl",
+      "openssl"
+    ]
+  },
+  "pango": {
+    "links": [
+      "pango-1.0",
+      "pangocairo-1.0",
+      "pangoft2-1.0"
+    ],
+    "modules": [
+      "pango",
+      "pangocairo",
+      "pangofc",
+      "pangoft2",
+      "pangoot"
+    ]
+  },
+  "pari-gp": {
+    "links": [
+      "pari",
+      "pari-gmp"
+    ],
+    "modules": []
+  },
+  "pcre2": {
+    "links": [
+      "pcre2-16",
+      "pcre2-32",
+      "pcre2-8",
+      "pcre2-posix"
+    ],
+    "modules": [
+      "libpcre2-16",
+      "libpcre2-32",
+      "libpcre2-8",
+      "libpcre2-posix"
+    ]
+  },
+  "poppler": {
+    "links": [
+      "poppler",
+      "poppler-cpp",
+      "poppler-glib"
+    ],
+    "modules": [
+      "poppler",
+      "poppler-cpp",
+      "poppler-glib"
+    ]
+  },
+  "postgresql": {
+    "links": [
+      "ecpg",
+      "ecpg_compat",
+      "pgcommon",
+      "pgcommon_shlib",
+      "pgfeutils",
+      "pgport",
+      "pgport_shlib",
+      "pgtypes",
+      "pq",
+      "pqwalreceiver"
+    ],
+    "modules": [
+      "libecpg",
+      "libecpg_compat",
+      "libpgtypes",
+      "libpq"
+    ]
+  },
+  "proj": {
+    "links": [
+      "proj"
+    ],
+    "modules": [
+      "proj"
+    ]
+  },
+  "readline": {
+    "links": [
+      "history",
+      "readline"
+    ],
+    "modules": [
+      "history",
+      "readline"
+    ]
+  },
+  "sasl": {
+    "links": [
+      "sasl2"
+    ],
+    "modules": [
+      "libsasl2"
+    ]
+  },
+  "sdl2": {
+    "links": [
+      "SDL2",
+      "SDL2-2.0",
+      "SDL2_test",
+      "SDL2main"
+    ],
+    "modules": [
+      "sdl2",
+      "sdl2-compat"
+    ]
+  },
+  "sdl3": {
+    "links": [
+      "SDL3",
+      "SDL3_test"
+    ],
+    "modules": [
+      "sdl3"
+    ]
+  },
+  "sqlite3": {
+    "links": [
+      "sqlite3"
+    ],
+    "modules": [
+      "sqlite3"
+    ]
+  },
+  "suitesparse": {
+    "links": [
+      "amd",
+      "btf",
+      "camd",
+      "ccolamd",
+      "cholmod",
+      "colamd",
+      "cxsparse",
+      "klu",
+      "klu_cholmod",
+      "ldl",
+      "paru",
+      "rbio",
+      "spex",
+      "spexpython",
+      "spqr",
+      "suitesparseconfig",
+      "umfpack"
+    ],
+    "modules": [
+      "AMD",
+      "BTF",
+      "CAMD",
+      "CCOLAMD",
+      "CHOLMOD",
+      "COLAMD",
+      "CXSparse",
+      "KLU",
+      "KLU_CHOLMOD",
+      "LDL",
+      "ParU",
+      "RBio",
+      "SPEX",
+      "SPQR",
+      "SuiteSparse_config",
+      "UMFPACK"
+    ]
+  },
+  "tesseract": {
+    "links": [
+      "tesseract"
+    ],
+    "modules": [
+      "tesseract"
+    ]
+  },
+  "udunits2": {
+    "links": [
+      "udunits2"
+    ],
+    "modules": []
+  },
+  "x11": {
+    "links": [
+      "X11",
+      "X11-xcb"
+    ],
+    "modules": [
+      "x11",
+      "x11-xcb"
+    ]
+  },
+  "xft": {
+    "links": [
+      "Xft"
+    ],
+    "modules": [
+      "xft"
+    ]
+  },
+  "z3": {
+    "links": [
+      "z3"
+    ],
+    "modules": [
+      "z3"
+    ]
+  },
+  "zeromq": {
+    "links": [
+      "zmq"
+    ],
+    "modules": [
+      "libzmq"
+    ]
+  },
+  "zlib": {
+    "links": [
+      "z"
+    ],
+    "modules": [
+      "zlib"
+    ]
+  }
+}

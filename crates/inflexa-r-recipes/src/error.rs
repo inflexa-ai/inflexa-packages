@@ -1,17 +1,7 @@
 use std::fmt;
 use std::process::ExitCode;
 
-pub const EXIT_OK: u8 = 0;
-pub const EXIT_ERROR: u8 = 1;
-pub const EXIT_USAGE: u8 = 2;
-pub const EXIT_NETWORK: u8 = 4;
-
-pub const EXIT_CODES_HELP: &str = "\
-Exit codes:
-  0  Success
-  1  I/O error
-  2  Usage, validation, source, or resolution error
-  4  Network or channel fetch error";
+pub use inflexa_pkg::error::{EXIT_ERROR, EXIT_NETWORK, EXIT_OK, EXIT_USAGE};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecipeError {

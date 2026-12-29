@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::error::EXIT_CODES_HELP;
+use crate::error::{
+    EXIT_CONFLICT, EXIT_ERROR, EXIT_NETWORK, EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_REPAIR,
+    EXIT_USAGE, exit_codes_help,
+};
 use crate::load_check::DEFAULT_R_BATCH_SIZE;
 use crate::materialize::{DEFAULT_ENV_PREFIX, TOOLS_ENV_PREFIX};
 
@@ -11,7 +14,9 @@ use crate::materialize::{DEFAULT_ENV_PREFIX, TOOLS_ENV_PREFIX};
     name = "inflexa-pkg",
     version,
     about = "Static orchestrator binary for Inflexa package environments",
-    after_help = EXIT_CODES_HELP
+    after_help = exit_codes_help(&[
+        EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT, EXIT_NETWORK, EXIT_NOT_IMPLEMENTED, EXIT_REPAIR,
+    ])
 )]
 pub struct Cli {
     #[command(subcommand)]

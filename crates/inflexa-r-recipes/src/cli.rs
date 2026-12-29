@@ -3,7 +3,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::error::{EXIT_CODES_HELP, RecipeError, Result};
+use inflexa_pkg::error::exit_codes_help;
+use inflexa_pkg::repair::Repair;
+
+use crate::error::{EXIT_ERROR, EXIT_NETWORK, EXIT_OK, EXIT_USAGE, RecipeError, Result};
 use crate::fetch::HttpFetch;
 use crate::generate::{GenerateReport, GenerateRequest, generate, validate_request};
 use crate::lock::{LockRequest, lock};
@@ -13,7 +16,7 @@ use crate::lock::{LockRequest, lock};
     name = "inflexa-r-recipes",
     version,
     about = "CRAN, Bioconductor, GitHub, and git R-to-conda recipe generator",
-    after_help = EXIT_CODES_HELP
+    after_help = exit_codes_help(&[EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_NETWORK])
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -74,6 +77,11 @@ pub struct GenerateArgs {
     /// pins
     #[arg(long = "github")]
     pub github: Vec<String>,
+
+    /// A change of the recipe of one package (repeatable): `r-<name>=library:<library>`,
+    /// `r-<name>=package:r-<name>`, or `r-<name>=script`. One with no effect is a line of the report
+    #[arg(long = "repair", conflicts_with = "sources")]
+    pub repairs: Vec<Repair>,
 
     /// The channel whose existing packages are skipped, as a URL
     #[arg(long)]
@@ -139,6 +147,7 @@ async fn execute_generate(args: GenerateArgs) -> Result<GenerateReport> {
         cran_roots: args.cran,
         bioc_roots: args.bioc,
         github_roots: args.github,
+        repairs: args.repairs,
         channel: args.channel,
         corrections_path: args.corrections,
         out_dir: args.out,

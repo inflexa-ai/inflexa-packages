@@ -123,6 +123,54 @@ pub(crate) static HEADERS: &[(&str, &[&str])] = &[
     ("zeromq", &["zmq.h"]),
 ];
 
+/// The names of `HEADERS` whose library does not have the header: another package has it, and a source
+/// that includes it links the library. Thus the library does not repair a build that lacks the header.
+const OF_ANOTHER_PACKAGE: [&str; 4] = ["RcppGSL.h", "RcppGSLForward.h", "X11/", "htslib/"];
+
+/// More headers of the libraries, only for a build that lacks one. No R package gives the header to such
+/// a build, thus the reasons of `HEADERS` against a name do not count here. The origin is the file lists
+/// of the conda-forge packages on 2026-12-29.
+static ONLY_FOR_A_REPAIR: &[(&str, &[&str])] = &[
+    ("Abseil", &["absl/"]),
+    ("QuantLib", &["ql/"]),
+    ("boost", &["boost/"]),
+    ("eigen", &["Eigen/", "unsupported/Eigen/"]),
+    ("gtk", &["gtk/"]),
+    ("hdf5", &["H5Cpp.h", "hdf5.h", "hdf5_hl.h"]),
+    ("libdeflate", &["libdeflate.h"]),
+    ("libprotobuf", &["google/protobuf/"]),
+    ("nlopt", &["nlopt.h", "nlopt.hpp"]),
+    ("openmpi", &["mpi.h"]),
+    (
+        "suitesparse",
+        &["SuiteSparse_config.h", "cholmod.h", "klu.h"],
+    ),
+    (
+        "x11",
+        &[
+            "X11/X.h",
+            "X11/XKBlib.h",
+            "X11/Xatom.h",
+            "X11/Xlib.h",
+            "X11/Xresource.h",
+            "X11/Xutil.h",
+            "X11/cursorfont.h",
+            "X11/keysym.h",
+        ],
+    ),
+    ("zlib", &["zlib.h"]),
+];
+
+/// The headers that the library `rule` has.
+pub(crate) fn headers_of(rule: &str) -> impl Iterator<Item = &'static str> {
+    let tables = HEADERS.iter().chain(ONLY_FOR_A_REPAIR);
+    tables
+        .filter(move |(library, _)| *library == rule)
+        .flat_map(|(_, headers)| *headers)
+        .copied()
+        .filter(|header| !OF_ANOTHER_PACKAGE.contains(header))
+}
+
 /// The headers of `HEADERS` that an archive includes and that it has. The table is their bound.
 #[derive(Debug, Default)]
 pub(crate) struct Includes {

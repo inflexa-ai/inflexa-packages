@@ -189,6 +189,7 @@ impl World {
             cran_roots: Vec::new(),
             bioc_roots: Vec::new(),
             github_roots: Vec::new(),
+            repairs: Vec::new(),
             channel: None,
             corrections_path: None,
             out_dir: self.dir.path().join(out),
@@ -999,7 +1000,10 @@ async fn the_json_report_has_each_package_of_the_closure() {
             {
                 "name": "r-helper", "version": "1.0_2", "kind": "noarch", "root": null, "request": null,
                 "requirements": { "host": ["r-base ==4.6.2"], "run": ["r-base ==4.6.2"] },
-                "unmapped": []
+                "unmapped": [],
+                "repairs": [],
+                "from_published": [],
+                "libraries": [],
             },
             {
                 "name": "r-mine", "version": "0.1", "kind": "noarch", "root": "github",
@@ -1008,11 +1012,30 @@ async fn the_json_report_has_each_package_of_the_closure() {
                     "host": ["r-base ==4.6.2", "r-dep", "r-helper"],
                     "run": ["r-base ==4.6.2", "r-dep", "r-helper"]
                 },
-                "unmapped": []
+                "unmapped": [],
+                "repairs": [],
+                "from_published": [],
+                "libraries": [],
             },
             { "name": "r-root", "version": "1.0_1", "kind": "locked", "root": "cran", "request": "Root" },
         ])
     );
+}
+
+#[tokio::test]
+async fn a_repair_can_add_a_locked_package_that_left_its_index() {
+    let mut world = locked_world().await;
+    world.archive(BIOC, "bdep");
+    world.release(CRAN, "other", "1.0", "");
+    let repair = "r-other=package:r-bdep".parse().expect("a repair");
+    let request = GenerateRequest {
+        cran_roots: vec!["other".to_string()],
+        repairs: vec![repair],
+        ..world.ad_hoc("with")
+    };
+    let report = world.request(request).await.expect("generates");
+    assert!(report.known.contains("r-bdep"), "{:?}", report.known);
+    assert!(report.without_effect.is_empty(), "{report}");
 }
 
 /// Spec: "Two GitHub roots". The order of the names is not the one of the roots.
