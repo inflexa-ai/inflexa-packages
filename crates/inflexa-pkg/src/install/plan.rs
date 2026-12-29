@@ -441,7 +441,11 @@ fn refuse_without_effect<'a>(
     )))
 }
 
-/// The removals do not solve alone, and they do when each request that this install replaces leaves too.
+/// Each solve of a conflict takes seconds on the catalog, and a command line has no limit for its
+/// requests.
+const MAX_SOLVES_FOR_HINT: usize = 10;
+
+/// The removals do not solve alone, and they do when the requests that `hint` names leave too.
 struct Refused {
     err: PkgError,
     hint: String,
@@ -452,7 +456,7 @@ struct Refused {
 async fn solve_removals(
     request: &PlanRequest,
     base_lock: &LockFile,
-    (mut plan, mut project): (Plan, ProjectFile),
+    (plan, project): (Plan, ProjectFile),
     requested: &BTreeSet<RequestPlace>,
 ) -> Result<Option<Refused>> {
     if plan.removed.is_empty() {
@@ -464,19 +468,34 @@ async fn solve_removals(
         solved => return solved.map(|()| None),
     };
     let old = project.requests().into_iter().map(|(place, _)| place);
-    let replaced: Vec<RequestPlace> = old.filter(|of| requested.contains(of)).collect();
-    if replaced.is_empty() {
-        return Err(err);
-    }
+    let replaced = old.filter(|of| requested.contains(of));
+    let mut names: Vec<String> = replaced.map(|of| of.to_string()).collect();
     let environment = request.requests.environment.as_deref();
-    let names: Vec<String> = replaced.iter().map(ToString::to_string).collect();
-    plan.removed.extend(project.remove(environment, &names)?);
-    if solve_what_stays(request, base_lock, &plan, &project)
-        .await
-        .is_err()
-    {
+    let solves_without = async |names: &[String]| {
+        let (mut plan, mut project) = (plan.clone(), project.clone());
+        plan.removed.extend(project.remove(environment, names)?);
+        solve_what_stays(request, base_lock, &plan, &project).await
+    };
+    if names.is_empty() || solves_without(&names).await.is_err() {
         return Err(err);
     }
+    // The names at the end that must be there. A name can be necessary only because of another one, thus
+    // each name comes again after one that leaves.
+    let mut necessary = 0;
+    for _ in 0..MAX_SOLVES_FOR_HINT {
+        // The removals do not solve alone, thus one name is minimal.
+        if names.len() == 1 || necessary == names.len() {
+            break;
+        }
+        let name = names.remove(0);
+        if solves_without(&names).await.is_ok() {
+            necessary = 0;
+        } else {
+            names.push(name);
+            necessary += 1;
+        }
+    }
+    names.sort();
     let arguments: Vec<String> = names.iter().map(|of| format!("--remove {of}")).collect();
     Ok(Some(Refused {
         err,
@@ -727,7 +746,9 @@ impl<'a> Inputs<'a> {
     /// The requests for packages of a channel that solve a conflict with packages that the project
     /// built. A hint is never false, because `plan` ran the install with these requests.
     async fn hint(&self, conflict: &SolveConflict, mut requests: Requested) -> Option<String> {
-        if conflict.root.environment != "default" {
+        // With `--env`, a `--conda` goes into the named environment.
+        let is_named = self.request.requests.environment.is_some();
+        if is_named || conflict.root.environment != "default" {
             return None;
         }
         let free = self.select(&requests, false).await.ok()?;

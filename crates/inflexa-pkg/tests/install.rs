@@ -5706,6 +5706,53 @@ fn a_conflict_that_no_package_of_a_channel_solves_has_no_hint_for_one() {
     assert!(!hint.contains("--conda"), "{hint}");
 }
 
+/// The base of the project has a new version, which the package that the project built does not permit.
+#[test]
+fn a_conflict_of_default_has_no_hint_for_an_install_into_a_named_environment() {
+    let world = World::new(&r_base(), &[pkg("tiny", "1.0")]);
+    let needs = &["r-lib <2.0"][..];
+    let dep = recipe("r-dep", "1.0", Some("cran"), needs, needs);
+    write_recipes(&world, &[dep]);
+    world.install("one", &["--build", "--cran", "dep"]);
+    world.publish("forge", &for_our_r(pkg("r-dep", "1.0")));
+    let mut base = r_base();
+    base.retain(|of| of.name != "r-lib");
+    base.push(pkg("r-lib", "2.0"));
+    world.set_base(&base, &[pkg("base-tool", "1.0")]);
+    world.withdraw("forge", &pkg("r-lib", "1.0"));
+    for (id, environment, is_hint) in [("a", &[][..], true), ("b", &["--env", "x"][..], false)] {
+        let requests = [&["--conda", "tiny"][..], environment].concat();
+        let plan = world.plan(id, &requests);
+        assert_eq!(plan.code, 3, "{}", plan.doc);
+        assert_eq!(plan.doc["conflict"]["root"]["environment"], "default");
+        let hint = plan.doc["conflict"]["hint"].as_str().unwrap_or_default();
+        assert_eq!(hint.contains("add `--conda r-dep` to"), is_hint, "{hint}");
+    }
+}
+
+/// The package of the channel solves the conflict, and then no build can be the first one.
+#[test]
+fn an_install_with_builds_in_a_cycle_is_no_hint() {
+    for in_cycle in [false, true] {
+        let world = World::new(&r_base(), &[pkg("r-lib", "2.0")]);
+        let needs = &["r-lib <2.0"][..];
+        let dep = || recipe("r-dep", "1.0", Some("cran"), needs, needs);
+        write_recipes(&world, &[dep()]);
+        world.install("one", &["--build", "--cran", "dep"]);
+        world.publish("forge", &for_our_r(pkg("r-dep", "1.0")));
+        let of_other = if in_cycle { &["r-demo"][..] } else { &[] };
+        let recipes = [
+            recipe("r-demo", "1.0", Some("cran"), &["r-other"], &[]),
+            recipe("r-other", "1.0", None, of_other, &[]),
+        ];
+        write_recipes(&world, &recipes);
+        let plan = world.plan("two", &["--cran", "demo", "--conda", "r-lib >=2.0"]);
+        assert_eq!(plan.code, 3, "{}", plan.doc);
+        let hint = plan.doc["conflict"]["hint"].as_str().unwrap_or_default();
+        assert_eq!(hint.contains("`--conda r-dep`"), !in_cycle, "{hint}");
+    }
+}
+
 #[test]
 fn a_package_that_only_a_recipe_of_another_version_needs_changes_no_build() {
     let mut base = r_base();
@@ -8361,6 +8408,115 @@ fn a_refused_request_that_a_new_one_replaces_must_leave_too() {
     assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
     let hint = run.doc["conflict"]["hint"].as_str().unwrap_or_default();
     assert!(!hint.contains("--remove"), "{hint}");
+}
+
+#[test]
+fn the_hint_names_only_the_old_requests_that_the_base_refuses() {
+    let world = world_with_two_refused_requests();
+    let requests = [
+        "--remove",
+        "old-a",
+        "--conda",
+        "old-b >=2",
+        "--conda",
+        "other",
+    ];
+    let run = world.plan("no", &requests);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let hint = run.doc["conflict"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("add `--remove conda:old-b` to the install"),
+        "{hint}"
+    );
+    activated(
+        &world,
+        "two",
+        &[&requests[..], &["--remove", "conda:old-b"]].concat(),
+    );
+}
+
+/// The old request has an exact version, which comes first between two requests of the install.
+#[test]
+fn a_hint_for_an_environment_names_the_request_of_the_install() {
+    let forge = [
+        pkg("one", "1.0").depends(&["part ==1.0"]),
+        pkg("two", "1.0").depends(&["part ==2.0"]),
+        pkg("part", "1.0"),
+        pkg("part", "2.0"),
+    ];
+    let world = World::new(&base(), &forge);
+    world.install("one", &["--conda", "one ==1.0"]);
+    let plan = world.plan("two", &["--conda", "two"]);
+    assert_eq!(plan.code, 3, "{}", plan.doc);
+    let hint = plan.doc["conflict"]["hint"].as_str().expect("hint");
+    assert!(hint.starts_with("`two` solves alone"), "{hint}");
+}
+
+/// `a-user` solves only with the build of the project, which leaves with the request `r-fork`. Only the
+/// request `old-c` must leave, and `plan` learns that `r-fork` can stay after it looked at `a-user`.
+#[test]
+fn the_hint_looks_again_at_a_request_after_another_one_can_stay() {
+    let base = |more: Vec<Pkg>| {
+        let mut base = r_base();
+        base.retain(|of| of.name != "lib");
+        base.push(for_our_r(pkg("r-fork", "1.0").depends(&["mark ==1.0"])));
+        base.push(pkg("mark", "1.0"));
+        base.extend(more);
+        base
+    };
+    let forge = [
+        pkg("a-user", "1.0").depends(&["r-fork", "mark >=2"]),
+        pkg("mark", "2.0"),
+        pkg("old-c", "1.0").depends(&["lib <2"]),
+        pkg("old-c", "2.0"),
+        pkg("tiny", "1.0"),
+    ];
+    let world = World::new(&base(vec![pkg("lib", "1.0")]), &forge);
+    write_recipes(&world, &[recipe("r-fork", "1.0", Some("cran"), &[], &[])]);
+    let same = ["--build", "--cran", "fork", "--conda", "a-user"];
+    let one = [&same[..], &["--conda", "old-c <2", "--conda", "tiny"]].concat();
+    world.install("one", &one);
+    let new = vec![pkg("lib", "2.0"), pkg("core", "1.0").depends(&["lib >=2"])];
+    world.set_base(&base(new), &[]);
+    world.withdraw("forge", &pkg("lib", "1.0"));
+    let two = [&same[..], &["--conda", "old-c >=2", "--remove", "tiny"]].concat();
+    let plan = world.plan("two", &two);
+    assert_eq!(plan.code, 3, "{}", plan.doc);
+    let hint = plan.doc["conflict"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("add `--remove conda:old-c` to the install"),
+        "{hint}"
+    );
+    passed(world.plan("three", &[&two[..], &["--remove", "conda:old-c"]].concat()));
+}
+
+/// Each step to a smaller hint is a solve, and a command line has no limit for its requests.
+#[test]
+fn a_long_hint_stops_to_shrink_and_stays_true() {
+    let names: Vec<String> = (10..22).map(|number| format!("ok-{number}")).collect();
+    let mut forge: Vec<Pkg> = names.iter().map(|name| pkg(name, "1.0")).collect();
+    forge.extend([
+        pkg("old", "1.0").depends(&["lib <2"]),
+        pkg("old", "2.0"),
+        pkg("tiny", "1.0"),
+    ]);
+    let world = World::new(&[pkg("lib", "1.0")], &forge);
+    let same: Vec<&str> = names.iter().flat_map(|of| ["--conda", of]).collect();
+    let one = [&same[..], &["--conda", "old <2", "--conda", "tiny"]].concat();
+    world.install("one", &one);
+    let new = [pkg("lib", "2.0"), pkg("core", "1.0").depends(&["lib >=2"])];
+    world.set_base(&new, &[]);
+    world.withdraw("forge", &pkg("lib", "1.0"));
+    let two = [&same[..], &["--conda", "old >=2", "--remove", "tiny"]].concat();
+    let plan = world.plan("two", &two);
+    assert_eq!(plan.code, 3, "{}", plan.doc);
+    let hint = plan.doc["conflict"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains(
+            "add `--remove conda:ok-20 --remove conda:ok-21 --remove conda:old` to the install"
+        ),
+        "{hint}"
+    );
 }
 
 #[test]
