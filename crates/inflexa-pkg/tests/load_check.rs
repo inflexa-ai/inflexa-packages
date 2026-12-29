@@ -165,6 +165,65 @@ printf '%s\t%s\t%s\n' "$mod" "${{NUMBA_CACHE_DIR:-}}" "${{NUMBA_CPU_NAME:-}}" > 
 
 #[cfg(unix)]
 #[test]
+fn scenario_each_process_writes_into_an_empty_working_directory_of_its_own() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let log_dir = tmp.path().join("logs");
+    fs::create_dir_all(&log_dir).expect("create log dir");
+
+    // `requests_cache.install_cache(".pybiomart")` of pybiomart makes such a file at its import.
+    let writes = format!(
+        r#"#!/bin/sh
+set -eu
+found="$(ls -A)"
+if [ -n "$found" ]; then
+  echo "the working directory has files of another process: $found" >&2
+  exit 1
+fi
+echo x > .cache.sqlite
+pwd -P > "$(mktemp "{}/cwd.XXXXXX")"
+"#,
+        log_dir.display()
+    );
+    let site_packages = prefix.join("lib/python3.12/site-packages");
+    write_file(&site_packages.join("alpha.py"), "");
+    write_file(&site_packages.join("beta.py"), "");
+    write_executable(&prefix.join("bin/python"), &writes);
+    for package in ["pkga", "pkgb"] {
+        let dir = prefix.join("lib/R/library").join(package);
+        write_file(&dir.join("DESCRIPTION"), "Package: x\n");
+        write_file(&dir.join("NAMESPACE"), "exportPattern('.')\n");
+    }
+    write_executable(
+        &prefix.join("bin/Rscript"),
+        &format!("{writes}cat > /dev/null\nprintf '\\nLOAD_CHECK_R_DONE\\t1\\n' >&2\n"),
+    );
+    write_prefix_record(&prefix, "tools", "1.0", "0", &["bin/one", "bin/two"]);
+    write_executable(&prefix.join("bin/one"), &writes);
+    write_executable(&prefix.join("bin/two"), &writes);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["load-check", "--prefix"])
+        .arg(&prefix)
+        .args(["--r-batch-size", "1"])
+        .output()
+        .expect("run load-check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_OK)), "{stderr}");
+
+    // The check of a program accepts its exit code 1, thus only the log shows that it wrote.
+    let working_dirs: BTreeSet<String> = fs::read_dir(&log_dir)
+        .expect("read log dir")
+        .map(|entry| fs::read_to_string(entry.expect("entry").path()).expect("read log"))
+        .collect();
+    assert_eq!(working_dirs.len(), 6, "{working_dirs:?}");
+    for dir in &working_dirs {
+        assert!(!Path::new(dir.trim_end()).exists(), "{dir} stays");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn scenario_broken_python_extension_and_bad_top_level_report_failures() {
     let bin = env!("CARGO_BIN_EXE_inflexa-pkg");
     let tmp = TempDir::new().expect("tempdir");
