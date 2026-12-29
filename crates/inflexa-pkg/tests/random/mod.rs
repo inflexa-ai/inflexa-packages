@@ -5,6 +5,7 @@
 //! A case has one seed. `INSTALL_CASES=<first>..<last>` runs other cases than the ones of CI.
 
 mod removals;
+mod withdrawn;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

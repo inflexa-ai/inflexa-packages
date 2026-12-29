@@ -42,7 +42,7 @@ use crate::solve::openblas::check_openblas;
 use crate::solve::pypi::{
     PypiSolveInput, PypiSolveOutput, conda_changes_require_pypi_resolve, solve_pypi,
 };
-pub(crate) use crate::solve::pypi::{build_target_environment, pypi_names};
+pub(crate) use crate::solve::pypi::{build_target_environment, pypi_names, python_providers};
 use crate::solve::replaced::CondaChanges;
 pub(crate) use crate::solve::result::nullable;
 pub use crate::solve::result::{
@@ -91,18 +91,16 @@ pub struct InstalledEnv {
     pub platform: Subdir,
     pub conda: Vec<RepoDataRecord>,
     pub pypi: Vec<PypiPackageData>,
+    /// Archives of the project that a removal lets go of, in the version of the base. They are
+    /// candidates without a preference.
+    pub released: Vec<RepoDataRecord>,
 }
 
 impl InstalledProject {
-    fn records(
-        &self,
-        environment: &str,
-        platform: Subdir,
-    ) -> (&[RepoDataRecord], &[PypiPackageData]) {
+    fn env(&self, environment: &str, platform: Subdir) -> Option<&InstalledEnv> {
         self.environments
             .iter()
             .find(|env| env.environment == environment && env.platform == platform)
-            .map_or((&[], &[]), |env| (&env.conda, &env.pypi))
     }
 }
 
@@ -287,8 +285,7 @@ impl ProjectSolver<'_> {
         for target in self.targets {
             let (base_conda, base_pypi) =
                 extract_env_records(self.base_lock, "default", target.data.subdir)?;
-            let (previous_conda, previous_pypi) =
-                self.installed.records(env_name, target.data.subdir);
+            let previous = self.installed.env(env_name, target.data.subdir);
             let private_channel = self.installed.private_channel.as_ref();
             let conda_input = CondaSolveInput {
                 environment: env_name,
@@ -300,7 +297,8 @@ impl ProjectSolver<'_> {
                 are_replaceable: self.installed.are_replaceable,
                 virtual_packages: &target.virtual_packages,
                 base_records: &base_conda,
-                previous_records: previous_conda,
+                previous_records: previous.map_or(&[], |env| &env.conda),
+                released_records: previous.map_or(&[], |env| &env.released),
                 requested: requested_conda,
                 explains: changes.is_some(),
                 may_drop,
@@ -369,7 +367,7 @@ impl ProjectSolver<'_> {
                     conda_requests: requested_conda,
                     base_conda: &base_conda,
                     base_packages: &base_pypi,
-                    previous_packages: previous_pypi,
+                    previous_packages: previous.map_or(&[], |env| &env.pypi),
                     has_base_python: python_minor(&conda_out.records)
                         .is_none_or(|minor| Some(minor) == python_minor(&base_conda)),
                     requested: requested_pypi,
@@ -428,7 +426,7 @@ impl ProjectSolver<'_> {
                     names.join(", ")
                 )));
             }
-            let (previous_conda, _) = self.installed.records("tools", target.data.subdir);
+            let previous = self.installed.env("tools", target.data.subdir);
             let conda_out = solve_conda(
                 self.gateway,
                 &CondaSolveInput {
@@ -441,7 +439,8 @@ impl ProjectSolver<'_> {
                     are_replaceable: false,
                     virtual_packages: &target.virtual_packages,
                     base_records: &base_conda,
-                    previous_records: previous_conda,
+                    previous_records: previous.map_or(&[], |env| &env.conda),
+                    released_records: previous.map_or(&[], |env| &env.released),
                     requested,
                     explains: changes.is_some(),
                     may_drop: true,
