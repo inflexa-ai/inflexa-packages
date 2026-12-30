@@ -839,7 +839,7 @@ A repair SHALL be `<package>=library:<rule>`, with a rule of the table of the ge
 - **THEN** `plan` exits `2` and names the repair
 
 ### Requirement: A project keeps its repairs
-`project.toml` of the new generation SHALL have `repairs`: the ones of the active generation, and the ones of this install. Each later `plan` SHALL give them to the generator. A repair that no recipe takes SHALL be no error when it comes from the active generation. `lock` SHALL remove each repair whose package the lock of the new generation does not have, also when no request named the package. Thus a project keeps no repair of a package that only a `host` needs. `planned` and `activated` SHALL name each repair that a recipe of the install took.
+`project.toml` of the new generation SHALL have `repairs`: the ones of the active generation, and the ones of this install. Each later `plan` SHALL give them to the generator. A repair that no recipe takes SHALL be no error when it comes from the active generation. `lock` SHALL remove each repair whose package the lock of the new generation does not have, also when no request named the package. Thus a project keeps no repair of a package that only a `host` needs. `planned` and `activated` SHALL name each repair that a recipe of the install took, also the ones that the generator finds in a `NAMESPACE`. The project, the result of a failed `build`, and its message SHALL not have those: the generator finds them again in each run. When `--repair` gives the same package, the project SHALL keep this repair.
 
 #### Scenario: A second install of the package
 - **WHEN** an install repaired a package, and a later install builds the package again
@@ -860,6 +860,10 @@ A repair SHALL be `<package>=library:<rule>`, with a rule of the table of the ge
 #### Scenario: A stored repair has no effect any more
 - **WHEN** the active generation has a repair with a rule that the table does not have, or for a package that a channel has now
 - **THEN** the install succeeds without it
+
+#### Scenario: A package that NAMESPACE adds
+- **WHEN** the generator adds `r-extra` to `r-demo` because of its `NAMESPACE`, the first build of `r-demo` misses a library, and the second one succeeds
+- **THEN** `planned` and `activated` name `r-demo=package:r-extra` and the repair of the library, and `project.toml` keeps only the repair of the library
 
 ### Requirement: A package comes back also when no channel gives its archive
 When a channel does not list one archive of a package any more, and the base or the active generation has it, an install SHALL give the same generation as before, when the channel still lists another archive of the package that the requests permit. When it lists none, the next channel that has one SHALL count, as in a new project. A package of the base SHALL also come back when a channel with a higher priority has another version of it. In a named environment, a package that the project built for `default` SHALL still come before the one of the base, also when its request leaves. When the project had another version of a package, the version of the base SHALL come back, and its build can be another one of the same version. After the removals of an install, only the archives of the base and of the packages that stay SHALL count, as after an install with only the removals.
