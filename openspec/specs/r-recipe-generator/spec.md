@@ -378,7 +378,7 @@ conda-forge and bioconda keep the recipe of each package in `info/recipe/` of th
 
 #### Scenario: arrow takes no other C++ library
 - **WHEN** the published recipe of `arrow` builds the Apache source tree and has `libarrow {{ version }}` in `host`
-- **THEN** the recipe has `libarrow 26.0.1.*` in `host`, and its script is `export LIBARROW_BUILD="false"`, `export LIBARROW_BINARY="false"`, and then `R CMD INSTALL --build .`
+- **THEN** the recipe has `libarrow 26.0.1.*` in `host`, and its script is `export LIBARROW_BUILD="false"`, `export LIBARROW_BINARY="false"`, and then `R CMD INSTALL .`
 
 #### Scenario: The variables of an override reach a published script
 - **WHEN** the published source of `arrow` is its R source archive, thus its `build.sh` applies
@@ -386,7 +386,7 @@ conda-forge and bioconda keep the recipe of each package in `info/recipe/` of th
 
 #### Scenario: A noarch package takes no published recipe
 - **WHEN** the row of a package without compiled code has a `published` archive
-- **THEN** the generator does not read the published archive, and the recipe has `R CMD INSTALL --build .` as its script
+- **THEN** the generator does not read the published archive, and the recipe has `R CMD INSTALL .` as its script
 
 #### Scenario: A package without a published recipe uses the rules
 - **WHEN** `published` of a compiled package is `null`
@@ -440,7 +440,7 @@ The script, its files, and the patches name paths from the root of the package d
 
 #### Scenario: Another source tree gives only the requirements
 - **WHEN** the published source of `arrow` is `https://www.apache.org/dyn/closer.lua/arrow/apache-arrow-26.0.1.tar.gz`, the archive of another R package, or `src/contrib/any_native.tar.gz` for the package `any`, the published recipe has a `build.script`, or our source is a git commit
-- **THEN** the recipe has the published requirements, `R CMD INSTALL --build .` as its script, no patch, and no copied file, and the report names the package
+- **THEN** the recipe has the published requirements, `R CMD INSTALL .` as its script, no patch, and no copied file, and the report names the package
 
 #### Scenario: A patch that does not apply to the same version fails the run
 - **WHEN** the published version is our version and a patch does not apply
@@ -662,3 +662,14 @@ Each package with a recipe SHALL have `license` in the report of `generate --jso
 #### Scenario: An unknown text and a file that the field does not name
 - **WHEN** a `DESCRIPTION` has `License: Free for academic use`, and the source has a `LICENSE`
 - **THEN** `files` has this file
+
+### Requirement: The generator writes a script that makes no tarball of R
+Each script that the generator writes SHALL install the package with `R CMD INSTALL .`, for a run for a user and for the catalog. It SHALL not have `--build`, because `rattler-build` makes the archive from the installed files and no step reads the tarball of R. A script that the recipe takes from a published recipe SHALL stay as it is, also with `--build`.
+
+#### Scenario: A package in a subfolder
+- **WHEN** a run gets `--github owner/repo/pkg`
+- **THEN** the script of the recipe is `cd pkg && R CMD INSTALL .`
+
+#### Scenario: A package with a published script
+- **WHEN** a compiled package takes the `build.sh` of its published recipe, and this file has `R CMD INSTALL --build .`
+- **THEN** the recipe has `script: {file: build.sh}`, and the text of `build.sh` does not change
