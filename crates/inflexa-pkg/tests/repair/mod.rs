@@ -352,6 +352,98 @@ fn scenario_a_package_of_namespace_is_no_repair_of_the_project() {
     assert_eq!(stored, json!([LZMA, OF_NAMESPACE]));
 }
 
+/// `r-demo` imports a name that `r-dep` 1.1.0 lost, and `r-user` needs `r-demo`. `forge` has the packages
+/// of `published`.
+fn lost(older: Value, published: &[Pkg]) -> World {
+    let world = self::world();
+    world.builds(
+        &[
+            ("r-user", "1.0", "arch", json!("cran")),
+            ("r-demo", "1.0", "arch", Value::Null),
+            ("r-dep", "1.0.5", "arch", Value::Null),
+        ],
+        &[
+            pkg("r-user", "1.0").arch().depends(&["r-demo", "r-dep"]),
+            pkg("r-demo", "1.0").arch().depends(&["r-dep <=1.0.5"]),
+            pkg("r-dep", "1.0.5").arch(),
+        ],
+    );
+    let mut report: Value = serde_json::from_str(&world.text("report.json")).expect("report");
+    report["lost_names"] = json!([{
+        "package": "r-demo", "dependency": "r-dep", "newest": "1.1.0", "older": older, "names": "%>%",
+    }]);
+    write_file(&world.path("report.json"), report.to_string());
+    for package in published {
+        world.publish("forge", package);
+    }
+    world
+}
+
+/// Also when a channel has the package that misses the name, because the install builds the older
+/// version of the dependency.
+#[test]
+fn scenario_a_dependency_lost_a_function() {
+    const LOST: &str =
+        "`r-demo` imports %>%, which `r-dep` 1.1.0 does not export, thus the install takes 1.0.5";
+    let demo = for_our_r(pkg("r-demo", "1.0").arch().depends(&["r-dep"]));
+    for (published, builds) in [
+        (vec![], vec!["r-dep", "r-demo", "r-user"]),
+        (vec![demo], vec!["r-dep", "r-user"]),
+    ] {
+        let world = lost(json!("1.0.5"), &published);
+        let plan = passed(world.plan("one", &["--cran", "user"]));
+        let built = plan.doc["builds"].as_array().expect("builds");
+        assert!(built.iter().map(|of| &of["name"]).eq(&builds), "{built:?}");
+        assert_eq!(plan.doc["lost_names"][0]["older"], "1.0.5");
+        let line = format!("  {LOST}\n");
+        assert!(plan.stderr.contains(&line), "{}", plan.stderr);
+        passed(world.build("one"));
+        passed(world.lock("one"));
+        passed(world.check("one"));
+        let active = passed(world.activate("one"));
+        assert_eq!(active.doc["lost_names"], plan.doc["lost_names"]);
+        let line = format!("{LOST}\n");
+        assert!(active.stderr.contains(&line), "{}", active.stderr);
+    }
+}
+
+#[test]
+fn the_text_of_a_lost_name_has_the_version_of_the_install() {
+    let dep = |version: &str| for_our_r(pkg("r-dep", version).arch());
+    let demo = for_our_r(pkg("r-demo", "1.0").arch().depends(&["r-dep"]));
+    let user = for_our_r(pkg("r-user", "1.0").arch().depends(&["r-demo", "r-dep"]));
+    for (request, older, published, expected) in [
+        // The bound of the recipe also permits the version of the request.
+        (
+            "r-dep ==1.0.4",
+            json!("1.0.5"),
+            vec![dep("1.0.4")],
+            Some(json!("1.0.4")),
+        ),
+        (
+            "r-dep ==1.0.4",
+            Value::Null,
+            vec![dep("1.0.4")],
+            Some(Value::Null),
+        ),
+        // The install builds only the dependency.
+        ("r-demo", Value::Null, vec![demo.clone()], Some(Value::Null)),
+        // The install builds none of the two.
+        (
+            "r-dep",
+            json!("1.0.5"),
+            vec![dep("1.0.5"), demo, user],
+            None,
+        ),
+    ] {
+        let world = lost(older, &published);
+        let plan = passed(world.plan("one", &["--cran", "user", "--conda", request]));
+        let lost = plan.doc["lost_names"].as_array().expect("lost_names");
+        let found = lost.first().map(|of| of["older"].clone());
+        assert_eq!(found, expected, "{request}: {}", plan.doc);
+    }
+}
+
 #[test]
 fn scenario_an_old_file_of_a_published_recipe() {
     let world = world();

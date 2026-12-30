@@ -1,7 +1,8 @@
-//! The imports in the `NAMESPACE` of an R package. The file is R code of a stranger: this module
-//! reads its text, and it evaluates nothing.
+//! The imports and the exports in the `NAMESPACE` of an R package. The file is R code of a stranger:
+//! this module reads its text, and it evaluates nothing.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::iter::Peekable;
 use std::sync::LazyLock;
 
@@ -11,8 +12,10 @@ use regex::{Matches, Regex};
 /// The blocks in blocks, and the brackets in brackets. A file of a stranger must
 /// fill neither the stack nor the memory.
 const MAX_DEPTH: usize = 50;
-/// No package of CRAN and Bioconductor has a name of more than 50 bytes (2026-12-30).
+/// Of 828 real files, no name has more than 73 bytes, and no file has more than 547 exports
+/// (2026-12-30).
 const MAX_NAME_BYTES: usize = 100;
+const MAX_NAMES: usize = 10_000;
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -21,22 +24,94 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("the pattern is valid")
 });
 
-/// The packages that each R imports from, whatever its version and its platform: an import below
-/// `if` is not one of them. Empty for a text that this module cannot read.
-pub(crate) fn imports(text: &str) -> BTreeSet<&str> {
-    let mut reader = Reader {
-        tokens: TOKEN.find_iter(text).peekable(),
-        imports: BTreeSet::new(),
-    };
-    match reader.statements(true, 0) {
-        Some(None) => reader.imports,
-        Some(Some(_)) | None => BTreeSet::new(),
+/// The default is the one of a package that has no file, or a text that is not a `NAMESPACE`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Namespace {
+    /// The packages that each R imports from, whatever its version and its platform, with the names
+    /// that `importFrom` takes. An import below `if` is not one of them.
+    pub(crate) imports: BTreeMap<String, BTreeSet<String>>,
+    /// Whether each R that reads the file has the export, thus not below `if`. A class is no name that
+    /// `importFrom` can take.
+    exports: BTreeMap<String, bool>,
+    /// `exports` has each name that it can export.
+    is_complete: bool,
+}
+
+impl Namespace {
+    pub(crate) fn of(text: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(text);
+        let mut reader = Reader {
+            tokens: TOKEN.find_iter(&text).peekable(),
+            arguments: 0,
+            namespace: Self {
+                // Else the text has a name that is not the one of the file.
+                is_complete: matches!(text, Cow::Borrowed(_)),
+                ..Self::default()
+            },
+        };
+        match reader.statements(true, 0) {
+            Some(None) => reader.namespace,
+            Some(Some(_)) | None => Self::default(),
+        }
+    }
+
+    /// `None` for a directive that R does not know.
+    fn take(
+        &mut self,
+        directive: &str,
+        arguments: &[Option<&str>],
+        is_certain: bool,
+    ) -> Option<()> {
+        let count = match directive {
+            "import" => usize::MAX,
+            "importFrom" | "importClassFrom" | "importClassesFrom" | "importMethodsFrom" => 1,
+            "export" | "exportMethods" | "exportClass" | "exportClasses" => {
+                self.is_complete &= !arguments.contains(&None);
+                let is_name = is_certain && ["export", "exportMethods"].contains(&directive);
+                for name in arguments.iter().flatten() {
+                    *self.exports.entry(name.to_string()).or_default() |= is_name;
+                }
+                return Some(());
+            }
+            "exportPattern" | "exportClassPattern" => {
+                self.is_complete = false;
+                return Some(());
+            }
+            "useDynLib" | "S3method" => return Some(()),
+            // R stops at each other directive, but only when it takes the branch.
+            _ if is_certain => return None,
+            _ => return Some(()),
+        };
+        if !is_certain {
+            return Some(());
+        }
+        let packages = arguments.iter().take(count).flatten();
+        for package in packages.filter(|name| is_valid_r_name(name)) {
+            let names = self.imports.entry(package.to_string()).or_default();
+            if directive == "importFrom" {
+                names.extend(arguments[1..].iter().flatten().map(ToString::to_string));
+            }
+        }
+        Some(())
+    }
+
+    /// Whether it certainly exports each of `names`.
+    pub(crate) fn exports_all<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> bool {
+        let mut names = names.into_iter();
+        names.all(|name| self.exports.get(name) == Some(&true))
+    }
+
+    /// Whether it certainly does not export `name`.
+    pub(crate) fn lacks(&self, name: &str) -> bool {
+        self.is_complete && !self.exports.contains_key(name)
     }
 }
 
 struct Reader<'a> {
     tokens: Peekable<Matches<'static, 'a>>,
-    imports: BTreeSet<&'a str>,
+    /// The ones that it read.
+    arguments: usize,
+    namespace: Namespace,
 }
 
 /// Each method gives `None` for a text that is not a `NAMESPACE`.
@@ -97,20 +172,7 @@ impl<'a> Reader<'a> {
                     return self.statement(right, is_certain, depth + 1);
                 }
                 let arguments = self.arguments()?;
-                let count = match directive {
-                    "import" => usize::MAX,
-                    "importFrom" | "importClassFrom" | "importClassesFrom"
-                    | "importMethodsFrom" => 1,
-                    "export" | "exportPattern" | "exportClass" | "exportClasses"
-                    | "exportClassPattern" | "exportMethods" | "useDynLib" | "S3method" => 0,
-                    // R stops at each other directive, but only when it takes the branch.
-                    _ if is_certain => return None,
-                    _ => 0,
-                };
-                if is_certain {
-                    self.imports.extend(arguments.iter().take(count).flatten());
-                }
-                Some(())
+                self.namespace.take(directive, &arguments, is_certain)
             }
         }
     }
@@ -125,6 +187,10 @@ impl<'a> Reader<'a> {
         let mut argument: Vec<&'a str> = Vec::new();
         let mut closers: Vec<&str> = Vec::new();
         loop {
+            // A run keeps the names of each package.
+            if self.arguments == MAX_NAMES {
+                return None;
+            }
             let token = self.next()?;
             match token {
                 // A string that has no end.
@@ -132,12 +198,18 @@ impl<'a> Reader<'a> {
                 "(" => closers.push(")"),
                 "{" => closers.push("}"),
                 "[" => closers.push("]"),
+                // `export()` has no argument.
+                ")" if closers.is_empty() && arguments.is_empty() && argument.is_empty() => {
+                    return Some(arguments);
+                }
                 ")" if closers.is_empty() => {
+                    self.arguments += 1;
                     arguments.push(name_of(&argument));
                     return Some(arguments);
                 }
                 ")" | "}" | "]" if closers.pop() != Some(token) => return None,
                 "," if closers.is_empty() => {
+                    self.arguments += 1;
                     arguments.push(name_of(&argument));
                     argument.clear();
                     continue;
@@ -161,7 +233,7 @@ fn name_of<'a>(argument: &[&'a str]) -> Option<&'a str> {
         return None;
     };
     let name = token.trim_matches(['"', '\'', '`']);
-    (name.len() <= MAX_NAME_BYTES && is_valid_r_name(name)).then_some(name)
+    (name.len() <= MAX_NAME_BYTES && !name.contains('\\')).then_some(name)
 }
 
 #[cfg(test)]
@@ -246,8 +318,8 @@ mod tests {
             (&in_one_another(MAX_DEPTH)[2], vec!["a1"]),
             ("", vec![]),
         ] {
-            let packages: BTreeSet<&str> = packages.into_iter().collect();
-            assert_eq!(imports(text), packages, "{text}");
+            let imports = Namespace::of(text.as_bytes()).imports;
+            assert!(imports.keys().eq(packages), "{text}: {imports:?}");
         }
     }
 
@@ -275,12 +347,102 @@ mod tests {
             &branches,
             &"{".repeat(1 << 20),
         ] {
+            let start = &text[..text.len().min(80)];
             assert_eq!(
-                imports(text),
-                BTreeSet::new(),
+                Namespace::of(text.as_bytes()),
+                Namespace::default(),
+                "{start}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_absent_only_when_no_export_can_have_it() {
+        let exports = |count: usize| {
+            let names: Vec<String> = (0..count).map(|of| format!("b{of}")).collect();
+            format!("export({})", names.join(", "))
+        };
+        for (text, is_absent) in [
+            (exports(MAX_NAMES).as_str(), true),
+            (&exports(MAX_NAMES + 1), false),
+            (&format!("export({})", "b".repeat(101)), false),
+            ("export(b)", true),
+            ("export()\nexport(b)", true),
+            ("export(b, \"a.b\")\nS3method(a, b)\nimportFrom(b, a)", true),
+            ("# export(a)\nuseDynLib(a)", true),
+            ("export(a)", false),
+            ("export(b, \"a\")", false),
+            ("export(`a`)", false),
+            ("if (x) export(a)", false),
+            ("if (x) export(b) else { export(a) }", false),
+            ("exportMethods(a)", false),
+            ("exportClasses(a)", false),
+            ("exportClass(a)", false),
+            ("exportPattern(\"^b\")", false),
+            ("if (x) exportPattern(\"^b\")", false),
+            ("exportClassPattern(\"^b\")", false),
+            ("export(paste0(\"\", \"a\"))", false),
+            ("export(a = b)", false),
+            ("export(b, )", false),
+            ("export(\"\\x61\")", false),
+            ("export(b", false),
+        ] {
+            assert_eq!(
+                Namespace::of(text.as_bytes()).lacks("a"),
+                is_absent,
                 "{}",
                 &text[..text.len().min(80)]
             );
         }
+        assert!(!Namespace::of(b"export(\xe0)").lacks("a"));
+    }
+
+    #[test]
+    fn a_name_is_there_only_when_each_r_exports_it() {
+        for (text, is_there) in [
+            ("export(a)", true),
+            ("exportMethods(\"a\")", true),
+            ("if (x) export(a)\nexport(a)\nif (y) export(a)", true),
+            ("export(a)\nexportClasses(a)\nexportPattern(\"b\")", true),
+            ("if (x) export(a)", false),
+            ("exportClasses(a)", false),
+            ("exportClass(a)", false),
+            ("exportPattern(\"a\")", false),
+            ("import(a)", false),
+        ] {
+            let namespace = Namespace::of(text.as_bytes());
+            assert_eq!(
+                namespace.exports_all([&"a".to_string()]),
+                is_there,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_keeps_the_names_of_no_large_file() {
+        for (start, count) in [
+            ("importFrom(a1", MAX_NAMES - 1),
+            ("import(a1", MAX_NAMES - 1),
+        ] {
+            for (count, is_kept) in [(count, true), (count + 1, false)] {
+                let names: String = (0..count).map(|of| format!(", b{of}")).collect();
+                let namespace = Namespace::of(format!("{start}{names})").as_bytes());
+                assert_eq!(
+                    namespace.imports.contains_key("a1"),
+                    is_kept,
+                    "{start}, {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_import_has_the_names_that_it_takes() {
+        let text = "importFrom(rvest, \"%>%\", html, new = old)\nimportFrom(rvest, `b`)\nimport(x1)\nimportClassesFrom(y1, C)\nif (x) importFrom(rvest, gone)";
+        let imports = Namespace::of(text.as_bytes()).imports;
+        let names = |package: &str| imports[package].iter().map(String::as_str);
+        assert!(names("rvest").eq(["%>%", "b", "html"]), "{imports:?}");
+        assert_eq!(names("x1").count() + names("y1").count(), 0, "{imports:?}");
     }
 }

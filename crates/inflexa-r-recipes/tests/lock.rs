@@ -24,12 +24,13 @@ struct World {
     dir: tempfile::TempDir,
 }
 
-fn archive(name: &str, version: &str, fields: &str, compiled: bool) -> Vec<u8> {
+const C_FILE: (&str, &str) = ("src/x.c", "int x(void) { return 0; }\n");
+
+fn archive(name: &str, version: &str, fields: &str, files: &[(&str, &str)]) -> Vec<u8> {
     let description = format!(
         "Package: {name}\nTitle: T\nVersion: {version}\nDescription: D.\nLicense: MIT\n{fields}"
     );
-    let source: &[(&str, &str)] = &[("src/x.c", "int x(void) { return 0; }\n")];
-    common::tarball_gz(name, &description, if compiled { source } else { &[] })
+    common::tarball_gz(name, &description, files)
 }
 
 impl World {
@@ -44,7 +45,7 @@ impl World {
     /// Release `name version` in `repository`. The version before it moves to
     /// the archive folder.
     fn release(&mut self, repository: &'static str, name: &str, version: &str, fields: &str) {
-        self.release_as(repository, name, version, fields, false);
+        self.release_as(repository, name, version, fields, &[]);
     }
 
     fn release_as(
@@ -53,10 +54,10 @@ impl World {
         name: &str,
         version: &str,
         fields: &str,
-        compiled: bool,
+        files: &[(&str, &str)],
     ) {
         self.archive(repository, name);
-        let bytes = archive(name, version, fields, compiled);
+        let bytes = archive(name, version, fields, files);
         let record = format!(
             "Package: {name}\nVersion: {version}\nLicense: MIT\n{fields}MD5sum: {}\n\n",
             common::md5_hex(&bytes)
@@ -68,6 +69,24 @@ impl World {
         self.records
             .insert((repository, name.to_string()), (file, record));
         self.write_indexes();
+    }
+
+    /// `release` with the text of a `NAMESPACE`. An empty text gives no file.
+    fn release_with(
+        &mut self,
+        repository: &'static str,
+        name: &str,
+        version: &str,
+        fields: &str,
+        namespace: &str,
+    ) {
+        let files = [("NAMESPACE", namespace)];
+        let files = if namespace.is_empty() {
+            &[][..]
+        } else {
+            &files[..]
+        };
+        self.release_as(repository, name, version, fields, files);
     }
 
     /// Take `name` out of the index and move its archive.
@@ -290,8 +309,8 @@ async fn a_source_that_moved_comes_from_the_archive() {
 #[tokio::test]
 async fn different_bytes_stop_the_run() {
     let mut world = locked_world().await;
-    let good = archive("dep", "1.0", "", false);
-    let other = archive("dep", "1.0", "URL: https://example.test\n", false);
+    let good = archive("dep", "1.0", "", &[]);
+    let other = archive("dep", "1.0", "URL: https://example.test\n", &[]);
     world
         .fake
         .documents
@@ -508,7 +527,7 @@ async fn a_new_bioconductor_release_makes_its_rows_again() {
     let mut world = locked_world().await;
     let before = world.lock_text();
     world.release(CRAN, "dep", "2.0", "");
-    let bytes = archive("bdep", "5.0", "", false);
+    let bytes = archive("bdep", "5.0", "", &[]);
     let index = format!(
         "Package: bdep\nVersion: 5.0\nLicense: MIT\nMD5sum: {}\n",
         common::md5_hex(&bytes)
@@ -801,7 +820,13 @@ async fn a_user_install_keeps_the_locked_versions() {
     world.release(CRAN, "dep", "2.0", "Imports: extra\n");
     world.release(CRAN, "extra", "1.0", "");
     world.release(CRAN, "helper", "1.0", "");
-    world.release_as(CRAN, "mine", "1.0", "Imports: dep, bdep, helper\n", true);
+    world.release_as(
+        CRAN,
+        "mine",
+        "1.0",
+        "Imports: dep, bdep, helper\n",
+        &[C_FILE],
+    );
     let mine = GenerateRequest {
         cran_roots: vec!["mine".to_string()],
         ..world.ad_hoc("mine")
@@ -1355,6 +1380,544 @@ async fn the_catalog_reads_no_namespace() {
     world.generate("out").await.expect("generates");
 }
 
+/// Release each version of `name` with its fields and its `NAMESPACE`. The last one is current, and the
+/// CRAN archive has the others.
+fn release_all(world: &mut World, name: &str, versions: &[(&str, &str, &str)]) {
+    let mut listing = String::new();
+    for (index, (version, fields, namespace)) in versions.iter().enumerate() {
+        world.release_with(CRAN, name, version, fields, namespace);
+        if index + 1 < versions.len() {
+            listing.push_str(&format!("<a href=\"{name}_{version}.tar.gz\">x</a>\n"));
+        }
+    }
+    let folder = format!("{CRAN}/Archive/{name}/");
+    world.fake.documents.insert(folder, listing.into_bytes());
+}
+
+/// `importer` 1.0, whose `NAMESPACE` is `imports`, and the versions of `dep` with their `NAMESPACE`, the
+/// last one current. A version with no text has no `NAMESPACE`.
+fn lost_world(imports: &str, versions: &[(&str, &str)], fields: &str) -> World {
+    let mut world = World::new();
+    let versions: Vec<(&str, &str, &str)> = versions
+        .iter()
+        .map(|(version, namespace)| (*version, "", *namespace))
+        .collect();
+    release_all(&mut world, "dep", &versions);
+    let fields = format!("Imports: dep\n{fields}");
+    world.release_with(BIOC, "importer", "1.0", &fields, imports);
+    world
+}
+
+async fn install_importer(world: &World, cran: &[&str]) -> GenerateReport {
+    let request = GenerateRequest {
+        lock_path: None,
+        cran_roots: cran.iter().map(ToString::to_string).collect(),
+        bioc_roots: vec!["importer".to_string()],
+        ..world.ad_hoc("out")
+    };
+    world.request(request).await.expect("generates")
+}
+
+fn package_of(report: &GenerateReport, name: &str) -> serde_json::Value {
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    let packages = json["packages"].as_array().expect("packages");
+    let package = packages.iter().find(|of| of["name"] == name);
+    package.expect(name).clone()
+}
+
+/// The texts about the names that `package` misses.
+fn lost_of(report: &GenerateReport, package: &str) -> Vec<String> {
+    let lost = report.lost_names.iter();
+    let lost = lost.filter(|lost| lost.package == package);
+    lost.map(ToString::to_string).collect()
+}
+
+/// Spec: "The newest version of a dependency lost a function".
+#[tokio::test]
+async fn a_dependency_that_lost_a_name_gets_its_newest_version_that_has_it() {
+    let world = lost_world(
+        "importFrom(dep, \"%>%\", kept)\nimportFrom(dep, kept)\n",
+        &[
+            ("0.9", "export(\"%>%\", kept)\n"),
+            ("1.0-5", "export(\"%>%\")\nexport(kept)\n"),
+            ("1.0-6", "export(kept)\n"),
+            ("1.1.0", "export(kept)\n"),
+        ],
+        "",
+    );
+    let report = install_importer(&world, &[]).await;
+    assert_eq!(package_of(&report, "r-dep")["version"], "1.0_5");
+    let lost = "`r-importer` imports %>%, which `r-dep` 1.1.0 does not export, thus the install takes 1.0_5";
+    assert!(
+        report.to_string().contains(&format!("note {lost}\n")),
+        "{report}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    assert_eq!(
+        json["lost_names"],
+        serde_json::json!([{
+            "package": "r-importer", "dependency": "r-dep", "newest": "1.1.0", "older": "1.0_5",
+            "names": "%>%",
+        }])
+    );
+    assert!(!json["report"].to_string().contains("does not export"));
+    let importer = package_of(&report, "r-importer");
+    assert_eq!(importer["repairs"], serde_json::json!([]));
+    for part in ["host", "run"] {
+        let needs = importer["requirements"][part].as_array().expect("a list");
+        assert!(needs.contains(&"r-dep <=1.0_5".into()), "{part}: {needs:?}");
+        assert!(!needs.contains(&"r-dep".into()), "{part}: {needs:?}");
+    }
+    let recipes = world.recipes("out");
+    assert!(recipes["r-dep"].contains("/Archive/dep/dep_1.0-5.tar.gz"));
+    assert_eq!(report.archives, ["dep -> dep_1.0-5.tar.gz"]);
+    assert!(!world.requested("dep_0.9"), "{:?}", world.fake.requests());
+}
+
+const LOST: &str = "`r-importer` imports gone, which `r-dep` 2.0 does not export";
+
+/// Spec: "It is not certain that a name is absent".
+#[tokio::test]
+async fn a_name_that_can_be_there_changes_nothing() {
+    let too_large = format!("export(b){}", " ".repeat(4 * 1024 * 1024));
+    for (imports, newest) in [
+        ("importFrom(dep, gone)", "exportPattern(\"^b\")"),
+        ("importFrom(dep, gone)", "if (x) export(gone)"),
+        ("importFrom(dep, gone)", ""),
+        ("importFrom(dep, gone)", "export(b"),
+        ("importFrom(dep, gone)", &too_large),
+        ("if (x) importFrom(dep, gone)", "export(b)"),
+        ("import(dep)", "export(b)"),
+        ("importClassesFrom(dep, gone)", "export(b)"),
+    ] {
+        let versions = [("1.0", "export(gone)"), ("2.0", newest)];
+        let world = lost_world(imports, &versions, "");
+        let report = install_importer(&world, &[]).await;
+        let case = format!("{imports}, {}", &newest[..newest.len().min(80)]);
+        assert_eq!(package_of(&report, "r-dep")["version"], "2.0", "{case}");
+        assert_eq!(report.lost_names, [], "{case}");
+        assert!(!world.requested("/Archive/dep/"), "{case}");
+    }
+}
+
+/// Spec: "No older version has the name". The last field is the one of `importer`.
+#[tokio::test]
+async fn an_older_version_needs_two_proofs() {
+    for (imports, version, older, fields) in [
+        ("importFrom(dep, gone)", "1.0", "export(b)", ""),
+        ("importFrom(dep, gone)", "1.0", "exportPattern(\".\")", ""),
+        ("importFrom(dep, gone)", "1.0", "if (x) export(gone)", ""),
+        ("importFrom(dep, gone)", "1.0", "exportClasses(gone)", ""),
+        ("importFrom(dep, gone, b)", "1.0", "export(gone)", ""),
+        (
+            "importFrom(dep, gone)",
+            "1.0",
+            "export(gone)",
+            "Depends: dep (>= 2.0)\n",
+        ),
+        // The archive of CRAN can have a version that is newer than the current one, or equal to it.
+        ("importFrom(dep, gone)", "3.0", "export(gone)", ""),
+        ("importFrom(dep, gone)", "2-0", "export(gone)", ""),
+    ] {
+        let versions = [(version, older), ("2.0", "export(b)")];
+        let world = lost_world(imports, &versions, fields);
+        let report = install_importer(&world, &[]).await;
+        let case = format!("{imports}, {version}, {older}");
+        assert_eq!(package_of(&report, "r-dep")["version"], "2.0", "{case}");
+        assert_eq!(lost_of(&report, "r-importer"), [LOST], "{case}");
+        let importer = package_of(&report, "r-importer");
+        let run = importer["requirements"]["run"].as_array().expect("a list");
+        assert!(!run[1].to_string().contains('<'), "{case}: {run:?}");
+    }
+}
+
+/// Spec: "A damaged archive is no older version".
+#[tokio::test]
+async fn a_damaged_archive_is_no_older_version() {
+    let versions = [
+        ("1.0", "export(gone)"),
+        ("1.5", "export(gone)"),
+        ("2.0", "export(b)"),
+    ];
+    let mut world = lost_world("importFrom(dep, gone)", &versions, "");
+    let archive = |version: &str| format!("{CRAN}/Archive/dep/dep_{version}.tar.gz");
+    let documents = &mut world.fake.documents;
+    for damaged in [documents[&archive("1.0")].clone(), b"no archive".to_vec()] {
+        world.fake.documents.insert(archive("1.5"), damaged);
+        let report = install_importer(&world, &[]).await;
+        assert_eq!(report.archives, ["dep -> dep_1.0.tar.gz"]);
+    }
+}
+
+/// Spec: "The older version cannot be in the run". Without it, the run is as before.
+#[tokio::test]
+async fn an_older_version_never_fails_the_run() {
+    for older in ["Imports: nowhere\n", "Imports: held (< 1.0)\n"] {
+        let mut world = World::new();
+        world.release(CRAN, "held", "1.0", "");
+        world.release(CRAN, "strict", "1.0", "Imports: held (>= 1.0)\n");
+        world.sources(&["strict"], &[], "");
+        world.lock().await.expect("locks");
+        release_all(
+            &mut world,
+            "dep",
+            &[("1.0", older, "export(gone)"), ("2.0", "", "export(b)")],
+        );
+        let imports = "importFrom(dep, gone)";
+        world.release_with(BIOC, "importer", "1.0", "Imports: dep, strict\n", imports);
+        let request = GenerateRequest {
+            bioc_roots: vec!["importer".to_string()],
+            ..world.ad_hoc("out")
+        };
+        let report = world.request(request).await.expect("generates");
+        assert_eq!(package_of(&report, "r-dep")["version"], "2.0", "{older}");
+        assert_eq!(lost_of(&report, "r-importer"), [LOST], "{older}");
+    }
+}
+
+/// Spec: "An older version changes the packages of the run". The older `dep` needs `helper`, or needs
+/// it no more, and `helper` imports a name of `bee`.
+#[tokio::test]
+async fn each_round_compares_the_names_again() {
+    const OF_BEE: &str = "imports x, which `r-bee` 2.0 does not export";
+    let takes = |package: &str| format!("`{package}` {OF_BEE}, thus the install takes 1.0");
+    let helped = "Imports: helper\n";
+    for (older, newest, of_importer, of_bee, version, lost) in [
+        // Only the newest `dep` needs the older `bee`.
+        ("", helped, "", "export(x)", "2.0", vec![]),
+        // The older `dep` brings one more package that needs it.
+        (
+            helped,
+            "",
+            "importFrom(bee, x)",
+            "export(x)",
+            "1.0",
+            vec![takes("r-helper"), takes("r-importer")],
+        ),
+        // The package that it brings needs a name that the older `bee` does not have.
+        (
+            helped,
+            "",
+            "importFrom(bee, w)",
+            "export(w)",
+            "2.0",
+            vec![
+                format!("`r-helper` {OF_BEE}"),
+                "`r-importer` imports w, which `r-bee` 2.0 does not export".to_string(),
+            ],
+        ),
+    ] {
+        let mut world = World::new();
+        let dep = [("1.0", older, "export(gone)"), ("2.0", newest, "export(b)")];
+        release_all(&mut world, "dep", &dep);
+        let bee = [("1.0", "", of_bee), ("2.0", "", "export(y)")];
+        release_all(&mut world, "bee", &bee);
+        world.release_with(
+            CRAN,
+            "helper",
+            "1.0",
+            "Imports: bee\n",
+            "importFrom(bee, x)",
+        );
+        let imports = format!("importFrom(dep, gone)\n{of_importer}");
+        world.release_with(BIOC, "importer", "1.0", "Imports: dep, bee\n", &imports);
+        let report = install_importer(&world, &[]).await;
+        let case = format!("{older:?}, {of_importer}, {of_bee}");
+        assert_eq!(package_of(&report, "r-dep")["version"], "1.0", "{case}");
+        assert_eq!(package_of(&report, "r-bee")["version"], version, "{case}");
+        let of_bee = report
+            .lost_names
+            .iter()
+            .filter(|of| of.dependency == "r-bee");
+        let of_bee: Vec<String> = of_bee.map(ToString::to_string).collect();
+        assert_eq!(of_bee, lost, "{case}");
+        for lost in report.lost_names.iter().filter(|of| of.older.is_some()) {
+            let importer = package_of(&report, &lost.package);
+            let bound = format!("{} <=1.0", lost.dependency);
+            let run = importer["requirements"]["run"].as_array().expect("a list");
+            assert!(
+                run.contains(&bound.clone().into()),
+                "{case}: {bound}: {run:?}"
+            );
+        }
+        let listings = world.fake.requests();
+        let listings = listings.iter().filter(|url| url.ends_with("/Archive/bee/"));
+        assert_eq!(listings.count(), 1, "{case}");
+    }
+}
+
+/// `bee` 2.0 has the name that the older `dep` imports, and only the older `bee` has the one of the
+/// newest `dep`.
+#[tokio::test]
+async fn an_older_version_of_a_dependency_that_changed_its_imports_leaves() {
+    let mut world = lost_world("importFrom(dep, gone)", &[("2.0", "")], "");
+    let dep = [
+        ("1.0", "Imports: bee\n", "export(gone)\nimportFrom(bee, y)"),
+        ("2.0", "Imports: bee\n", "export(b)\nimportFrom(bee, x)"),
+    ];
+    release_all(&mut world, "dep", &dep);
+    let bee = [("1.0", "", "export(x)"), ("2.0", "", "export(y)")];
+    release_all(&mut world, "bee", &bee);
+    let report = install_importer(&world, &[]).await;
+    assert_eq!(package_of(&report, "r-dep")["version"], "1.0");
+    assert_eq!(package_of(&report, "r-bee")["version"], "2.0");
+    let lost = report.lost_names.iter().map(|of| of.dependency.as_str());
+    assert_eq!(lost.collect::<Vec<_>>(), ["r-dep"]);
+}
+
+/// The older `bee` needs `helper`, and `helper` needs the newest `dep`.
+#[tokio::test]
+async fn an_older_version_leaves_when_another_one_does_not_permit_it() {
+    let versions = [("1.0", "export(gone)"), ("2.0", "export(b)")];
+    let imports = "importFrom(dep, gone)\nimportFrom(bee, x)";
+    let mut world = lost_world(imports, &versions, "Depends: bee\n");
+    let bee = [
+        ("1.0", "Imports: helper\n", "export(x)"),
+        ("2.0", "", "export(y)"),
+    ];
+    release_all(&mut world, "bee", &bee);
+    world.release(CRAN, "helper", "1.0", "Imports: dep (>= 2.0)\n");
+    let report = install_importer(&world, &[]).await;
+    assert_eq!(package_of(&report, "r-bee")["version"], "1.0");
+    assert_eq!(package_of(&report, "r-dep")["version"], "2.0");
+    let taken =
+        "`r-importer` imports x, which `r-bee` 2.0 does not export, thus the install takes 1.0";
+    assert_eq!(lost_of(&report, "r-importer"), [taken, LOST]);
+}
+
+/// Only the newest `dep` needs `helper`, and `helper` needs `bee`.
+#[tokio::test]
+async fn a_dependency_that_left_the_run_lost_no_name() {
+    let mut world = lost_world("importFrom(dep, gone)", &[("2.0", "")], "");
+    let dep = [
+        ("1.0", "", "export(gone)"),
+        ("2.0", "Imports: helper\n", "export(b)"),
+    ];
+    release_all(&mut world, "dep", &dep);
+    let bee = [("1.0", "", "export(x)"), ("2.0", "", "export(y)")];
+    release_all(&mut world, "bee", &bee);
+    let imports = "importFrom(bee, x)";
+    world.release_with(CRAN, "helper", "1.0", "Imports: bee\n", imports);
+    let report = install_importer(&world, &[]).await;
+    let lost = report.lost_names.iter().map(|of| of.dependency.as_str());
+    assert_eq!(lost.collect::<Vec<_>>(), ["r-dep"]);
+    assert_eq!(report.archives, ["dep -> dep_1.0.tar.gz"]);
+}
+
+/// `NAMESPACE` gives the dependency, and the bound is no second repair.
+#[tokio::test]
+async fn a_github_package_can_miss_names_of_a_package_that_it_does_not_declare() {
+    let versions = [("1.0", "export(a, b, c, d, e, f, g)"), ("2.0", "export(z)")];
+    let mut world = lost_world("", &versions, "");
+    world.repository("me/mine", &[(COMMIT, "1.0", "")]);
+    world.namespace("me/mine", "importFrom(dep, a, b, c, d, e, f, g)");
+    let request = GenerateRequest {
+        lock_path: None,
+        github_roots: vec!["me/mine".to_string()],
+        ..world.ad_hoc("out")
+    };
+    let report = world.request(request).await.expect("generates");
+    assert_eq!(package_of(&report, "r-dep")["version"], "1.0");
+    let mine = package_of(&report, "r-mine");
+    assert_eq!(mine["repairs"], serde_json::json!(["r-mine=package:r-dep"]));
+    assert_eq!(report.lost_names[0].names, "a, b, c, d, e, and 2 more");
+}
+
+/// Spec: "A person requests the dependency that lost a function".
+#[tokio::test]
+async fn a_request_for_the_dependency_keeps_its_newest_version() {
+    let versions = [("1.0", "export(gone)"), ("2.0", "export(b)")];
+    let world = lost_world("importFrom(dep, gone)", &versions, "");
+    let report = install_importer(&world, &["dep"]).await;
+    assert_eq!(package_of(&report, "r-dep")["version"], "2.0");
+    assert_eq!(lost_of(&report, "r-importer"), [LOST]);
+    assert!(!world.requested("/Archive/dep/"));
+}
+
+/// Spec: "The search for an older version ends".
+#[tokio::test]
+async fn the_search_for_an_older_version_reads_ten_archives() {
+    for (first_with_it, expected) in [(3, "1.3"), (2, "2.0")] {
+        let versions: Vec<(String, &str)> = (0..=12)
+            .map(|of| {
+                let namespace = if of <= first_with_it {
+                    "export(gone)"
+                } else {
+                    "export(b)"
+                };
+                (format!("1.{of}"), namespace)
+            })
+            .chain([("2.0".to_string(), "export(b)")])
+            .collect();
+        let versions: Vec<(&str, &str)> =
+            versions.iter().map(|(of, text)| (&**of, *text)).collect();
+        let world = lost_world("importFrom(dep, gone)", &versions, "");
+        let report = install_importer(&world, &[]).await;
+        assert_eq!(package_of(&report, "r-dep")["version"], expected);
+        assert!(!world.requested("dep_1.2.tar.gz"));
+    }
+}
+
+/// Spec: "The search for an older version ends".
+#[tokio::test]
+async fn a_run_looks_for_an_older_version_of_ten_dependencies() {
+    let mut world = World::new();
+    let names: Vec<String> = (10..=20).map(|of| format!("d{of}")).collect();
+    let mut imports = String::new();
+    for name in &names {
+        let versions = [("1.0", "", "export(gone)"), ("2.0", "", "export(b)")];
+        release_all(&mut world, name, &versions);
+        imports.push_str(&format!("importFrom({name}, gone)\n"));
+    }
+    let fields = format!("Imports: {}\n", names.join(", "));
+    world.release_with(BIOC, "importer", "1.0", &fields, &imports);
+    let report = install_importer(&world, &[]).await;
+    for name in &names {
+        let version = if name == "d20" { "2.0" } else { "1.0" };
+        assert_eq!(
+            package_of(&report, &format!("r-{name}"))["version"],
+            version
+        );
+    }
+    assert_eq!(report.lost_names.len(), names.len());
+    assert!(!world.requested("/Archive/d20/"));
+}
+
+/// Spec: "The lock has the dependency that lost a function".
+#[tokio::test]
+async fn a_locked_dependency_never_gets_an_older_version() {
+    let mut world = lost_world("", &[("1.0", "export(gone)"), ("2.0", "export(b)")], "");
+    world.release(CRAN, "root", "1.0", "Imports: dep\n");
+    world.sources(&["root"], &[], "");
+    world.lock().await.expect("locks");
+    world.release_with(
+        BIOC,
+        "importer",
+        "1.0",
+        "Imports: dep\n",
+        "importFrom(dep, gone)",
+    );
+    let request = GenerateRequest {
+        bioc_roots: vec!["importer".to_string()],
+        ..world.ad_hoc("out")
+    };
+    let report = world.request(request).await.expect("generates");
+    assert_eq!(report.locked, ["r-dep"]);
+    assert_eq!(report.lost_names, []);
+}
+
+/// Spec: "A dependency that lost a function left the lock". The locked `root` keeps its row.
+#[tokio::test]
+async fn a_dependency_that_left_the_lock_gets_an_older_version_too() {
+    let versions = [
+        ("1.0", "export(gone)"),
+        ("1.5", "export(gone)"),
+        ("2.0", "export(b)"),
+    ];
+    let mut world = lost_world("", &versions[..1], "");
+    world.release(CRAN, "root", "1.0", "Imports: dep (>= 0.5)\n");
+    world.sources(&["root"], &[], "");
+    world.lock().await.expect("locks");
+    let lock = world.lock_text();
+    let fields = "Depends: dep (>= 1.1), root\n";
+    world = lost_world("importFrom(dep, gone)", &versions, fields);
+    world.release(CRAN, "root", "1.0", "Imports: dep (>= 0.5)\n");
+    std::fs::write(world.lock_path(), lock).expect("r-lock.json");
+    let request = GenerateRequest {
+        bioc_roots: vec!["importer".to_string()],
+        ..world.ad_hoc("out")
+    };
+    let report = world.request(request).await.expect("generates");
+    assert_eq!(report.locked, ["r-root"]);
+    assert_eq!(package_of(&report, "r-dep")["version"], "1.5");
+    assert_eq!(report.moved, ["r-dep 1.0 -> 1.5: importer needs dep >=1.1"]);
+}
+
+/// Spec: "A dependency of Bioconductor lost a function".
+#[tokio::test]
+async fn a_dependency_of_bioconductor_keeps_its_version() {
+    let versions = [("1.0", "export(gone)"), ("2.0", "export(b)")];
+    let mut world = lost_world("importFrom(dep, gone)", &versions, "");
+    world.archive(CRAN, "dep");
+    world.release_with(BIOC, "dep", "3.0", "", "export(b)");
+    let report = install_importer(&world, &[]).await;
+    assert_eq!(package_of(&report, "r-dep")["version"], "3.0");
+    assert!(!world.requested("/Archive/dep/"));
+}
+
+/// Spec: "The catalog has a dependency that lost a function".
+#[tokio::test]
+async fn the_catalog_never_takes_an_older_version() {
+    let versions = [("1.0", "export(gone)"), ("2.0", "export(b)")];
+    let world = lost_world("importFrom(dep, gone)", &versions, "");
+    world.sources(&[], &["importer"], "");
+    world.lock().await.expect("locks");
+    let report = world.generate("out").await.expect("generates");
+    assert_eq!(package_of(&report, "r-dep")["version"], "2.0");
+    assert_eq!(report.lost_names, []);
+}
+
+/// Two packages miss names of one dependency, thus one version must have the names of the two.
+#[tokio::test]
+async fn one_older_version_has_the_names_of_each_package() {
+    let mut world = lost_world(
+        "importFrom(dep, a)",
+        &[
+            ("1.0", "export(a, b)"),
+            ("1.5", "export(a)"),
+            ("2.0", "export(c)"),
+        ],
+        "Suggests: x\n",
+    );
+    world.release_with(
+        CRAN,
+        "second",
+        "1.0",
+        "Imports: dep (>= 0.5)\n",
+        "importFrom(dep, b)",
+    );
+    let report = install_importer(&world, &["second"]).await;
+    assert_eq!(package_of(&report, "r-dep")["version"], "1.0");
+    for (name, lost) in [("r-importer", "a"), ("r-second", "b")] {
+        let text = format!(
+            "`{name}` imports {lost}, which `r-dep` 2.0 does not export, thus the install takes 1.0"
+        );
+        assert_eq!(lost_of(&report, name), [text]);
+    }
+}
+
+/// Spec: "CRAN does not answer for an older version".
+#[tokio::test]
+async fn an_older_version_that_fails_with_a_network_error_fails_the_run() {
+    let versions = [
+        ("1.0", "Imports: helper\n", "export(gone)"),
+        ("2.0", "", "export(b)"),
+    ];
+    // Only the older version needs `helper`.
+    for file in [
+        "Archive/dep/",
+        "Archive/dep/dep_1.0.tar.gz",
+        "helper_1.0.tar.gz",
+    ] {
+        let mut world = lost_world("importFrom(dep, gone)", &[("2.0", "")], "");
+        release_all(&mut world, "dep", &versions);
+        world.release(CRAN, "helper", "1.0", "");
+        let status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+        world.fake.failing.push((format!("{CRAN}/{file}"), status));
+        let request = GenerateRequest {
+            lock_path: None,
+            bioc_roots: vec!["importer".to_string()],
+            ..world.ad_hoc("out")
+        };
+        let err = world.request(request).await.expect_err("no answer");
+        assert_eq!(
+            err.exit_code(),
+            ExitCode::from(EXIT_NETWORK),
+            "{file}: {err}"
+        );
+    }
+}
+
 /// Spec: "A License field names many files".
 #[tokio::test]
 async fn a_license_field_that_names_many_files_is_refused() {
@@ -1536,7 +2099,7 @@ async fn a_user_install_moves_a_locked_root_to_the_cran_archive() {
     );
     world.fake.documents.insert(
         format!("{CRAN}/Archive/old/old_1.5.tar.gz"),
-        archive("old", "1.5", "", false),
+        archive("old", "1.5", "", &[]),
     );
     world.release(CRAN, "mine", "1.0", "Imports: old (>= 1.5)\n");
     let report = world.install(&["old", "mine"], &[]).await;
@@ -1557,7 +2120,7 @@ async fn a_user_install_takes_an_archived_root_and_not_its_repository() {
     );
     world.fake.documents.insert(
         format!("{CRAN}/Archive/old/old_1.5.tar.gz"),
-        archive("old", "1.5", "", false),
+        archive("old", "1.5", "", &[]),
     );
     world.repository("fork/old", &[(FORK, "3.0", "")]);
     world.repository(

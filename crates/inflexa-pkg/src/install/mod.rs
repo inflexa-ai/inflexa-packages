@@ -38,6 +38,7 @@ pub use removed::{ChangedPackage, LeftPackage, LockedPackage, RemovedRequest};
 use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
 use crate::extract::sha256_hex;
 use crate::licenses::Attestations;
+use crate::lost_names::LostNames;
 use crate::project::{RequestPlace, Section};
 use crate::repair::Repair;
 use crate::solve::{MAX_SOLVES_FOR_HOLDERS, Older, SolveRequest};
@@ -120,6 +121,8 @@ pub(crate) struct Plan {
     pub(crate) moved: BTreeMap<String, Vec<MovedForBuild>>,
     /// The repairs that the recipes of `builds` have.
     pub(crate) repairs: Vec<Repair>,
+    /// The one of the result of `plan`. No step decides with it.
+    pub(crate) lost_names: Vec<LostNames>,
     pub(crate) roots: Vec<Root>,
     /// The requests of the active generation that leave.
     pub(crate) removed: BTreeSet<RequestPlace>,

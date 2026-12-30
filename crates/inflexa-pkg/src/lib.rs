@@ -11,6 +11,7 @@ pub mod install;
 pub mod licenses;
 pub mod load_check;
 pub mod lockfile;
+pub mod lost_names;
 pub mod materialize;
 pub mod output;
 pub mod project;

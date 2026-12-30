@@ -28,7 +28,7 @@ pub fn bioc_path(repo: BiocRepo) -> &'static str {
 pub enum Origin {
     Cran,
     Bioc(BiocRepo),
-    /// A root that the CRAN index lacks: its newest archive under
+    /// A root that the CRAN index lacks, or the older version of a dependency that lost a name: a file of
     /// `https://cran.r-project.org/src/contrib/Archive/<name>/`.
     CranArchive {
         file: String,
@@ -88,7 +88,7 @@ pub struct Package {
     pub depends: Vec<Dependency>,
     pub imports: Vec<Dependency>,
     pub linking_to: Vec<Dependency>,
-    /// The packages that a repair or its `NAMESPACE` adds to `Imports`.
+    /// What a repair and the `NAMESPACE` add to `Imports`, and the bound of a dependency that lost a name.
     pub undeclared: Vec<Dependency>,
     pub needed_by: BTreeSet<String>,
 }
@@ -138,7 +138,7 @@ impl From<&GitSource> for Origin {
 }
 
 impl Package {
-    fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
+    pub(crate) fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
         self.depends
             .iter()
             .chain(&self.imports)
