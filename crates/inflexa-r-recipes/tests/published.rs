@@ -594,7 +594,7 @@ async fn a_package_with_rust_code_takes_no_published_recipe() {
             serde_json::json!([
                 "unset CARGO_BUILD_TARGET",
                 "export LIBRARY_PATH=\"$PREFIX/lib\"",
-                "R CMD INSTALL --build ."
+                "R CMD INSTALL ."
             ])
         );
         assert_eq!(world.files("r-any"), ["recipe.yaml"]);
@@ -640,7 +640,7 @@ async fn a_noarch_package_takes_no_published_recipe() {
     assert_eq!(recipe["build"]["noarch"], "generic");
     assert_eq!(
         recipe["build"]["script"],
-        serde_json::json!(["R CMD INSTALL --build ."])
+        serde_json::json!(["R CMD INSTALL ."])
     );
     assert_eq!(world.files("r-any"), ["recipe.yaml"]);
     let requests = world.fake.requests();
@@ -730,7 +730,7 @@ async fn arrow_takes_the_published_requirements_and_no_other_library() {
         serde_json::json!([
             "export LIBARROW_BUILD=\"false\"",
             "export LIBARROW_BINARY=\"false\"",
-            "R CMD INSTALL --build ."
+            "R CMD INSTALL ."
         ])
     );
     assert_eq!(
@@ -1005,7 +1005,7 @@ async fn another_source_tree_gives_only_the_requirements() {
     let recipe = world.recipe("r-any");
     assert_eq!(
         recipe["build"]["script"],
-        serde_json::json!(["R CMD INSTALL --build ."])
+        serde_json::json!(["R CMD INSTALL ."])
     );
     assert_eq!(recipe["source"][0].get("patches"), None);
     assert_eq!(
@@ -1044,7 +1044,7 @@ async fn a_script_that_is_not_the_one_of_our_source_is_left_out() {
         assert_eq!(world.files("r-any"), ["recipe.yaml"]);
         assert_eq!(
             world.recipe("r-any")["build"]["script"],
-            serde_json::json!(["R CMD INSTALL --build ."])
+            serde_json::json!(["R CMD INSTALL ."])
         );
         assert!(
             report
@@ -2067,15 +2067,16 @@ async fn an_ad_hoc_package_refuses_another_archive_than_its_pin() {
 
 const DEMO_URL: &str = "{{ cran_mirror }}/src/contrib/demo_{{ version }}.tar.gz";
 
+const OLD_FILE_SCRIPT: &str = "cp ${RECIPE_DIR}/Makevars src\n$R CMD INSTALL --build .\n";
+
 /// The recipe of `r-demo` brings `Makevars` and needs `libsodium`. `demo` declares nothing.
 fn demo_with_an_old_file() -> World {
     let template = Template {
         requirements: "  host:\n    - r-base\n    - libsodium\n  run:\n    - r-base\n",
         ..cran_template(DEMO_URL, "1.0")
     };
-    let script = "cp ${RECIPE_DIR}/Makevars src\n$R CMD INSTALL --build .\n";
     let files = [
-        ("build.sh", script),
+        ("build.sh", OLD_FILE_SCRIPT),
         LICENSE,
         ("Makevars", "PKG_LIBS = -lold\n"),
         ("activate.sh", ""),
@@ -2115,6 +2116,13 @@ async fn a_repair_takes_the_script_of_the_generator() {
     let note = "note demo: the published recipe changes its source or its build: Makevars\n";
     assert!(text.contains(note), "{text}");
     assert!(world.out().join("r-demo/Makevars").exists());
+    let file_of = |world: &World, name: &str| {
+        std::fs::read_to_string(world.out().join("r-demo").join(name)).expect(name)
+    };
+    let recipe = file_of(&world, "recipe.yaml");
+    assert!(recipe.contains("    file: build.sh\n"), "{recipe}");
+    assert!(!recipe.contains("R CMD INSTALL"), "{recipe}");
+    assert_eq!(file_of(&world, "build.sh"), OLD_FILE_SCRIPT);
 
     let world = demo_with_an_old_file();
     let repairs = ["r-demo=script"];
@@ -2125,8 +2133,8 @@ async fn a_repair_takes_the_script_of_the_generator() {
     assert_eq!(after["from_published"], serde_json::json!([]));
     assert_eq!(after["requirements"], before["requirements"]);
     assert!(!world.out().join("r-demo/Makevars").exists());
-    let recipe = std::fs::read_to_string(world.out().join("r-demo/recipe.yaml")).expect("recipe");
-    assert!(recipe.contains("R CMD INSTALL --build ."), "{recipe}");
+    let recipe = file_of(&world, "recipe.yaml");
+    assert!(recipe.contains("  - R CMD INSTALL .\n"), "{recipe}");
 }
 
 #[tokio::test]

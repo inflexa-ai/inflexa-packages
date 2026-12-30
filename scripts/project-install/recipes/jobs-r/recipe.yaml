@@ -7,7 +7,7 @@ source:
 build:
   noarch: generic
   script:
-    - R CMD INSTALL --build .
+    - R CMD INSTALL .
 requirements:
   host: [r-base ==4.6.2]
   run: [r-base]
