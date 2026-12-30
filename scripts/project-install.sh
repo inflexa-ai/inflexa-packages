@@ -42,6 +42,9 @@ Requests, at least one, each one can repeat:
   --repair <repair>          change the recipe of an R package that this install builds. The result of a
                              failed build has the possible ones: r-<name>=library:<library>,
                              r-<name>=package:r-<name>, or r-<name>=script
+  --data r-<name>=<R code>   run this code one time at the end of the build of the package, with the
+                             network. The files that it writes below ~ become a part of the package. A
+                             session has no network, thus a package that gets data at its first use needs it
 
 Set GITHUB_TOKEN for more than a few requests to GitHub. Only the first step gets it.
 A build uses the cores and the memory of the machine. Set CPU_COUNT to give it a number of jobs.
@@ -65,6 +68,7 @@ runtime_image="${PROJECT_RUNTIME_IMAGE}"
 json="false"
 requests=()
 repairs=()
+data=()
 has_request="false"
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -82,7 +86,14 @@ while [[ $# -gt 0 ]]; do
     --provisioner-image) provisioner_image="$2" ;;
     --runtime-image) runtime_image="$2" ;;
     --env) requests+=("$1=$2") ;;
-    --repair) repairs+=("$1=$2") ;;
+    --repair)
+      # The result of `build` never has code, thus each round takes it from here.
+      if [[ "$2" == *=data:* ]]; then data+=("$1=$2"); else repairs+=("$1=$2"); fi
+      ;;
+    --data)
+      [[ "$2" == r-?*=?* ]] || refuse "\`--data ${2}\` is not \`r-<name>=<R code>\`"
+      data+=("--repair=${2%%=*}=data:${2#*=}")
+      ;;
     --conda | --pypi | --tool | --cran | --bioc | --github | --remove) requests+=("$1=$2"); has_request="true" ;;
     *) usage ;;
   esac
@@ -179,7 +190,7 @@ while :; do
     -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \
     ${config_mount[@]+"${config_mount[@]}"} ${after_mount[@]+"${after_mount[@]}"} \
     ${attestations_mount[@]+"${attestations_mount[@]}"} "${provisioner_image}" -- \
-    "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} ${attestations_flag[@]+"${attestations_flag[@]}"} "${requests[@]}" ${repairs[@]+"${repairs[@]}"}
+    "${at[@]}" ${config_flag[@]+"${config_flag[@]}"} ${attestations_flag[@]+"${attestations_flag[@]}"} "${requests[@]}" ${repairs[@]+"${repairs[@]}"} ${data[@]+"${data[@]}"}
 
   # `/tmp` holds R and the compilers, thus it is a volume on the disk and not a tmpfs.
   if step build "${locked[@]}" "${COMPILER_DOCKER_ARGS[@]}" -v /tmp "${proxy[@]}" -e CPU_COUNT \
@@ -191,7 +202,7 @@ while :; do
   mv -- "${work}/build.json" "${work}/after.json"
   delete "${install}"
   after_mount=(-v "${work}/after.json:/after.json:ro")
-  # The result has the repairs of the caller too.
+  # The result has the repairs of the caller too, but not the code of `--data`: a build script can forge it.
   repairs=(--after /after.json)
 done
 
@@ -200,8 +211,9 @@ step lock "${locked[@]}" --tmpfs /tmp "${proxy[@]}" \
   ${config_mount[@]+"${config_mount[@]}"} "${provisioner_image}" -- \
   "${at[@]}" ${config_flag[@]+"${config_flag[@]}"}
 
+# `/var/tmp` gets a copy of the data of `--data`, thus it is a volume on the disk.
 # shellcheck disable=SC2054 # The commas are in the options of the tmpfs.
-readonly offline=("${locked[@]}" --tmpfs /tmp:rw,nosuid,nodev,size=2g --network none
+readonly offline=("${locked[@]}" --tmpfs /tmp:rw,nosuid,nodev,size=2g -v /var/tmp --network none
   -v "${project}:/project:ro" -v "${base}:/base:ro")
 
 # not_on_ready <step> <exit code> <file with its messages>. From 125, the message is the one of Docker or

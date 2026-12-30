@@ -1,0 +1,15 @@
+# Its data comes at the first use: a method of R5 names the cache folder, and a method of S4 the download.
+package:
+  name: r-firstuse
+  version: "1.0"
+source:
+  path: src
+build:
+  noarch: generic
+  script:
+    - R CMD INSTALL .
+requirements:
+  host: [r-base ==4.6.2]
+  run: [r-base]
+about:
+  license: Apache-2.0

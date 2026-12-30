@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::channels::{Installed, built_packages, is_own, read_environments, versions_of};
+use super::data;
 use super::licenses::{
     Checked, LeftOut, LicenseCheck, NamedPackage, checked_dir, named, warnings_of,
 };
@@ -27,6 +28,7 @@ use crate::materialize::conda::index_custom_conda_archives;
 use crate::output::Report;
 use crate::project::ProjectFile;
 use crate::rendered::{RENDERED_RECIPE, ResolvedRecord, parse_rendered};
+use crate::repair::Repair;
 use crate::solve::{Dropped, Ecosystem, InstalledEnv, Moved, solve_project};
 
 #[derive(Debug, Clone)]
@@ -133,6 +135,14 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     let (base, _) = extract_env_records(&base_lock, "default", plan.platform)?;
     refuse_other_source(&plan, &archives, &records, &base)?;
     refuse_other_version(&plan, &archives, &records)?;
+    data::refuse_lost(project.repairs(), &records, plan.generation)?;
+    let stored = match plan.active(dir) {
+        Some(active) => ProjectFile::read(&active.join(PROJECT_FILE))?
+            .repairs()
+            .clone(),
+        None => BTreeSet::new(),
+    };
+    refuse_absent_data(project.repairs().difference(&stored), &archives, &records)?;
     let names: BTreeSet<&str> = records
         .iter()
         .map(|record| record.package_record.name.as_normalized())
@@ -151,7 +161,7 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         locks: &generation,
         attestations: &read_attestations(Some(&attestations))?,
     }
-    .run(&[])
+    .run(Vec::new())
     .await?;
     let is_build = |of: &NamedPackage| {
         of.ecosystem == Ecosystem::Conda && plan.builds.iter().any(|build| build.name == of.name)
@@ -304,11 +314,17 @@ fn take_built(out: &Path, built: &Path, plan: &Plan) -> Result<BTreeMap<String, 
                 file_name.to_string_lossy()
             )));
         };
-        expected.swap_remove(index);
+        let build = expected.swap_remove(index);
         let size = entry.metadata().map_err(io_error(&path))?.len();
         if size > MAX_ARCHIVE_BYTES {
+            let mut repairs = plan.repairs.iter();
+            let hint = if repairs.any(|of| of.package == build.name && of.is_data()) {
+                ". The data of its `--data` is a part of the archive: use code that gets less data"
+            } else {
+                ""
+            };
             return Err(PkgError::Install(format!(
-                "the build left `{}`, which has more than {MAX_ARCHIVE_BYTES} bytes",
+                "the build left `{}`, which has more than {MAX_ARCHIVE_BYTES} bytes{hint}",
                 path.display()
             )));
         }
@@ -417,6 +433,29 @@ fn refuse_other_version(
         }
     }
     Ok(())
+}
+
+/// `plan` knows only what the recipes need. An archive can need less, or another version, and then the
+/// project does not get the build that has the data of this install.
+fn refuse_absent_data<'a>(
+    mut repairs: impl Iterator<Item = &'a Repair>,
+    built: &BTreeMap<String, BuiltArchive>,
+    locked: &[RepoDataRecord],
+) -> Result<()> {
+    let locked: BTreeSet<Sha256Hash> = locked
+        .iter()
+        .filter_map(|record| record.package_record.sha256)
+        .collect();
+    let is_absent = |of: &&Repair| {
+        let sha256 = built.get(&of.package).and_then(|of| of.sha256);
+        of.is_data() && !sha256.is_some_and(|of| locked.contains(&of))
+    };
+    let Some(Repair { package, .. }) = repairs.find(is_absent) else {
+        return Ok(());
+    };
+    Err(PkgError::Install(format!(
+        "`--data`: the project does not get the build of `{package}` that has the data, because an archive of this install needs less than its recipe says, or another version. Request `{package}` from its source in the same install, with `--cran`, `--bioc`, or `--github`"
+    )))
 }
 
 /// The packages that go below their version in the active generation. A package that stays can have a

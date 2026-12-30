@@ -41,6 +41,16 @@ pub enum Source {
     Conditional(Conditional),
 }
 
+/// The address of the package, which is the first source.
+pub fn address(sources: &[Source]) -> String {
+    match sources.first() {
+        Some(Source::Url(source)) => source.url.first().cloned().unwrap_or_default(),
+        Some(Source::Git(source)) => format!("{}@{}", source.git, source.rev),
+        Some(Source::Conditional(of)) => address(&of.then),
+        None => String::new(),
+    }
+}
+
 impl From<UrlSource> for Source {
     fn from(url: UrlSource) -> Self {
         Self::Url(url)

@@ -10,6 +10,7 @@ use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::time::{Instant, timeout_at};
 
+use super::failure::CauseKind;
 use crate::repair::is_plain_name;
 
 const MAX_LINE_BYTES: usize = 4096;
@@ -43,6 +44,8 @@ pub(super) struct Facts {
     pub(super) memory: bool,
     /// The source is another one than the recipe names.
     pub(super) checksum: bool,
+    /// Why the code of `--data` gave no data.
+    pub(super) data: Option<CauseKind>,
 }
 
 #[derive(Default)]
@@ -77,6 +80,17 @@ impl LogReader {
 fn between<'a>(line: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let (_, rest) = line.split_once(start)?;
     rest.split_once(end).map(|(name, _)| name)
+}
+
+/// The line of `stop` in `data/get.sh` of inflexa-r-recipes.
+fn data_fault(line: &str) -> Option<CauseKind> {
+    match line.split_once("inflexa-data: ")?.1 {
+        "error" => Some(CauseKind::DataError),
+        "time" => Some(CauseKind::DataTime),
+        "size" => Some(CauseKind::DataSize),
+        "no file" => Some(CauseKind::DataNoFile),
+        _ => None,
+    }
 }
 
 fn plain(name: &str) -> Option<String> {
@@ -171,6 +185,7 @@ impl Facts {
         ]) || line.contains("Download from ")
             && line.contains(" ended early after ");
         self.checksum |= line.contains("checksum validation failed");
+        self.data = self.data.or_else(|| data_fault(line));
     }
 }
 

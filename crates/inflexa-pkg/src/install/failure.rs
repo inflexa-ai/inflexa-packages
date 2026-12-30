@@ -7,6 +7,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::data::way_out;
 use super::log::{Absent, Facts, File};
 use super::read_json;
 use crate::error::{PkgError, Result};
@@ -36,7 +37,31 @@ pub enum CauseKind {
     RPackage,
     Compiler,
     Download,
+    /// The code of `--data` ended with an error.
+    DataError,
+    /// The code of `--data` reached the limit of its time.
+    DataTime,
+    /// The code of `--data` wrote more than the limit.
+    DataSize,
+    /// The code of `--data` wrote no file into its home folder.
+    DataNoFile,
     Unknown,
+}
+
+impl CauseKind {
+    fn is_of_data(self) -> bool {
+        match self {
+            Self::DataError | Self::DataTime | Self::DataSize | Self::DataNoFile => true,
+            Self::NoOutput
+            | Self::Memory
+            | Self::Library
+            | Self::File
+            | Self::RPackage
+            | Self::Compiler
+            | Self::Download
+            | Self::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -131,7 +156,7 @@ impl Knowledge {
         facts: Option<&Facts>,
         builds: u32,
     ) -> NotBuilt {
-        let (cause, changes) = self.cause(recipe, facts);
+        let (cause, changes) = self.cause(package, recipe, facts);
         let candidates: Vec<Repair> = changes
             .into_iter()
             .map(|change| Repair {
@@ -146,6 +171,7 @@ impl Knowledge {
             [one] => match &one.change {
                 Change::Package(name) => self.project.contains(name),
                 Change::Library(_) | Change::Script => true,
+                Change::Data(_) => false,
             },
             _ => false,
         };
@@ -169,7 +195,12 @@ impl Knowledge {
             failures,
             candidates,
             repair,
-            repairs: self.of_install().cloned().collect(),
+            // The caller gives the code again, because a build script can forge this result.
+            repairs: self
+                .of_install()
+                .filter(|of| !of.is_data())
+                .cloned()
+                .collect(),
         }
     }
 
@@ -185,11 +216,21 @@ impl Knowledge {
         of_package.any(|of| of.builds > 1)
     }
 
-    fn cause(&self, recipe: &OfRecipe, facts: Option<&Facts>) -> (Cause, Vec<Change>) {
+    fn cause(
+        &self,
+        package: &str,
+        recipe: &OfRecipe,
+        facts: Option<&Facts>,
+    ) -> (Cause, Vec<Change>) {
         let of = |kind, name| Cause { kind, name };
         let Some(facts) = facts else {
             return (of(CauseKind::NoOutput, None), Vec::new());
         };
+        // Each package can write the line of the fault.
+        let has_data = |of: &Repair| of.package == package && of.is_data();
+        if let Some(kind) = facts.data.filter(|_| self.repairs.iter().any(has_data)) {
+            return (of(kind, None), Vec::new());
+        }
         if facts.memory {
             return (of(CauseKind::Memory, None), Vec::new());
         }
@@ -286,11 +327,26 @@ impl Knowledge {
             ),
             CauseKind::Compiler => "the compiler found an error in its source".to_string(),
             CauseKind::Download => "a download failed".to_string(),
+            CauseKind::DataError => "the code of its `--data` ended with an error".to_string(),
+            CauseKind::DataTime => {
+                "the code of its `--data` did not end in 30 minutes, the limit".to_string()
+            }
+            CauseKind::DataSize => {
+                "the code of its `--data` wrote more than 1 GiB, the limit, because each session copies the data at its start".to_string()
+            }
+            CauseKind::DataNoFile => {
+                "the code of its `--data` wrote no file below `~`".to_string()
+            }
             CauseKind::Unknown => "its log has no cause that we know".to_string(),
         };
-        let flag = |of: &Repair| format!("`--repair {of}`");
+        let flag = |of: &Repair| match of.change {
+            // The code can have line ends, thus the message does not have it.
+            Change::Data(_) => format!("the `--data` of `{}`", of.package),
+            Change::Library(_) | Change::Package(_) | Change::Script => format!("`--repair {of}`"),
+        };
         // The project keeps no repair of a failed install, thus the next one must name these too.
-        let had: Vec<String> = self.of_install().map(flag).collect();
+        let mut had: Vec<String> = self.of_install().map(flag).collect();
+        had.dedup();
         let candidates: Vec<String> = candidates.iter().map(flag).collect();
         let mut next = match &candidates[..] {
             _ if let Some(repair) = repair => {
@@ -316,16 +372,19 @@ impl Knowledge {
             }
         };
         let is_stored = |of: &&Repair| of.package == *package && self.stored.contains(of);
-        let stored: Vec<String> = self
-            .repairs
-            .iter()
-            .filter(is_stored)
-            .map(|of| format!("`{of}`"))
-            .collect();
+        let kept = |of: &Repair| match of.change {
+            Change::Data(_) => "the code of its `--data`".to_string(),
+            Change::Library(_) | Change::Package(_) | Change::Script => {
+                format!("the repair `{of}`")
+            }
+        };
+        let mut stored: Vec<String> = self.repairs.iter().filter(is_stored).map(kept).collect();
+        stored.dedup();
         if repair.is_none() && !stored.is_empty() {
             next.push_str(&format!(
-                ". The project keeps the repair {} of this package. To build without it, take the package, or each request that needs it, out of the project with `--remove`, then install it again",
-                stored.join(" and ")
+                ". The project keeps {} of this package. To build without it, {}. Then install it again",
+                stored.join(" and "),
+                way_out(package)
             ));
         }
         format!("the build of `{package}` {version} failed: {why}. {next}. The log is above")
@@ -340,6 +399,15 @@ impl Knowledge {
                 "Give more memory to Docker, and do the same install again".to_string()
             }
             CauseKind::Compiler | CauseKind::RPackage => other.to_string(),
+            CauseKind::DataError => {
+                "Correct the code, and do the same install again".to_string()
+            }
+            CauseKind::DataTime | CauseKind::DataSize => {
+                "Do the same install with code that gets less data".to_string()
+            }
+            CauseKind::DataNoFile => {
+                "When the code works in a session without `--data`, the package does not need it. Else name a folder below `~` in the code, for example `~/data`, and name the same folder in the analysis".to_string()
+            }
             CauseKind::NoOutput | CauseKind::Library | CauseKind::File | CauseKind::Unknown => {
                 format!("{other}, or {REPORT}")
             }
@@ -354,6 +422,7 @@ impl NotBuilt {
         let last = &self.failures[self.failures.len() - 1];
         let is_library = |of: &Repair| matches!(of.change, Change::Library(_));
         !self.candidates.iter().any(is_library)
+            && !last.cause.kind.is_of_data()
             && builds_of(&self.failures, &last.package) < MAX_BUILDS
     }
 }
@@ -399,7 +468,7 @@ impl After {
             && failures.iter().all(|of| is_plain(of) && of.builds > 0);
         let is_of_last = |of: &Repair| {
             let last = failures.last();
-            is_failure && last.is_some_and(|last| last.package == of.package)
+            is_failure && last.is_some_and(|last| last.package == of.package) && !of.is_data()
         };
         let Some(repair) = repair.filter(is_of_last) else {
             return Err(PkgError::Usage(format!(
@@ -407,6 +476,7 @@ impl After {
                 path.display()
             )));
         };
+        repairs.retain(|of| !of.is_data());
         repairs.push(repair);
         Ok(Self { failures, repairs })
     }

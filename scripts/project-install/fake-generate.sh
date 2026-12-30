@@ -32,11 +32,14 @@ add() {
         ;;
     esac
   fi
+  case "$repairs" in
+    *" $name=data:x "*) taken="$taken${taken:+,}\"$name=data:x\"" ;;
+  esac
   # At most one requirement in `host`, and one in `run`.
   host="$(sed -n 's/^  host: \[\(..*\)\]$/"\1"/p' "$file")"
   run="$(sed -n 's/^  run: \[\(..*\)\]$/"\1"/p' "$file")"
   license="$(sed -n 's/^  license: //p' "$file")"
-  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":$2,\"request\":$3,\"requirements\":{\"host\":[$host],\"run\":[$run]},\"unmapped\":[],\"libraries\":[],\"repairs\":[$taken],\"from_published\":[$published],\"license\":{\"stated\":\"$license\",\"files\":[]},\"unpacked\":null}"
+  packages="$packages${packages:+,}{\"name\":\"$name\",\"version\":\"$version\",\"kind\":\"noarch\",\"root\":$2,\"request\":$3,\"requirements\":{\"host\":[$host],\"run\":[$run]},\"unmapped\":[],\"libraries\":[],\"repairs\":[$taken],\"from_published\":[$published],\"license\":{\"stated\":\"$license\",\"files\":[]},\"source\":\"https://packages.test/$name\",\"unpacked\":null}"
 }
 for recipe in $recipes; do
   add "$recipe" '"cran"' "\"$recipe\""

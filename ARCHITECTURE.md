@@ -74,7 +74,7 @@ Keep these contracts identical across repositories.
 
 Each project environment directory holds immutable generations:
 
-- `gen-<N>/project.toml`: packages requested for that project, and `repairs`, the changes of the recipes that a failed build made necessary. `lock` removes a repair when the lock does not have its package.
+- `gen-<N>/project.toml`: packages requested for that project, and `repairs`, the changes of the recipes that a failed build made necessary and the code of each `--data`. `lock` removes a repair when the lock does not have its package.
 - `gen-<N>/project.lock`: full SAT-solved lockfile for that project.
 - `gen-<N>/envs/<name>.lock`: optional named per-project environments (Tier 3).
 - `gen-<N>/custom-pkgs/<env>/`: private `.conda`, `.tar.bz2`, or wheel archives built or fetched for that project only, in one directory for each environment. It has each archive that the base does not give to this environment, also one that the base has for another environment. It is the only record of what an environment has beside its base, thus a later install reads here which versions it must keep.
@@ -86,6 +86,16 @@ Each project environment directory holds immutable generations:
 - `.install-<id>/`: one install that is not active. After a crash it can stay, and no later install reads it.
 
 `scripts/project-install.sh` runs an install as containers with one step of `inflexa-pkg install` each. A package of CRAN or Bioconductor comes from a channel when the channel has the same version for the R of the base, and no R package of the base changes for it. Else `plan` writes its recipe. `build` runs the build scripts of the new packages, and `check` runs their load code. Thus the container of `build` has only its recipes and its output, and the container of `check` has no network and cannot write the project. When a build fails, `build` finds the cause in the log. With one clear repair it exits `7`, and the script starts a new round of `plan` and `build` with this repair, in a new `.install-<id>/`, a maximum of three rounds. `build` only gives facts: `plan` and the generator decide what a repair changes. A repair is a value of a closed set, because a build script can forge the result of `build`. The check has two runs in each environment. Before the first run, one table gives the packages that own each module, namespace, and program. A package must load when it is a requested package, a package that we built (in the project, or in the Inflexa channel), or a package of the base. Each other package is a dependency. `Table::main_parts` decides which parts of a package that must load are its main parts: its R namespaces, and each module and program with its name or with the name of a request. When no part has the name of the package, each part is a main part, except a module such as `tests`. Thus a request adds main parts to a package, and makes no part of it a side part. A failure of a main part stops the install. A failure of a dependency or of a side part is a warning. The first run loads the main parts, and the second run loads the other targets. `meme` shows the reason for the side parts: it works, but some of its scripts need a shell that the image does not have. `snakemake` shows the reason for the dependencies: it works, but some of its dependencies do not load alone. In a named environment, a package of the base is a dependency too, also one of the Inflexa channel, unless a request names it, it has the content of a request, or the project built it. The reason is that a request there moves many packages of the base that nobody asked for. The check finds a broken package. It is no security gate, because the code of a package can forge the result of its own check.
+
+### The data of a package in a session
+
+An R package can have data that the code of `--data` got at the install. The archive of the package has it below `share/inflexa/home`. The owner of a session does one thing before the first command:
+
+> If `/opt/env/share/inflexa/home` exists, copy its content into the home folder of the session, and replace no file that is there: `cp -Rn /opt/env/share/inflexa/home/. "$HOME/"`.
+
+The home folder must be the one of a container that ends with the session, never the one of a person. A package can put each file there, also one that a shell or R reads at its start. The user of the session must own the copies, because a package can write into its cache. The copy has at most 1 GiB for each package with data. No variable and no network is necessary. The session must not set `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, or an `R_USER_*` folder, because R then looks for the caches at another place. `install check` makes the same copy with the same command, and then it runs the code of `--data` with no network. Thus the check proves this contract for the call of the code.
+
+A build script cannot give code: the result of `build` never has a `data:` repair, and `project-install.sh` gives the `--data` of the caller again in each round.
 
 ### The license of a new package
 

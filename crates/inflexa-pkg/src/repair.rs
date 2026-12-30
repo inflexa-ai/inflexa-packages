@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const MAX_NAME_BYTES: usize = 100;
+const MAX_CODE_BYTES: usize = 4096;
 
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -28,6 +29,8 @@ pub enum Change {
     Package(String),
     /// The build command of the generator, in place of the script of the published recipe.
     Script,
+    /// R code that gets the data of the package at the end of its build. Only the caller gives it.
+    Data(String),
 }
 
 /// The names that a compiler, a linker, and `pkg-config` have for one library of the generator.
@@ -59,6 +62,10 @@ fn is_r_package(name: &str) -> bool {
     }) && is_plain_name(name)
 }
 
+fn is_code(code: &str) -> bool {
+    !code.trim().is_empty() && code.len() <= MAX_CODE_BYTES && !code.contains('\0')
+}
+
 impl fmt::Display for Repair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}=", self.package)?;
@@ -66,7 +73,14 @@ impl fmt::Display for Repair {
             Change::Library(rule) => write!(f, "library:{rule}"),
             Change::Package(name) => write!(f, "package:{name}"),
             Change::Script => f.write_str("script"),
+            Change::Data(code) => write!(f, "data:{code}"),
         }
+    }
+}
+
+impl Repair {
+    pub(crate) fn is_data(&self) -> bool {
+        matches!(self.change, Change::Data(_))
     }
 }
 
@@ -84,6 +98,7 @@ impl FromStr for Repair {
             let change = match change.split_once(':') {
                 Some(("library", rule)) if is_plain_name(rule) => Change::Library(rule.to_string()),
                 Some(("package", name)) if is_r_package(name) => Change::Package(name.to_string()),
+                Some(("data", code)) if is_code(code) => Change::Data(code.to_string()),
                 None if change == "script" => Change::Script,
                 _ => return None,
             };
@@ -94,7 +109,7 @@ impl FromStr for Repair {
         });
         parsed.ok_or_else(|| {
             format!(
-                "malformed repair {text:?}: use r-<name>=library:<library>, r-<name>=package:r-<name>, or r-<name>=script"
+                "malformed repair {text:?}: use r-<name>=library:<library>, r-<name>=package:r-<name>, r-<name>=script, or r-<name>=data:<R code> with at most {MAX_CODE_BYTES} bytes"
             )
         })
     }
@@ -119,6 +134,8 @@ mod tests {
             "r-rhpc=library:liblzma",
             "r-scenic=package:r-ggrepel",
             "r-rstanarm=script",
+            "r-msigdbr=data:msigdbr::msigdbr()",
+            "r-demo=data:x <- \"$HOME='a'\"\nf(x)",
         ] {
             let repair: Repair = text.parse().unwrap();
             assert_eq!(repair.to_string(), text);
@@ -141,11 +158,17 @@ mod tests {
             "r-demo=package:r-ggrepel >=1",
             "r-demo=flag:-O0",
             "r-../demo=script",
+            "r-demo=data:",
+            "r-demo=data: \n",
+            "r-demo=data:f(\0)",
         ] {
             let err = text.parse::<Repair>().unwrap_err();
             assert!(err.starts_with("malformed repair"), "{text}: {err}");
         }
         let long = format!("r-demo=library:{}", "a".repeat(MAX_NAME_BYTES + 1));
         assert!(long.parse::<Repair>().is_err());
+        let data = |count| format!("r-demo=data:{}", "a".repeat(count)).parse::<Repair>();
+        assert!(data(MAX_CODE_BYTES).is_ok());
+        assert!(data(MAX_CODE_BYTES + 1).is_err());
     }
 }
