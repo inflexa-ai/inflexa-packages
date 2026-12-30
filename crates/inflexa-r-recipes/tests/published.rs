@@ -35,6 +35,8 @@ struct Source<'a> {
     /// More fields of `DESCRIPTION` and of the `PACKAGES` record.
     fields: &'a str,
     files: &'a [(&'a str, &'a str)],
+    /// The zeros after the end of the archive.
+    zeros: usize,
 }
 
 /// `r-sources.toml` with each package of `sources` as a root.
@@ -57,6 +59,7 @@ fn compiled<'a>(name: &'a str, version: &'a str) -> Source<'a> {
         version,
         fields: "",
         files: C_FILE,
+        zeros: 0,
     }
 }
 
@@ -83,11 +86,12 @@ impl World {
                 version,
                 fields,
                 files,
+                zeros,
             } = source;
             let description = format!(
                 "Package: {name}\nTitle: T\nVersion: {version}\nDescription: D.\nLicense: MIT\n{fields}"
             );
-            let bytes = common::tarball_gz(name, &description, files);
+            let bytes = common::with_zeros(common::tarball_gz(name, &description, files), *zeros);
             index.push_str(&format!(
                 "Package: {name}\nVersion: {version}\nLicense: MIT\n{fields}MD5sum: {}\n\n",
                 common::md5_hex(&bytes)
@@ -1209,6 +1213,7 @@ fn rcpp_parallel(files: &'static [(&'static str, &'static str)]) -> Source<'stat
         version: "6.2.2",
         fields: "",
         files,
+        zeros: 0,
     }
 }
 
@@ -1269,6 +1274,47 @@ async fn a_patch_of_an_override_that_does_not_apply_fails_a_run_of_the_catalog()
             &["RcppParallel: ", AT_FIRST_USE, "does not apply to 6.2.2"],
         )
         .await;
+}
+
+/// Spec: "A source that a patch changes is too large for the patch". Each patch applies to its files.
+#[tokio::test]
+async fn a_source_above_one_gibibyte_gets_no_patch() {
+    const LIMIT: &str = "the source archive: it unpacks to more than 1 GiB";
+    let source = || Source {
+        zeros: 1 << 30,
+        ..rcpp_parallel(TBB_FILES)
+    };
+    World::new(&[source()])
+        .refused("rcppparallel", &["RcppParallel: ", AT_FIRST_USE, LIMIT])
+        .await;
+    let world = catalog(&[source()], &[]);
+    let report = world.ad_hoc(&["RcppParallel"]).await.expect("generates");
+    let recipe = world.recipe("r-rcppparallel");
+    assert!(recipe["source"][0]["patches"].is_null(), "{recipe}");
+    let report = report.to_string();
+    let note = "note RcppParallel: the package installs without the patch";
+    assert!(report.contains(note) && report.contains(LIMIT), "{report}");
+
+    let patched = Template {
+        source: "  patches:\n    - fix.patch\n",
+        ..cran_template(ANY_URL, "1.0")
+    };
+    let files = [SCRIPT, LICENSE, ("fix.patch", FIX)];
+    let patched = named_archive("r-any", "1.0", &patched.text(), &files);
+    let patched = [("conda-forge", "linux-64", "r-any", "1.0", 0, patched)];
+    for (zeros, is_published) in [(0, true), (1 << 30, false)] {
+        let source = Source {
+            zeros,
+            ..compiled("any", "1.0")
+        };
+        let world = catalog(&[source], &patched);
+        let report = world.ad_hoc(&["any"]).await.expect("generates");
+        let patches = &world.recipe("r-any")["source"][0]["patches"];
+        assert_eq!(!patches.is_null(), is_published, "{patches}");
+        let report = report.to_string();
+        let note = format!("note any: no published recipe is pinned: r-any: {LIMIT}");
+        assert_eq!(!report.contains(&note), is_published, "{report}");
+    }
 }
 
 /// Spec: "The patch applies to the result of the published patches".
@@ -1463,6 +1509,7 @@ async fn a_refused_patch_of_preprocess_core_names_its_own_file_and_effect() {
         version: "1.76.0",
         fields: "",
         files: &[("src/qnorm.c", "int x(void) { return 0; }\n")],
+        zeros: 0,
     };
     World::new(&[source()])
         .refused(

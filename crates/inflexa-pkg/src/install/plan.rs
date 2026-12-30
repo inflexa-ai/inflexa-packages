@@ -1028,6 +1028,9 @@ struct RecipeFacts {
     from_published: Vec<String>,
     libraries: BTreeSet<String>,
     license: RLicense,
+    /// Serde takes an absent key of an `Option` as `None`, and here `None` says that no size is known.
+    #[serde(deserialize_with = "Option::deserialize")]
+    unpacked: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1111,6 +1114,7 @@ async fn generate_recipes(
             libraries: facts.libraries,
             from_published: facts.from_published,
             packages: facts.requirements.r_packages(),
+            unpacked: facts.unpacked,
         };
         let build = PlannedBuild {
             name: package.name,

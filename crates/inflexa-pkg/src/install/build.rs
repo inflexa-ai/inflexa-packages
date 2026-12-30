@@ -21,6 +21,11 @@ const BUILD_FILE: &str = "build.json";
 pub(super) const RECIPES_DIR: &str = "recipes";
 const BUILDER: &str = "rattler-build";
 
+const GIB: u64 = 1 << 30;
+/// A source that is not larger builds with no check of the disk: the disk that its build needs depends
+/// more on the packages of `host` and on the compilers.
+const LARGE_SOURCE: u64 = GIB;
+
 /// What the build reads. `plan` writes it only when a package needs a build.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +66,35 @@ impl Report for BuildSummary {
     }
 }
 
+/// An estimate of the disk that the builds can use, from the unpacked sizes of their sources. The
+/// archive, the unpacked source, and the package of each one stay until the last build. A build then
+/// needs 4 more copies of `reactome.db`, and about 5 of a source that does not compress (2026-12-30).
+fn disk_of_builds(sources: &[u64]) -> u64 {
+    let largest = sources.iter().copied().max().unwrap_or(0);
+    if largest <= LARGE_SOURCE {
+        return 0;
+    }
+    let all = sources.iter().copied().fold(0, u64::saturating_add);
+    all.saturating_mul(3)
+        .saturating_add(largest.saturating_mul(4))
+}
+
+/// The builds share one disk, and a full disk stops the last one of them after all the others.
+fn refuse_small_disk(needed: u64, free: u64) -> Result<()> {
+    if needed <= free {
+        return Ok(());
+    }
+    // `needed` goes up and `free` goes down, thus the two numbers are never equal.
+    let needed = (u128::from(needed) * 10).div_ceil(GIB.into());
+    let free = u128::from(free) * 10 / u128::from(GIB);
+    let gib = |tenths: u128| format!("{}.{} GiB", tenths / 10, tenths % 10);
+    Err(PkgError::Install(format!(
+        "the builds can use {} of disk, and the disk of Docker has {} free: free some space, then run this install again",
+        gib(needed),
+        gib(free)
+    )))
+}
+
 /// Build each recipe of `input`, and write only the archives to `out`. The build scripts are code
 /// of strangers, thus the container of this step mounts these two folders only.
 pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
@@ -78,10 +112,17 @@ pub async fn build(input: &Path, out: &Path) -> Result<BuildSummary> {
         knowledge,
     } = read_json(&input.join(BUILD_FILE))?;
     let jobs = jobs(std::env::var_os(CPU_COUNT).as_deref())?;
-    let work = tempfile::tempdir().map_err(|source| PkgError::Io {
+    let io_error = |source| PkgError::Io {
         path: std::env::temp_dir().display().to_string(),
         source,
-    })?;
+    };
+    let work = tempfile::tempdir().map_err(io_error)?;
+    let sources = recipes.iter().filter_map(|recipe| recipe.facts.unpacked);
+    let needed = disk_of_builds(&sources.collect::<Vec<_>>());
+    if needed > 0 {
+        let free = fs4::available_space(work.path()).map_err(io_error)?;
+        refuse_small_disk(needed, free)?;
+    }
     let mut args: Vec<OsString> = [
         "build",
         "--no-config",
@@ -211,4 +252,46 @@ fn conda_archives(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(archives)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_large_source_needs_a_part_of_the_disk() {
+        for (sources, needed) in [
+            (vec![], 0),
+            (vec![GIB; 20], 0),
+            (vec![GIB + 1], 7 * (GIB + 1)),
+            (vec![2 * GIB], 14 * GIB),
+            (vec![GIB, 2 * GIB, 3 * GIB], 30 * GIB),
+            (vec![u64::MAX, 1], u64::MAX),
+        ] {
+            assert_eq!(disk_of_builds(&sources), needed, "{sources:?}");
+        }
+    }
+
+    #[test]
+    fn the_error_of_a_small_disk_never_has_two_equal_numbers() {
+        for (needed, free) in [(0, 0), (GIB, GIB)] {
+            refuse_small_disk(needed, free).expect("the disk has room");
+        }
+        for (needed, free, numbers) in [
+            (
+                7 * GIB,
+                7 * GIB - 1,
+                "use 7.0 GiB of disk, and the disk of Docker has 6.9 GiB free",
+            ),
+            (
+                7 * GIB + 1,
+                7 * GIB,
+                "use 7.1 GiB of disk, and the disk of Docker has 7.0 GiB free",
+            ),
+        ] {
+            let err = refuse_small_disk(needed, free).expect_err("the disk is too small");
+            assert!(matches!(err, PkgError::Install(_)), "{err:?}");
+            assert!(err.to_string().contains(numbers), "{err}");
+        }
+    }
 }

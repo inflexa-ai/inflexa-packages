@@ -25,6 +25,7 @@ filetime = "0.2"
 flate2 = { version = "1", features = ["zlib-rs"] }
 flickzeug = "=0.6.0"
 fs-err = "3"
+fs4 = { version = "1", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
@@ -105,6 +106,8 @@ cast_sign_loss = "deny"
 cast_possible_wrap = "deny"
 
 # The detection of a license text takes 10 times longer without it, and the tests read each text of SPDX.
+# One test unpacks 8 GiB of zeros: 7 s with it, and 15 s without.
 [profile.dev.package]
 regex-automata.opt-level = 3
 spdx.opt-level = 3
+zlib-rs.opt-level = 3

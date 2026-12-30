@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use flate2::read::{GzDecoder, MultiGzDecoder};
 use inflexa_catalog::dag_common::GIT_LOW_SPEED;
 use inflexa_catalog::r_lock::{PUBLISHED_SUBDIRS, published_channel_url};
-use inflexa_pkg::bounded::{Bounded, Budget, PastLimit, TarRefusal, refuse_records};
+use inflexa_pkg::bounded::{
+    Bounded, Budget, MAX_UNPACKED_BYTES, PastLimit, TarRefusal, refuse_records, unpacks_past,
+};
 use inflexa_pkg::repodata::records_of;
 use inflexa_pkg::retry::{Retry, Transient};
 use rattler_conda_types::{Channel, RepoDataRecord, Subdir, Version};
@@ -28,9 +30,6 @@ pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 /// A source archive. The largest of the catalog closure,
 /// `BSgenome.Hsapiens.UCSC.hg38` 1.4.5, is 698 MiB (2026-12-14).
 pub const MAX_TARBALL_BYTES: usize = 1024 * 1024 * 1024;
-/// The expanded size of a source archive. That archive expands to 787 MiB
-/// (2026-12-14).
-pub const MAX_EXPANDED_TARBALL_BYTES: usize = 1024 * 1024 * 1024;
 /// One document: a `DESCRIPTION`, a CRAN `Archive/` listing, or a PAX or long-name record of an archive. The largest recorded
 /// `DESCRIPTION` is 2.9 KiB (`azimuth`, 2026-12-14).
 pub const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
@@ -55,8 +54,10 @@ pub enum FetchError {
     NotFound,
     #[error("unexpected HTTP status {0}")]
     Status(StatusCode),
-    #[error("response exceeds the limit of {max_bytes} bytes")]
+    #[error("it has more than the limit of {max_bytes} bytes")]
     TooLarge { max_bytes: usize },
+    #[error("{}", unpacks_past(*.max_bytes))]
+    Unpacked { max_bytes: usize },
     #[error("{0}")]
     Transport(String),
     #[error("{0}")]
@@ -70,6 +71,19 @@ pub enum FetchError {
     /// error of that entry, not a network error.
     #[error("{path}: {detail}")]
     Invalid { path: String, detail: String },
+}
+
+impl FetchError {
+    /// The error of a document over its limit, with the name of the document.
+    fn of_document(self, name: &str) -> Self {
+        if !matches!(self, Self::TooLarge { .. }) {
+            return self;
+        }
+        Self::Invalid {
+            path: name.to_string(),
+            detail: self.to_string(),
+        }
+    }
 }
 
 pub type FetchResult<T> = Result<T, FetchError>;
@@ -163,6 +177,12 @@ pub trait Fetch: Send + Sync {
     /// commit.
     async fn source_file(&self, origin: &Origin, name: &str) -> FetchResult<Vec<u8>>;
 
+    /// `source_file`, with the name of the file in the error of its limit.
+    async fn document(&self, origin: &Origin, name: &str) -> FetchResult<Vec<u8>> {
+        let read = self.source_file(origin, name).await;
+        read.map_err(|err| err.of_document(name))
+    }
+
     /// Whether a GitHub or git source at its pinned commit has a `src`
     /// entry, of any type, in its package directory.
     async fn has_src(&self, origin: &Origin) -> FetchResult<bool>;
@@ -183,7 +203,9 @@ pub fn map_fetch_error(target: &str, err: FetchError) -> RecipeError {
             file: format!("{target}/{path}"),
             detail,
         },
-        FetchError::TooLarge { .. } => RecipeError::source(format!("{target}: {err}")),
+        FetchError::TooLarge { .. } | FetchError::Unpacked { .. } => {
+            RecipeError::source(format!("{target}: {err}"))
+        }
         FetchError::Status(_)
         | FetchError::Transport(_)
         | FetchError::Io(_)
@@ -631,6 +653,8 @@ pub struct TarballFacts {
     pub has_src: bool,
     /// The rules of the system libraries whose headers `src` includes and the archive does not have.
     pub libraries: BTreeSet<&'static str>,
+    /// The bytes of the unpacked archive.
+    pub unpacked: u64,
 }
 
 /// Read a stream once and hash it with SHA-256 and MD5 in one pass.
@@ -655,18 +679,18 @@ fn hash_file(
 /// Hash and scan a `.tar.gz` source archive: the `DESCRIPTION`, and whether
 /// the package has a `src` entry. The scan streams the archive from disk.
 pub fn scan_tarball(path: &Path) -> FetchResult<TarballFacts> {
-    scan_tarball_within(path, MAX_EXPANDED_TARBALL_BYTES)
+    scan_tarball_within(path, MAX_UNPACKED_BYTES)
 }
 
 fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballFacts> {
     let mut file = File::open(path).map_err(from_io)?;
     let (sha256, md5) = hash_file(&file).map_err(from_io)?;
     file.rewind().map_err(from_io)?;
-    refuse_records(
-        &mut Archive::new(expanded(&file, max_expanded)),
-        MAX_DOCUMENT_BYTES,
-    )
-    .map_err(from_refusal)?;
+    let mut whole = expanded(&file, max_expanded);
+    refuse_records(&mut Archive::new(&mut whole), MAX_DOCUMENT_BYTES).map_err(from_refusal)?;
+    // The bytes after the end marker of the tar count too.
+    io::copy(&mut whole, &mut io::sink()).map_err(|err| from_refusal(err.into()))?;
+    let unpacked = whole.used() as u64;
     file.rewind().map_err(from_io)?;
     let Scanned {
         description,
@@ -681,6 +705,7 @@ fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballF
         description,
         has_src,
         libraries,
+        unpacked,
     })
 }
 
@@ -691,8 +716,13 @@ pub(crate) fn expanded(file: &File, max_bytes: usize) -> Bounded<MultiGzDecoder<
 
 fn from_refusal(refusal: TarRefusal) -> FetchError {
     match refusal {
-        TarRefusal::Io(err) => from_io(err),
-        TarRefusal::Record { max_bytes } => FetchError::TooLarge { max_bytes },
+        TarRefusal::Io(err) => match PastLimit::of(&err) {
+            Some(past) => FetchError::Unpacked {
+                max_bytes: past.max_bytes,
+            },
+            None => from_io(err),
+        },
+        TarRefusal::Record { .. } => FetchError::Api(refusal.to_string()),
         TarRefusal::Entry { path, detail } => FetchError::Invalid {
             path: package_path(&path).unwrap_or_else(|| path.display().to_string()),
             detail: detail.to_string(),
@@ -719,7 +749,7 @@ fn package_path(path: &Path) -> Option<String> {
 /// The files `names` of the package directory in an archive that `scan_tarball` read before.
 pub fn files_of_tarball(path: &Path, names: &[&str]) -> FetchResult<BTreeMap<String, Vec<u8>>> {
     let file = File::open(path).map_err(from_io)?;
-    let mut archive = Archive::new(expanded(&file, MAX_EXPANDED_TARBALL_BYTES));
+    let mut archive = Archive::new(expanded(&file, MAX_UNPACKED_BYTES));
     let mut files = BTreeMap::new();
     for entry in archive.entries().map_err(from_io)? {
         let entry = entry.map_err(from_io)?;
@@ -727,7 +757,9 @@ pub fn files_of_tarball(path: &Path, names: &[&str]) -> FetchResult<BTreeMap<Str
         if let Some(name) = name.filter(|name| names.contains(&name.as_str()))
             && entry.header().entry_type().is_file()
         {
-            files.insert(name, read_bounded(entry, MAX_DOCUMENT_BYTES)?);
+            let bytes = read_bounded(entry, MAX_DOCUMENT_BYTES);
+            let bytes = bytes.map_err(|err| err.of_document(&name))?;
+            files.insert(name, bytes);
         }
     }
     Ok(files)
@@ -754,7 +786,8 @@ fn scan_entries(mut archive: Archive<impl Read>) -> FetchResult<Scanned> {
             continue;
         }
         if path == "DESCRIPTION" {
-            description = Some(read_bounded(&mut entry, MAX_DOCUMENT_BYTES)?);
+            let text = read_bounded(&mut entry, MAX_DOCUMENT_BYTES);
+            description = Some(text.map_err(|err| err.of_document(&path))?);
         } else {
             includes.read(&path, &mut entry).map_err(from_io)?;
         }
@@ -933,11 +966,17 @@ mod tests {
         std::fs::write(&path, gzip.finish().expect("gzip")).expect("archive");
         let err = scan_tarball_within(&path, 64 * 1024).expect_err("too large");
         assert!(
-            matches!(err, FetchError::TooLarge { max_bytes } if max_bytes == 64 * 1024),
+            matches!(err, FetchError::Unpacked { max_bytes } if max_bytes == 64 * 1024),
             "{err:?}"
         );
+        assert_eq!(err.to_string(), "it unpacks to more than 65536 bytes");
+        let real = FetchError::Unpacked {
+            max_bytes: MAX_UNPACKED_BYTES,
+        };
+        assert_eq!(real.to_string(), "it unpacks to more than 8 GiB");
         let facts = scan_tarball(&path).expect("the real limit admits it");
         assert!(facts.has_src);
+        assert!((2 << 20..3 << 20).contains(&facts.unpacked), "{facts:?}");
     }
 
     /// A `file://` channel reads each subdir, and a missing subdir is empty.

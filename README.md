@@ -61,6 +61,8 @@ The script asks no question. With `--json`, stdout holds the JSON result of the 
 
 A build has one job of `make` for each core, but not more than one for each 3 GiB of free memory, after 1 GiB for the other tools. Thus a machine with 8 GiB has one or two jobs. Set `CPU_COUNT` to give another number, for example when two installs run at the same time. With too many jobs for the memory, a build can run for hours. If a build with more than one job fails, the script builds the package again with one job.
 
+The source archive of an R package can have 1 GiB, and 8 GiB after the unpack. A source that a patch changes can have 1 GiB after the unpack. Above it, the package installs without the patch, or without the published recipe that has the patch, and a note says so. If a source has more than 1 GiB after the unpack, the script compares the free disk of Docker with an estimate of the disk that the builds can use: 3 times all sources plus 4 times the largest one. If the disk is smaller, the script stops before the first build and gives the two numbers.
+
 If an install only adds packages, the last check makes only the new packages. Docker shows them on top of `base-env/` of the base image as one `/opt/env`. If the install changes or removes a package of the base, or if Docker cannot make this mount, the script prints one line with the reason, and makes the complete environment. The two ways give the same result, but the complete environment takes longer.
 
 A `hint:` of a conflict names a section of `project.toml`. The requests of the script go into these sections:

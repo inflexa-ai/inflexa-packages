@@ -113,6 +113,8 @@ pub(super) struct OfRecipe {
     pub(super) from_published: Vec<String>,
     /// The conda name of each R package that it needs at run time.
     pub(super) packages: BTreeSet<String>,
+    /// The bytes of the unpacked source archive. `None` for a git tree.
+    pub(super) unpacked: Option<u64>,
 }
 
 fn builds_of(failures: &[BuildFailure], package: &str) -> u64 {
@@ -455,6 +457,7 @@ mod tests {
             libraries: BTreeSet::new(),
             from_published: vec!["Makevars".to_string()],
             packages: BTreeSet::new(),
+            unpacked: None,
         };
         let failure = Knowledge::default().not_built("r-demo", &recipe, None, 1);
         assert_eq!(failure.failures[0].cause.kind, CauseKind::NoOutput);

@@ -5,6 +5,20 @@ use std::path::{Path, PathBuf};
 
 use tar::{Archive, PaxExtensions};
 
+/// The limit on the unpacked size of one archive: a package, or the source that a build makes one from.
+pub const MAX_UNPACKED_BYTES: usize = 8 * GIB;
+
+const GIB: usize = 1 << 30;
+
+/// The message for an archive that passes `limit`.
+pub fn unpacks_past(limit: usize) -> String {
+    if limit >= GIB {
+        format!("it unpacks to more than {} GiB", limit / GIB)
+    } else {
+        format!("it unpacks to more than {limit} bytes")
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("the read passed the limit of {max_bytes} bytes")]
 pub struct PastLimit {

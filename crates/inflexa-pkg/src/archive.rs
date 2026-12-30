@@ -14,14 +14,12 @@ use uv_pypi_types::Metadata23;
 use zip::ZipArchive;
 use zip::read::{ZipFile, read_zipfile_from_stream};
 
-use crate::bounded::{Bounded, PastLimit, TarRefusal, directories_in, refuse_records};
+use crate::bounded::{
+    Bounded, MAX_UNPACKED_BYTES, PastLimit, TarRefusal, directories_in, refuse_records,
+    unpacks_past,
+};
 use crate::error::format_error_chain;
 use crate::licenses::{LicenseFile, MAX_LICENSE_BYTES, has_license_name, is_list_of_authors};
-
-const GIB: usize = 1 << 30;
-
-/// The limit on the unpacked size of one archive.
-const MAX_UNPACKED_BYTES: usize = 8 * GIB;
 
 /// What an entry, and each directory of its path, costs on disk without its content, so that empty
 /// files obey the limit too.
@@ -307,17 +305,9 @@ fn find_in_tar(
     Ok(None)
 }
 
-fn past_limit(limit: usize) -> String {
-    if limit >= GIB {
-        format!("it unpacks to more than {} GiB", limit / GIB)
-    } else {
-        format!("it unpacks to more than {limit} bytes")
-    }
-}
-
 fn read_error(err: &io::Error, limit: usize) -> String {
     match PastLimit::of(err) {
-        Some(_) => past_limit(limit),
+        Some(_) => unpacks_past(limit),
         None => err.to_string(),
     }
 }
@@ -331,7 +321,7 @@ fn drain(reader: impl Read, used: usize, limit: usize) -> io::Result<usize> {
 
 fn within(used: usize, limit: usize) -> Result<usize, String> {
     if used > limit {
-        return Err(past_limit(limit));
+        return Err(unpacks_past(limit));
     }
     Ok(used)
 }
@@ -352,7 +342,7 @@ fn check_wheel_size(file: &mut File, limit: usize) -> Result<usize, String> {
             limit,
         )?;
         used += drain(entry, used, limit).map_err(|err| match PastLimit::of(&err) {
-            Some(_) => past_limit(limit),
+            Some(_) => unpacks_past(limit),
             None => format!("cannot read entry #{idx}: {err}"),
         })?;
     }
