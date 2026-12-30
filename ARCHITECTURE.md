@@ -37,6 +37,7 @@ Keep these contracts identical across repositories.
 - Obey these invariants across the catalog, orchestrator, images, SquashFS archive, and harness:
   - Remove `bioconda` from `/opt/env` (`default`) completely, and attach `bioconda` only to the `tools` environment. This makes stale `bioconda` R packages impossible in `/opt/env`.
   - Put `/opt/tools/bin` last on `PATH`. Then the Python bundled by a `bioconda` tool (for example `mageck`) never shadows `/opt/env/bin/python`.
+  - `tools` has no R. A tool that needs `r-base` gets the R of `default`, because `/opt/env/bin` is first on `PATH`. Thus `inflexa-pkg solve` gives the version of R in the solved `default` to the solve of `tools` as a virtual package. An R in `tools` would load the packages of `R_LIBS_SITE`, which are built for another R. A tool that needs an R package stops: a later install can remove this package from `default`, and then the tool breaks with no message.
   - Never set `LD_LIBRARY_PATH` globally across `/opt/env` and `/opt/tools`. Each prefix resolves its own `icu` and `libdeflate` through RPATH.
   - Ship `/base-tools/` beside `/base-env/` inside the SquashFS base image and mount `/base-tools/` read-only at `/opt/tools`.
 

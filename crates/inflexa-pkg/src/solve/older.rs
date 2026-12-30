@@ -98,10 +98,12 @@ impl ProjectSolver<'_> {
         request.version = Some(version);
         let request = Requirement::conda(request);
         let solved = match environment {
-            "tools" => self.tools(&requested, false, None).await,
-            _ => self.env(environment, &requested, pypi, false, None).await,
+            "tools" => {
+                let r = self.r_of_tools.as_ref()?;
+                self.tools(r, &requested, false, None).await.ok()?
+            }
+            _ => self.trial(environment, &requested, pypi, false).await?,
         };
-        let solved = solved.ok()?;
         let mut lowest: Option<&VersionWithSource> = None;
         for of in entries {
             let platform = self.targets.iter().find(|target| {

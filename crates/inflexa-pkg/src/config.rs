@@ -152,6 +152,13 @@ pub fn parse_supported_platform(raw: &str) -> std::result::Result<Subdir, String
     Ok(subdir)
 }
 
+pub(crate) const R_BASE: &str = "r-base";
+
+/// Whether the package `name` is R or a part of it, and not an R package that a tool selects.
+pub(crate) fn is_r_itself(name: &str) -> bool {
+    matches!(name, R_BASE | "r" | "r-recommended" | "_r-mutex")
+}
+
 pub fn is_forbidden_tools_r_package(name: &str) -> bool {
     name == "r"
         || name.starts_with("r-")

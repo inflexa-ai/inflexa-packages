@@ -32,7 +32,17 @@ struct CondaPkgSpec {
     version: &'static str,
     build: &'static str,
     subdir: &'static str,
+    /// An item that starts with `CONSTRAINS` is an item of `constrains`.
     depends: Vec<&'static str>,
+}
+
+const CONSTRAINS: &str = "constrains ";
+
+fn split_constrains(items: &[&'static str]) -> (Vec<&'static str>, Vec<&'static str>) {
+    let (constrains, depends): (Vec<&str>, Vec<&str>) =
+        items.iter().partition(|item| item.starts_with(CONSTRAINS));
+    let constrains = constrains.iter().map(|item| &item[CONSTRAINS.len()..]);
+    (depends, constrains.collect())
 }
 
 fn write_conda_channel(dir: &Path, subdirs: &[(&str, Vec<CondaPkgSpec>)]) {
@@ -42,15 +52,18 @@ fn write_conda_channel(dir: &Path, subdirs: &[(&str, Vec<CondaPkgSpec>)]) {
         let mut packages_conda = serde_json::Map::new();
         for pkg in pkgs {
             let filename = format!("{}-{}-{}.conda", pkg.name, pkg.version, pkg.build);
+            let build_number = pkg.build.rsplit('_').next().map(str::parse::<u64>);
+            let (depends, constrains) = split_constrains(&pkg.depends);
             packages_conda.insert(
                 filename,
                 json!({
                     "name": pkg.name,
                     "version": pkg.version,
                     "build": pkg.build,
-                    "build_number": 0,
+                    "build_number": build_number.and_then(Result::ok).unwrap_or(0),
                     "subdir": pkg.subdir,
-                    "depends": pkg.depends,
+                    "depends": depends,
+                    "constrains": constrains,
                     "sha256": SHA256_A,
                     "md5": MD5_A,
                     "size": 1024,
@@ -711,10 +724,14 @@ fn requirement(name: &str, specifier: &str, source: &str) -> serde_json::Value {
 }
 
 fn conda_versions_in_lock(lock_path: &Path, env_name: &str) -> BTreeMap<String, String> {
+    conda_versions_on(lock_path, env_name, "linux-64")
+}
+
+fn conda_versions_on(lock_path: &Path, env_name: &str, platform: &str) -> BTreeMap<String, String> {
     let raw = fs::read_to_string(lock_path).expect("read lockfile");
     let lock = LockFile::from_str_with_base_directory(&raw, None).expect("parse lockfile");
     let env = lock.environment(env_name).expect("environment exists");
-    let platform = lock.platform("linux-64").expect("linux-64 platform");
+    let platform = lock.platform(platform).expect("platform");
     let mut map = BTreeMap::new();
     for pkg in env.conda_packages(platform).expect("conda packages") {
         let ver = pkg
@@ -7612,4 +7629,1013 @@ async fn a_package_that_conda_also_moves_has_one_entry() {
     );
     let conda = conda_versions_in_lock(&project.lock(), "default");
     assert!(conda.contains_key("picker") && !conda.contains_key("numexpr"));
+}
+
+const BOTH_PLATFORMS: [&str; 2] = ["linux-64", "linux-aarch64"];
+
+/// `(name, version, depends)`. The version can have a build: `1.0-h1_1`.
+type ToolRow = (&'static str, &'static str, Vec<&'static str>);
+
+/// A base on two platforms, with one channel for `default` and another one for `tools`.
+struct ToolsProject {
+    tmp: TempDir,
+}
+
+impl ToolsProject {
+    /// The base has the packages of `default` and `tools`, which are names and versions of the
+    /// two channels.
+    fn new(
+        forge: &[ToolRow],
+        bio: &[ToolRow],
+        default: &[(&str, &str)],
+        tools: &[(&str, &str)],
+    ) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut envs = String::new();
+        let mut packages = String::new();
+        let mut urls = Vec::new();
+        for (env, dir, rows, base) in [
+            ("default", "conda-forge", forge, default),
+            ("tools", "bioconda", bio, tools),
+        ] {
+            let dir = tmp.path().join(dir);
+            let url = file_channel_url(&dir);
+            let rows_of = |subdir| {
+                let row = |(name, version, depends): &ToolRow| {
+                    let (version, build) = version.split_once('-').unwrap_or((version, "h0_0"));
+                    CondaPkgSpec {
+                        name,
+                        version,
+                        build,
+                        subdir,
+                        depends: depends.clone(),
+                    }
+                };
+                (subdir, rows.iter().map(row).collect())
+            };
+            let mut channel = vec![("noarch", vec![])];
+            channel.extend(BOTH_PLATFORMS.map(rows_of));
+            write_conda_channel(&dir, &channel);
+            envs.push_str(&format!(
+                "  {env}:\n    channels:\n    - url: {url}\n    packages:\n"
+            ));
+            for subdir in BOTH_PLATFORMS {
+                envs.push_str(&format!("      {subdir}:"));
+                envs.push_str(if base.is_empty() { " []\n" } else { "\n" });
+                for (name, version) in base {
+                    let row = rows.iter().find(|row| (row.0, row.1) == (*name, *version));
+                    let (depends, constrains) =
+                        split_constrains(&row.expect("a package of the channel").2);
+                    let (depends, constrains) = (json!(depends), json!(constrains));
+                    let file = format!("{url}{subdir}/{name}-{version}-h0_0.conda");
+                    envs.push_str(&format!("      - conda: {file}\n"));
+                    packages.push_str(&format!(
+                        "- conda: {file}\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n  depends: {depends}\n  constrains: {constrains}\n"
+                    ));
+                }
+            }
+            urls.push(url);
+        }
+        fs::write(
+            tmp.path().join("pixi.lock"),
+            format!(
+                "version: 7\nplatforms:\n- name: linux-64\n- name: linux-aarch64\nenvironments:\n{envs}packages:\n{packages}"
+            ),
+        )
+        .expect("write base lock");
+        fs::write(
+            tmp.path().join("channels.toml"),
+            format!(
+                "[default]\nconda_channels = [\"{}\"]\npypi_indexes = [\"http://127.0.0.1:1/simple\"]\n\n[tools]\nconda_channels = [\"{}\"]\n",
+                urls[0], urls[1]
+            ),
+        )
+        .expect("write channels.toml");
+        Self { tmp }
+    }
+
+    fn solve(&self, manifest: &str) -> json::JsonRun {
+        let path = |name: &str| self.tmp.path().join(name);
+        fs::write(path("project.toml"), manifest).expect("write project.toml");
+        solve_json(
+            &path("pixi.lock"),
+            &path("project.toml"),
+            &path("channels.toml"),
+            &path("project.lock"),
+            &path("cache"),
+        )
+    }
+
+    fn replace_in(&self, file: &str, from: &str, to: &str) {
+        let path = self.tmp.path().join(file);
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains(from), "{file} has no {from}");
+        fs::write(path, text.replace(from, to)).expect("write");
+    }
+
+    /// The channel of `tools` does not list `file` any more, and the base still has it.
+    fn withdraw(&self, file: &str) {
+        for platform in BOTH_PLATFORMS {
+            let repodata = format!("bioconda/{platform}/repodata.json");
+            let path = self.tmp.path().join(&repodata);
+            let mut doc: Value =
+                serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+            let packages = doc["packages.conda"].as_object_mut().expect("packages");
+            packages.remove(file).expect("an archive of the channel");
+            fs::write(&path, doc.to_string()).expect("write");
+            let of_lock = |sha256: &str| {
+                format!("/{platform}/{file}\n  subdir: {platform}\n  sha256: {sha256}")
+            };
+            let own = of_lock(&fake_sha256(file));
+            self.replace_in("pixi.lock", &of_lock(SHA256_A), &own);
+        }
+    }
+
+    /// The packages of `tools` and of `default`, which are the same ones on each platform.
+    fn locked(&self) -> [Vec<(String, String)>; 2] {
+        ["tools", "default"].map(|env| {
+            let lock = self.tmp.path().join("project.lock");
+            let [first, second] = BOTH_PLATFORMS.map(|platform| {
+                let versions = conda_versions_on(&lock, env, platform);
+                versions.into_iter().collect::<Vec<_>>()
+            });
+            assert_eq!(first, second, "{env}");
+            first
+        })
+    }
+
+    fn conflict(&self, manifest: &str) -> Value {
+        let run = self.solve(manifest);
+        assert_eq!(run.code, i32::from(EXIT_CONFLICT), "{}", run.stderr);
+        assert!(!self.tmp.path().join("project.lock").exists());
+        run.doc["conflict"].clone()
+    }
+}
+
+fn versions(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    let rows = rows.iter();
+    rows.map(|(name, version)| (name.to_string(), version.to_string()))
+        .collect()
+}
+
+/// `default` has R 4.6.2 and an R package.
+fn project_with_r(bio: &[ToolRow]) -> ToolsProject {
+    let forge = [
+        ("r-base", "4.6.2", vec![]),
+        ("r-ggplot2", "4.0.4", vec!["r-base >=4.6,<4.7.0a0"]),
+    ];
+    ToolsProject::new(&forge, bio, &BASE_WITH_R, &[])
+}
+
+const BASE_WITH_R: [(&str, &str); 2] = [("r-base", "4.6.2"), ("r-ggplot2", "4.0.4")];
+
+#[test]
+fn scenario_a_tool_that_needs_r_installs_with_no_r_in_tools() {
+    let project = project_with_r(&[
+        ("r-base", "4.3.3", vec![]),
+        ("openjdk", "25.0.1", vec![]),
+        ("picard", "2.20.4", vec!["openjdk"]),
+        ("picard", "3.5.0", vec!["openjdk >=17", "r-base"]),
+    ]);
+    let run = project.solve("[tools.dependencies]\npicard = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = versions(&[("openjdk", "25.0.1"), ("picard", "3.5.0")]);
+    assert_eq!(project.locked(), [tools, versions(&BASE_WITH_R)]);
+    assert_eq!(run.doc["older"], json!([]));
+}
+
+#[test]
+fn scenario_the_channel_has_a_newer_r_than_the_project() {
+    let project = project_with_r(&[
+        ("r-base", "4.6.2", vec![]),
+        ("r-base", "4.6.3", vec![]),
+        ("r-base", "4.7.0", vec![]),
+        ("picard", "3.5.0", vec!["r-base"]),
+        ("samtools", "1.22.1", vec![]),
+    ]);
+    for (name, version) in [("picard", "3.5.0"), ("samtools", "1.22.1")] {
+        let run = project.solve(&format!("[tools.dependencies]\n{name} = '*'"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{name}: {}", run.stderr);
+        let tools = versions(&[(name, version)]);
+        assert_eq!(project.locked(), [tools, versions(&BASE_WITH_R)]);
+    }
+}
+
+#[test]
+fn scenario_a_tool_needs_another_version_of_r() {
+    for (r, needs) in [
+        ("4.4.3", "r-base >=4.4,<4.5.0a0"),
+        ("4.7.0", "r-base >=4.7"),
+    ] {
+        let project = project_with_r(&[("r-base", r, vec![]), ("faqcs", "2.0", vec![needs])]);
+        let conflict = project.conflict("[tools.dependencies]\nfaqcs = '*'");
+        assert_eq!(
+            conflict["reason"],
+            format!(
+                "resolved `tools` environment contains forbidden R package \"r-base\" {r}; `tools` must contain zero R packages\n{R_OF_DEFAULT}"
+            )
+        );
+    }
+}
+
+const R_OF_DEFAULT: &str = "`tools` uses the R of `default`, which is 4.6.2.";
+
+#[test]
+fn scenario_a_tool_needs_a_version_of_r_that_tools_cannot_get() {
+    let project = project_with_r(&[
+        ("r-base", "4.6.5", vec![]),
+        ("old", "2.0", vec!["r-base >=4.4,<4.5.0a0"]),
+        ("new", "2.0", vec!["r-base >=4.7"]),
+        ("other", "2.0", vec!["r-basement"]),
+    ]);
+    for name in ["old", "new"] {
+        let conflict = project.conflict(&format!("[tools.dependencies]\n{name} = '*'"));
+        assert_eq!(names_of(&conflict, "chain"), [name]);
+        let reason = text(&conflict["reason"]);
+        assert!(reason.contains("r-base >=4."), "{reason}");
+        assert_eq!(reason.lines().last(), Some(R_OF_DEFAULT), "{reason}");
+    }
+    let conflict = project.conflict("[tools.dependencies]\nother = '*'");
+    assert!(!text(&conflict["reason"]).contains(R_OF_DEFAULT));
+}
+
+#[test]
+fn scenario_the_newest_version_of_a_tool_cannot_use_the_r_of_default() {
+    for (needs, named) in [
+        ("r-base >=4.4,<4.5.0a0", "\"r-base\" 4.4.3"),
+        ("r-base >=4.7", "\"r-base\" 4.7.0"),
+        ("r-abc", "\"r-abc\" 1.0"),
+    ] {
+        let project = project_with_r(&[
+            ("r-base", "4.4.3", vec![]),
+            ("r-base", "4.7.0", vec![]),
+            ("r-abc", "1.0", vec!["r-base >=4.4,<4.5.0a0"]),
+            ("demo", "1.0", vec![]),
+            ("demo", "2.0", vec![needs]),
+        ]);
+        for request in ["*", ">=1.0"] {
+            let conflict = project.conflict(&format!("[tools.dependencies]\ndemo = '{request}'"));
+            let reason = text(&conflict["reason"]);
+            assert!(reason.contains(named), "{needs}, {request}: {reason}");
+        }
+        let run = project.solve("[tools.dependencies]\ndemo = '==1.0'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{needs}: {}", run.stderr);
+        let tools = versions(&[("demo", "1.0")]);
+        assert_eq!(project.locked(), [tools, versions(&BASE_WITH_R)]);
+    }
+}
+
+#[test]
+fn scenario_the_newest_build_of_a_tool_needs_an_r_package() {
+    // `1.0` and `1.0.0` are the same version, thus the build number decides.
+    for old in ["1.0", "1.0.0"] {
+        let project = project_with_r(&[
+            ("r-base", "4.4.3", vec![]),
+            ("r-abc", "1.0", vec!["r-base >=4.4,<4.5.0a0"]),
+            ("demo", old, vec![]),
+            ("demo", "1.0-h1_1", vec!["r-abc"]),
+            ("atool", "1.0", vec![]),
+        ]);
+        for other in ["", "atool = '*'"] {
+            let conflict =
+                project.conflict(&format!("[tools.dependencies]\ndemo = '==1.0'\n{other}"));
+            let reason = text(&conflict["reason"]);
+            assert!(reason.contains("\"r-abc\" 1.0"), "{old}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn scenario_a_tool_that_installs_without_the_r_of_default_also_installs_with_it() {
+    // Without the R of `default`, no R solves for `r-abc`, thus the solver takes `demo` 1.0.
+    let project = project_with_r(&[
+        ("r-abc", "1.0", vec!["r-base >=4.6,<4.7.0a0"]),
+        ("demo", "1.0", vec![]),
+        ("demo", "2.0", vec!["r-abc"]),
+    ]);
+    let run = project.solve("[tools.dependencies]\ndemo = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = versions(&[("demo", "1.0")]);
+    assert_eq!(project.locked(), [tools, versions(&BASE_WITH_R)]);
+    let older = &run.doc["older"][0];
+    let found = (&older["version"], &older["newest"], &older["request"]);
+    assert_eq!(found, (&json!("1.0"), &json!("2.0"), &Value::Null));
+}
+
+#[test]
+fn a_tool_that_keeps_the_base_can_use_the_r_of_default() {
+    // The newest `demo` cannot use the R of `default`, but the base holds `demo` at 2.0, which can.
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("r-base", "4.3.3", vec![]),
+            ("lib", "2.0", vec![]),
+            ("lib", "1.0", vec![]),
+            ("keeper", "1.0", vec!["lib >=2"]),
+            ("leaver", "1.0", vec!["lib2 >=2"]),
+            ("lib2", "1.0", vec![]),
+            ("lib2", "2.0", vec![]),
+            ("demo", "1.0", vec!["lib2 <2"]),
+            ("demo", "2.0", vec!["lib2 <2", "r-base"]),
+            ("demo", "3.0", vec!["lib2 <2", "lib <2", "r-base <4.4"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[
+            ("keeper", "1.0"),
+            ("leaver", "1.0"),
+            ("lib", "2.0"),
+            ("lib2", "2.0"),
+        ],
+    );
+    let run = project.solve("[tools.dependencies]\ndemo = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [tools, _] = project.locked();
+    assert!(
+        tools.contains(&("demo".to_string(), "2.0".to_string())),
+        "{tools:?}"
+    );
+}
+
+#[test]
+fn scenario_a_newer_tool_that_can_use_the_r_of_default_stops_nothing() {
+    // Without the R of `default`, `r-base` 4.3.3 takes `lib` 1.0 into `tools`, thus `atool` is newer.
+    for (manifest, atool) in [
+        ("atool = '*'\npicard = '*'", vec!["lib <2"]),
+        ("atool = '*'", vec!["lib <2", "r-base"]),
+    ] {
+        let project = ToolsProject::new(
+            &[("r-base", "4.6.2", vec![])],
+            &[
+                ("r-base", "4.3.3", vec!["lib <2"]),
+                ("lib", "1.0", vec![]),
+                ("lib", "2.0", vec![]),
+                ("atool", "1.0", vec!["r-base"]),
+                ("atool", "2.0", atool),
+                ("picard", "3.5.0", vec!["r-base"]),
+            ],
+            &[("r-base", "4.6.2")],
+            &[("lib", "2.0")],
+        );
+        let run = project.solve(&format!("[tools.dependencies]\n{manifest}"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{manifest}: {}", run.stderr);
+        let [tools, _] = project.locked();
+        for package in versions(&[("atool", "1.0"), ("lib", "2.0")]) {
+            assert!(tools.contains(&package), "{tools:?}");
+        }
+        let older = &run.doc["older"][0];
+        let request = requirement("atool", ">=2.0", "project");
+        assert_eq!(
+            (&older["name"], &older["request"]),
+            (&json!("atool"), &request)
+        );
+    }
+}
+
+#[test]
+fn scenario_a_newer_tool_does_not_take_a_tool_that_needs_r_back() {
+    // Without the R of `default`, `picard` 2.20.4 moves `openjdk`, and then `atool` 2.0 comes too.
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("openjdk", "11.0", vec![]),
+            ("openjdk", "25.0", vec![]),
+            ("picard", "2.20.4", vec!["openjdk <17"]),
+            ("picard", "3.5.0", vec!["openjdk >=17", "r-base"]),
+            ("atool", "1.0", vec!["openjdk"]),
+            ("atool", "2.0", vec!["openjdk <17"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("openjdk", "25.0")],
+    );
+    let run = project.solve("[tools.dependencies]\npicard = '*'\natool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = versions(&[("atool", "1.0"), ("openjdk", "25.0"), ("picard", "3.5.0")]);
+    assert_eq!(project.locked(), [tools, versions(&[("r-base", "4.6.2")])]);
+    assert_eq!(names_of(&run.doc, "older"), ["atool"; 2]);
+}
+
+#[test]
+fn scenario_a_dependency_with_an_r_package_gives_way_to_an_older_one() {
+    let project = project_with_r(&[
+        ("r-base", "4.3.3", vec![]),
+        ("r-abc", "1.0", vec!["r-base"]),
+        ("helper", "1.0", vec![]),
+        ("helper", "2.0", vec!["r-abc"]),
+        ("demo", "1.0", vec!["r-base", "helper"]),
+    ]);
+    let run = project.solve("[tools.dependencies]\ndemo = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = versions(&[("demo", "1.0"), ("helper", "1.0")]);
+    assert_eq!(project.locked(), [tools, versions(&BASE_WITH_R)]);
+}
+
+#[test]
+fn scenario_a_tool_that_only_excludes_the_r_of_default_installs() {
+    let excludes = vec!["constrains r-base <4.5"];
+    for demo in [
+        vec![("demo", "2.0", excludes.clone())],
+        vec![("demo", "1.0", vec![]), ("demo", "2.0", excludes.clone())],
+    ] {
+        let project = project_with_r(&demo);
+        let run = project.solve("[tools.dependencies]\ndemo = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let tools = versions(&[("demo", "2.0")]);
+        assert_eq!(project.locked(), [tools, versions(&BASE_WITH_R)]);
+        assert_eq!(run.doc["older"], json!([]));
+    }
+}
+
+#[test]
+fn a_tool_that_only_excludes_the_r_of_default_can_drop_the_base_when_each_version_does() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("lib", "1.0", vec![]),
+            ("lib", "2.0", vec![]),
+            ("keeper", "1.0", vec!["lib >=2"]),
+            ("demo", "1.0", vec!["lib <2"]),
+            ("demo", "2.0", vec!["lib <2", "constrains r-base <4.5"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("lib", "2.0"), ("keeper", "1.0")],
+    );
+    let run = project.solve("[tools.dependencies]\ndemo = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = versions(&[("demo", "2.0"), ("lib", "1.0")]);
+    assert_eq!(project.locked()[0], tools);
+}
+
+#[test]
+fn scenario_a_withdrawn_tool_cannot_use_the_moved_r() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![]), ("r-base", "4.7.0", vec![])],
+        &[
+            ("r-base", "4.6.2", vec![]),
+            ("demo", "1.0", vec![]),
+            ("demo", "2.0", vec!["r-base >=4.6,<4.7.0a0"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("demo", "2.0")],
+    );
+    project.withdraw("demo-2.0-h0_0.conda");
+    let demo = "[tools.dependencies]\ndemo = '*'";
+    let run = project.solve(demo);
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(project.locked()[0], versions(&[("demo", "2.0")]));
+    fs::remove_file(project.tmp.path().join("project.lock")).expect("remove");
+    let conflict = project.conflict(&format!("[dependencies]\nr-base = '>=4.7'\n{demo}"));
+    let reason = text(&conflict["reason"]);
+    assert!(reason.contains("\"r-base\" 4.6.2"), "{reason}");
+}
+
+#[test]
+fn a_withdrawn_tool_of_the_project_can_use_the_r_of_default() {
+    // `other` moves `lib`, thus `keeper` leaves. `helper` 2.0 needs an R package.
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("r-abc", "1.0", vec![]),
+            ("lib", "1.0", vec![]),
+            ("lib", "2.0", vec![]),
+            ("keeper", "1.0", vec!["lib >=2"]),
+            ("helper", "1.0", vec![]),
+            ("helper", "2.0", vec!["r-abc"]),
+            ("other", "1.0", vec!["lib <2", "helper"]),
+            ("demo", "1.0", vec!["r-base"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("lib", "2.0"), ("keeper", "1.0"), ("demo", "1.0")],
+    );
+    project.withdraw("demo-1.0-h0_0.conda");
+    let run = project.solve("[tools.dependencies]\ndemo = '*'\nother = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = [
+        ("demo", "1.0"),
+        ("helper", "1.0"),
+        ("lib", "1.0"),
+        ("other", "1.0"),
+    ];
+    assert_eq!(project.locked()[0], versions(&tools));
+}
+
+#[test]
+fn an_older_withdrawn_tool_is_no_answer_for_a_newer_one() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("r-base", "4.3.3", vec![]),
+            ("demo", "1.0", vec!["constrains r-base >=4.6"]),
+            ("demo", "2.0", vec!["r-base <4.4"]),
+            ("picard", "3.5.0", vec!["r-base"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("demo", "1.0")],
+    );
+    project.withdraw("demo-1.0-h0_0.conda");
+    let conflict = project.conflict("[tools.dependencies]\ndemo = '*'\npicard = '*'");
+    let reason = text(&conflict["reason"]);
+    assert!(reason.contains("\"r-base\" 4.3.3"), "{reason}");
+}
+
+#[test]
+fn scenario_two_tools_that_exclude_each_other_in_their_newest_versions() {
+    // Without the R of `default`, the solver takes `first` back to a version that cannot use this R.
+    let r = ("r-base", "4.3.3", vec!["lib <2"]);
+    let abc = ("r-abc", "1.0", vec![]);
+    for (rows, first, base) in [
+        (
+            vec![
+                r.clone(),
+                ("picard", "2.0", vec!["lib <2", "r-base <4.4"]),
+                ("picard", "3.0", vec!["lib >=2", "r-base"]),
+                ("atool", "1.0", vec![]),
+                ("atool", "2.0", vec!["lib <2"]),
+            ],
+            ("picard", "3.0"),
+            &[("lib", "2.0")][..],
+        ),
+        (
+            vec![
+                r,
+                abc,
+                ("old", "1.0", vec!["lib", "r-abc"]),
+                ("old", "2.0", vec!["lib >=2"]),
+                ("atool", "1.0", vec!["lib >=2"]),
+                ("atool", "2.0", vec!["lib <2"]),
+            ],
+            ("old", "2.0"),
+            &[],
+        ),
+        // The newest version of one tool needs an old version of the other one.
+        (
+            vec![
+                ("r-abc", "1.0", vec![]),
+                ("tree", "1.0", vec!["r-abc"]),
+                ("tree", "2.0", vec!["atool <2"]),
+                ("atool", "1.0", vec![]),
+                ("atool", "2.0", vec![]),
+            ],
+            ("tree", "2.0"),
+            &[("lib", "2.0")],
+        ),
+    ] {
+        let lib = [("lib", "1.0", vec![]), ("lib", "2.0", vec![])];
+        let project = ToolsProject::new(
+            &[("r-base", "4.6.2", vec![])],
+            &[&lib[..], &rows].concat(),
+            &[("r-base", "4.6.2")],
+            base,
+        );
+        let run = project.solve(&format!(
+            "[tools.dependencies]\n{} = '*'\natool = '*'",
+            first.0
+        ));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let tools = versions(&[("atool", "1.0"), ("lib", "2.0"), first]);
+        assert_eq!(project.locked()[0], tools);
+    }
+}
+
+#[test]
+fn scenario_the_version_of_another_request_leaves_only_an_old_version_of_a_tool() {
+    let project = project_with_r(&[
+        ("r-abc", "1.0", vec![]),
+        ("tree", "0.5", vec![]),
+        ("tree", "1.0", vec!["r-abc"]),
+        ("tree", "2.0", vec!["atool <2"]),
+        ("atool", "1.0", vec![]),
+        ("atool", "2.0", vec![]),
+    ]);
+    let conflict = project.conflict("[tools.dependencies]\ntree = '*'\natool = '>=2.0'");
+    let reason = text(&conflict["reason"]);
+    assert!(reason.contains("\"r-abc\" 1.0"), "{reason}");
+}
+
+#[test]
+fn scenario_the_need_of_another_request_leaves_only_an_old_version_of_a_tool() {
+    // `hmftools-sage` and `trimmomatic` of 2026-12-31.
+    let project = project_with_r(&[
+        ("r-abc", "1.0", vec![]),
+        ("openjdk", "21.0", vec![]),
+        ("openjdk", "25.0", vec![]),
+        ("sage", "2.2", vec!["openjdk >=8"]),
+        ("sage", "4.0", vec!["openjdk >=9", "r-abc"]),
+        ("sage", "5.0", vec!["openjdk >=9,<=21"]),
+        ("trimmomatic", "0.40", vec!["openjdk"]),
+        ("trimmomatic", "0.42", vec!["openjdk >=25"]),
+    ]);
+    let conflict = project.conflict("[tools.dependencies]\nsage = '*'\ntrimmomatic = '>=0.42'");
+    let reason = text(&conflict["reason"]);
+    assert!(reason.contains("\"r-abc\" 1.0"), "{reason}");
+    let run = project.solve("[tools.dependencies]\nsage = '*'\ntrimmomatic = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = [
+        ("openjdk", "21.0"),
+        ("sage", "5.0"),
+        ("trimmomatic", "0.40"),
+    ];
+    assert_eq!(project.locked()[0], versions(&tools));
+}
+
+#[test]
+fn a_tool_can_use_the_r_with_an_older_version_of_another_tool() {
+    // Alone, `first` 2.0 can use the R with `other` 1.0, which the project excludes.
+    let project = project_with_r(&[
+        ("r-abc", "1.0", vec![]),
+        ("first", "1.0", vec![]),
+        ("first", "2.0", vec!["other"]),
+        ("other", "1.0", vec![]),
+        ("other", "2.0", vec!["r-abc"]),
+        ("other", "3.0", vec!["first <2"]),
+    ]);
+    let run = project.solve("[tools.dependencies]\nfirst = '*'\nother = '>=2.0'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = [("first", "1.0"), ("other", "3.0")];
+    assert_eq!(project.locked()[0], versions(&tools));
+    let older = &run.doc["older"][0];
+    assert_eq!([&older["name"], &older["newest"]], ["first", "2.0"]);
+}
+
+#[test]
+fn scenario_the_version_of_another_request_selects_the_channel_of_a_dependency() {
+    let project = project_with_r(&[
+        ("r-abc", "1.0", vec![]),
+        ("zzz", "1.0", vec![]),
+        ("lib", "1.0", vec![]),
+        ("lib", "2.0", vec![]),
+        ("bold", "1.0", vec!["lib", "r-abc"]),
+        ("bold", "2.0", vec!["lib >=2", "zzz >=2"]),
+        ("atool", "1.0", vec!["lib >=2"]),
+        ("atool", "2.0", vec!["lib <2"]),
+    ]);
+    let second = project.tmp.path().join("second");
+    let zzz = |subdir| {
+        let spec = CondaPkgSpec {
+            name: "zzz",
+            version: "2.0",
+            build: "h0_0",
+            subdir,
+            depends: vec![],
+        };
+        (subdir, vec![spec])
+    };
+    let mut channel = vec![("noarch", vec![])];
+    channel.extend(BOTH_PLATFORMS.map(zzz));
+    write_conda_channel(&second, &channel);
+    let first = file_channel_url(&project.tmp.path().join("bioconda"));
+    let both = format!("\"{first}\", \"{}\"", file_channel_url(&second));
+    project.replace_in("channels.toml", &format!("\"{first}\""), &both);
+    let run = project.solve("[tools.dependencies]\nzzz = '>=2.0'\nbold = '*'\natool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = [
+        ("atool", "1.0"),
+        ("bold", "2.0"),
+        ("lib", "2.0"),
+        ("zzz", "2.0"),
+    ];
+    assert_eq!(project.locked()[0], versions(&tools));
+}
+
+#[test]
+fn scenario_a_newer_version_that_cannot_use_the_r_needs_a_drop() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("r-base", "4.3.3", vec!["lib <2"]),
+            ("r-abc", "1.0", vec![]),
+            ("lib", "1.0", vec![]),
+            ("lib", "2.0", vec![]),
+            ("lib2", "1.0", vec![]),
+            ("lib2", "2.0", vec![]),
+            ("keeper", "1.0", vec!["lib >=2"]),
+            ("demo", "1.0", vec![]),
+            ("demo", "2.0", vec!["r-base", "lib2 <2"]),
+            ("demo", "3.0", vec!["r-abc", "lib <2"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("lib", "2.0"), ("lib2", "2.0"), ("keeper", "1.0")],
+    );
+    let run = project.solve("[tools.dependencies]\ndemo = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let older = &run.doc["older"][0];
+    assert_eq!(
+        [&older["version"], &older["newest"]],
+        [&json!("1.0"), &json!("3.0")]
+    );
+    assert_eq!(older["request"], Value::Null);
+    fs::remove_file(project.tmp.path().join("project.lock")).expect("remove");
+    let conflict = project.conflict("[tools.dependencies]\ndemo = '>=2.0'");
+    let reason = text(&conflict["reason"]);
+    assert!(reason.contains("\"r-abc\" 1.0"), "{reason}");
+}
+
+#[test]
+fn scenario_a_newer_tool_that_needs_no_r_does_not_drop_the_base() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("r-base", "4.3.3", vec!["lib <2"]),
+            ("lib", "1.0", vec![]),
+            ("lib", "2.0", vec![]),
+            ("keeper", "1.0", vec!["lib >=2"]),
+            ("picard", "3.5.0", vec!["r-base"]),
+            ("picard", "3.6.0", vec!["lib <2"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("lib", "2.0"), ("keeper", "1.0")],
+    );
+    let run = project.solve("[tools.dependencies]\npicard = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = [("keeper", "1.0"), ("lib", "2.0"), ("picard", "3.5.0")];
+    assert_eq!(project.locked()[0], versions(&tools));
+    assert_eq!(run.doc["dropped"], json!([]));
+    assert_eq!(run.doc["older"][0]["newest"], json!("3.6.0"));
+}
+
+#[test]
+fn a_conflict_names_the_r_package_of_the_newer_tool() {
+    // `demo` 2.0 solves only with the R of `default`, or only without it. `demo` 1.0 then has another
+    // R package.
+    for r_of_abc in ["r-base >=4.6,<4.7.0a0", "r-base >=4.3,<4.4.0a0"] {
+        let project = project_with_r(&[
+            ("r-base", "4.3.3", vec![]),
+            ("r-abc", "1.0", vec![r_of_abc]),
+            ("r-old", "1.0", vec![]),
+            ("demo", "1.0", vec!["r-old"]),
+            ("demo", "2.0", vec!["r-abc"]),
+        ]);
+        let conflict = project.conflict("[tools.dependencies]\ndemo = '*'");
+        let reason = text(&conflict["reason"]);
+        assert!(reason.contains("\"r-abc\" 1.0"), "{r_of_abc}: {reason}");
+    }
+}
+
+#[test]
+fn an_old_tool_for_another_reason_does_not_stop_a_tool_that_needs_r() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("r-base", "4.3.3", vec![]),
+            ("lib", "1.0", vec![]),
+            ("lib", "2.0", vec![]),
+            ("atool", "1.0", vec![]),
+            ("atool", "2.0", vec!["lib <2"]),
+            ("picard", "3.5.0", vec!["r-base"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("lib", "2.0")],
+    );
+    let run = project.solve("[tools.dependencies]\natool = '*'\npicard = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = versions(&[("atool", "1.0"), ("lib", "2.0"), ("picard", "3.5.0")]);
+    assert_eq!(project.locked(), [tools, versions(&[("r-base", "4.6.2")])]);
+}
+
+#[test]
+fn scenario_a_tool_needs_r_packages_through_another_package() {
+    let project = project_with_r(&[
+        ("r-base", "4.3.3", vec![]),
+        ("r-recommended", "4.3", vec!["r-base >=4.3,<4.4.0a0"]),
+        ("r-abc", "1.0", vec![]),
+        // The solver selects a package with one candidate first, thus `r-abc` before this one.
+        ("r-direct", "0.9", vec![]),
+        ("r-direct", "1.0", vec![]),
+        ("helper", "1.0", vec!["r-abc"]),
+        ("indirect", "1.0", vec!["helper", "r-recommended"]),
+        ("direct", "1.0", vec!["helper", "r-recommended", "r-direct"]),
+    ]);
+    for (tool, named) in [("indirect", "r-abc"), ("direct", "r-direct")] {
+        let conflict = project.conflict(&format!("[tools.dependencies]\n{tool} = '*'"));
+        let named = format!("contains forbidden R package \"{named}\" 1.0;");
+        assert!(text(&conflict["reason"]).contains(&named), "{conflict}");
+    }
+}
+
+#[test]
+fn scenario_the_two_platforms_have_another_r() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![]), ("r-base", "4.6.3", vec![])],
+        &[
+            ("demo", "1.0", vec!["r-base ==4.6.2"]),
+            ("demo", "2.0", vec!["r-base ==4.6.3"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[],
+    );
+    let [first, second] = ["4.6.2", "4.6.3"].map(|r| format!("linux-aarch64/r-base-{r}-"));
+    project.replace_in("pixi.lock", &first, &second);
+    let run = project.solve("[tools.dependencies]\ndemo = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let lock = project.tmp.path().join("project.lock");
+    let found = BOTH_PLATFORMS.map(|platform| conda_versions_on(&lock, "tools", platform));
+    let found = found.map(|of| of.into_iter().collect::<Vec<_>>());
+    let expected = ["1.0", "2.0"].map(|version| versions(&[("demo", version)]));
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_tool_gets_the_build_of_r_too() {
+    let project = project_with_r(&[
+        ("good", "1.0", vec!["r-base 4.6.2 h0_0"]),
+        ("bad", "1.0", vec!["r-base 4.6.2 h1_0"]),
+    ]);
+    let conflict = project.conflict("[tools.dependencies]\nbad = '*'");
+    assert_eq!(names_of(&conflict, "chain"), ["bad"]);
+    let run = project.solve("[tools.dependencies]\ngood = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+}
+
+#[test]
+fn scenario_a_tool_needs_an_r_package() {
+    let project = project_with_r(&[
+        ("_r-mutex", "1.0.1", vec![]),
+        ("r-base", "4.3.3", vec!["_r-mutex"]),
+        ("r-ggplot2", "4.0.4", vec!["r-base >=4.3,<4.4.0a0"]),
+        ("r-ggplot2", "4.0.5", vec!["r-base >=4.6,<4.7.0a0"]),
+        ("old", "1.0", vec!["r-base", "r-ggplot2 ==4.0.4"]),
+        ("new", "1.0", vec!["r-base", "r-ggplot2 ==4.0.5"]),
+        ("mixed", "1.0", vec!["r-ggplot2 ==4.0.4", "r-base <4.4"]),
+    ]);
+    for (tool, version) in [("old", "4.0.4"), ("new", "4.0.5"), ("mixed", "4.0.4")] {
+        let conflict = project.conflict(&format!("[tools.dependencies]\n{tool} = '*'"));
+        let named = format!("contains forbidden R package \"r-ggplot2\" {version};");
+        assert!(text(&conflict["reason"]).contains(&named), "{conflict}");
+    }
+}
+
+#[test]
+fn scenario_a_request_moves_r_in_default() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![]), ("r-base", "4.6.3", vec![])],
+        &[("atool", "1.0", vec!["r-base >=4.6.3"])],
+        &[("r-base", "4.6.2")],
+        &[],
+    );
+    let run =
+        project.solve("[dependencies]\nr-base = '>=4.6.3'\n[tools.dependencies]\natool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let default = versions(&[("r-base", "4.6.3")]);
+    assert_eq!(project.locked(), [versions(&[("atool", "1.0")]), default]);
+}
+
+#[test]
+fn scenario_a_tool_that_needs_r_is_in_the_wrong_section() {
+    let bio = [
+        ("r-base", "4.3.3", vec![]),
+        ("picard", "3.5.0", vec!["r-base"]),
+        ("rsem", "1.3.3", vec!["r-base", "r-abc"]),
+        ("r-abc", "1.0", vec![]),
+    ];
+    let conflict = project_with_r(&bio).conflict("[dependencies]\nrsem = '*'");
+    assert_eq!(conflict["hint"], Value::Null);
+    let conflict = project_with_r(&bio).conflict("[dependencies]\npicard = '*'");
+    assert_eq!(
+        conflict["hint"],
+        "`picard` solves in `tools`: request it in `[tools.dependencies]`"
+    );
+    let without_r = ToolsProject::new(&[("lib", "1.0", vec![])], &bio, &[("lib", "1.0")], &[]);
+    let conflict = without_r.conflict("[dependencies]\npicard = '*'");
+    assert_eq!(conflict["hint"], Value::Null);
+}
+
+#[test]
+fn scenario_the_newer_version_of_an_old_tool_needs_r() {
+    let project = ToolsProject::new(
+        &[("r-base", "4.6.2", vec![])],
+        &[
+            ("r-base", "4.3.3", vec![]),
+            ("lib", "1.0", vec![]),
+            ("lib", "2.0", vec![]),
+            ("atool", "1.0", vec![]),
+            ("atool", "2.0", vec!["r-base", "lib <2"]),
+        ],
+        &[("r-base", "4.6.2")],
+        &[("lib", "2.0")],
+    );
+    let run = project.solve("[tools.dependencies]\natool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let older = &run.doc["older"][0];
+    assert_eq!(
+        (&older["version"], &older["newest"], &older["request"]),
+        (
+            &json!("1.0"),
+            &json!("2.0"),
+            &requirement("atool", ">=2.0", "project")
+        )
+    );
+    let run = project.solve("[tools.dependencies]\natool = '>=2.0'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let tools = versions(&[("atool", "2.0"), ("lib", "1.0")]);
+    assert_eq!(project.locked(), [tools, versions(&[("r-base", "4.6.2")])]);
+}
+
+/// `default` has only R 4.6.2, thus a request can move it to 4.7.0.
+/// The base of `tools` has `keeper`, which needs `lib` 2.0.
+fn project_with_movable_r(forge: &[ToolRow], bio: &[ToolRow]) -> ToolsProject {
+    let r = [
+        ("python", "3.12.16", vec![]),
+        ("r-base", "4.6.2", vec![]),
+        ("r-base", "4.7.0", vec![]),
+    ];
+    let base = [("python", "3.12.16"), ("r-base", "4.6.2")];
+    let tools = [
+        ("lib", "1.0", vec![]),
+        ("lib", "2.0", vec![]),
+        ("keeper", "1.0", vec!["lib >=2"]),
+    ];
+    ToolsProject::new(
+        &[&r[..], forge].concat(),
+        &[&tools[..], bio].concat(),
+        &base,
+        &[("lib", "2.0"), ("keeper", "1.0")],
+    )
+}
+
+#[test]
+fn scenario_another_request_moves_r_and_a_tool_is_in_the_wrong_section() {
+    let project = project_with_movable_r(
+        &[],
+        &[
+            ("old", "1.0", vec!["r-base >=4.6,<4.7.0a0"]),
+            ("new", "1.0", vec!["r-base >=4.7"]),
+        ],
+    );
+    for (tool, hint) in [
+        ("old", Value::Null),
+        (
+            "new",
+            json!("`new` solves in `tools`: request it in `[tools.dependencies]`"),
+        ),
+    ] {
+        let conflict = project.conflict(&format!("[dependencies]\nr-base = '>=4.7'\n{tool} = '*'"));
+        assert_eq!(conflict["hint"], hint, "{tool}: {conflict}");
+    }
+}
+
+#[test]
+fn scenario_a_newer_version_in_default_moves_r_away_from_a_tool() {
+    let project = project_with_movable_r(
+        &[
+            ("demo", "1.0", vec![]),
+            ("demo", "2.0", vec!["r-base >=4.7"]),
+        ],
+        &[("atool", "1.0", vec!["r-base >=4.6,<4.7.0a0"])],
+    );
+    for (tools, request) in [
+        ("", requirement("demo", ">=2.0", "project")),
+        ("[tools.dependencies]\natool = '*'", Value::Null),
+    ] {
+        let run = project.solve(&format!("[dependencies]\ndemo = '*'\n{tools}"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let older = &run.doc["older"][0];
+        assert_eq!(
+            (&older["name"], &older["newest"]),
+            (&json!("demo"), &json!("2.0"))
+        );
+        assert_eq!(older["request"], request);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_in_place_of_a_pypi_one_moves_r_away_from_a_tool() {
+    let project = project_with_movable_r(
+        &[
+            ("no-wheel", "1.0", vec!["python", "r-base >=4.7"]),
+            ("other", "1.0", vec!["python"]),
+        ],
+        &[
+            ("atool", "1.0", vec!["r-base >=4.6,<4.7.0a0"]),
+            ("btool", "1.0", vec!["r-base <4.6"]),
+            ("ctool", "1.0", vec!["lib <2"]),
+        ],
+    );
+    let source = |name: &str| PypiWheelEntry {
+        filename: format!("{name}-1.0.tar.gz"),
+        metadata: String::new(),
+        is_wheel: false,
+    };
+    let sources = ["no-wheel", "other"].map(|name| (name, vec![source(name)]));
+    let routes = build_pep503_routes(BTreeMap::from(sources));
+    let (pypi, _, server) = start_mock_http_server(routes).await;
+    project.replace_in("channels.toml", "127.0.0.1:1/", &format!("{pypi}/"));
+    let hint_for = |name: &str| {
+        json!(format!(
+            "conda has a Python package `{name}`: request `{name}` in `[dependencies]`, not from PyPI"
+        ))
+    };
+    for (name, tools, hint) in [
+        ("no-wheel", "", hint_for("no-wheel")),
+        ("no-wheel", "atool = '*'", Value::Null),
+        ("other", "atool = '*'", hint_for("other")),
+        // `ctool` drops `keeper` with each `default`.
+        ("other", "ctool = '*'", hint_for("other")),
+        // `btool` cannot use the R of the base.
+        ("other", "btool = '*'", Value::Null),
+    ] {
+        let conflict = project.conflict(&format!(
+            "[pypi-dependencies]\n{name} = '*'\n[tools.dependencies]\n{tools}"
+        ));
+        assert_eq!(conflict["hint"], hint, "{conflict}");
+    }
+    server.abort();
 }

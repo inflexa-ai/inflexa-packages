@@ -201,24 +201,25 @@ solve_catalog() {
 }
 
 # use <generation> <env> <command>...: run a command in the environment of a generation, as a
-# sandbox does, with no network.
+# sandbox does, with no network. `default+tools` gives the two environments of a session.
 use() {
-  local generation="$1" env="$2" prefix=/opt/env lock=project.lock rc=0
+  local generation="$1" envs="${2//+/ }" lock=project.lock rc=0
   shift 2
-  case "${env}" in
-    default) ;;
-    tools) prefix=/opt/tools ;;
-    *) lock="envs/${env}.lock" ;;
-  esac
-  mkdir "${tmp}/prefix"
+  [[ "${envs}" =~ ^(default|tools|default tools)$ ]] || lock="envs/${envs}.lock"
+  mkdir -p "${tmp}/prefix/env" "${tmp}/prefix/tools"
   docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges \
     --network none --read-only --tmpfs /tmp -e HOME=/tmp \
-    -v "${base}:/base:ro" -v "${tmp}/${generation}:/gen:ro" -v "${tmp}/prefix:${prefix}" "${runtime}" \
+    -v "${base}:/base:ro" -v "${tmp}/${generation}:/gen:ro" \
+    -v "${tmp}/prefix/env:/opt/env" -v "${tmp}/prefix/tools:/opt/tools" "${runtime}" \
     bash -euo pipefail -c '
-      inflexa-pkg materialize --lock "/gen/$1" --env "$2" --prefix "$3" \
-        --pkg-cache /base/pkg-cache --custom-pkgs "/gen/custom-pkgs/$2" >&2
-      exec "${@:4}"
-    ' bash "${lock}" "${env}" "${prefix}" "$@" || rc=$?
+      for env in $2; do
+        prefix=/opt/env
+        [[ "${env}" != tools ]] || prefix=/opt/tools
+        inflexa-pkg materialize --lock "/gen/$1" --env "${env}" --prefix "${prefix}" \
+          --pkg-cache /base/pkg-cache --custom-pkgs "/gen/custom-pkgs/${env}" >&2
+      done
+      exec "${@:3}"
+    ' bash "${lock}" "${envs}" "$@" || rc=$?
   rm -rf -- "${tmp}/prefix"
   return "${rc}"
 }
@@ -308,7 +309,7 @@ case_arguments() {
 
 case_packages() {
   # `sodium` needs a system library that only its published recipe names correctly.
-  install first project --build --cran dbscan --cran sodium --github "${praise}" --tool seqkit --pypi polars --conda 'numpy >=2.5'
+  install first project --build --cran dbscan --cran sodium --github "${praise}" --tool seqkit --tool picard --pypi polars --conda 'numpy >=2.5'
   [[ "$(jq -c '[.outcome, .generation]' "${tmp}/result.json")" == '["activated",1]' ]] || fail "first: $(cat "${tmp}/result.json")"
   use project/gen-1 default Rscript --vanilla -e '
     r <- dbscan::dbscan(as.matrix(iris[, 1:4]), eps = 0.5, minPts = 5)
@@ -321,6 +322,21 @@ import numpy, polars
 assert numpy.__version__ >= "2.5", numpy.__version__
 assert polars.Series([1, 2, 3]).to_numpy().sum() == 6'
   [[ "$(use project/gen-1 tools seqkit version)" == seqkit* ]] || fail "seqkit does not start"
+  # `picard` makes its plot with `Rscript`, and `tools` has none.
+  use project/gen-1 default+tools bash -euo pipefail -c '
+    [[ ! -e /opt/tools/bin/Rscript ]]
+    cd /tmp
+    bases="$(printf "A%.0s" {1..50})"
+    printf "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:99999\n" >in.sam
+    for i in {1..200}; do
+      start=$((i * 100)) size=$((i + 200))
+      mate=$((start + size - 50))
+      printf "r%d\t99\tc1\t%d\t60\t50M\t=\t%d\t%d\t%s\t%s\n" "${i}" "${start}" "${mate}" "${size}" "${bases}" "${bases}"
+      printf "r%d\t147\tc1\t%d\t60\t50M\t=\t%d\t-%d\t%s\t%s\n" "${i}" "${mate}" "${start}" "${size}" "${bases}" "${bases}"
+    done >>in.sam
+    picard CollectInsertSizeMetrics INPUT=in.sam ASSUME_SORTED=true OUTPUT=out.txt HISTOGRAM_FILE=out.pdf >&2
+    version="$(Rscript --vanilla -e "cat(as.character(getRversion()))")"
+    grep -aqF "Producer (R ${version})" out.pdf'
 
   mkdir "${tmp}/other"
   cp -R "${tmp}/project/gen-1" "${tmp}/other/"

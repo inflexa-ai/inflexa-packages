@@ -8,10 +8,10 @@ use crate::config::is_forbidden_tools_r_package;
 use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
 use crate::project::{RequestPlace, Section, conda_limits, parse_conda_specs};
-use crate::solve::ProjectSolver;
 use crate::solve::gives_way::in_pep440;
 use crate::solve::pypi::{depends_on_python, pypi_names};
 use crate::solve::result::{Ecosystem, Requirement, RequirementSource, SolveConflict, section};
+use crate::solve::{ProjectSolver, r_of};
 
 /// Each trial is a complete solve, and the count of requests in a chain has no limit.
 const MAX_ENVIRONMENT_TRIALS: usize = 4;
@@ -36,6 +36,11 @@ fn with_request(section: &[MatchSpec], request: &Requirement) -> Option<Vec<Matc
         .iter()
         .all(|spec| requests.contains(spec))
         .then_some(requests)
+}
+
+fn without<T: Clone + PartialEq>(section: &[T], request: &T) -> Vec<T> {
+    let others = section.iter().filter(|other| *other != request);
+    others.cloned().collect()
 }
 
 pub(crate) fn conda_request_hint(gives: &str, request: &str, environment: &str) -> String {
@@ -98,7 +103,7 @@ impl ProjectSolver<'_> {
                         self.pypi_section_hint(env_name, wheel, spec, conda, pypi)
                             .await
                     }
-                    None => self.tools_hint(spec).await,
+                    None => self.tools_hint(env_name, spec, conda, pypi).await,
                 }
             }
             (Ecosystem::Pypi, [request]) => {
@@ -143,13 +148,26 @@ impl ProjectSolver<'_> {
         }
     }
 
-    async fn tools_hint(&self, spec: &MatchSpec) -> Option<String> {
+    async fn tools_hint(
+        &self,
+        env_name: &str,
+        spec: &MatchSpec,
+        conda: &[MatchSpec],
+        pypi: &[pep508_rs::Requirement],
+    ) -> Option<String> {
         // `tools` refuses each solution that has it.
         if is_forbidden_tools_r_package(spec.name.as_exact()?.as_normalized()) {
             return None;
         }
         let requested = with_request(&self.manifest.tools_conda, &Requirement::conda(spec))?;
-        let solved = self.tools(&requested, true, None).await.ok()?;
+        let r = if env_name == "default" {
+            let without_spec = without(conda, spec);
+            let default = self.env(env_name, &without_spec, pypi, true, None).await;
+            r_of(&default.ok()?)
+        } else {
+            self.r_of_tools.clone()?
+        };
+        let solved = self.tools(&r, &requested, true, None).await.ok()?;
         // Python of `/opt/env` does not see a library of `/opt/tools`.
         let is_library = solved
             .values()
@@ -197,15 +215,9 @@ impl ProjectSolver<'_> {
         // not decide if a solution that drops no package exists.
         let place = with_wheel.partition_point(|req| req.name < request.name);
         with_wheel.insert(place, request.clone());
-        let without_spec: Vec<_> = conda
-            .iter()
-            .filter(|other| *other != spec)
-            .cloned()
-            .collect();
         let solved = self
-            .env(env_name, &without_spec, &with_wheel, false, None)
-            .await
-            .ok()?;
+            .trial(env_name, &without(conda, spec), &with_wheel, false)
+            .await?;
         let is_given = solved
             .values()
             .all(|packages| packages.pypi.iter().any(|package| package.name() == name));
@@ -251,13 +263,11 @@ impl ProjectSolver<'_> {
             ..of_pypi
         };
         let with_spec = with_request(conda, &request)?;
-        let without_req: Vec<_> = pypi.iter().filter(|other| *other != req).cloned().collect();
         // The search for the packages to drop takes minutes, and a request that drops a part of the
         // catalog is no way out for a package that the base does not have.
         let solved = self
-            .env(env_name, &with_spec, &without_req, is_in_base, None)
-            .await
-            .ok()?;
+            .trial(env_name, &with_spec, &without(pypi, req), is_in_base)
+            .await?;
         let is_given = solved.values().all(|packages| {
             packages.conda.iter().any(|record| {
                 record.package_record.name == name && gives_package(record, req.name.as_ref())
