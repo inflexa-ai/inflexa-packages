@@ -19,6 +19,7 @@ use rattler_solve::resolvo::Solver;
 use rattler_solve::{ChannelPriority, RepoDataIter, SolveError, SolverImpl, SolverTask};
 use reqwest_middleware::ClientBuilder;
 
+use crate::config::{R_BASE, is_forbidden_tools_r_package};
 use crate::error::{PkgError, Result, format_error_chain};
 use crate::retry::RetryRequests;
 use crate::solve::explain::{
@@ -36,7 +37,6 @@ use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 const MAX_CONCURRENT_IO: usize = 16;
 
-const R_BASE: &str = "r-base";
 /// The most R packages of the base that a solve drops. On the base of 2026-12-28, the requests that
 /// ended dropped at most 6, and `r-sf` dropped 204 in 8 minutes.
 const MAX_DROPPED_R_PACKAGES: usize = 20;
@@ -56,6 +56,12 @@ pub struct CondaSolveInput<'a> {
     /// The rule of `kept` does not hold.
     pub are_replaceable: bool,
     pub virtual_packages: &'a [GenericVirtualPackage],
+    /// The R of `default`, for a solve of `tools`: it is there.
+    pub r_of_default: Option<&'a GenericVirtualPackage>,
+    /// No R package is a candidate.
+    pub refuses_r_packages: bool,
+    /// The lowest version and build number of each package that is a candidate.
+    pub(super) not_lower: Option<&'a HashMap<&'a PackageName, Release<'a>>>,
     pub base_records: &'a [RepoDataRecord],
     /// Each one is preferred to the base record of its name.
     pub previous_records: &'a [RepoDataRecord],
@@ -76,6 +82,8 @@ pub struct CondaSolveOutput {
     pub moved: Vec<Moved>,
     /// Without their requests.
     pub older: Vec<Older>,
+    /// A newer version or build of a requested package is a candidate.
+    pub has_newer: bool,
     #[cfg_attr(
         not(test),
         expect(
@@ -93,6 +101,7 @@ impl CondaSolveOutput {
             dropped: Vec::new(),
             moved: Vec::new(),
             older: Vec::new(),
+            has_newer: false,
             relaxed_queries: 0,
         }
     }
@@ -188,6 +197,7 @@ pub async fn solve_conda(
     if let Some((records, moved)) = settle_base(&base_sorted, &unused_sorted, None).await? {
         return Ok(CondaSolveOutput {
             older: root.older_in(&records),
+            has_newer: root.has_newer(&records),
             records,
             dropped: Vec::new(),
             moved,
@@ -284,6 +294,7 @@ pub async fn solve_conda(
 
     Ok(CondaSolveOutput {
         older: root.older_in(&records),
+        has_newer: root.has_newer(&records),
         records,
         dropped,
         moved,
@@ -301,6 +312,48 @@ fn unused_of(input: &CondaSolveInput<'_>) -> Vec<PackageName> {
     let base = input.base_records.iter().map(|of| &of.package_record.name);
     let unused: BTreeSet<&PackageName> = base.filter(|name| !requested.contains(name)).collect();
     unused.into_iter().cloned().collect()
+}
+
+/// `r-base` of `records` for the solve of another environment.
+pub(super) fn virtual_r(records: &[RepoDataRecord]) -> Option<GenericVirtualPackage> {
+    let mut packages = records.iter().map(|record| &record.package_record);
+    let r = packages.find(|package| package.name.as_normalized() == R_BASE)?;
+    Some(GenericVirtualPackage {
+        name: r.name.clone(),
+        version: r.version.version().clone(),
+        build_string: r.build.clone(),
+    })
+}
+
+pub(super) type Release<'a> = (&'a Version, u64);
+
+fn release(package: &PackageRecord) -> Release<'_> {
+    (package.version.version(), package.build_number)
+}
+
+/// The version and the build number of each requested package in `records`.
+pub(super) fn requested_releases<'a>(
+    requested: &[MatchSpec],
+    records: &'a [RepoDataRecord],
+) -> HashMap<&'a PackageName, Release<'a>> {
+    let names: HashSet<&PackageName> = requested
+        .iter()
+        .filter_map(|spec| spec.name.as_exact())
+        .collect();
+    records
+        .iter()
+        .map(|record| (&record.package_record.name, release(&record.package_record)))
+        .filter(|(name, _)| names.contains(name))
+        .collect()
+}
+
+pub(super) fn at_least(name: &PackageName, version: &Version) -> MatchSpec {
+    let mut spec = MatchSpec::from(name.clone());
+    spec.version = Some(VersionSpec::Range(
+        RangeOperator::GreaterEquals,
+        version.clone(),
+    ));
+    spec
 }
 
 /// The packages of the base that need `r-base`.
@@ -386,14 +439,7 @@ async fn find_holders(
         return Err(limit_error());
     }
     let sources = sources_of(gateway, input).await?;
-    let not_lower = lower.iter().map(|(name, version)| {
-        let mut spec = MatchSpec::from(name.clone());
-        spec.version = Some(VersionSpec::Range(
-            RangeOperator::GreaterEquals,
-            version.clone(),
-        ));
-        spec
-    });
+    let not_lower = lower.iter().map(|(name, version)| at_least(name, version));
     let requested: Vec<MatchSpec> = input.requested.iter().cloned().chain(not_lower).collect();
     let of_requests = CondaSolveInput {
         base_records: &[],
@@ -514,9 +560,18 @@ impl<'a> CondaRoot<'a> {
         kept.is_some_and(|kept| version == kept || (version < kept && !is_of_base()))
     }
 
+    fn is_refused(&self, package: &PackageRecord) -> bool {
+        let least = self.input.not_lower.and_then(|of| of.get(&package.name));
+        let is_r = || is_forbidden_tools_r_package(package.name.as_normalized());
+        least.is_some_and(|least| release(package) < *least)
+            || (self.input.refuses_r_packages && is_r())
+    }
+
     fn is_candidate(&self, record: &RepoDataRecord) -> bool {
         let selected = self.selected.get(&record.package_record.name);
-        !self.is_kept(record) && selected.is_none_or(|channel| *channel == record.channel)
+        !self.is_kept(record)
+            && selected.is_none_or(|channel| *channel == record.channel)
+            && !self.is_refused(&record.package_record)
     }
 
     /// The channel of an archive, from its URL: a record of a lock can be without its channel.
@@ -772,6 +827,7 @@ impl<'a> CondaRoot<'a> {
         let is_additional = |record: &&RepoDataRecord| {
             let package = &record.package_record;
             !self.is_kept(record)
+                && !self.is_refused(package)
                 && !is_excluded(record)
                 && !is_hidden(&package.name)
                 && package.sha256.is_none_or(|sha256| taken.insert(sha256))
@@ -794,17 +850,9 @@ impl<'a> CondaRoot<'a> {
             .map(|record| (&record.package_record.name, &record.package_record.version))
             .filter(|(name, _)| names.contains(name))
             .collect();
-        let mut channels: HashMap<&PackageName, &Option<String>> = HashMap::new();
         let mut newest: HashMap<&PackageName, &VersionWithSource> = HashMap::new();
-        for record in self.candidates.repodata.iter().flat_map(RepoData::iter) {
-            let PackageRecord { name, version, .. } = &record.package_record;
-            let Some(solved) = solved.get(name) else {
-                continue;
-            };
-            // Strict channel priority: only the first channel with the name counts.
-            let is_of_channel = self.is_candidate(record)
-                && *channels.entry(name).or_insert(&record.channel) == &record.channel;
-            if is_of_channel && is_newer(version, solved) {
+        for PackageRecord { name, version, .. } in self.candidates_of(&names) {
+            if solved.get(name).is_some_and(|of| is_newer(version, of)) {
                 let newest = newest.entry(name).or_insert(version);
                 *newest = version.max(newest);
             }
@@ -820,6 +868,30 @@ impl<'a> CondaRoot<'a> {
         let mut older: Vec<Older> = older.collect();
         older.sort_by(|a, b| a.name.cmp(&b.name));
         older
+    }
+
+    /// The candidates for the packages `names`. Strict channel priority: only the first channel with
+    /// a name counts.
+    fn candidates_of(&self, names: &HashSet<&PackageName>) -> Vec<&PackageRecord> {
+        let mut channels: HashMap<&PackageName, &Option<String>> = HashMap::new();
+        let records = self.candidates.repodata.iter().flat_map(RepoData::iter);
+        let of_channel = records.filter(|record| {
+            let name = &record.package_record.name;
+            names.contains(name)
+                && self.is_candidate(record)
+                && *channels.entry(name).or_insert(&record.channel) == &record.channel
+        });
+        of_channel.map(|record| &record.package_record).collect()
+    }
+
+    fn has_newer(&self, records: &[RepoDataRecord]) -> bool {
+        let solved = requested_releases(self.input.requested, records);
+        let of_channels = self.candidates_of(&solved.keys().copied().collect());
+        let stored = self.candidates.additional.iter();
+        let mut candidates = of_channels
+            .into_iter()
+            .chain(stored.map(|record| &record.package_record));
+        candidates.any(|of| solved.get(&of.name).is_some_and(|than| *than < release(of)))
     }
 
     fn resolve(
@@ -847,13 +919,15 @@ impl<'a> CondaRoot<'a> {
                 RootSpec::Pinned(name) => pinned(name, self.base_versions[name].version()),
             })
             .collect();
+        let input = self.input;
+        let virtual_packages = input.virtual_packages.iter().chain(input.r_of_default);
         #[cfg(test)]
         SOLVES.set(SOLVES.get() + 1);
         match run_resolvo(
             &candidates.repodata,
             &self.locked,
             &candidates.additional,
-            self.input.virtual_packages,
+            &virtual_packages.cloned().collect::<Vec<_>>(),
             &specs,
             Vec::new(),
             |record| self.is_candidate(record),
@@ -1543,6 +1617,9 @@ mod tests {
                 kept: None,
                 are_replaceable: false,
                 virtual_packages: &virtual_packages,
+                r_of_default: None,
+                refuses_r_packages: false,
+                not_lower: None,
                 base_records,
                 previous_records: &[],
                 released_records: &[],
@@ -1587,6 +1664,96 @@ mod tests {
             })
             .collect();
         (channel, records)
+    }
+
+    /// Each `demo` makes `count` packages of the base leave, and has its requirement of `needs`. Gives the solves that are not in the solve without the R of `default`.
+    async fn more_solves_of_a_tool_that_stops(
+        [old, new]: [&str; 2],
+        named: &str,
+        count: usize,
+        may_drop: bool,
+    ) -> isize {
+        let names: Vec<String> = (0..count).map(|index| format!("tool-{index:02}")).collect();
+        let mut more = vec![
+            ("r-base", "4.4.3", vec![]),
+            ("lib", "1.0.0", vec![]),
+            ("lib", "2.0.0", vec![]),
+            ("demo", "1.0.0", vec!["lib <2", old]),
+            ("demo", "2.0.0", vec!["lib <2", new]),
+            ("r-abc", "1.0.0", vec!["r-base"]),
+        ];
+        let mut base = vec![("lib", "2.0.0")];
+        for name in &names {
+            more.push((name, "1.0.0", vec!["lib >=2"]));
+            base.push((name, "1.0.0"));
+        }
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (channel, base) = write_r_channel(&tmp.path().join("channel"), 0, 0, &more, &base);
+        let gateway = build_gateway(&tmp.path().join("cache")).expect("gateway");
+        let r = GenericVirtualPackage {
+            name: PackageName::new_unchecked(R_BASE),
+            version: Version::from_str("4.6.2").expect("version"),
+            build_string: "h0_0".parse().expect("build string"),
+        };
+        let demo = MatchSpec::from_str("demo", ParseStrictness::Lenient).expect("spec");
+        let input = CondaSolveInput {
+            environment: "tools",
+            subdir: Subdir::Linux64,
+            channels: &[channel],
+            r2_channel: None,
+            private_channel: None,
+            kept: None,
+            are_replaceable: false,
+            virtual_packages: &[],
+            r_of_default: Some(&r),
+            refuses_r_packages: false,
+            not_lower: None,
+            base_records: &base,
+            previous_records: &[],
+            released_records: &[],
+            requested: &[demo],
+            explains: true,
+            may_drop,
+        };
+        let without_r = CondaSolveInput {
+            r_of_default: None,
+            explains: false,
+            ..input
+        };
+        SOLVES.set(0);
+        let solved = solve_conda(&gateway, &without_r).await;
+        assert_eq!(solved.is_ok(), may_drop);
+        let solves_without_r = SOLVES.take();
+        let solved = crate::solve::solve_tools(&gateway, &input).await;
+        let Err(PkgError::Conflict(conflict)) = solved else {
+            panic!("no conflict");
+        };
+        assert!(conflict.reason.contains(named), "{}", conflict.reason);
+        SOLVES.take().cast_signed() - solves_without_r.cast_signed()
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_cannot_use_the_r_of_default_stops_without_a_search_for_drops() {
+        let mut counts = Vec::new();
+        for (needs, named) in [
+            (["lib", "r-base <4.5"], "\"r-base\" 4.4.3"),
+            (["lib", "r-abc"], "\"r-abc\" 1.0.0"),
+            (["r-abc", "r-abc"], "\"r-abc\" 1.0.0"),
+        ] {
+            let few = more_solves_of_a_tool_that_stops(needs, named, 2, true).await;
+            let many = more_solves_of_a_tool_that_stops(needs, named, 30, true).await;
+            counts.push([few, many]);
+        }
+        assert_eq!(counts, [[8, 8], [8, 8], [-1, -57]]);
+    }
+
+    #[tokio::test]
+    async fn a_trial_that_needs_a_drop_has_one_solve_more_than_the_solve_without_the_r() {
+        let needs = ["lib", "r-base"];
+        assert_eq!(
+            more_solves_of_a_tool_that_stops(needs, "", 2, false).await,
+            1
+        );
     }
 
     async fn conflict_of(
