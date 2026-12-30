@@ -233,6 +233,8 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         ..Knowledge::default()
     };
     project.add_repairs(requests.repairs.iter().chain(&after.repairs).cloned());
+    // `generate` finds each other repair again, thus the project and the next round do not name it.
+    knowledge.repairs = project.repairs().iter().cloned().collect();
     let removals = (plan.clone(), project.clone());
     let mut asked = Asked::default();
     for spec in &requests.conda {
@@ -426,7 +428,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         for channel in channels {
             channels_of_build.push(strip_url_credentials(channel.base_url.url()).to_string());
         }
-        knowledge.repairs.clone_from(&plan.repairs);
+        knowledge.repairs.retain(|of| plan.repairs.contains(of));
         knowledge.project = of_lock
             .into_keys()
             .filter(|name| name.starts_with("r-"))

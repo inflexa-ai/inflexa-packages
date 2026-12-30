@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use common::{FakeFetch, INDEX_URLS};
-use inflexa_r_recipes::error::{EXIT_USAGE, RecipeError};
+use inflexa_r_recipes::error::{EXIT_NETWORK, EXIT_USAGE, RecipeError};
 use inflexa_r_recipes::generate::{GenerateReport, GenerateRequest, generate, validate_request};
 use inflexa_r_recipes::lock::{LockReport, LockRequest, lock};
 
@@ -899,9 +899,10 @@ const FORK: &str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
 
 impl World {
     /// A repository whose default branch is at `commit`, with an older commit
-    /// for each other version.
+    /// for each other version. `repo` can have a subfolder.
     fn repository(&mut self, repo: &str, versions: &[(&str, &str, &str)]) {
-        let name = repo.split('/').nth(1).expect("a name");
+        let parts: Vec<&str> = repo.split('/').collect();
+        let name = parts.last().expect("a name");
         for (commit, version, fields) in versions {
             self.fake.add_github(
                 repo,
@@ -910,7 +911,7 @@ impl World {
             );
         }
         let (newest, _, _) = versions.last().expect("a version");
-        let api = format!("https://api.github.com/repos/{repo}");
+        let api = format!("https://api.github.com/repos/{}", parts[..2].join("/"));
         self.fake.documents.insert(
             format!("{api}/commits/main"),
             common::github_commit_json(newest),
@@ -918,6 +919,13 @@ impl World {
         self.fake
             .documents
             .insert(api, common::github_repo_json("main"));
+    }
+
+    /// Give the package of `repo` at `COMMIT` a `NAMESPACE`.
+    fn namespace(&mut self, repo: &str, text: &str) {
+        let source = self.fake.github.get_mut(&format!("{repo}@{COMMIT}"));
+        let files = &mut source.expect("the source").files;
+        files.insert("NAMESPACE".to_string(), text.as_bytes().to_vec());
     }
 
     /// The report of a user install with the lock, after the same install
@@ -960,6 +968,374 @@ async fn a_user_install_takes_a_remote_that_an_earlier_round_did_not_need() {
     let report = world.install(&[], &["me/mine"]).await;
     assert_eq!(report.moved, ["r-npkg 1.0 -> 2.0: mine needs npkg >=2.0"]);
     assert_eq!(report.locked, ["r-dep"]);
+}
+
+/// Spec: "A GitHub package imports from a package that it does not declare".
+#[tokio::test]
+async fn an_import_of_namespace_is_a_dependency() {
+    let mut world = locked_world().await;
+    world.release(CRAN, "dep", "2.0", "");
+    world.release(CRAN, "Plot", "1.0", "Imports: more\n");
+    world.release(CRAN, "maybe", "1.0", "");
+    world.release(BIOC, "more", "1.0", "");
+    world.release(CRAN, "needed", "1.0", "");
+    world.repository("me/fromgit", &[(COMMIT, "1.0", "")]);
+    world.repository("me/mono/rem", &[(COMMIT, "1.0", "")]);
+    let mine =
+        "Depends: Needed\nImports: rem\nLinkingTo: more\nSuggests: Plot\nRemotes: me/mono/rem\n";
+    world.repository("me/mine", &[(COMMIT, "1.0", mine)]);
+    let mine = "import(rem, needed, stats)\nimportFrom(Plot, x)\nimportFrom(dep, y)\nimport(more, unknown.pkg)\nif (z) import(maybe)\n";
+    for (repo, namespace) in [
+        ("me/mine", mine),
+        (
+            "me/mono/rem",
+            "import(fromgit)\nimport(rem)\nimport(u1, u2, u3, u4, u5, u6, u7)",
+        ),
+    ] {
+        world.namespace(repo, namespace);
+    }
+    let request = GenerateRequest {
+        github_roots: vec!["me/mine".to_string(), "me/fromgit".to_string()],
+        ..world.ad_hoc("with")
+    };
+    let report = world.request(request).await.expect("generates");
+    assert_eq!(report.locked, ["r-dep"]);
+    let written: Vec<&str> = report
+        .written
+        .iter()
+        .map(|of| of.conda_name.as_str())
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "r-fromgit",
+            "r-mine",
+            "r-more",
+            "r-needed",
+            "r-plot",
+            "r-rem"
+        ]
+    );
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).expect("one document");
+    let packages = json["packages"].as_array().expect("packages");
+    let of = |name: &str| packages.iter().find(|of| of["name"] == name).expect(name);
+    for (name, repairs, needs) in [
+        (
+            "r-mine",
+            vec![
+                "r-mine=package:r-dep",
+                "r-mine=package:r-more",
+                "r-mine=package:r-plot",
+            ],
+            vec![
+                "r-base ==4.6.2",
+                "r-dep",
+                "r-more",
+                "r-needed",
+                "r-plot",
+                "r-rem",
+            ],
+        ),
+        (
+            "r-rem",
+            vec!["r-rem=package:r-fromgit"],
+            vec!["r-base ==4.6.2", "r-fromgit"],
+        ),
+        ("r-fromgit", vec![], vec!["r-base ==4.6.2"]),
+    ] {
+        let package = of(name);
+        assert_eq!(package["repairs"], serde_json::json!(repairs), "{name}");
+        let run = package["requirements"]["run"].as_array().expect("run");
+        let run: BTreeSet<&str> = run.iter().filter_map(|of| of.as_str()).collect();
+        assert_eq!(run, needs.into_iter().collect(), "{name}");
+    }
+    let text = report.to_string();
+    let notes: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("no source has"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "note mine: its NAMESPACE imports from packages that no source has: unknown.pkg",
+            "note rem: its NAMESPACE imports from packages that no source has: u1, u2, u3, u4, u5, and 2 more",
+        ]
+    );
+    let files = world.fake.files.lock().expect("files");
+    let read: Vec<&String> = files
+        .iter()
+        .filter(|of| of.ends_with("/NAMESPACE"))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "https://github.com/me/fromgit/NAMESPACE",
+            "https://github.com/me/mine/NAMESPACE",
+            "https://github.com/me/mono/rem/NAMESPACE",
+        ]
+    );
+}
+
+/// Spec: "A NAMESPACE that imports from many packages". A declared package does not count.
+#[tokio::test]
+async fn a_namespace_that_imports_from_many_packages_is_refused() {
+    let mut world = locked_world().await;
+    for (count, is_refused) in [(100, false), (101, true)] {
+        world.repository(
+            "me/mine",
+            &[(COMMIT, "1.0", "Depends: dep\nImports: bdep\n")],
+        );
+        let names: Vec<String> = (0..count).map(|of| format!("u{of}")).collect();
+        world.namespace(
+            "me/mine",
+            &format!("import(dep, bdep, {})", names.join(", ")),
+        );
+        let request = GenerateRequest {
+            github_roots: vec!["me/mine".to_string()],
+            ..world.ad_hoc("out")
+        };
+        let result = world.request(request).await;
+        if is_refused {
+            let err = result.expect_err("too many packages");
+            refused(&err, &["me/mine/NAMESPACE: it imports from more than 100"]);
+        } else {
+            let text = result.expect("generates").to_string();
+            assert!(
+                text.contains("u0, u1, u10, u11, u12, and 95 more"),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// Spec: "An import that only the lock has" and "A dependency that only the lock has". The locked
+/// `strict` does not permit the `dep` that `mine` needs, thus each row leaves the lock.
+#[tokio::test]
+async fn a_package_that_only_the_lock_has_comes_back() {
+    let needs = "Imports: strict, dep (>= 2.0)";
+    let imports = format!("{needs}, gone\n");
+    let needs = format!("{needs}\n");
+    let repair = "r-mine=package:r-gone";
+    let import = "import(gone)\n";
+    for (of_gone, of_mine, namespace, repairs, root, locked) in [
+        ("", &needs, import, vec![], None, vec!["r-gone"]),
+        ("", &needs, "", vec![repair], None, vec!["r-gone"]),
+        ("", &imports, "", vec![], None, vec!["r-gone"]),
+        ("", &needs, "", vec![], Some("gone"), vec!["r-gone"]),
+        (
+            "Imports: more\n",
+            &needs,
+            import,
+            vec![],
+            None,
+            vec!["r-gone", "r-more"],
+        ),
+        (
+            "Imports: dep (< 2.0)\n",
+            &needs,
+            import,
+            vec![],
+            None,
+            vec![],
+        ),
+    ] {
+        let mut world = locked_world().await;
+        world.release(CRAN, "more", "1.0", "");
+        world.release(CRAN, "gone", "1.0", of_gone);
+        world.release(CRAN, "strict", "1.0", "Imports: dep (< 2.0)\n");
+        world.sources(&["root", "strict", "gone", "more"], &[], "");
+        world.lock().await.expect("locks");
+        world.release(CRAN, "dep", "2.0", "");
+        world.release(CRAN, "strict", "2.0", "Imports: dep\n");
+        world.archive(CRAN, "gone");
+        world.archive(CRAN, "more");
+        world.repository("me/mine", &[(COMMIT, "1.0", of_mine)]);
+        world.namespace("me/mine", namespace);
+        let request = GenerateRequest {
+            cran_roots: root.iter().map(ToString::to_string).collect(),
+            github_roots: vec!["me/mine".to_string()],
+            repairs: repairs
+                .iter()
+                .map(|of| of.parse().expect("a repair"))
+                .collect(),
+            ..world.ad_hoc("out")
+        };
+        let result = world.request(request).await;
+        let case = format!("{of_gone:?} {of_mine:?} {namespace:?} {repairs:?} {root:?}");
+        if locked.is_empty() {
+            let err = result.expect_err(&case);
+            refused(
+                &err,
+                &["mine 1.0 needs dep >=2.0, and gone 1.0 needs dep <2.0"],
+            );
+            continue;
+        }
+        let report = result.unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert_eq!(report.locked, locked, "{case}");
+        assert_eq!(
+            report.moved,
+            [
+                "r-dep 1.0 -> 2.0: mine needs dep >=2.0",
+                "r-strict 1.0 -> 2.0: the closure does not resolve with the locked version",
+            ],
+            "{case}"
+        );
+        let packages = report.packages.iter();
+        let recipes = packages.filter_map(|of| of.recipe.as_ref());
+        let found: Vec<String> = recipes
+            .flat_map(|of| of.repairs.iter().map(ToString::to_string))
+            .collect();
+        let is_repair = !namespace.is_empty() || !repairs.is_empty();
+        assert_eq!(found, vec![repair; usize::from(is_repair)], "{case}");
+        assert!(report.published.is_empty(), "{case}: {report}");
+    }
+}
+
+/// Spec: "A dependency that only the lock has". `gone` agrees only with the locked `dep`, and the
+/// locked `dep` only with the locked `plain`. The user can take the newer `dep` from GitHub.
+#[tokio::test]
+async fn the_rows_that_a_package_of_the_lock_needs_come_back_with_it() {
+    let mut world = locked_world().await;
+    world.release(CRAN, "extra", "1.0", "");
+    world.release(CRAN, "gone", "1.0", "Imports: dep (< 2.0)\n");
+    world.release(CRAN, "plain", "1.0", "Imports: dep\n");
+    world.release(CRAN, "strict", "1.0", "Imports: extra (< 2.0)\n");
+    world.sources(&["root", "gone", "plain", "strict"], &[], "");
+    world.lock().await.expect("locks");
+    for (name, fields) in [
+        ("dep", ""),
+        ("extra", ""),
+        ("plain", "Imports: dep (>= 2.0)\n"),
+        ("strict", "Imports: extra\n"),
+    ] {
+        world.release(CRAN, name, "2.0", fields);
+    }
+    world.archive(CRAN, "gone");
+    let needs = "Imports: gone, plain, strict, extra (>= 2.0)\n";
+    world.repository("me/mine", &[(COMMIT, "1.0", needs)]);
+    world.repository("me/dep", &[(COMMIT, "2.0", "")]);
+    let request = GenerateRequest {
+        github_roots: vec!["me/mine".to_string()],
+        ..world.ad_hoc("out")
+    };
+    let report = world.request(request.clone()).await.expect("generates");
+    assert_eq!(report.locked, ["r-dep", "r-gone", "r-plain"]);
+    let github_roots = vec!["me/mine".to_string(), "me/dep".to_string()];
+    let request = GenerateRequest {
+        github_roots,
+        ..request
+    };
+    let err = world.request(request).await.expect_err("two versions");
+    refused(
+        &err,
+        &["gone 1.0 needs dep <2.0, and the run can have only dep 2.0"],
+    );
+}
+
+/// Spec: "A new version needs a package that no source has". The locked `strict` does not permit the
+/// `dep` that `mine` needs, thus each row leaves the lock.
+#[tokio::test]
+async fn a_row_comes_back_when_its_new_version_needs_an_absent_package() {
+    let mut world = locked_world().await;
+    world.release(CRAN, "plain", "1.0", "");
+    world.release(CRAN, "strict", "1.0", "Imports: dep (< 2.0)\n");
+    world.sources(&["root", "plain", "strict"], &[], "");
+    world.lock().await.expect("locks");
+    world.release(CRAN, "dep", "2.0", "");
+    world.release(CRAN, "plain", "2.0", "Imports: nowhere\n");
+    world.release(CRAN, "strict", "2.0", "Imports: dep\n");
+    let needs = "Imports: strict, plain, dep (>= 2.0)\n";
+    world.repository("me/mine", &[(COMMIT, "1.0", needs)]);
+    let request = |out: &str| GenerateRequest {
+        github_roots: vec!["me/mine".to_string()],
+        ..world.ad_hoc(out)
+    };
+    let report = world.request(request("out")).await.expect("generates");
+    assert_eq!(report.locked, ["r-plain"]);
+    let moved: Vec<&str> = report.moved.iter().map(|of| &of[..6]).collect();
+    assert_eq!(moved, ["r-dep ", "r-stri"]);
+
+    let request = request("newer");
+    let needs = "Imports: strict, plain (>= 2.0), dep (>= 2.0)\n";
+    world.repository("me/mine", &[(COMMIT, "1.0", needs)]);
+    let err = world.request(request).await.expect_err("no version works");
+    refused(
+        &err,
+        &[
+            "mine 1.0 needs plain >=2.0, and the newest version of plain needs nowhere, which no source has",
+        ],
+    );
+
+    // The locked `plain` does not take the place of the one that the user requests.
+    let needs = "Imports: plain\n";
+    world.repository("me/mine", &[(COMMIT, "1.0", needs)]);
+    world.repository("me/plain", &[(COMMIT, "3.0", "Imports: nowhere\n")]);
+    let request = GenerateRequest {
+        github_roots: vec!["me/mine".to_string(), "me/plain".to_string()],
+        ..world.ad_hoc("root")
+    };
+    let err = world.request(request).await.expect_err("an absent package");
+    refused(&err, &["nowhere (needed by plain)"]);
+}
+
+/// Spec: "GitHub does not answer for the NAMESPACE of a package" and "A NAMESPACE over the limit".
+#[tokio::test]
+async fn a_namespace_that_does_not_load_fails_the_run() {
+    let mut world = locked_world().await;
+    world.repository("me/mine", &[(COMMIT, "1.0", "Imports: dep\n")]);
+    let url = "https://github.com/me/mine/NAMESPACE".to_string();
+    let request = GenerateRequest {
+        github_roots: vec!["me/mine".to_string()],
+        ..world.ad_hoc("out")
+    };
+    world.namespace("me/mine", &" ".repeat(4 * 1024 * 1024 + 1));
+    let err = world.request(request.clone()).await.expect_err("too large");
+    refused(&err, &["me/mine/NAMESPACE", "4194304 bytes"]);
+    let status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+    world.fake.failing.push((url, status));
+    let err = world.request(request).await.expect_err("no answer");
+    assert_eq!(err.exit_code(), ExitCode::from(EXIT_NETWORK), "{err}");
+    assert!(err.to_string().contains("me/mine/NAMESPACE"), "{err}");
+}
+
+/// Spec: "A run of the catalog reads no NAMESPACE". The gate builds each package of the catalog.
+#[tokio::test]
+async fn the_catalog_reads_no_namespace() {
+    let mut world = locked_world().await;
+    world.repository("example/tool", &[(COMMIT, "1.0", "Imports: dep\n")]);
+    let status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+    let url = "https://github.com/example/tool/NAMESPACE";
+    world.fake.failing.push((url.to_string(), status));
+    world.sources(&["root"], &[], &github("example/tool", COMMIT));
+    world.lock().await.expect("locks");
+    world.generate("out").await.expect("generates");
+}
+
+/// Spec: "A License field names many files".
+#[tokio::test]
+async fn a_license_field_that_names_many_files_is_refused() {
+    let mut world = locked_world().await;
+    for (count, is_refused) in [(10, false), (11, true)] {
+        let repo = format!("me/of{count}");
+        world.repository(&repo, &[(COMMIT, "1.0", "")]);
+        let files: Vec<String> = (0..count).map(|of| format!("file L{of}")).collect();
+        let source = world.fake.github.get_mut(&format!("{repo}@{COMMIT}"));
+        let files_of = &mut source.expect("the source").files;
+        let description = String::from_utf8(files_of["DESCRIPTION"].clone()).expect("UTF-8");
+        let description = description.replace("MIT", &files.join(" + "));
+        files_of.insert("DESCRIPTION".to_string(), description.into_bytes());
+        let request = GenerateRequest {
+            github_roots: vec![repo.clone()],
+            ..world.ad_hoc("out")
+        };
+        let result = world.request(request).await;
+        if is_refused {
+            let err = result.expect_err("too many files");
+            refused(&err, &["of11: its License field names more than 10 files"]);
+        } else {
+            result.expect("generates");
+        }
+    }
 }
 
 /// Spec: "An install that works without the lock works with it". Only the

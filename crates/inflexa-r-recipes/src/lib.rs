@@ -6,6 +6,7 @@ pub mod fetch;
 pub mod generate;
 mod includes;
 pub mod lock;
+mod namespace;
 pub mod published;
 pub mod recipe;
 pub mod resolve;

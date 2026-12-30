@@ -88,7 +88,7 @@ pub struct Package {
     pub depends: Vec<Dependency>,
     pub imports: Vec<Dependency>,
     pub linking_to: Vec<Dependency>,
-    /// The packages that a repair adds to `Imports`. The description does not have them.
+    /// The packages that a repair or its `NAMESPACE` adds to `Imports`.
     pub undeclared: Vec<Dependency>,
     pub needed_by: BTreeSet<String>,
 }
@@ -234,7 +234,7 @@ pub struct Resolver<'a> {
     pub cran: &'a Index,
     pub bioc: &'a Index,
     pub explicit: &'a BTreeMap<String, ExplicitPackage>,
-    /// The dependencies that a repair gives a package.
+    /// The dependencies that a repair or its `NAMESPACE` gives a package.
     pub undeclared: &'a BTreeMap<String, Vec<Dependency>>,
 }
 
