@@ -22,7 +22,7 @@ An entry of another type (`gitlab::`, `bioc::`, `url::`, `git::`), a pull reques
 | A6 | The `[[github]]` entry that `lock` prints is complete: with it, the next `lock` succeeds. | `resolve` (`lock.rs`) | `a_package_of_remotes_needs_an_entry`, with and without a subfolder |
 | A7 | An entry that GitHub does not have gives no source, does not stop the run, and hides no other entry of its place: no repository or no `DESCRIPTION` (404), no such ref (422), or an empty repository (409). 409 and 422 say this only in the answer for the commit. Each other failure is a network error. | `read_remote` (`generate.rs`) | `a_remote_without_its_commit_gives_no_source`, `a_remote_that_fails_with_a_network_error_fails_the_run` |
 | A8 | What a round read stays for the later rounds, thus the order of the needs decides nothing. | `Run::remotes` | `a_remote_can_give_a_package_that_a_later_round_needs`, `a_user_install_takes_a_remote_that_an_earlier_round_did_not_need` |
-| A9 | A GitHub package in a subfolder ships the text of each license file that its `DESCRIPTION` names: the file of the subfolder, else the one at the root of the repository. The report shows the same text to the person who decides. | `license_on_github` and `generate_package` (`generate.rs`) | `a_package_in_a_subfolder_ships_the_license_text_that_it_names` |
+| A9 | A GitHub package in a subfolder ships the text of each license file that its `DESCRIPTION` names: the file of the subfolder, else the one at the root of the repository. The report shows the same text to the person who decides. A `License` field that the generator does not know gives no license file in the package, as before, and the report shows the text. | `license_on_github` and `generate_package` (`generate.rs`) | `a_package_in_a_subfolder_ships_the_license_text_that_it_names` |
 
 **Access.** A `DESCRIPTION` of a stranger selects the repositories, as before. Each part of an entry obeys the rule of `--github`, thus it cannot leave the repository or the folder.
 
@@ -34,13 +34,17 @@ The text of a license file is of the same stranger. It goes into `license/<name>
 
 ## The license file
 
-`rattler-build` looks for a license file at the root of the repository, and there a package in a subfolder has no file, or the file of another package. In a sample of 130 packages, 49 have the file only in the subfolder, and 8 only at the root. A path in the recipe is not sufficient: `rattler-build` copies the link `r/LICENSE -> ../LICENSE` as a link, and the package then has no text. The API of GitHub gives the text also for a link. Thus the recipe directory has the text. It costs one request for each file, and one more when only the root has it.
+`rattler-build` looks for a license file at the root of the repository, and there a package in a subfolder has no file, or the file of another package. In a sample of 130 packages, 49 have the file only in the subfolder, and 8 only at the root. A path in the recipe is not sufficient: `rattler-build` copies the link `r/LICENSE -> ../LICENSE` as a link, and the package then has no text. The API of GitHub gives the text also for a link. Thus the recipe directory has the text. The recipe costs one request for each file, and one more when only the root has it. When the field is not clear, the report reads the same files one more time.
 
 A person decides about a license with a name in `DESCRIPTION`. When the field names no file, only the subfolder can give one, because a `LICENSE` at the root can be for another package.
 
 ## Limits
 
-When neither folder has the file, the build stops after the compile, as before (16 of the 130 packages).
+When neither folder has the file, the build stops after the compile, as before (16 of the 130 packages). One name is different: with `License: file recipe.yaml` and no such file, the package ships our own recipe as its text, and the report shows no file. This is as before too.
+
+When the license file is a link to a folder, or to a file that is absent, GitHub gives the text of the link, and the package ships this text. When it is a folder, GitHub gives a list of its files. None of 395 packages in a subfolder has such a link or folder (2026-12-30).
+
+Each license file has a maximum of 4 MiB. The number of the files that one `License` field names has no maximum.
 
 A `[[git]]` entry with a subfolder looks for its license file at the root, as before. The catalog has no such entry.
 

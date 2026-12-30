@@ -156,7 +156,7 @@ The source cache of a build SHALL also try the `Archive/` URL of a Bioconductor 
 
 #### Scenario: A package of Remotes needs an entry
 - **WHEN** a dependency is in no index, and the `Remotes:` field of a package names a repository that has it
-- **THEN** `lock` fails with exit code `2`, gives the repository and the commit as a `[[github]]` entry, and changes no file
+- **THEN** `lock` fails with exit code `2`, gives the repository, the commit, and the subfolder when the entry has one, as a `[[github]]` entry, and changes no file
 
 ### Requirement: A user install keeps the locked versions
 `generate` with ad hoc roots and `--lock` SHALL resolve each locked package from its row and each other package from the live indexes, SHALL write a recipe only for a package that takes no row, and SHALL not write the lock. A locked package that a new package needs in another version SHALL move as in `lock`: it gets a recipe from the index, and the report names it. A `--github` root SHALL win over the row of the same name. A run that succeeds without `--lock` SHALL succeed with it: when the closure does not resolve with the locked packages, the run SHALL move the locked packages that prevent it, and the report SHALL name them.
