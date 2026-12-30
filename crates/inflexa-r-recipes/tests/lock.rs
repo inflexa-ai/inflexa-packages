@@ -254,7 +254,8 @@ async fn a_new_upstream_version_changes_no_recipe() {
     world.release(CRAN, "dep", "2.0", "");
     world.release(CRAN, "root", "2.0", "Imports: dep (>= 2.0), more\n");
     world.release(BIOC, "bdep", "2.0", "");
-    world.fake.failing = INDEX_URLS.map(String::from).to_vec();
+    let status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+    world.fake.failing = INDEX_URLS.map(|url| (url.to_string(), status)).to_vec();
     world.forget_requests();
     world.generate("after").await.expect("generates");
 
@@ -746,38 +747,48 @@ async fn an_update_of_all_moves_each_package() {
 /// Spec: "A package of Remotes needs an entry".
 #[tokio::test]
 async fn a_package_of_remotes_needs_an_entry() {
-    let mut world = locked_world().await;
-    let before = world.lock_text();
     let orphan = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
-    world.fake.add_github(
-        "example/tool",
-        COMMIT,
-        "Package: tool\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: orphan\nRemotes: example/orphan\n",
-    );
-    world.fake.add_github(
-        "example/orphan",
-        orphan,
-        "Package: orphan\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
-    );
-    world.fake.documents.insert(
-        "https://api.github.com/repos/example/orphan".to_string(),
-        common::github_repo_json("main"),
-    );
-    world.fake.documents.insert(
-        "https://api.github.com/repos/example/orphan/commits/main".to_string(),
-        common::github_commit_json(orphan),
-    );
-    let tool = github("example/tool", COMMIT);
-    world.sources(&["root"], &[], &tool);
-    let err = world.lock().await.expect_err("an unpinned repository");
-    let entry = github("example/orphan", orphan);
-    let (header, fields) = entry.split_once('\n').expect("two parts");
-    refused(&err, &[header, "# orphan 2.1", fields.trim_end()]);
-    assert_eq!(world.lock_text(), before);
+    for (place, subdir) in [
+        ("example/orphan", ""),
+        ("example/orphan/r", "subdir = \"r\"\n"),
+    ] {
+        let mut world = locked_world().await;
+        let before = world.lock_text();
+        world.fake.add_github(
+            "example/tool",
+            COMMIT,
+            &format!("Package: tool\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: orphan\nRemotes: {place}\n"),
+        );
+        world.fake.add_github(
+            place,
+            orphan,
+            "Package: orphan\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
+        );
+        world.fake.documents.insert(
+            "https://api.github.com/repos/example/orphan".to_string(),
+            common::github_repo_json("main"),
+        );
+        world.fake.documents.insert(
+            "https://api.github.com/repos/example/orphan/commits/main".to_string(),
+            common::github_commit_json(orphan),
+        );
+        let tool = github("example/tool", COMMIT);
+        world.sources(&["root"], &[], &tool);
+        let err = world.lock().await.expect_err("an unpinned repository");
+        let entry = format!("{}{subdir}", github("example/orphan", orphan));
+        let (header, fields) = entry.split_once('\n').expect("two parts");
+        refused(&err, &[header, "# orphan 2.1", fields.trim_end()]);
+        assert_eq!(
+            err.to_string().contains("subdir"),
+            !subdir.is_empty(),
+            "{err}"
+        );
+        assert_eq!(world.lock_text(), before);
 
-    world.sources(&["root"], &[], &format!("{tool}{entry}"));
-    let report = world.lock().await.expect("locks");
-    assert_eq!(report.added, ["orphan 2.1", "tool 1.0"]);
+        world.sources(&["root"], &[], &format!("{tool}{entry}"));
+        let report = world.lock().await.expect("locks");
+        assert_eq!(report.added, ["orphan 2.1", "tool 1.0"]);
+    }
 }
 
 /// Spec: "A dependency keeps its locked version", "A new compiled package and
@@ -932,7 +943,7 @@ impl World {
 /// Spec: "An install that works without the lock works with it". The first
 /// round reads `example/npkg` and does not need it, because `npkg` is locked.
 #[tokio::test]
-async fn a_user_install_reads_a_repository_again_after_a_move() {
+async fn a_user_install_takes_a_remote_that_an_earlier_round_did_not_need() {
     let mut world = locked_world().await;
     world.repository("example/mpkg", &[(COMMIT, "1.0", "")]);
     world.repository("example/npkg", &[(COMMIT, "1.0", ""), (FORK, "2.0", "")]);

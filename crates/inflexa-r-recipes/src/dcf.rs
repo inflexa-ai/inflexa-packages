@@ -1,8 +1,12 @@
+use std::sync::LazyLock;
+
 use deb822_fast::{Deb822, Paragraph};
 use r_description::Version;
 use r_description::lossy::{Relation, Relations};
+use regex::Regex;
 
 use crate::error::{RecipeError, Result};
+use crate::fetch::{GitHubRef, parse_github_ref};
 
 pub use inflexa_catalog::r_lock::{Dependency, is_base_package};
 
@@ -158,46 +162,19 @@ pub fn parse_index(text: &str, file: &str) -> Result<Vec<IndexEntry>> {
         .collect()
 }
 
-/// A `Remotes:` entry of a GitHub package: `owner/repo`, `owner/repo@ref`,
-/// or `package=owner/repo[@ref]`, where the package name is the name that the
-/// `DESCRIPTION` of the repository must declare.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Remote {
-    pub repo: String,
-    pub reference: Option<String>,
-}
+/// A GitHub entry of a `Remotes:` field: what `--github` takes, with `<package>=`, `github::`, or the
+/// two in front, in each order and each one time. The `DESCRIPTION` of the source decides the name,
+/// thus `<package>` does not.
+static REMOTE: LazyLock<Regex> = LazyLock::new(|| {
+    let package = "[A-Za-z][A-Za-z0-9.]*[A-Za-z0-9]";
+    let entry = format!("^(?:(?:github::)?(?:{package}=)?|{package}=github::)([^:=]+)$");
+    Regex::new(&entry).expect("the pattern is valid")
+});
 
-/// A tag, a branch, or a commit SHA. A segment that is empty, `.`, or `..`
-/// is no ref: a URL parser resolves it to another path.
-pub(crate) fn is_github_ref(reference: &str) -> bool {
-    reference.split('/').all(|segment| {
-        !matches!(segment, "" | "." | "..")
-            && segment
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    })
-}
-
-fn parse_remotes(raw: &str) -> Vec<Remote> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| {
-            let (repo, reference) = match part.split_once('@') {
-                Some((repo, reference)) => (repo, Some(reference.to_string())),
-                None => (part, None),
-            };
-            let repo = repo.split_once('=').map_or(repo, |(_, repo)| repo);
-            if !inflexa_catalog::r_sources::is_valid_github_repo(repo)
-                || reference.as_deref().is_some_and(|r| !is_github_ref(r))
-            {
-                return None;
-            }
-            Some(Remote {
-                repo: repo.to_string(),
-                reference,
-            })
-        })
+fn parse_remotes(raw: &str) -> Vec<GitHubRef> {
+    let entries = raw.split(',').map(str::trim);
+    entries
+        .filter_map(|entry| parse_github_ref(&REMOTE.captures(entry)?[1]))
         .collect()
 }
 
@@ -253,7 +230,7 @@ pub struct Description {
     pub url: Option<String>,
     pub needs_compilation: Option<bool>,
     pub system_requirements: Option<String>,
-    pub remotes: Vec<Remote>,
+    pub remotes: Vec<GitHubRef>,
     pub depends: Vec<Dependency>,
     pub imports: Vec<Dependency>,
     pub linking_to: Vec<Dependency>,
@@ -420,12 +397,14 @@ NeedsCompilation: no
         assert_eq!(
             description.remotes,
             vec![
-                Remote {
+                GitHubRef {
                     repo: "r-lib/cli".to_string(),
+                    subdir: None,
                     reference: None,
                 },
-                Remote {
+                GitHubRef {
                     repo: "tidyrverse/dplyr".to_string(),
+                    subdir: None,
                     reference: Some("main".to_string()),
                 },
             ]
@@ -508,20 +487,56 @@ NeedsCompilation: no
         assert_eq!(
             description.remotes,
             vec![
-                Remote {
+                GitHubRef {
                     repo: "gqi/MRMix".to_string(),
+                    subdir: None,
                     reference: None
                 },
-                Remote {
+                GitHubRef {
                     repo: "rondolab/MR-PRESSO".to_string(),
+                    subdir: None,
                     reference: None
                 },
-                Remote {
+                GitHubRef {
                     repo: "gqi/MRMix".to_string(),
+                    subdir: None,
                     reference: Some("main".to_string())
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_remote_has_the_form_of_a_github_root() {
+        for (entry, source) in [
+            ("o/r", Some("o/r")),
+            ("github::o/r", Some("o/r")),
+            ("github::o/r/a/b@v1", Some("o/r/a/b@v1")),
+            ("pkg=github::o/r/sub", Some("o/r/sub")),
+            ("gitlab::o/r", None),
+            ("bioc::release/pkg", None),
+            ("url::https://example.org/pkg.tar.gz", None),
+            ("git::https://example.org/pkg.git", None),
+            ("o/r#12", None),
+            ("o/r@*release", None),
+            ("o/r/../x", None),
+            ("o/r/", None),
+            ("github::github::o/r", None),
+            ("github::pkg=github::o/r", None),
+            ("pkg=github::github::o/r", None),
+            ("pkg=pkg=o/r", None),
+            ("github::pkg=o/r/sub", Some("o/r/sub")),
+            ("gitlab::pkg=o/r", None),
+            ("o/r@main=x", None),
+            ("o/r@a=b/c", None),
+            ("gitlab::o/r@a=b/c", None),
+            ("=o/r", None),
+            ("url::https://example.org/get?pkg=o/r", None),
+        ] {
+            let source = source.map(|text| parse_github_ref(text).expect("a GitHub root"));
+            let source: Vec<GitHubRef> = source.into_iter().collect();
+            assert_eq!(parse_remotes(entry), source, "{entry}");
+        }
     }
 
     #[test]

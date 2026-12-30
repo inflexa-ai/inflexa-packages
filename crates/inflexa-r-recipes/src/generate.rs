@@ -15,15 +15,16 @@ use serde_json::Value as Json;
 use url::Url;
 
 use crate::builder::{
-    BuildContext, PackageFacts, build_recipe, is_compiled, is_plain_file_name, parse_archive_name,
+    BuildContext, PackageFacts, R_LICENSE_DIR, build_recipe, is_compiled, is_plain_file_name,
+    parse_archive_name,
 };
-use crate::dcf::{Dependency, Description, IndexEntry, Remote, parse_index};
+use crate::dcf::{Dependency, Description, IndexEntry, parse_index};
 use crate::error::{RecipeError, Sanitized};
 use crate::fetch::{
     BIOCONDUCTOR_URL, CRAN_URL, ChannelVersions, Fetch, FetchError, GITHUB_API, GitHubRef,
     MAX_API_BYTES, MAX_DOCUMENT_BYTES, MAX_INDEX_BYTES, MAX_TARBALL_BYTES, TarballFacts,
-    channel_versions, files_of_tarball, gunzip_bounded, is_commit_sha, map_fetch_error,
-    parse_github_ref, scan_tarball, url,
+    channel_versions, files_of_tarball, github_place, gunzip_bounded, is_commit_sha, is_github_ref,
+    map_fetch_error, parse_github_ref, scan_tarball, url,
 };
 use crate::published::patch::SourceTree;
 use crate::published::{self, Copied, Published, Taken};
@@ -39,6 +40,7 @@ use inflexa_pkg::licenses::{LicenseFile, RLicense, Stated, files_in_field};
 use inflexa_pkg::repair::{Change, Repair};
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
+use reqwest::StatusCode;
 use tempfile::TempPath;
 
 pub const DEFAULT_BIOCONDUCTOR_VERSION: &str = "3.24";
@@ -250,7 +252,8 @@ pub(crate) struct Built {
     recipe: Recipe,
     /// The matched rules without a conda-forge counterpart.
     unmapped: Vec<String>,
-    /// The files of the published recipe that the script needs.
+    /// The files of the published recipe that the script needs, the patch, and the license texts of a
+    /// package in a subfolder.
     files: BTreeMap<String, Vec<u8>>,
     /// What the report tells about the published recipe.
     pub(crate) notes: Vec<String>,
@@ -321,9 +324,12 @@ pub(crate) struct Run<'a> {
     archive_facts: BTreeMap<String, ArchiveFacts>,
     /// Each name that a source gives, with that source, by lowercase name.
     pub(crate) seen: BTreeMap<String, String>,
-    /// The `Remotes:` repositories that a round tried, so that the next round
-    /// tries each one time.
-    tried_remotes: BTreeSet<String>,
+    /// The commit and the `DESCRIPTION` of each `Remotes:` entry that gave no
+    /// package yet, by the entry with its repository in lowercase, so that a
+    /// run reads each one time. `None` is no package.
+    remotes: BTreeMap<GitHubRef, Option<(String, Description)>>,
+    /// The size of each `DESCRIPTION` that the run read through `Remotes:`.
+    remotes_bytes: usize,
     /// The packages that keep their row, by lowercase name. `None` for an ad
     /// hoc run without a lock, which compares no constraint.
     pub(crate) locked: Option<BTreeMap<String, crate::resolve::Package>>,
@@ -351,7 +357,8 @@ impl<'a> Run<'a> {
             explicit: BTreeMap::new(),
             archive_facts: BTreeMap::new(),
             seen: BTreeMap::new(),
-            tried_remotes: BTreeSet::new(),
+            remotes: BTreeMap::new(),
+            remotes_bytes: 0,
             locked: None,
             moved: BTreeMap::new(),
             corrections: None,
@@ -824,9 +831,6 @@ pub(crate) async fn resolve_locked(
                 let reason = "the closure does not resolve with the locked version";
                 run.unlock(&key, reason.to_string());
             }
-            // An earlier round can have read a repository whose package was
-            // locked then.
-            run.tried_remotes.clear();
             resolve_with_remotes(run, cran, bioc, roots, constraints).await?
         }
         result => result?,
@@ -1150,6 +1154,20 @@ async fn generate_package(
     if let Some(patch) = patch {
         files.insert(patch.file.to_string(), patch.text.as_bytes().to_vec());
     }
+    if matches!(&package.origin, Origin::GitHub { subdir, .. } if subdir.is_some()) {
+        // `rattler-build` looks for a license file at the root of the repository, and it copies a
+        // link as a link. Thus the recipe directory has the text.
+        let named = recipe.about.license_file.iter_mut();
+        for name in named.filter(|name| !name.starts_with(R_LICENSE_DIR)) {
+            let found = license_on_github(run.fetch, &package.origin, name, true).await;
+            if let Some(text) = found.map_err(|err| map_fetch_error(&package.name, err))? {
+                // The suffix keeps a `recipe.yaml` of a stranger away from `rattler-build`, which
+                // reads each one in the directory.
+                *name = format!("license/{name}.txt");
+                files.insert(name.clone(), text);
+            }
+        }
+    }
     let repairs = repairs.into_iter().map(|change| Repair {
         package: conda_name.clone(),
         change,
@@ -1182,7 +1200,8 @@ async fn license_files(
         return Ok(Vec::new());
     }
     let mut names = files_in_field(field);
-    if names.is_empty() {
+    let is_named = !names.is_empty();
+    if !is_named {
         names = vec!["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"];
     }
     names.retain(|name| is_plain_file_name(name));
@@ -1193,11 +1212,10 @@ async fn license_files(
     };
     if archive.is_none() {
         for name in names {
-            match run.fetch.source_file(&package.origin, name).await {
-                Ok(bytes) => files.insert(name.to_string(), bytes),
-                Err(FetchError::NotFound) => None,
-                Err(err) => return Err(failed(err)),
-            };
+            let found = license_on_github(run.fetch, &package.origin, name, is_named).await;
+            if let Some(text) = found.map_err(failed)? {
+                files.insert(name.to_string(), text);
+            }
         }
     }
     let files = files.into_iter().map(|(name, bytes)| LicenseFile {
@@ -1205,6 +1223,29 @@ async fn license_files(
         text: String::from_utf8_lossy(&bytes).into_owned(),
     });
     Ok(files.collect())
+}
+
+/// A license file of a GitHub package. A package in a subfolder can name a file (`is_named`) that
+/// only the root of the repository has. A file at the root with a usual name can be for another
+/// package, thus it does not decide.
+async fn license_on_github(
+    fetch: &dyn Fetch,
+    origin: &Origin,
+    name: &str,
+    is_named: bool,
+) -> std::result::Result<Option<Vec<u8>>, FetchError> {
+    let mut root = origin.clone();
+    if let Origin::GitHub { subdir, .. } = &mut root {
+        *subdir = None;
+    }
+    let root = Some(&root).filter(|root| is_named && *root != origin);
+    for place in std::iter::once(origin).chain(root) {
+        match fetch.source_file(place, name).await {
+            Err(FetchError::NotFound) => {}
+            read => return read.map(Some),
+        }
+    }
+    Ok(None)
 }
 
 /// Why the patch of an override stays out of the recipe of an ad hoc package, and `None` when it
@@ -1629,12 +1670,17 @@ async fn github_default_branch(
         .get("default_branch")
         .and_then(Json::as_str)
         .ok_or_else(|| FetchError::Api(format!("{repo}: no default_branch in the response")))?;
-    if !crate::dcf::is_github_ref(branch) {
+    if !is_github_ref(branch) {
         return Err(FetchError::Api(format!(
             "default_branch {branch:?} is not a reference"
         )));
     }
     Ok(branch.to_string())
+}
+
+pub(crate) fn github_entry(entry: &GithubSource) -> String {
+    let place = github_place(&entry.repo, entry.subdir.as_deref());
+    format!("github entry {place}")
 }
 
 /// Read each explicit source: resolve its commit, read its `DESCRIPTION`,
@@ -1648,7 +1694,7 @@ pub(crate) async fn load_explicit(
     for source in sources {
         let (origin, label, declared_name) = match source {
             ExplicitSource::CatalogGithub(entry) => {
-                let label = format!("github entry {}", entry.repo);
+                let label = github_entry(entry);
                 if let Some(tag) = &entry.tag {
                     let resolved = github_commit(run.fetch, &entry.repo, tag)
                         .await
@@ -1667,34 +1713,27 @@ pub(crate) async fn load_explicit(
                 format!("git entry {}", entry.name),
                 Some(entry.name.clone()),
             ),
-            ExplicitSource::AdHocGithub(GitHubRef {
-                repo,
-                subdir,
-                reference,
-            }) => {
+            ExplicitSource::AdHocGithub(root) => {
+                let GitHubRef {
+                    repo, reference, ..
+                } = root;
+                let place = root.place();
+                let failed = |err| map_fetch_error(&place, err);
                 let reference = match reference {
                     Some(reference) => reference.clone(),
                     None => github_default_branch(run.fetch, repo)
                         .await
-                        .map_err(|err| map_fetch_error(repo, err))?,
+                        .map_err(failed)?,
                 };
                 let commit = github_commit(run.fetch, repo, &reference)
                     .await
-                    .map_err(|err| map_fetch_error(repo, err))?;
+                    .map_err(failed)?;
                 if !is_commit_sha(&reference) {
                     run.report
                         .resolved
-                        .push(format!("{repo}@{reference} -> {commit}"));
+                        .push(format!("{place}@{reference} -> {commit}"));
                 }
-                (
-                    Origin::GitHub {
-                        repo: repo.clone(),
-                        subdir: subdir.clone(),
-                        commit,
-                    },
-                    format!("github root {repo}"),
-                    None,
-                )
+                (root.at(&commit), format!("github root {place}"), None)
             }
         };
         let bytes = run
@@ -1868,12 +1907,15 @@ fn resolve_known(
 /// sources of the catalog hold 14 entries in all, and 5 at most in one
 /// package (2026-12-14).
 pub const MAX_REMOTES: usize = 1000;
+/// The `DESCRIPTION` files that a run keeps from its `Remotes:` entries: 16 KiB for each of
+/// `MAX_REMOTES`. The largest recorded one is 2.9 KiB (`azimuth`, 2026-12-14).
+pub const MAX_REMOTES_BYTES: usize = 16 * 1024 * 1024;
 
 /// Resolve the `Remotes:` entries that can give a missing dependency. Returns
 /// whether a new source was added.
 async fn resolve_remotes(run: &mut Run<'_>, unresolved: &Unresolved) -> Result<bool> {
     let missing: BTreeSet<String> = unresolved.names().map(str::to_ascii_lowercase).collect();
-    let remotes: Vec<Remote> = run
+    let remotes: Vec<GitHubRef> = run
         .explicit
         .values()
         .filter(|package| matches!(package.origin, Origin::GitHub { .. }))
@@ -1887,64 +1929,46 @@ async fn resolve_remotes(run: &mut Run<'_>, unresolved: &Unresolved) -> Result<b
     }
     let mut progress = false;
     for remote in remotes {
+        let place = remote.place();
         let given = run.explicit.values().any(|package| {
-            matches!(&package.origin, Origin::GitHub { repo, .. } if *repo == remote.repo)
+            matches!(&package.origin, Origin::GitHub { repo, subdir, .. }
+                if repo.eq_ignore_ascii_case(&remote.repo) && *subdir == remote.subdir)
         });
-        if given || !run.tried_remotes.insert(remote.repo.clone()) {
+        if given {
             continue;
         }
-        // A repository that does not exist gives no package. Any other fetch
-        // failure is a network error of the run.
-        let reference = match &remote.reference {
-            Some(reference) => reference.clone(),
-            None => match github_default_branch(run.fetch, &remote.repo).await {
-                Ok(branch) => branch,
-                Err(FetchError::NotFound) => continue,
-                Err(err) => return Err(map_fetch_error(&remote.repo, err)),
-            },
+        let entry = GitHubRef {
+            repo: remote.repo.to_ascii_lowercase(),
+            ..remote.clone()
         };
-        let commit = match github_commit(run.fetch, &remote.repo, &reference).await {
-            Ok(commit) => commit,
-            Err(FetchError::NotFound) => continue,
-            Err(err) => return Err(map_fetch_error(&remote.repo, err)),
+        let read = match run.remotes.remove(&entry) {
+            Some(read) => read,
+            None => read_remote(run, &remote).await?,
         };
-        let origin = Origin::GitHub {
-            repo: remote.repo.clone(),
-            subdir: None,
-            commit: commit.clone(),
+        let is_missing = |of: &Description| missing.contains(&of.name.to_ascii_lowercase());
+        let (commit, description) = match read {
+            Some((commit, description)) if is_missing(&description) => (commit, description),
+            read => {
+                run.remotes.insert(entry, read);
+                continue;
+            }
         };
-        let bytes = match run.fetch.source_file(&origin, "DESCRIPTION").await {
-            Ok(bytes) => bytes,
-            Err(FetchError::NotFound) => continue,
-            Err(err) => return Err(map_fetch_error(&remote.repo, err)),
-        };
-        let file = format!("{}/DESCRIPTION", remote.repo);
-        // A `DESCRIPTION` that does not read or parse is no information: the
-        // run ends with the names that stay unresolved.
-        let parsed =
-            text_to_string(&bytes, &file).and_then(|text| Description::parse(&text, &file));
-        let Ok(description) = parsed else {
-            continue;
-        };
-        let key = description.name.to_ascii_lowercase();
-        if !missing.contains(&key) {
-            continue;
-        }
         refuse_duplicate(
             &mut run.seen,
             &description.name,
-            format!("Remotes entry {}", remote.repo),
+            format!("Remotes entry {place}"),
         )?;
+        let origin = remote.at(&commit);
         let has_src = run
             .fetch
             .has_src(&origin)
             .await
-            .map_err(|err| map_fetch_error(&remote.repo, err))?;
+            .map_err(|err| map_fetch_error(&format!("{place}@{commit}"), err))?;
         run.report
             .resolved
-            .push(format!("{} -> {commit} (through Remotes)", remote.repo));
+            .push(format!("{place} -> {commit} (through Remotes)"));
         run.explicit.insert(
-            key,
+            description.name.to_ascii_lowercase(),
             ExplicitPackage {
                 origin,
                 has_src,
@@ -1954,6 +1978,51 @@ async fn resolve_remotes(run: &mut Run<'_>, unresolved: &Unresolved) -> Result<b
         progress = true;
     }
     Ok(progress)
+}
+
+/// The commit and the `DESCRIPTION` of a `Remotes:` entry. A repository or a
+/// ref that does not exist, and a `DESCRIPTION` that does not read or parse,
+/// give no package: the run ends with the names that stay unresolved. Any other
+/// fetch failure is a network error of the run.
+async fn read_remote(
+    run: &mut Run<'_>,
+    remote: &GitHubRef,
+) -> Result<Option<(String, Description)>> {
+    let fetch = run.fetch;
+    let mut label = remote.place();
+    let found = async {
+        let reference = match &remote.reference {
+            Some(reference) => reference.clone(),
+            None => github_default_branch(fetch, &remote.repo).await?,
+        };
+        let commit = match github_commit(fetch, &remote.repo, &reference).await {
+            // GitHub answers 422 for a ref that does not exist, and 409 for an empty repository.
+            Err(FetchError::Status(StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT)) => {
+                Err(FetchError::NotFound)
+            }
+            read => read,
+        }?;
+        label = format!("{label}@{commit}");
+        let bytes = fetch
+            .source_file(&remote.at(&commit), "DESCRIPTION")
+            .await?;
+        Ok((commit, bytes))
+    }
+    .await;
+    let (commit, bytes) = match found {
+        Ok(found) => found,
+        Err(FetchError::NotFound) => return Ok(None),
+        Err(err) => return Err(map_fetch_error(&label, err)),
+    };
+    run.remotes_bytes += bytes.len();
+    if run.remotes_bytes > MAX_REMOTES_BYTES {
+        return Err(RecipeError::source(format!(
+            "{label}: the DESCRIPTION files of the Remotes: entries have more than the {MAX_REMOTES_BYTES} bytes of a run"
+        )));
+    }
+    let file = format!("{label}/DESCRIPTION");
+    let parsed = text_to_string(&bytes, &file).and_then(|text| Description::parse(&text, &file));
+    Ok(parsed.ok().map(|description| (commit, description)))
 }
 
 /// The name of a channel in an error: its origin, or `file channel`. The path

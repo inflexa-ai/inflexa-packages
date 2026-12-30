@@ -11,7 +11,7 @@ use crate::error::{RecipeError, Result, Sanitized};
 use crate::fetch::{ChannelVersions, Fetch};
 use crate::generate::{
     Built, Constraints, ExplicitSource, Known, Outcome, Run, fetch_indexes, generate_packages,
-    refuse_duplicate, resolve_locked, sources_error, write_file,
+    github_entry, refuse_duplicate, resolve_locked, sources_error, write_file,
 };
 use crate::published;
 use crate::resolve::{BiocRepo, Origin, Package, Root};
@@ -195,11 +195,7 @@ async fn resolve(
             .find(|row| matches!(&row.source, LockedSource::Github(locked) if locked == entry));
         match row {
             Some(row) => {
-                refuse_duplicate(
-                    &mut run.seen,
-                    &row.name,
-                    format!("github entry {}", entry.repo),
-                )?;
+                refuse_duplicate(&mut run.seen, &row.name, github_entry(entry))?;
                 roots.push(Root::Explicit(row.name.clone()));
             }
             None => entries.push(ExplicitSource::CatalogGithub(entry.clone())),
@@ -228,10 +224,20 @@ async fn resolve(
             !declared.contains(&key) && !run.is_locked(&key)
         })
         .filter_map(|package| match &package.origin {
-            Origin::GitHub { repo, commit, .. } => Some(format!(
-                "[[github]]\n# {} {}\nrepo = \"{repo}\"\ncommit = \"{commit}\"",
-                package.name, package.r_version
-            )),
+            Origin::GitHub {
+                repo,
+                subdir,
+                commit,
+            } => {
+                let subdir = match subdir {
+                    Some(subdir) => format!("\nsubdir = \"{subdir}\""),
+                    None => String::new(),
+                };
+                Some(format!(
+                    "[[github]]\n# {} {}\nrepo = \"{repo}\"\ncommit = \"{commit}\"{subdir}",
+                    package.name, package.r_version
+                ))
+            }
             Origin::Git { .. } | Origin::Cran | Origin::Bioc(_) | Origin::CranArchive { .. } => {
                 None
             }
