@@ -15,7 +15,7 @@ use crate::sysreqs::{Mapped, override_for};
 
 const BUILD_SCRIPT: &str = "R CMD INSTALL --build .";
 /// The copy that `r-base` ships of each standard license, under this prefix.
-const R_LICENSE_DIR: &str = "${{ PREFIX }}/lib/R/share/licenses/";
+pub(crate) const R_LICENSE_DIR: &str = "${{ PREFIX }}/lib/R/share/licenses/";
 
 /// The build requirements of each compiled package. The generator does not
 /// predict the languages, the BLAS link, or the libraries of a package from

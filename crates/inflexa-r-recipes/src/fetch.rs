@@ -433,12 +433,45 @@ impl Fetch for HttpFetch {
     }
 }
 
+/// A tag, a branch, or a commit SHA. A segment that is empty, `.`, or `..`
+/// is no ref: a URL parser resolves it to another path.
+pub(crate) fn is_github_ref(reference: &str) -> bool {
+    reference.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+/// `owner/repo[/subdir]`.
+pub(crate) fn github_place(repo: &str, subdir: Option<&str>) -> String {
+    match subdir {
+        Some(subdir) => format!("{repo}/{subdir}"),
+        None => repo.to_string(),
+    }
+}
+
 /// `owner/repo[/subdir][@ref]`, the form that `--github` takes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GitHubRef {
     pub repo: String,
     pub subdir: Option<String>,
     pub reference: Option<String>,
+}
+
+impl GitHubRef {
+    pub(crate) fn place(&self) -> String {
+        github_place(&self.repo, self.subdir.as_deref())
+    }
+
+    pub(crate) fn at(&self, commit: &str) -> Origin {
+        Origin::GitHub {
+            repo: self.repo.clone(),
+            subdir: self.subdir.clone(),
+            commit: commit.to_string(),
+        }
+    }
 }
 
 pub fn parse_github_ref(spec: &str) -> Option<GitHubRef> {
@@ -455,9 +488,7 @@ pub fn parse_github_ref(spec: &str) -> Option<GitHubRef> {
         || subdir
             .as_ref()
             .is_some_and(|subdir| !inflexa_catalog::r_sources::is_valid_subdir(subdir))
-        || reference
-            .as_ref()
-            .is_some_and(|r| !crate::dcf::is_github_ref(r))
+        || reference.as_ref().is_some_and(|r| !is_github_ref(r))
     {
         return None;
     }

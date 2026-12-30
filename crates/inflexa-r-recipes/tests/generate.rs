@@ -8,7 +8,9 @@ use common::{FakeFetch, INDEX_URLS, SEEDMATCHR_COMMIT};
 use inflexa_catalog::dag_plan::{compute_plan, read_build_order, write_plan_outputs};
 use inflexa_r_recipes::error::{EXIT_ERROR, EXIT_NETWORK, EXIT_USAGE, RecipeError};
 use inflexa_r_recipes::fetch::MAX_DOCUMENT_BYTES;
-use inflexa_r_recipes::generate::{GenerateReport, GenerateRequest, generate, validate_request};
+use inflexa_r_recipes::generate::{
+    GenerateReport, GenerateRequest, MAX_REMOTES_BYTES, generate, validate_request,
+};
 use inflexa_r_recipes::lock::{LockRequest, lock};
 use inflexa_r_recipes::resolve::Origin;
 
@@ -304,7 +306,7 @@ async fn a_github_root_by_branch_pins_the_commit() {
     let mut fake = FakeFetch::empty();
     let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     fake.add_github(
-        "example/pkg",
+        "example/pkg/sub",
         commit,
         "Package: branchpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats\n",
     );
@@ -314,14 +316,17 @@ async fn a_github_root_by_branch_pins_the_commit() {
     );
     let report = run(
         &GenerateRequest {
-            github_roots: vec!["example/pkg@main".to_string()],
+            github_roots: vec!["example/pkg/sub@main".to_string()],
             ..request()
         },
         &fake,
     )
     .await
     .expect("generates");
-    assert_eq!(report.resolved, [format!("example/pkg@main -> {commit}")]);
+    assert_eq!(
+        report.resolved,
+        [format!("example/pkg/sub@main -> {commit}")]
+    );
     let recipe = read(&report, "r-branchpkg");
     assert!(
         recipe.contains(&format!(
@@ -338,7 +343,7 @@ async fn a_github_root_with_a_subdir_enters_it() {
     let mut fake = FakeFetch::empty();
     let commit = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
     fake.add_github(
-        "example/monorepo",
+        "example/monorepo/pkg",
         commit,
         "Package: subpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats\n",
     )
@@ -459,14 +464,14 @@ async fn a_root_and_another_source_of_one_name_are_refused() {
     let commit = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
     let mut fake = mini_index(&[("coda", "1.0", false)]);
     fake.add_github(
-        "example/coda",
+        "example/coda/r",
         commit,
         "Package: coda\nTitle: T\nVersion: 9.9\nDescription: D.\nLicense: MIT\n",
     );
     let err = run(
         &GenerateRequest {
             cran_roots: vec!["coda".to_string()],
-            github_roots: vec![format!("example/coda@{commit}")],
+            github_roots: vec![format!("example/coda/r@{commit}")],
             ..request()
         },
         &fake,
@@ -478,7 +483,7 @@ async fn a_root_and_another_source_of_one_name_are_refused() {
         matches!(
             &err,
             RecipeError::DuplicateName { name, first, second }
-                if name == "coda" && first == "--cran root coda" && second == "github root example/coda"
+                if name == "coda" && first == "--cran root coda" && second == "github root example/coda/r"
         ),
         "{err}"
     );
@@ -765,18 +770,18 @@ async fn a_name_that_two_sources_give_is_refused() {
         "Package: numbat\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
     );
     fake.add_github(
-        "example/copy",
+        "example/copy/r",
         "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
         "Package: numbat\nTitle: T\nVersion: 2.0\nDescription: D.\nLicense: MIT\n",
     );
-    let err = run_catalog("bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n[[github]]\nrepo = \"example/copy\"\ncommit = \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"\n", &fake)
+    let err = run_catalog("bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n[[github]]\nrepo = \"example/copy\"\nsubdir = \"r\"\ncommit = \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"\n", &fake)
     .await
     .expect_err("two GitHub entries give numbat");
     assert!(
         matches!(
             &err,
             RecipeError::DuplicateName { name, first, second }
-                if name == "numbat" && first == "github entry example/pkg" && second == "github entry example/copy"
+                if name == "numbat" && first == "github entry example/pkg" && second == "github entry example/copy/r"
         ),
         "{err}"
     );
@@ -1317,8 +1322,10 @@ async fn a_correction_builds_only_its_package_beside_the_published_one() {
 #[tokio::test]
 async fn a_channel_network_error_fails_the_run() {
     let mut fake = mini_index(&[("alpha", "1.0", false)]);
-    fake.failing
-        .push("https://packages.example.test/".to_string());
+    fake.failing.push((
+        "https://packages.example.test/".to_string(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+    ));
     let err = run(
         &GenerateRequest {
             cran_roots: vec!["alpha".to_string()],
@@ -1495,20 +1502,39 @@ async fn a_remotes_entry_gives_a_missing_dependency() {
     assert!(read(&report, "r-rootpkg").contains("  - r-orphanpkg\n"));
 }
 
-/// Spec: "Another network error fails the run": a `Remotes:` repository
-/// that answers HTTP 500 is a network error, not a missing package.
+/// `monocle3` names `github::bnprks/BPCells/r`. One repository can hold two packages.
 #[tokio::test]
-async fn a_remote_that_fails_with_a_network_error_fails_the_run() {
+async fn a_remotes_entry_can_name_a_subfolder() {
     let mut fake = FakeFetch::empty();
     let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
     fake.add_github(
         "example/root",
         commit,
-        "Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats, orphanpkg\nRemotes: example/orphan\n",
+        "Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: one, two\nRemotes: github::example/mono/r, two=github::example/mono/pkgs/two@v2, Example/Mono/r\n",
     );
-    fake.failing
-        .push("https://api.github.com/repos/example/orphan".to_string());
-    let err = run(
+    let main = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
+    let tag = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
+    for (place, commit, name) in [
+        ("example/mono/r", main, "one"),
+        ("example/mono/pkgs/two", tag, "two"),
+    ] {
+        fake.add_github(
+            place,
+            commit,
+            &format!("Package: {name}\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n"),
+        );
+    }
+    fake.documents.insert(
+        "https://api.github.com/repos/example/mono".to_string(),
+        common::github_repo_json("main"),
+    );
+    for (reference, commit) in [("main", main), ("v2", tag)] {
+        fake.documents.insert(
+            format!("https://api.github.com/repos/example/mono/commits/{reference}"),
+            common::github_commit_json(commit),
+        );
+    }
+    let report = run(
         &GenerateRequest {
             github_roots: vec![format!("example/root@{commit}")],
             ..request()
@@ -1516,12 +1542,191 @@ async fn a_remote_that_fails_with_a_network_error_fails_the_run() {
         &fake,
     )
     .await
-    .expect_err("the remote fails");
-    assert_eq!(err.exit_code(), usage(EXIT_NETWORK));
-    assert!(
-        matches!(&err, RecipeError::Network { target, .. } if target == "example/orphan"),
-        "{err}"
+    .expect("generates");
+    assert_eq!(sorted_names(&report), ["r-one", "r-rootpkg", "r-two"]);
+    let requests = fake.requests();
+    let twice = |url: &String| url.contains("Example/Mono");
+    assert!(!requests.iter().any(twice), "{requests:?}");
+    assert_eq!(
+        report.resolved,
+        [
+            format!("example/mono/pkgs/two -> {tag} (through Remotes)"),
+            format!("example/mono/r -> {main} (through Remotes)"),
+        ]
     );
+    for (name, commit, folder) in [("r-one", main, "r"), ("r-two", tag, "pkgs/two")] {
+        let recipe = read(&report, name);
+        for part in [
+            format!("- git: https://github.com/example/mono\n  rev: {commit}\n"),
+            format!("  script:\n  - cd {folder} && R CMD INSTALL"),
+        ] {
+            assert!(recipe.contains(&part), "{part:?}\n{recipe}");
+        }
+    }
+}
+
+/// Spec: "Another network error fails the run": only the answer for the ref says that an entry has no
+/// source. The error names what the run knew then.
+#[tokio::test]
+async fn a_remote_that_fails_with_a_network_error_fails_the_run() {
+    use reqwest::StatusCode;
+    let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    let api = "https://api.github.com/repos/example/orphan";
+    let place = "example/orphan/r";
+    let at_commit = format!("{place}@{commit}");
+    for (url, status, label) in [
+        (api, StatusCode::INTERNAL_SERVER_ERROR, place),
+        (api, StatusCode::CONFLICT, place),
+        (
+            "https://github.com/example/orphan/r",
+            StatusCode::CONFLICT,
+            &at_commit,
+        ),
+        (
+            "https://github.com/example/orphan/has_src",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &at_commit,
+        ),
+    ] {
+        let mut fake = FakeFetch::empty();
+        fake.add_github(
+            "example/root",
+            commit,
+            "Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats, orphanpkg\nRemotes: example/orphan/r\n",
+        );
+        fake.add_github(
+            place,
+            commit,
+            "Package: orphanpkg\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
+        );
+        fake.documents
+            .insert(api.to_string(), common::github_repo_json("main"));
+        fake.documents.insert(
+            format!("{api}/commits/main"),
+            common::github_commit_json(commit),
+        );
+        fake.failing.push((url.to_string(), status));
+        let err = run(
+            &GenerateRequest {
+                github_roots: vec![format!("example/root@{commit}")],
+                ..request()
+            },
+            &fake,
+        )
+        .await
+        .expect_err("the remote fails");
+        assert_eq!(err.exit_code(), usage(EXIT_NETWORK));
+        assert!(
+            matches!(&err, RecipeError::Network { target, .. } if target == label),
+            "{url} {status}: {err}"
+        );
+    }
+}
+
+/// Each `DESCRIPTION` stays for the later rounds, thus all of them together have a limit.
+#[tokio::test]
+async fn the_descriptions_of_the_remotes_have_a_limit_together() {
+    let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    let part = MAX_REMOTES_BYTES / 4;
+    for (last, message) in [
+        (part, "missingpkg (needed by rootpkg)"),
+        (
+            part + 1,
+            "example/mono/p3@c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3: the DESCRIPTION files of the Remotes: entries have more than the 16777216 bytes of a run",
+        ),
+    ] {
+        let mut fake = FakeFetch::empty();
+        let entries: Vec<String> = (0..4)
+            .map(|i| format!("example/mono/p{i}@{commit}"))
+            .collect();
+        fake.add_github(
+            "example/root",
+            commit,
+            &format!("Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: missingpkg\nRemotes: {}\n", entries.join(", ")),
+        );
+        for (i, size) in [part, part, part, last].into_iter().enumerate() {
+            fake.add_github(&format!("example/mono/p{i}"), commit, &"x".repeat(size));
+        }
+        let err = run(
+            &GenerateRequest {
+                github_roots: vec![format!("example/root@{commit}")],
+                ..request()
+            },
+            &fake,
+        )
+        .await
+        .expect_err("nothing gives missingpkg");
+        assert_eq!(err.exit_code(), usage(EXIT_USAGE));
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+/// Of 130 packages in a subfolder that name a license file, 57 have it in the two places, 49 only in
+/// their folder, and 8 only at the root of the repository (2026-12-30).
+#[tokio::test]
+async fn a_package_in_a_subfolder_ships_the_license_text_that_it_names() {
+    let commit = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
+    let (folder, root) = ("example/monorepo/pkg", "example/monorepo");
+    for (field, has, shipped, shown) in [
+        ("MIT + file recipe.yaml", vec![folder], Some(folder), None),
+        ("MIT + file recipe.yaml", vec![root], Some(root), None),
+        (
+            "MIT + file recipe.yaml",
+            vec![folder, root],
+            Some(folder),
+            None,
+        ),
+        ("MIT + file recipe.yaml", vec![], None, None),
+        (
+            "file recipe.yaml",
+            vec![folder, root],
+            Some(folder),
+            Some(folder),
+        ),
+        ("file recipe.yaml", vec![root], Some(root), Some(root)),
+        ("Ask us", vec![root], None, None),
+    ] {
+        let case = format!("{field} in {has:?}");
+        let mut fake = FakeFetch::empty();
+        for place in [folder, root] {
+            let description = format!(
+                "Package: subpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: {field}\n"
+            );
+            let source = fake.add_github(place, commit, &description);
+            for name in ["recipe.yaml", "LICENSE"] {
+                if has.contains(&place) {
+                    let text = place.as_bytes().to_vec();
+                    source.files.insert(name.to_string(), text);
+                }
+            }
+        }
+        let report = run(
+            &GenerateRequest {
+                github_roots: vec![format!("{folder}@{commit}")],
+                ..request()
+            },
+            &fake,
+        )
+        .await
+        .expect("generates");
+        let recipe = read(&report, "r-subpkg");
+        let dir = report.written[0].path.parent().expect("a directory");
+        let text = std::fs::read_to_string(dir.join("license/recipe.yaml.txt"));
+        assert_eq!(text.ok().as_deref(), shipped, "{case}");
+        assert_eq!(
+            recipe.contains("  - license/recipe.yaml.txt\n"),
+            shipped.is_some(),
+            "{case}\n{recipe}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&report.to_json()).expect("one document");
+        let shown: Vec<_> = shown
+            .map(|text| serde_json::json!({ "name": "recipe.yaml", "text": text }))
+            .into_iter()
+            .collect();
+        let files = &json["packages"][0]["license"]["files"];
+        assert_eq!(*files, serde_json::json!(shown), "{case}");
+    }
 }
 
 /// Two `Remotes:` entries that give one package name are refused.
@@ -1576,7 +1781,7 @@ async fn a_remote_is_read_one_time() {
     fake.add_github(
         "example/root",
         commit,
-        "Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats, orphanpkg, missingtoo\nRemotes: example/orphan, example/unrelated\n",
+        "Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats, orphanpkg, missingtoo\nRemotes: example/orphan, example/unrelated, Example/Unrelated\n",
     );
     let orphan_commit = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
     fake.add_github(
@@ -1619,9 +1824,99 @@ async fn a_remote_is_read_one_time() {
     let unrelated = fake
         .requests()
         .iter()
-        .filter(|url| url.contains("example/unrelated"))
+        .filter(|url| url.to_lowercase().contains("example/unrelated"))
         .count();
     assert_eq!(unrelated, 2, "the default branch and the commit, one time");
+}
+
+/// GitHub answers HTTP 422 for a ref that does not exist, and HTTP 409 for an empty repository.
+#[tokio::test]
+async fn a_remote_without_its_commit_gives_no_source() {
+    use reqwest::StatusCode;
+    let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    for status in [StatusCode::UNPROCESSABLE_ENTITY, StatusCode::CONFLICT] {
+        let mut fake = FakeFetch::empty();
+        fake.add_github(
+            "example/root",
+            commit,
+            &format!("Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: orphan\nRemotes: github::example/other@gone, example/orphan@gone, example/orphan@{commit}\n"),
+        );
+        fake.add_github(
+            "example/orphan",
+            commit,
+            "Package: orphan\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
+        );
+        let gone = ["other", "orphan"]
+            .map(|repo| format!("https://api.github.com/repos/example/{repo}/commits/gone"));
+        for url in &gone {
+            fake.failing.push((url.clone(), status));
+        }
+        let report = run(
+            &GenerateRequest {
+                github_roots: vec![format!("example/root@{commit}")],
+                ..request()
+            },
+            &fake,
+        )
+        .await
+        .expect("generates");
+        assert_eq!(sorted_names(&report), ["r-orphan", "r-rootpkg"]);
+        assert_eq!(fake.requests()[4..6], gone);
+    }
+}
+
+/// An index gives each dependency, thus no `Remotes:` entry can change the run.
+#[tokio::test]
+async fn a_run_that_misses_no_package_reads_no_remote() {
+    let mut fake = mini_index(&[("alpha", "1.0", false)]);
+    let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    fake.add_github(
+        "example/root",
+        commit,
+        "Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: alpha\nRemotes: example/alpha, github::example/alpha/sub\n",
+    );
+    let report = run(
+        &GenerateRequest {
+            github_roots: vec![format!("example/root@{commit}")],
+            ..request()
+        },
+        &fake,
+    )
+    .await
+    .expect("generates");
+    assert_eq!(sorted_names(&report), ["r-alpha", "r-rootpkg"]);
+    let requests = fake.requests();
+    let of_remote = |url: &String| url.contains("example/alpha");
+    assert!(!requests.iter().any(of_remote), "{requests:?}");
+}
+
+/// `one` of `Remotes` needs `two`, which the first round does not need.
+#[tokio::test]
+async fn a_remote_can_give_a_package_that_a_later_round_needs() {
+    let mut fake = FakeFetch::empty();
+    let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    let description = |name: &str, fields: &str| {
+        format!("Package: {name}\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n{fields}")
+    };
+    let remotes =
+        format!("Imports: one\nRemotes: example/mono/two@{commit}, example/mono/one@{commit}\n");
+    fake.add_github("example/root", commit, &description("rootpkg", &remotes));
+    fake.add_github(
+        "example/mono/one",
+        commit,
+        &description("one", "Imports: two\n"),
+    );
+    fake.add_github("example/mono/two", commit, &description("two", ""));
+    let report = run(
+        &GenerateRequest {
+            github_roots: vec![format!("example/root@{commit}")],
+            ..request()
+        },
+        &fake,
+    )
+    .await
+    .expect("generates");
+    assert_eq!(sorted_names(&report), ["r-one", "r-rootpkg", "r-two"]);
 }
 
 /// One owner for the version: the archive must agree with the index record
@@ -2987,8 +3282,10 @@ fn archive_requests(fake: &FakeFetch) -> usize {
 async fn the_first_failure_stops_the_downloads() {
     let mut fake = mini_index(&SIX);
     for (name, ..) in SIX {
-        fake.failing
-            .push(format!("https://cran.r-project.org/src/contrib/{name}_"));
+        fake.failing.push((
+            format!("https://cran.r-project.org/src/contrib/{name}_"),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        ));
     }
     let err = run(&six_roots(), &fake)
         .await

@@ -259,8 +259,10 @@ fn seedmatchr_indexes() -> (IndexFixture, IndexFixture) {
 /// The fake upstream: what each URL serves.
 pub struct FakeFetch {
     pub documents: BTreeMap<String, Vec<u8>>,
-    /// URL prefixes that answer HTTP 500.
-    pub failing: Vec<String>,
+    /// URL prefixes that answer an error status. A package of GitHub is at
+    /// `https://github.com/<owner>/<repo>[/<subdir>]`, and the question for its `src` is at
+    /// `https://github.com/<owner>/<repo>/has_src`.
+    pub failing: Vec<(String, reqwest::StatusCode)>,
     /// GitHub sources by `owner/repo@commit`.
     pub github: BTreeMap<String, GithubSource>,
     pub requests: Mutex<Vec<String>>,
@@ -336,6 +338,7 @@ impl FakeFetch {
 
     /// A GitHub source whose `DESCRIPTION` is `description`, with no `src`.
     /// The returned value sets `has_src`.
+    /// `repo` can have a subfolder, as in `owner/repo/pkg`.
     pub fn add_github(&mut self, repo: &str, commit: &str, description: &str) -> &mut GithubSource {
         self.github.insert(
             format!("{repo}@{commit}"),
@@ -398,12 +401,30 @@ impl FakeFetch {
     }
 
     fn github_source(&self, origin: &Origin) -> Result<&GithubSource, FetchError> {
-        let Origin::GitHub { repo, commit, .. } = origin else {
+        let Origin::GitHub {
+            repo,
+            subdir,
+            commit,
+        } = origin
+        else {
             return Err(FetchError::NotFound);
         };
+        let place = match subdir {
+            Some(subdir) => format!("{repo}/{subdir}"),
+            None => repo.clone(),
+        };
+        self.refuse(&format!("https://github.com/{place}"))?;
         self.github
-            .get(&format!("{repo}@{commit}"))
+            .get(&format!("{place}@{commit}"))
             .ok_or(FetchError::NotFound)
+    }
+
+    fn refuse(&self, url: &str) -> Result<(), FetchError> {
+        let mut failing = self.failing.iter();
+        match failing.find(|(prefix, _)| url.starts_with(prefix)) {
+            Some((_, status)) => Err(FetchError::Status(*status)),
+            None => Ok(()),
+        }
     }
 
     /// The local repository of a `[[git]]` URL. Each read records the URL
@@ -426,11 +447,7 @@ impl Fetch for FakeFetch {
             .expect("requests")
             .push(url.to_string());
         let key = url.to_string();
-        if self.failing.iter().any(|prefix| key.starts_with(prefix)) {
-            return Err(FetchError::Status(
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            ));
-        }
+        self.refuse(&key)?;
         self.documents
             .get(&key)
             .cloned()
@@ -482,7 +499,10 @@ impl Fetch for FakeFetch {
     async fn has_src(&self, origin: &Origin) -> Result<bool, FetchError> {
         self.origins.lock().expect("origins").push(origin.clone());
         match origin {
-            Origin::GitHub { .. } => Ok(self.github_source(origin)?.has_src),
+            Origin::GitHub { repo, .. } => {
+                self.refuse(&format!("https://github.com/{repo}/has_src"))?;
+                Ok(self.github_source(origin)?.has_src)
+            }
             Origin::Git {
                 url,
                 subdir,
