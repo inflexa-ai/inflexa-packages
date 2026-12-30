@@ -39,6 +39,38 @@ pub fn gunzip(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The archive `gz` with one more file in front of the others, `<name>/data.bin`, of `count` zeros.
+pub fn with_large_file(gz: &[u8], name: &str, count: usize) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_path(format!("{name}/data.bin")).expect("a path");
+    header.set_size(count as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    let mut out = with_zeros(gzip(header.as_bytes()), count.next_multiple_of(512));
+    out.extend(gz);
+    out
+}
+
+/// `gz` with `count` zeros after its end. The zeros are gzip members of 64 MiB, thus a test makes and
+/// holds a few MiB for 8 GiB.
+pub fn with_zeros(mut gz: Vec<u8>, count: usize) -> Vec<u8> {
+    const PART: usize = 64 << 20;
+    let zeros = |count: usize| {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        std::io::copy(
+            &mut std::io::Read::take(std::io::repeat(0), count as u64),
+            &mut encoder,
+        )
+        .expect("gzip");
+        encoder.finish().expect("gzip finish")
+    };
+    if count >= PART {
+        gz.extend(zeros(PART).repeat(count / PART));
+    }
+    gz.extend(zeros(count % PART));
+    gz
+}
+
 /// A `.tar.gz` source archive with one symbolic link `<name>/<path>` to
 /// `target`.
 pub fn tarball_with_link(name: &str, description: &str, path: &str, target: &Path) -> Vec<u8> {

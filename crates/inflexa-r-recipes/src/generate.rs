@@ -127,6 +127,8 @@ pub struct RecipeFacts {
     /// The rules of `library_names` whose packages the recipe has in `host`.
     pub libraries: Vec<&'static str>,
     pub license: RLicense,
+    /// The bytes of the unpacked source archive. `None` for a git tree.
+    pub unpacked: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -260,6 +262,7 @@ pub(crate) struct Built {
     repairs: Vec<Repair>,
     from_published: Vec<String>,
     license: RLicense,
+    unpacked: Option<u64>,
 }
 
 /// What a run knows about a package before it reads the source.
@@ -290,6 +293,7 @@ struct ArchiveFacts {
     sha256: String,
     has_src: bool,
     libraries: BTreeSet<&'static str>,
+    unpacked: u64,
     archive: Arc<TempPath>,
 }
 
@@ -300,6 +304,7 @@ struct SourceFacts {
     /// Empty for a git tree, which the generator does not read.
     libraries: BTreeSet<&'static str>,
     description: Description,
+    unpacked: Option<u64>,
     /// The R source archive, which goes with its last user. `None` for a git
     /// tree.
     archive: Option<Arc<TempPath>>,
@@ -671,6 +676,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                 repairs: built.repairs.clone(),
                 from_published: built.from_published.clone(),
                 license: built.license.clone(),
+                unpacked: built.unpacked,
             }),
         });
         for repair in &built.repairs {
@@ -990,6 +996,7 @@ async fn generate_package(
         has_src,
         libraries,
         description,
+        unpacked,
         archive,
     } = package_facts(run, known, &package).await?;
     let override_ = crate::sysreqs::override_for(&package.name);
@@ -1185,6 +1192,7 @@ async fn generate_package(
         unmapped,
         files,
         notes,
+        unpacked,
     })))
 }
 
@@ -1240,7 +1248,7 @@ async fn license_on_github(
     }
     let root = Some(&root).filter(|root| is_named && *root != origin);
     for place in std::iter::once(origin).chain(root) {
-        match fetch.source_file(place, name).await {
+        match fetch.document(place, name).await {
             Err(FetchError::NotFound) => {}
             read => return read.map(Some),
         }
@@ -1389,6 +1397,7 @@ async fn package_facts(
                 has_src: explicit.has_src,
                 libraries: BTreeSet::new(),
                 description: explicit.description,
+                unpacked: None,
                 archive: None,
             })
         }
@@ -1405,6 +1414,7 @@ async fn package_facts(
                 has_src: facts.has_src,
                 libraries: facts.libraries.clone(),
                 description: explicit.description.clone(),
+                unpacked: Some(facts.unpacked),
                 archive: Some(Arc::clone(&facts.archive)),
             })
         }
@@ -1468,6 +1478,7 @@ async fn package_facts(
                 has_src: facts.has_src,
                 libraries: facts.libraries,
                 description,
+                unpacked: Some(facts.unpacked),
                 archive: Some(Arc::new(tarball)),
             })
         }
@@ -1738,7 +1749,7 @@ pub(crate) async fn load_explicit(
         };
         let bytes = run
             .fetch
-            .source_file(&origin, "DESCRIPTION")
+            .document(&origin, "DESCRIPTION")
             .await
             .map_err(|err| map_fetch_error(&label, err))?;
         let file = format!("{label}/DESCRIPTION");
@@ -1781,7 +1792,7 @@ pub(crate) async fn load_explicit(
 async fn read_explicit(fetch: &dyn Fetch, origin: Origin, label: &str) -> Result<ExplicitPackage> {
     let failed = |err| map_fetch_error(label, err);
     let bytes = fetch
-        .source_file(&origin, "DESCRIPTION")
+        .document(&origin, "DESCRIPTION")
         .await
         .map_err(failed)?;
     let file = format!("{label}/DESCRIPTION");
@@ -1833,6 +1844,7 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<()> {
             sha256: facts.sha256,
             has_src: facts.has_src,
             libraries: facts.libraries,
+            unpacked: facts.unpacked,
             archive: Arc::new(tarball),
         },
     );
@@ -2003,9 +2015,7 @@ async fn read_remote(
             read => read,
         }?;
         label = format!("{label}@{commit}");
-        let bytes = fetch
-            .source_file(&remote.at(&commit), "DESCRIPTION")
-            .await?;
+        let bytes = fetch.document(&remote.at(&commit), "DESCRIPTION").await?;
         Ok((commit, bytes))
     }
     .await;

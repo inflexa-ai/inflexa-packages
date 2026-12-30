@@ -611,7 +611,7 @@ done
         let packages = report["packages"].as_array_mut().expect("packages");
         for package in packages.iter_mut().filter(|of| of["kind"] != "locked") {
             let empty = json!({
-                "libraries": [], "from_published": [], "repairs": [],
+                "libraries": [], "from_published": [], "repairs": [], "unpacked": null,
                 "license": { "stated": "MIT", "files": [] },
             });
             add_missing(package, &empty);
@@ -1452,6 +1452,52 @@ fn scenario_a_build_fails_only_with_parallel_jobs() {
     assert_eq!(jobs, ["1:3 3", " 1", "1:3 3", " 1"]);
     let out = world.install_dir("one").join("build/out");
     assert_eq!(names(&out), ["r-demo-0.1-0.conda", "r-next-0.1-0.conda"]);
+}
+
+#[test]
+fn scenario_the_disk_is_too_small_for_the_sources() {
+    let world = World::new(&base(), &[]);
+    world.builds(
+        &[
+            ("r-demo", "0.1", "noarch", json!("cran")),
+            ("r-git", "0.1", "noarch", json!("github")),
+            ("r-more", "0.1", "noarch", json!("bioc")),
+        ],
+        &[
+            pkg("r-demo", "0.1"),
+            pkg("r-git", "0.1"),
+            pkg("r-more", "0.1"),
+        ],
+    );
+    // 3 PiB for each one of the two PiB, and 4 PiB for the largest one.
+    for name in ["r-demo", "r-more"] {
+        world.set_report(name, "unpacked", json!(1_u64 << 50));
+    }
+    let requests = ["--cran", "demo", "--github", "owner/git", "--bioc", "more"];
+    passed(world.plan("one", &requests));
+    let (run, jobs) = world.build_with_jobs("one", None);
+    let message = refused(&run, 1);
+    let numbers = "the builds can use 10485760.0 GiB of disk, and the disk of Docker has ";
+    assert!(message.contains(numbers), "{message}");
+    assert!(jobs.is_empty(), "{jobs:?}");
+    assert!(names(&world.install_dir("one").join("build/out")).is_empty());
+}
+
+#[test]
+fn a_report_without_the_size_of_a_source_is_invalid() {
+    let world = World::new(&base(), &[]);
+    let demo = ("r-demo", "0.1", "noarch", json!("cran"));
+    world.builds(&[demo], &[pkg("r-demo", "0.1")]);
+    let args = world.plan_args("one", &["--cran", "demo"]);
+    let mut answer: Value = serde_json::from_str(&world.text("answer.json")).expect("answer");
+    let package = answer["packages"][0].as_object_mut().expect("a package");
+    assert_eq!(package.remove("unpacked"), Some(Value::Null));
+    write_file(&world.path("answer.json"), answer.to_string());
+    let message = refused(&world.step("plan", &args), 1).to_string();
+    assert!(
+        message.contains("has no requirements of `r-demo`"),
+        "{message}"
+    );
 }
 
 #[test]

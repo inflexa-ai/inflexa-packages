@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 
 use flickzeug::{
@@ -12,10 +13,16 @@ use flickzeug::{
     apply_bytes_reporting, apply_bytes_with_config, patch_from_bytes_with_config,
 };
 
+use inflexa_pkg::bounded::{PastLimit, unpacks_past};
+
 use super::is_inside;
-use crate::fetch::{MAX_EXPANDED_TARBALL_BYTES, expanded};
+use crate::fetch::expanded;
 
 type Result<T> = std::result::Result<T, String>;
+
+/// The unpacked size of a source that a patch changes. An install has this tree in memory
+/// (`--tmpfs /tmp`), thus the limit is lower than the one of a source that no patch changes.
+const MAX_TREE_BYTES: usize = 1 << 30;
 
 /// The two sides of one diff. `None` is `/dev/null`.
 type Sides = (Option<PathBuf>, Option<PathBuf>);
@@ -59,10 +66,16 @@ fn stripped(path: &Path, level: usize) -> Option<PathBuf> {
 impl SourceTree {
     /// Unpack an R source archive, whose root is the directory `package`.
     pub fn unpack(archive: &Path, package: &str) -> Result<Self> {
-        let failed = |err: std::io::Error| format!("the source archive: {err}");
+        let failed = |err: io::Error| match PastLimit::of(&err) {
+            Some(past) => format!("the source archive: {}", unpacks_past(past.max_bytes)),
+            None => format!("the source archive: {err}"),
+        };
+        let mut file = File::open(archive).map_err(failed)?;
+        // The error of `tar` does not name the limit, and it comes when the tree is in memory.
+        io::copy(&mut expanded(&file, MAX_TREE_BYTES), &mut io::sink()).map_err(failed)?;
+        file.rewind().map_err(failed)?;
         let dir = tempfile::tempdir().map_err(failed)?;
-        let file = File::open(archive).map_err(failed)?;
-        tar::Archive::new(expanded(&file, MAX_EXPANDED_TARBALL_BYTES))
+        tar::Archive::new(expanded(&file, MAX_TREE_BYTES))
             .unpack(dir.path())
             .map_err(failed)?;
         Ok(Self {

@@ -74,7 +74,7 @@ async fn another_failure_gets_one_request() {
             1024,
             "unexpected HTTP status 403 Forbidden",
         ),
-        (None, 4, "response exceeds the limit of 4 bytes"),
+        (None, 4, "it has more than the limit of 4 bytes"),
     ] {
         let (server, url) = server(fault.as_slice());
         let err = client().get(&url, max_bytes).await.expect_err("a refusal");

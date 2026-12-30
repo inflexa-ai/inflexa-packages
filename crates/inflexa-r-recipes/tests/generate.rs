@@ -1392,6 +1392,50 @@ async fn a_cran_root_absent_from_the_index_comes_from_the_archive() {
         "the version stays a string: {recipe}"
     );
     assert!(report.to_string().contains("recipe r-rpmm 1.25 (arch)"));
+    let recipe = report.packages[0].recipe.as_ref().expect("a recipe");
+    // Two files with a header and one block each, and the end marker.
+    assert_eq!(recipe.unpacked, Some(6 * 512));
+}
+
+/// Spec: "A source archive that unpacks to more than 1 GiB" and "A source archive over the unpacked
+/// limit".
+#[tokio::test]
+async fn a_source_archive_can_unpack_to_eight_gibibytes() {
+    /// `reactome.db` 1.96.0.
+    const REACTOME: usize = 1_431_625_728;
+    let description =
+        "Package: big\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: file LICENSE\n";
+    let small = common::tarball_gz("big", description, &[("LICENSE", "Only for tests.\n")]);
+    let size = common::gunzip(&small).len();
+    // The large file comes before each file that the run reads.
+    let large = common::with_large_file(&small, "big", REACTOME - 512 - size);
+    let too_large = common::with_zeros(small, (8 << 30) + 1 - size);
+    for (archive, is_refused) in [(large, false), (too_large, true)] {
+        let mut fake = FakeFetch::empty();
+        let index = common::packages_text(&[("big", "1.0", false, &common::md5_hex(&archive))]);
+        fake.documents.insert(INDEX_URLS[0].to_string(), index);
+        fake.documents.insert(
+            "https://cran.r-project.org/src/contrib/big_1.0.tar.gz".to_string(),
+            archive,
+        );
+        let request = GenerateRequest {
+            cran_roots: vec!["big".to_string()],
+            ..request()
+        };
+        let result = run(&request, &fake).await;
+        if is_refused {
+            let err = result.expect_err("too large");
+            assert_eq!(err.exit_code(), ExitCode::from(EXIT_USAGE), "{err}");
+            let expected = "it unpacks to more than 8 GiB";
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!request.out_dir.join("r-big").exists());
+        } else {
+            let report = result.expect("generates");
+            let recipe = report.packages[0].recipe.as_ref().expect("a recipe");
+            assert_eq!(recipe.unpacked, Some(REACTOME as u64));
+            assert_eq!(recipe.license.files.len(), 1, "{:?}", recipe.license);
+        }
+    }
 }
 
 /// A `[[git]]` source reads its `DESCRIPTION` at the commit through a
@@ -2511,7 +2555,7 @@ async fn a_git_description_over_the_limit_fails_the_run() {
     assert_eq!(err.exit_code(), usage(EXIT_USAGE));
     assert_eq!(
         err.to_string(),
-        "git entry bigpkg: response exceeds the limit of 4194304 bytes"
+        "invalid git entry bigpkg/DESCRIPTION: it has more than the limit of 4194304 bytes"
     );
 }
 
@@ -2548,38 +2592,39 @@ async fn a_channel_with_a_credential_is_a_usage_error() {
     );
 }
 
-/// A `DESCRIPTION` of an archive over the document limit fails the run at
-/// the limit: the scan does not read on with a truncated text.
+/// Spec: "An archive document over the limit fails the run". The scan does not read on with a
+/// truncated text.
 #[tokio::test]
-async fn an_archive_description_over_the_limit_fails_the_run() {
-    let mut fake = mini_index(&[("alpha", "1.0", false)]);
-    fake.documents.insert(
-        "https://cran.r-project.org/src/contrib/alpha_1.0.tar.gz".to_string(),
-        common::tarball_gz_bytes(
-            "alpha",
-            format!(
-                "Package: alpha\nTitle: T\nVersion: 1.0\nDescription: {}\nLicense: MIT\n",
-                "x".repeat(5 * 1024 * 1024)
-            )
-            .as_bytes(),
-            &[],
-        ),
-    );
-    let err = run(
-        &GenerateRequest {
-            cran_roots: vec!["alpha".to_string()],
-            ..request()
-        },
-        &fake,
-    )
-    .await
-    .expect_err("the DESCRIPTION is over the limit");
-    assert_eq!(err.exit_code(), usage(EXIT_USAGE));
-    assert!(
-        err.to_string()
-            .contains("alpha: response exceeds the limit of 4194304 bytes"),
-        "{err}"
-    );
+async fn an_archive_document_over_the_limit_fails_the_run() {
+    let long = "x".repeat(5 << 20);
+    for (description, license, message) in [
+        (long.as_str(), "", "alpha_1.0.tar.gz/DESCRIPTION: it has"),
+        ("D.", long.as_str(), "alpha/LICENSE: it has"),
+    ] {
+        let description = format!(
+            "Package: alpha\nTitle: T\nVersion: 1.0\nDescription: {description}\nLicense: file LICENSE\n"
+        );
+        let archive = common::tarball_gz("alpha", &description, &[("LICENSE", license)]);
+        let mut fake = FakeFetch::empty();
+        let index = common::packages_text(&[("alpha", "1.0", false, &common::md5_hex(&archive))]);
+        fake.documents.insert(INDEX_URLS[0].to_string(), index);
+        fake.documents.insert(
+            "https://cran.r-project.org/src/contrib/alpha_1.0.tar.gz".to_string(),
+            archive,
+        );
+        let err = run(
+            &GenerateRequest {
+                cran_roots: vec!["alpha".to_string()],
+                ..request()
+            },
+            &fake,
+        )
+        .await
+        .expect_err("the document is over the limit");
+        assert_eq!(err.exit_code(), usage(EXIT_USAGE));
+        let message = format!("{message} more than the limit of 4194304 bytes");
+        assert!(err.to_string().contains(&message), "{err}");
+    }
 }
 
 /// The `default_branch` of the API obeys the rule of a ref before it enters
@@ -3050,7 +3095,7 @@ async fn a_pax_record_over_the_document_limit_fails_the_run() {
         assert_eq!(err.exit_code(), usage(EXIT_USAGE), "{kind:?}");
         assert!(
             err.to_string()
-                .contains("alpha: response exceeds the limit of 4194304 bytes"),
+                .contains("alpha: a tar record has more than 4194304 bytes"),
             "{kind:?}: {err}"
         );
     }
