@@ -18,7 +18,7 @@ use crate::builder::{
     BuildContext, PackageFacts, R_LICENSE_DIR, build_recipe, is_compiled, is_plain_file_name,
     parse_archive_name,
 };
-use crate::dcf::{Dependency, Description, IndexEntry, parse_index};
+use crate::dcf::{Dependency, Description, IndexEntry, is_base_package, parse_index};
 use crate::error::{RecipeError, Sanitized};
 use crate::fetch::{
     BIOCONDUCTOR_URL, CRAN_URL, ChannelVersions, Fetch, FetchError, GITHUB_API, GitHubRef,
@@ -26,6 +26,7 @@ use crate::fetch::{
     channel_versions, files_of_tarball, github_place, gunzip_bounded, is_commit_sha, is_github_ref,
     map_fetch_error, parse_github_ref, scan_tarball, url,
 };
+use crate::namespace::imports;
 use crate::published::patch::SourceTree;
 use crate::published::{self, Copied, Published, Taken};
 use crate::recipe::{Recipe, SolverRequirements};
@@ -44,6 +45,14 @@ use reqwest::StatusCode;
 use tempfile::TempPath;
 
 pub const DEFAULT_BIOCONDUCTOR_VERSION: &str = "3.24";
+/// The names of a stranger that one note has at most.
+const MAX_NAMES_OF_A_NOTE: usize = 5;
+/// A run keeps the name of each one. Of 740 R tools on GitHub, no package has more than 17
+/// (2026-12-30).
+const MAX_UNDECLARED_IMPORTS: usize = 100;
+/// A run keeps the text of each one. No package of CRAN and Bioconductor names more than one
+/// (2026-12-30).
+const MAX_LICENSE_FILES: usize = 10;
 /// Source archives that download at the same time.
 const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 
@@ -119,7 +128,7 @@ pub struct RecipeFacts {
     /// The rules that its `SystemRequirements` matched without a
     /// `conda-forge` counterpart.
     pub unmapped: Vec<String>,
-    /// The ones of the request that changed the recipe.
+    /// The ones of the request that changed the recipe, and the packages that its `NAMESPACE` gives.
     pub repairs: Vec<Repair>,
     /// The patches of the published recipe, and the files of it that its
     /// script uses.
@@ -342,8 +351,9 @@ pub(crate) struct Run<'a> {
     pub(crate) moved: BTreeMap<String, Moved>,
     corrections: Option<&'a Corrections>,
     repairs: BTreeSet<Repair>,
-    /// The dependencies that `repairs` give, by lowercase name of the package.
-    undeclared: BTreeMap<String, Vec<Dependency>>,
+    /// The packages that the `NAMESPACE` of each GitHub package imports and that its `Depends` and
+    /// `Imports` do not name, by lowercase name of the package.
+    imported: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,7 +378,7 @@ impl<'a> Run<'a> {
             moved: BTreeMap::new(),
             corrections: None,
             repairs: BTreeSet::new(),
-            undeclared: BTreeMap::new(),
+            imported: BTreeMap::new(),
         })
     }
 
@@ -727,7 +737,6 @@ async fn ad_hoc_closure(
         .chain(run.locked.iter().flat_map(|locked| locked.keys()))
         .map(|key| conda_name(key))
         .collect();
-    run.undeclared = undeclared(run, &cran, &bioc);
     let sources: Vec<ExplicitSource> = github_roots
         .iter()
         .map(|(_, root)| ExplicitSource::AdHocGithub(root.clone()))
@@ -756,19 +765,32 @@ async fn ad_hoc_closure(
     Ok((closure, requests))
 }
 
-/// The dependencies that the repairs of the run give. A package that no source has is not one.
+/// The dependencies that the repairs of the run and each `NAMESPACE` give, by lowercase name of the
+/// package. A package that no source has is not one.
 fn undeclared(run: &Run<'_>, cran: &Index, bioc: &Index) -> BTreeMap<String, Vec<Dependency>> {
-    let mut undeclared: BTreeMap<String, Vec<Dependency>> = BTreeMap::new();
+    let key_of = |name: &str| name.strip_prefix("r-").unwrap_or(name).to_string();
+    let mut needs = BTreeSet::new();
     for repair in &run.repairs {
-        let Change::Package(needed) = &repair.change else {
-            continue;
-        };
-        let key_of = |name: &str| name.strip_prefix("r-").unwrap_or(name).to_string();
-        let (package, needed) = (key_of(&repair.package), key_of(needed));
-        let of_index = |index: &Index| index.get(&needed).map(|slot| slot.entry.name.clone());
+        if let Change::Package(needed) = &repair.change {
+            needs.insert((key_of(&repair.package), key_of(needed)));
+        }
+    }
+    for (package, names) in &run.imported {
+        let names = names.iter().map(|name| name.to_ascii_lowercase());
+        needs.extend(names.map(|name| (package.clone(), name)));
+    }
+    let of_index = |index: &Index, key: &str| index.get(key).map(|slot| slot.entry.name.clone());
+    let mut undeclared: BTreeMap<String, Vec<Dependency>> = BTreeMap::new();
+    for (package, needed) in needs {
         let of_lock = run.locked.as_ref().and_then(|locked| locked.get(&needed));
+        // A row that left the lock still shows that the package exists. Without it, an import that only
+        // the lock has leaves the closure in silence.
+        let of_lock = of_lock.or_else(|| run.moved.get(&needed).map(|moved| &moved.from));
+        let of_source = run.explicit.get(&needed);
         let name = of_lock.map(|of| of.name.clone());
-        let name = name.or_else(|| of_index(cran)).or_else(|| of_index(bioc));
+        let name = name.or_else(|| of_source.map(|of| of.description.name.clone()));
+        let name = name.or_else(|| of_index(cran, &needed));
+        let name = name.or_else(|| of_index(bioc, &needed));
         if let Some(name) = name.filter(|_| package != needed) {
             undeclared.entry(package).or_default().push(Dependency {
                 name,
@@ -777,6 +799,44 @@ fn undeclared(run: &Run<'_>, cran: &Index, bioc: &Index) -> BTreeMap<String, Vec
         }
     }
     undeclared
+}
+
+/// Read the `NAMESPACE` of each GitHub package that the run did not read before. CRAN and
+/// Bioconductor refuse a package that imports from one that its `DESCRIPTION` does not name, and
+/// GitHub does not.
+async fn read_imports(run: &mut Run<'_>) -> Result<()> {
+    for (key, package) in &run.explicit {
+        let Origin::GitHub { repo, subdir, .. } = &package.origin else {
+            continue;
+        };
+        if run.imported.contains_key(key) {
+            continue;
+        }
+        let file = format!("{}/NAMESPACE", github_place(repo, subdir.as_deref()));
+        let bytes = match run.fetch.source_file(&package.origin, "NAMESPACE").await {
+            Ok(bytes) => bytes,
+            Err(FetchError::NotFound) => Vec::new(),
+            Err(err) => return Err(map_fetch_error(&file, err)),
+        };
+        let of = &package.description;
+        let declared = of.depends.iter().chain(&of.imports);
+        let mut declared: BTreeSet<String> =
+            declared.map(|of| of.name.to_ascii_lowercase()).collect();
+        declared.insert(key.clone());
+        let text = String::from_utf8_lossy(&bytes);
+        let mut names = imports(&text);
+        names.retain(|name| {
+            !is_base_package(name) && !declared.contains(&name.to_ascii_lowercase())
+        });
+        if names.len() > MAX_UNDECLARED_IMPORTS {
+            return Err(RecipeError::source(format!(
+                "{file}: it imports from more than {MAX_UNDECLARED_IMPORTS} packages that DESCRIPTION does not declare"
+            )));
+        }
+        let names = names.into_iter().map(str::to_string).collect();
+        run.imported.insert(key.clone(), names);
+    }
+    Ok(())
 }
 
 /// Read each CRAN root that the index lacks and that is not locked from the
@@ -809,9 +869,10 @@ pub(crate) enum Constraints {
 /// Resolve the closure of `roots`. A locked package keeps its version, unless
 /// a constraint of the closure needs another one.
 ///
-/// A user install that resolves without the lock also resolves with it: when
-/// the locked packages make the resolution fail, all of them leave the locked
-/// ones, and then each one that the closure accepts comes back.
+/// A user install that resolves without the lock also resolves with it, unless
+/// an import or a repair needs a package that only the lock has: when the
+/// locked packages make the resolution fail, all of them leave the locked
+/// ones, and then each one that the closure needs or accepts comes back.
 pub(crate) async fn resolve_locked(
     run: &mut Run<'_>,
     cran: &Index,
@@ -827,17 +888,7 @@ pub(crate) async fn resolve_locked(
         Err(RecipeError::Source(_) | RecipeError::Unresolved { .. })
             if constraints == Constraints::OfLocked =>
         {
-            let locked: Vec<String> = run
-                .locked
-                .iter()
-                .flat_map(BTreeMap::keys)
-                .cloned()
-                .collect();
-            for key in locked {
-                let reason = "the closure does not resolve with the locked version";
-                run.unlock(&key, reason.to_string());
-            }
-            resolve_with_remotes(run, cran, bioc, roots, constraints).await?
+            resolve_with_needed_rows(run, cran, bioc, roots, &requested).await?
         }
         result => result?,
     };
@@ -870,6 +921,100 @@ pub(crate) async fn resolve_locked(
             return Ok(closure);
         }
     }
+}
+
+/// Resolve a user install with only the rows that it cannot be without: the ones of the packages that
+/// have no other version that works, and each one that agrees only with a row that came back.
+async fn resolve_with_needed_rows(
+    run: &mut Run<'_>,
+    cran: &Index,
+    bioc: &Index,
+    roots: &[Root],
+    requested: &BTreeSet<String>,
+) -> Result<crate::resolve::Closure> {
+    let locked = run.locked.iter().flat_map(BTreeMap::keys);
+    for key in locked.cloned().collect::<Vec<_>>() {
+        let reason = "the closure does not resolve with the locked version";
+        run.unlock(&key, reason.to_string());
+    }
+    // Why each row came back.
+    let mut because = BTreeMap::new();
+    loop {
+        let result = resolve_with_remotes(run, cran, bioc, roots, Constraints::OfLocked).await;
+        let needed = match &result {
+            Ok(closure) => rows_that_agree(run, closure, requested, &because)?,
+            Err(RecipeError::Unresolved { .. }) => {
+                let unresolved = resolve_known(run, cran, bioc, roots).err();
+                rows_with_another_version(run, unresolved.unwrap_or_default(), requested)
+            }
+            Err(_) => BTreeMap::new(),
+        };
+        if needed.is_empty() {
+            return result;
+        }
+        for (key, reason) in needed {
+            run.relock(&key);
+            because.insert(key, reason);
+        }
+    }
+}
+
+/// The rows that must come back because of a package that no source has, and why: its own row, else the
+/// one of each package whose newest version needs it.
+fn rows_with_another_version(
+    run: &Run<'_>,
+    unresolved: Unresolved,
+    requested: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut rows = BTreeMap::new();
+    for (missing, needed_by) in unresolved.missing {
+        if let Some(Moved { from, .. }) = run.moved.get(&missing) {
+            let reason = format!("only the lock has {} {}", from.name, from.r_version);
+            rows.insert(missing, reason);
+            continue;
+        }
+        for key in needed_by.difference(requested) {
+            if let Some(Moved { from, .. }) = run.moved.get(key) {
+                let reason = format!(
+                    "the newest version of {} needs {missing}, which no source has",
+                    from.name
+                );
+                rows.insert(key.clone(), reason);
+            }
+        }
+    }
+    rows
+}
+
+/// The rows that must come back because the version of `closure` disagrees with a row that came back,
+/// and why. A package that has no row, or whose row the user replaced, has no other version, thus the
+/// run fails.
+fn rows_that_agree(
+    run: &Run<'_>,
+    closure: &crate::resolve::Closure,
+    requested: &BTreeSet<String>,
+    because: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut rows = BTreeMap::new();
+    for (package, dependency, needed) in closure.violations()? {
+        let is_locked = |of: &crate::resolve::Package| run.is_locked(&of.name.to_ascii_lowercase());
+        let other = match (is_locked(package), is_locked(needed)) {
+            (false, false) => continue,
+            (true, _) => needed,
+            (false, true) => package,
+        };
+        let reason = format!("{} {} needs {dependency}", package.name, package.r_version);
+        let key = other.name.to_ascii_lowercase();
+        if requested.contains(&key) || !run.moved.contains_key(&key) {
+            let why = because.get(&needed.name.to_ascii_lowercase());
+            let why = why.cloned().unwrap_or_else(|| {
+                format!("the run can have only {} {}", needed.name, needed.r_version)
+            });
+            return Err(RecipeError::source(format!("{reason}, and {why}")));
+        }
+        rows.insert(key, reason);
+    }
+    Ok(rows)
 }
 
 /// Take each locked package that violates a constraint out of the locked ones,
@@ -999,6 +1144,12 @@ async fn generate_package(
         unpacked,
         archive,
     } = package_facts(run, known, &package).await?;
+    if files_in_field(&description.license).len() > MAX_LICENSE_FILES {
+        return Err(RecipeError::source(format!(
+            "{}: its License field names more than {MAX_LICENSE_FILES} files",
+            package.name
+        )));
+    }
     let override_ = crate::sysreqs::override_for(&package.name);
     let compiled = is_compiled(&package, description.needs_compilation, has_src);
     let requirements = description.system_requirements.as_deref();
@@ -1124,7 +1275,31 @@ async fn generate_package(
         )
     };
     let mut recipe = recipe_of(&rules, taken.as_ref())?;
-    // A library or a package that the recipe has already changes nothing, thus it is no repair.
+    let is_declared = |name: &str| {
+        let mut declared = package.depends.iter().chain(&package.imports);
+        declared.any(|of| of.name.eq_ignore_ascii_case(name))
+    };
+    let undeclared = package.undeclared.iter().map(|of| of.name.as_str());
+    let undeclared = undeclared.filter(|name| !is_declared(name));
+    repairs.extend(undeclared.map(|name| Change::Package(self::conda_name(name))));
+    let has_source = |name: &&String| {
+        let mut with_source = package.undeclared.iter();
+        with_source.any(|of| of.name.eq_ignore_ascii_case(name))
+    };
+    let imported = run.imported.get(&package.name.to_ascii_lowercase());
+    let unknown = imported.into_iter().flatten().filter(|of| !has_source(of));
+    let mut unknown: Vec<String> = unknown.cloned().collect();
+    if !unknown.is_empty() {
+        if let more @ 1.. = unknown.len().saturating_sub(MAX_NAMES_OF_A_NOTE) {
+            unknown.truncate(MAX_NAMES_OF_A_NOTE);
+            unknown.push(format!("and {more} more"));
+        }
+        notes.push(format!(
+            "its NAMESPACE imports from packages that no source has: {}",
+            unknown.join(", ")
+        ));
+    }
+    // A library that the recipe has already changes nothing, thus it is no repair.
     let has = libraries_in(&recipe.requirements.host);
     for change in changes {
         let is_change = match change {
@@ -1132,13 +1307,7 @@ async fn generate_package(
                 let system = taken.as_mut().map_or(&mut rules, |taken| &mut taken.system);
                 system.add_library(rule)
             }
-            Change::Package(name) => {
-                let is_it =
-                    |of: &Dependency| inflexa_catalog::r_lock::conda_name(&of.name) == *name;
-                let mut declared = package.depends.iter().chain(&package.imports);
-                package.undeclared.iter().any(is_it) && !declared.any(is_it)
-            }
-            Change::Library(_) | Change::Script => false,
+            Change::Library(_) | Change::Package(_) | Change::Script => false,
         };
         if is_change {
             repairs.push(change.clone());
@@ -1888,6 +2057,9 @@ async fn resolve_with_remotes(
         load_archived_roots(run, cran, roots).await?;
     }
     loop {
+        if constraints == Constraints::OfLocked {
+            read_imports(run).await?;
+        }
         let unresolved = match resolve_known(run, cran, bioc, roots) {
             Ok(closure) => return Ok(closure),
             Err(unresolved) => unresolved,
@@ -1910,7 +2082,7 @@ fn resolve_known(
         cran,
         bioc,
         explicit: &run.explicit,
-        undeclared: &run.undeclared,
+        undeclared: &undeclared(run, cran, bioc),
     };
     resolver.resolve(roots)
 }

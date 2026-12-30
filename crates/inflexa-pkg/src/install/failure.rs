@@ -67,8 +67,8 @@ pub struct NotBuilt {
     /// The one of `candidates` that `plan --after` takes. `null` stops the install.
     #[schemars(required, schema_with = "nullable::<Repair>")]
     pub repair: Option<Repair>,
-    /// The repairs that the recipes of this round have, without the ones of the active generation:
-    /// the next round takes those from the generation that is active then.
+    /// The repairs that this install selected and that the recipes of this round have. The next round
+    /// takes the ones of the active generation from the generation that is active then.
     pub repairs: Vec<Repair>,
     pub message: String,
 }
@@ -93,7 +93,7 @@ pub(super) struct Knowledge {
     pub(super) known: BTreeSet<String>,
     /// The conda name of each R package in the lock that `plan` solved.
     pub(super) project: BTreeSet<String>,
-    /// The ones that the recipes have.
+    /// The ones that the project has and that a recipe takes.
     pub(super) repairs: Vec<Repair>,
     /// The ones that the active generation has.
     pub(super) stored: BTreeSet<Repair>,

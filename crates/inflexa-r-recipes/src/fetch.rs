@@ -66,9 +66,9 @@ pub enum FetchError {
     Git(String),
     #[error("{0}")]
     Api(String),
-    /// An entry of a source archive that the generator refuses, such as a
-    /// sparse entry. `path` is relative to the package directory. A parse
-    /// error of that entry, not a network error.
+    /// A file of a source that the generator refuses, such as a sparse entry of
+    /// an archive or a document over its limit. `path` is relative to the
+    /// package directory. A parse error of that file, not a network error.
     #[error("{path}: {detail}")]
     Invalid { path: String, detail: String },
 }

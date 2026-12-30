@@ -315,6 +315,43 @@ fn scenario_a_failed_install_stores_nothing() {
     assert!(given_repairs(&world).is_empty());
 }
 
+/// `generate` finds the package in `NAMESPACE` each time, thus nobody has to name the repair again.
+#[test]
+fn scenario_a_package_of_namespace_is_no_repair_of_the_project() {
+    const OF_NAMESPACE: &str = "r-demo=package:r-extra";
+    let world = world();
+    takes(&world, &[OF_NAMESPACE]);
+    let run = failed_once(&world, NO_LZMA);
+    assert_eq!(run.doc["repair"], json!(LZMA));
+    assert_eq!(run.doc["repairs"], json!([]));
+
+    set_archives(&world, &["liblzma >=5.8"]);
+    takes(&world, &[OF_NAMESPACE, LZMA]);
+    let plan = passed(plan_after(&world, "two"));
+    assert_eq!(given_repairs(&world), [LZMA]);
+    assert_eq!(plan.doc["repairs"], json!([OF_NAMESPACE, LZMA]));
+    let line = format!("  repair {OF_NAMESPACE}\n");
+    assert!(plan.stderr.contains(&line), "{}", plan.stderr);
+    let (run, _) = fails(&world, "two", ERROR, "1");
+    assert_eq!(run.doc["repairs"], json!([LZMA]));
+    let message = text_of(&run.doc, "message");
+    assert!(!message.contains(OF_NAMESPACE), "{message}");
+    passed(world.build("two"));
+    passed(world.lock("two"));
+    passed(world.check("two"));
+    let active = passed(world.activate("two"));
+    assert_eq!(active.doc["repairs"], json!([OF_NAMESPACE, LZMA]));
+    let line = format!("repaired: {OF_NAMESPACE}\n");
+    assert!(active.stderr.contains(&line), "{}", active.stderr);
+    assert_eq!(json!(world.project_file("gen-1")["repairs"]), json!([LZMA]));
+
+    // The same repair of a person stays.
+    let requests = ["--cran", "demo", "--build", "--repair", OF_NAMESPACE];
+    world.install("three", &requests);
+    let stored = json!(world.project_file("gen-2")["repairs"]);
+    assert_eq!(stored, json!([LZMA, OF_NAMESPACE]));
+}
+
 #[test]
 fn scenario_an_old_file_of_a_published_recipe() {
     let world = world();

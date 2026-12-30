@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use inflexa_r_recipes::fetch::{Fetch, FetchError};
+use inflexa_r_recipes::fetch::{Fetch, FetchError, MAX_DOCUMENT_BYTES};
 use inflexa_r_recipes::resolve::Origin;
 use rattler_conda_types::{Channel, RepoData, RepoDataRecord};
 use tempfile::TempDir;
@@ -292,14 +292,15 @@ fn seedmatchr_indexes() -> (IndexFixture, IndexFixture) {
 pub struct FakeFetch {
     pub documents: BTreeMap<String, Vec<u8>>,
     /// URL prefixes that answer an error status. A package of GitHub is at
-    /// `https://github.com/<owner>/<repo>[/<subdir>]`, and the question for its `src` is at
-    /// `https://github.com/<owner>/<repo>/has_src`.
+    /// `https://github.com/<owner>/<repo>[/<subdir>]`, a file of it is at `/<file>` below, and the
+    /// question for its `src` is at `https://github.com/<owner>/<repo>/has_src`.
     pub failing: Vec<(String, reqwest::StatusCode)>,
     /// GitHub sources by `owner/repo@commit`.
     pub github: BTreeMap<String, GithubSource>,
     pub requests: Mutex<Vec<String>>,
-    /// The sources that `has_src` received, in order. `source_file`
-    /// does not record its source.
+    /// The files that `source_file` read from GitHub, in order, each as its URL.
+    pub files: Mutex<Vec<String>>,
+    /// The sources that `has_src` received, in order.
     pub origins: Mutex<Vec<Origin>>,
     /// The largest count of files in the directory of a download, right
     /// after the download.
@@ -321,6 +322,7 @@ impl FakeFetch {
             failing: Vec::new(),
             github: BTreeMap::new(),
             requests: Mutex::new(Vec::new()),
+            files: Mutex::new(Vec::new()),
             origins: Mutex::new(Vec::new()),
             live_archives: Mutex::new(0),
             git_repos: BTreeMap::new(),
@@ -509,9 +511,20 @@ impl Fetch for FakeFetch {
 
     async fn source_file(&self, origin: &Origin, name: &str) -> Result<Vec<u8>, FetchError> {
         match origin {
-            Origin::GitHub { .. } => {
+            Origin::GitHub { repo, subdir, .. } => {
+                let place = subdir
+                    .iter()
+                    .fold(repo.clone(), |repo, of| format!("{repo}/{of}"));
+                let file = format!("https://github.com/{place}/{name}");
+                self.files.lock().expect("files").push(file.clone());
+                self.refuse(&file)?;
                 let files = &self.github_source(origin)?.files;
-                files.get(name).cloned().ok_or(FetchError::NotFound)
+                let bytes = files.get(name).ok_or(FetchError::NotFound)?;
+                if bytes.len() > MAX_DOCUMENT_BYTES {
+                    let max_bytes = MAX_DOCUMENT_BYTES;
+                    return Err(FetchError::TooLarge { max_bytes });
+                }
+                Ok(bytes.clone())
             }
             Origin::Git {
                 url,

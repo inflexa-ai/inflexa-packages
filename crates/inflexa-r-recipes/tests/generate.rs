@@ -1673,14 +1673,14 @@ async fn the_descriptions_of_the_remotes_have_a_limit_together() {
     let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
     let part = MAX_REMOTES_BYTES / 4;
     for (last, message) in [
-        (part, "missingpkg (needed by rootpkg)"),
+        (0, "missingpkg (needed by rootpkg)"),
         (
-            part + 1,
-            "example/mono/p3@c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3: the DESCRIPTION files of the Remotes: entries have more than the 16777216 bytes of a run",
+            1,
+            "example/mono/p4@c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3: the DESCRIPTION files of the Remotes: entries have more than the 16777216 bytes of a run",
         ),
     ] {
         let mut fake = FakeFetch::empty();
-        let entries: Vec<String> = (0..4)
+        let entries: Vec<String> = (0..5)
             .map(|i| format!("example/mono/p{i}@{commit}"))
             .collect();
         fake.add_github(
@@ -1688,7 +1688,7 @@ async fn the_descriptions_of_the_remotes_have_a_limit_together() {
             commit,
             &format!("Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: missingpkg\nRemotes: {}\n", entries.join(", ")),
         );
-        for (i, size) in [part, part, part, last].into_iter().enumerate() {
+        for (i, size) in [part, part, part, part, last].into_iter().enumerate() {
             fake.add_github(&format!("example/mono/p{i}"), commit, &"x".repeat(size));
         }
         let err = run(
