@@ -212,7 +212,7 @@ async fn the_seedmatchr_case_builds_v8_from_the_static_archive() {
     }
     assert!(
         v8.contains(
-            "  script:\n  - export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"\n  - export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"\n  - R CMD INSTALL --build .\n"
+            "  script:\n  - export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"\n  - export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"\n  - R CMD INSTALL .\n"
         ),
         "{v8}"
     );
@@ -365,7 +365,7 @@ async fn a_github_root_with_a_subdir_enters_it() {
         "{recipe}"
     );
     assert!(
-        recipe.contains("  script:\n  - cd pkg && R CMD INSTALL --build .\n"),
+        recipe.contains("  script:\n  - cd pkg && R CMD INSTALL .\n"),
         "{recipe}"
     );
     assert!(recipe.contains("  - ${{ compiler('cxx') }}\n"), "{recipe}");
@@ -1464,7 +1464,7 @@ async fn a_git_source_reads_the_description_at_the_commit() {
         "{recipe}"
     );
     assert!(
-        recipe.contains("  script:\n  - cd pkg && R CMD INSTALL --build .\n"),
+        recipe.contains("  script:\n  - cd pkg && R CMD INSTALL .\n"),
         "{recipe}"
     );
     assert!(recipe.contains(FIXED_BUILD), "{recipe}");

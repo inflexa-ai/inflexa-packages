@@ -13,7 +13,7 @@ use crate::recipe::{
 use crate::resolve::{Origin, Package, bioc_path};
 use crate::sysreqs::{Mapped, override_for};
 
-const BUILD_SCRIPT: &str = "R CMD INSTALL --build .";
+const BUILD_SCRIPT: &str = "R CMD INSTALL .";
 /// The copy that `r-base` ships of each standard license, under this prefix.
 pub(crate) const R_LICENSE_DIR: &str = "${{ PREFIX }}/lib/R/share/licenses/";
 
@@ -953,7 +953,7 @@ mod tests {
                 Script::Commands(vec![
                     "unset CARGO_BUILD_TARGET".to_string(),
                     "export LIBRARY_PATH=\"$PREFIX/lib\"".to_string(),
-                    "cd r && R CMD INSTALL --build .".to_string(),
+                    "cd r && R CMD INSTALL .".to_string(),
                 ])
             );
         }
@@ -994,7 +994,7 @@ mod tests {
         );
         assert_eq!(
             recipe.build.script,
-            Script::Commands(vec!["cd BayesPrism && R CMD INSTALL --build .".to_string()])
+            Script::Commands(vec!["cd BayesPrism && R CMD INSTALL .".to_string()])
         );
         let v8 = build_recipe(
             &PackageFacts {
@@ -1018,7 +1018,7 @@ mod tests {
             Script::Commands(vec![
                 "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"".to_string(),
                 "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"".to_string(),
-                "R CMD INSTALL --build .".to_string(),
+                "R CMD INSTALL .".to_string(),
             ])
         );
         assert!(recipe.build.noarch.as_deref() == Some("generic"));

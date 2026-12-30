@@ -219,7 +219,7 @@ mod tests {
                 script: Script::Commands(vec![
                     "export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"".to_string(),
                     "export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"".to_string(),
-                    "R CMD INSTALL --build .".to_string(),
+                    "R CMD INSTALL .".to_string(),
                 ]),
                 dynamic_linking: Some(DynamicLinking {
                     rpaths: vec!["lib/R/lib/".to_string(), "lib/".to_string()],
@@ -273,7 +273,7 @@ mod tests {
             "source:\n- url:\n  - https://cran.r-project.org/src/contrib/V8_8.3.0.tar.gz\n  - https://cran.r-project.org/src/contrib/Archive/V8/V8_8.3.0.tar.gz\n  sha256: abc\n",
             "- if: linux and x86_64\n  then:\n  - url:\n",
             "    sha256: 6b3c\n    target_directory: .deps\n",
-            "build:\n  number: 0\n  script:\n  - export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"\n  - export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"\n  - R CMD INSTALL --build .\n  dynamic_linking:\n    rpaths:\n    - lib/R/lib/\n    - lib/\n",
+            "build:\n  number: 0\n  script:\n  - export V8_PKG_CFLAGS=\"-I$PWD/.deps/include\"\n  - export V8_PKG_LIBS=\"-L$PWD/.deps/lib -lv8_monolith\"\n  - R CMD INSTALL .\n  dynamic_linking:\n    rpaths:\n    - lib/R/lib/\n    - lib/\n",
             "requirements:\n  build:\n  - ${{ compiler('c') }}\n  - ${{ compiler('cxx') }}\n  - make\n  host:\n  - r-base ==4.6.2\n  - r-rcpp >=0.12.12\n  - jags\n  run:\n  - r-base ==4.6.2\n  - r-rcpp >=0.12.12\n",
             "tests:\n- script:\n  - R -e \"library('V8')\"\n",
             "about:\n  homepage: https://github.com/jeroen/v8\n  license: MIT\n  license_file:\n  - LICENSE\n  summary: Embedded JavaScript\n",
@@ -327,7 +327,7 @@ mod tests {
             build: Build {
                 number: 0,
                 noarch: Some("generic".to_string()),
-                script: Script::Commands(vec!["R CMD INSTALL --build .".to_string()]),
+                script: Script::Commands(vec!["R CMD INSTALL .".to_string()]),
                 dynamic_linking: None,
                 files: None,
             },
@@ -349,10 +349,7 @@ mod tests {
             yaml.contains("source:\n- git: https://git.bioconductor.org/packages/DEP\n  rev: 251eef42dac5d6e648742ab8b79b8322d6218533\n"),
             "{yaml}"
         );
-        assert!(
-            yaml.contains("  script:\n  - R CMD INSTALL --build .\n"),
-            "{yaml}"
-        );
+        assert!(yaml.contains("  script:\n  - R CMD INSTALL .\n"), "{yaml}");
         assert!(!yaml.contains("dynamic_linking"), "{yaml}");
         assert!(!yaml.contains("license_file"), "{yaml}");
         assert!(!yaml.contains("sha256"), "{yaml}");
