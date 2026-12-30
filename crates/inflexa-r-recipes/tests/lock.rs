@@ -1166,7 +1166,9 @@ async fn a_package_that_only_the_lock_has_comes_back() {
             let err = result.expect_err(&case);
             refused(
                 &err,
-                &["mine 1.0 needs dep >=2.0, and gone 1.0 needs dep <2.0"],
+                &[
+                    "mine 1.0 needs dep >=2.0, and gone 1.0 needs dep <2.0, and only the lock has gone 1.0",
+                ],
             );
             continue;
         }
@@ -1189,6 +1191,29 @@ async fn a_package_that_only_the_lock_has_comes_back() {
         assert_eq!(found, vec![repair; usize::from(is_repair)], "{case}");
         assert!(report.published.is_empty(), "{case}: {report}");
     }
+}
+
+/// The newest `strict` works with the row of `gone`, thus its own row does not come back.
+#[tokio::test]
+async fn only_the_row_of_the_absent_package_comes_back() {
+    let mut world = locked_world().await;
+    world.release(CRAN, "gone", "1.0", "");
+    world.release(CRAN, "strict", "1.0", "");
+    world.release(CRAN, "holder", "1.0", "Imports: dep (< 2.0)\n");
+    world.sources(&["root", "strict", "holder", "gone"], &[], "");
+    world.lock().await.expect("locks");
+    world.release(CRAN, "dep", "2.0", "");
+    world.release(CRAN, "holder", "2.0", "Imports: dep\n");
+    world.release(CRAN, "strict", "2.0", "Imports: gone\n");
+    world.archive(CRAN, "gone");
+    let needs = "Imports: strict (>= 2.0), holder, dep (>= 2.0)\n";
+    world.repository("me/mine", &[(COMMIT, "1.0", needs)]);
+    let request = GenerateRequest {
+        github_roots: vec!["me/mine".to_string()],
+        ..world.ad_hoc("out")
+    };
+    let report = world.request(request).await.expect("generates");
+    assert_eq!(report.locked, ["r-gone"]);
 }
 
 /// Spec: "A dependency that only the lock has". `gone` agrees only with the locked `dep`, and the
@@ -1228,7 +1253,9 @@ async fn the_rows_that_a_package_of_the_lock_needs_come_back_with_it() {
     let err = world.request(request).await.expect_err("two versions");
     refused(
         &err,
-        &["gone 1.0 needs dep <2.0, and the run can have only dep 2.0"],
+        &[
+            "gone 1.0 needs dep <2.0, and the run can have only dep 2.0, and only the lock has gone 1.0",
+        ],
     );
 }
 
@@ -1239,7 +1266,8 @@ async fn a_row_comes_back_when_its_new_version_needs_an_absent_package() {
     let mut world = locked_world().await;
     world.release(CRAN, "plain", "1.0", "");
     world.release(CRAN, "strict", "1.0", "Imports: dep (< 2.0)\n");
-    world.sources(&["root", "plain", "strict"], &[], "");
+    world.release(CRAN, "user", "1.0", "Imports: plain\n");
+    world.sources(&["root", "plain", "strict", "user"], &[], "");
     world.lock().await.expect("locks");
     world.release(CRAN, "dep", "2.0", "");
     world.release(CRAN, "plain", "2.0", "Imports: nowhere\n");
@@ -1263,6 +1291,22 @@ async fn a_row_comes_back_when_its_new_version_needs_an_absent_package() {
         &err,
         &[
             "mine 1.0 needs plain >=2.0, and the newest version of plain needs nowhere, which no source has",
+        ],
+    );
+
+    // The error has each step to the absent package.
+    world.release(CRAN, "user", "2.0", "Imports: plain (>= 2.0)\n");
+    let needs = "Imports: strict, plain, user (>= 2.0), dep (>= 2.0)\n";
+    world.repository("me/mine", &[(COMMIT, "1.0", needs)]);
+    let request = GenerateRequest {
+        github_roots: vec!["me/mine".to_string()],
+        ..world.ad_hoc("chain")
+    };
+    let err = world.request(request).await.expect_err("no version works");
+    refused(
+        &err,
+        &[
+            "mine 1.0 needs user >=2.0, and user 2.0 needs plain >=2.0, and the newest version of plain needs nowhere, which no source has",
         ],
     );
 

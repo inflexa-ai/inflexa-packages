@@ -998,19 +998,26 @@ fn rows_that_agree(
     let mut rows = BTreeMap::new();
     for (package, dependency, needed) in closure.violations()? {
         let is_locked = |of: &crate::resolve::Package| run.is_locked(&of.name.to_ascii_lowercase());
-        let other = match (is_locked(package), is_locked(needed)) {
+        let (locked, other) = match (is_locked(package), is_locked(needed)) {
             (false, false) => continue,
-            (true, _) => needed,
-            (false, true) => package,
+            (true, _) => (package, needed),
+            (false, true) => (needed, package),
         };
-        let reason = format!("{} {} needs {dependency}", package.name, package.r_version);
+        let mut reason = format!("{} {} needs {dependency}", package.name, package.r_version);
         let key = other.name.to_ascii_lowercase();
-        if requested.contains(&key) || !run.moved.contains_key(&key) {
-            let why = because.get(&needed.name.to_ascii_lowercase());
-            let why = why.cloned().unwrap_or_else(|| {
-                format!("the run can have only {} {}", needed.name, needed.r_version)
-            });
-            return Err(RecipeError::source(format!("{reason}, and {why}")));
+        let has_row = run.moved.contains_key(&key) && !requested.contains(&key);
+        if !has_row && locked == package {
+            let only = format!(
+                ", and the run can have only {} {}",
+                needed.name, needed.r_version
+            );
+            reason.push_str(&only);
+        }
+        if let Some(why) = because.get(&locked.name.to_ascii_lowercase()) {
+            reason.push_str(&format!(", and {why}"));
+        }
+        if !has_row {
+            return Err(RecipeError::source(reason));
         }
         rows.insert(key, reason);
     }

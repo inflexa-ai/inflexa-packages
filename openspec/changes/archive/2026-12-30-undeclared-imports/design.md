@@ -10,7 +10,7 @@ Issue: #196, `seurat-wrappers` and `SnapATAC`.
 
 **The form of a repair.** A package that `NAMESPACE` adds and a package of `--repair` are the same change of a recipe, thus the result has one form for the two. The generator finds the first one in each run. Thus only the repairs that a person or a round selected go into `project.toml` and into the next command of a message.
 
-**A row that only the lock has.** A user install that does not resolve with the lock takes each row out, and then puts back each row that the closure accepts. A package that no other source has could not come back, thus an import of `NAMESPACE` disappeared with a false note, and a package of `Imports` failed the run. Now the run puts back such a row first, then each row whose newest version needs a package that no source has, and each row that agrees only with a row that came back. In 6000 random worlds of 6 packages, compared with each possible selection of versions, no result is wrong (10 before), and 2 runs fail although a selection exists (97 before). Only a search over all selections finds each one, and the lock of today has none of these cases.
+**A row that only the lock has.** A user install that does not resolve with the lock takes each row out, and then puts back each row that the closure accepts. A package that no other source has could not come back, thus an import of `NAMESPACE` disappeared with a false note, and a package of `Imports` failed the run. Now the run puts back such a row first, then each row whose newest version needs a package that no source has, and each row that agrees only with a row that came back. In 6000 random worlds of 6 packages, compared with each possible selection of versions, no result is wrong (10 before), and 2 runs fail although a selection exists (97 before). The run does not look further than one step from the absent package, thus it can miss a selection (see Limits). The lock of today has none of these cases.
 
 ## Responsibility map
 
@@ -39,8 +39,9 @@ Issue: #196, `seurat-wrappers` and `SnapATAC`.
 
 - A package name with an escape in its string (`"R\x2eutils"`) gives no package. No file of the 740 tools has one.
 - `import(b1) -> x`, `"import"(b1)`, and `import(pkg = b1)` give nothing. No file of the 740 tools has one.
-- A row that came back stays, also when the closure needs it no more. The run then fails and names the two requirements (the 2 runs above).
-- When the rows leave the lock, the run asks the other sources for each `--cran` root that no index has, also when the root has a row. Thus it reads the CRAN archive for the root, one time for each turn, and a failure of the network there stops the run. When a `Remotes:` field also names the root, the run stops because two sources give it. To keep the row in place of this stops an install that needs the version of the archive.
+- A row that came back stays, also when the closure needs it no more. The run then fails and names the two requirements (one cause of the 2 runs above).
+- A row does not come back when its newest version needs a second package, which has no row and needs a package that no source has. The run then fails and names the absent package (the other cause).
+- When the rows leave the lock, the run asks the other sources for each `--cran` root that no index has, also when the root has a row. Thus it reads the CRAN archive for the root, and a failure of the network there stops the run. It reads the archive again in each turn only for a root that the archive does not have. When the archive does not have the root and a `Remotes:` field names it, the run stops because two sources give it. To keep the row in place of this stops an install that needs the version of the archive.
 - The branch of an `if` that is no call, for example `if (x) NULL`, makes the file unreadable for us, and the install is as before. No file of the 740 tools has one.
 - The reader does not find each syntax error, for example two directives on one line with no `;`. R refuses such a file at the build.
 - An import with `pkg::name` in the code of the package is in no `NAMESPACE`.

@@ -61,6 +61,9 @@ impl<'a> Reader<'a> {
 
     /// Read to the end of the text (`Some(None)`) or of the block (`Some(Some("}"))`).
     fn statements(&mut self, is_certain: bool, depth: usize) -> Option<Option<&'a str>> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         loop {
             match self.next() {
                 None => return Some(None),
@@ -141,7 +144,8 @@ impl<'a> Reader<'a> {
                 }
                 _ => {}
             }
-            if closers.len() > MAX_DEPTH {
+            // The first bracket is not in `closers`.
+            if closers.len() >= MAX_DEPTH {
                 return None;
             }
             // Two tokens are sufficient to see that an argument is not one name.
@@ -163,6 +167,22 @@ fn name_of<'a>(argument: &[&'a str]) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `count` blocks, brackets, and `if`s.
+    fn in_one_another(count: usize) -> [String; 3] {
+        [
+            format!("import(a1)\n{}{}", "{".repeat(count), "}".repeat(count)),
+            format!(
+                "import(a1)\nexport{}b1{}",
+                "(".repeat(count),
+                ")".repeat(count)
+            ),
+            format!(
+                "import(a1)\n{}import(c1)",
+                "if (x) import(b1) else ".repeat(count)
+            ),
+        ]
+    }
 
     #[test]
     fn an_import_that_each_r_makes_gives_its_package() {
@@ -221,6 +241,9 @@ mod tests {
             ("import(x)\nimport(../b1)\nimport(a1)", vec!["a1"]),
             ("# why\rimport(a1) # why\rimport(b1)", vec!["a1", "b1"]),
             (&format!("import(a1, {})", "b".repeat(101)), vec!["a1"]),
+            (&in_one_another(MAX_DEPTH)[0], vec!["a1"]),
+            (&in_one_another(MAX_DEPTH)[1], vec!["a1"]),
+            (&in_one_another(MAX_DEPTH)[2], vec!["a1"]),
             ("", vec![]),
         ] {
             let packages: BTreeSet<&str> = packages.into_iter().collect();
@@ -230,8 +253,7 @@ mod tests {
 
     #[test]
     fn a_text_that_is_no_namespace_gives_no_package() {
-        let deep = format!("import(a1)\n{}import(b1){}", "{".repeat(60), "}".repeat(60));
-        let brackets = format!("import(a1)\nexport({}b1{})", "(".repeat(60), ")".repeat(60));
+        let [blocks, brackets, branches] = in_one_another(MAX_DEPTH + 1);
         for text in [
             "import(a1)\nimport(b1",
             "import(a1)\n}",
@@ -248,8 +270,9 @@ mod tests {
             "import(a1)\nexport(c(b1])",
             "import(a1)\nexport(c(b1, {c1)})",
             "<html><body>import(a1)</body></html>",
-            &deep,
+            &blocks,
             &brackets,
+            &branches,
             &"{".repeat(1 << 20),
         ] {
             assert_eq!(
