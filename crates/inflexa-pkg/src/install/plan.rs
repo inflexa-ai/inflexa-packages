@@ -29,6 +29,7 @@ use crate::licenses::{Attestations, RLicense};
 use crate::lockfile::{
     extract_env_records, read_lockfile, require_env_records, strip_url_credentials,
 };
+use crate::lost_names::LostNames;
 use crate::output::{Report, variant_name};
 use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::repair::{LibraryNames, Repair};
@@ -147,6 +148,9 @@ pub struct PlanSummary {
     pub builds: Vec<PlannedBuild>,
     /// The repairs that the recipes of `builds` have.
     pub repairs: Vec<Repair>,
+    /// The names that a package imports and that the newest version of a dependency does not export. The
+    /// install builds at least one of the two.
+    pub lost_names: Vec<LostNames>,
     /// The new requests whose package is older than the newest one of its channel.
     pub older: Vec<Older>,
     /// The new packages whose license files or one of whose fields say that they are open, and another field
@@ -175,6 +179,9 @@ impl Report for PlanSummary {
         }
         for repair in &self.repairs {
             out.push_str(&format!("  repair {repair}\n"));
+        }
+        for lost in &self.lost_names {
+            out.push_str(&format!("  {lost}\n"));
         }
         out.push_str(&named(&self.open_not_stated));
         out.push_str(&warnings_of(&self.left_out));
@@ -221,6 +228,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         for_hosts: BTreeSet::new(),
         moved: BTreeMap::new(),
         repairs: Vec::new(),
+        lost_names: Vec::new(),
         roots: Vec::new(),
         removed: project.remove(environment, &requests.remove)?,
         older: Vec::new(),
@@ -407,6 +415,13 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
     }
 
     let is_built = |name: &str| plan.builds.iter().any(|build| build.name == name);
+    plan.lost_names.retain_mut(|lost| {
+        if lost.older.is_some() {
+            // The project or a channel can have another version that the bound permits.
+            lost.older = of_lock.get(&lost.dependency).map(ToString::to_string);
+        }
+        is_built(&lost.package) || is_built(&lost.dependency)
+    });
     for recipe in recipes.iter().filter(|recipe| !is_built(recipe.name())) {
         let folder = dir.build_in().join(RECIPES_DIR).join(recipe.name());
         fs::remove_dir_all(&folder).map_err(|source| PkgError::Io {
@@ -447,6 +462,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         requests: planned_requests,
         builds: plan.builds,
         repairs: plan.repairs,
+        lost_names: plan.lost_names,
         older: plan.older,
         open_not_stated: plan.open_not_stated,
         left_out: plan.left_out,
@@ -1007,6 +1023,7 @@ struct GenerateReport {
     known: BTreeSet<String>,
     /// Why a rule of `unmapped` has no package.
     reasons: BTreeMap<String, String>,
+    lost_names: Vec<LostNames>,
     report: Vec<String>,
 }
 
@@ -1065,8 +1082,10 @@ async fn generate_recipes(
         libraries,
         known,
         reasons,
+        lost_names,
         ..
     } = run_generator(request, of_base, project.repairs()).await?;
+    plan.lost_names = lost_names;
     knowledge.libraries = libraries;
     knowledge.known = known;
     for package in packages {

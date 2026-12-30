@@ -605,7 +605,7 @@ done
             return;
         };
         let mut report: Value = serde_json::from_str(&text).expect("parse report");
-        let empty = json!({ "libraries": [], "known": [], "reasons": {} });
+        let empty = json!({ "libraries": [], "known": [], "reasons": {}, "lost_names": [] });
         add_missing(&mut report, &empty);
         let mut texts = r_requests(requests);
         let packages = report["packages"].as_array_mut().expect("packages");

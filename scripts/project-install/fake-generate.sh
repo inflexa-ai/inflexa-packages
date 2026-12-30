@@ -45,4 +45,4 @@ for recipe in $recipes; do
   fi
 done
 [ "${GITHUB_TOKEN:-}" = canary ] || { echo "plan has no token" >&2; exit 1; }
-printf '{"schema":1,"packages":[%s],"libraries":[],"known":[],"reasons":{},"report":[]}\n' "$packages"
+printf '{"schema":1,"packages":[%s],"libraries":[],"known":[],"reasons":{},"lost_names":[],"report":[]}\n' "$packages"

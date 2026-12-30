@@ -22,6 +22,7 @@ use url::Url;
 
 use crate::error::RecipeError;
 use crate::includes::Includes;
+use crate::namespace::Namespace;
 use crate::resolve::Origin;
 
 /// A `PACKAGES.gz` index, compressed and expanded. CRAN: 1.9 MiB compressed,
@@ -655,6 +656,7 @@ pub struct TarballFacts {
     pub libraries: BTreeSet<&'static str>,
     /// The bytes of the unpacked archive.
     pub unpacked: u64,
+    pub(crate) namespace: Namespace,
 }
 
 /// Read a stream once and hash it with SHA-256 and MD5 in one pass.
@@ -696,6 +698,7 @@ fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballF
         description,
         has_src,
         libraries,
+        namespace,
     } = scan_entries(Archive::new(expanded(&file, max_expanded)))?;
     let description =
         description.ok_or_else(|| FetchError::Api("no DESCRIPTION in the archive".to_string()))?;
@@ -706,6 +709,7 @@ fn scan_tarball_within(path: &Path, max_expanded: usize) -> FetchResult<TarballF
         has_src,
         libraries,
         unpacked,
+        namespace,
     })
 }
 
@@ -770,12 +774,14 @@ struct Scanned {
     description: Option<Vec<u8>>,
     has_src: bool,
     libraries: BTreeSet<&'static str>,
+    namespace: Namespace,
 }
 
 fn scan_entries(mut archive: Archive<impl Read>) -> FetchResult<Scanned> {
     let mut description = None;
     let mut has_src = false;
     let mut includes = Includes::default();
+    let mut namespace = Namespace::default();
     for entry in archive.entries().map_err(from_io)? {
         let mut entry = entry.map_err(from_io)?;
         let Some(path) = package_path(&entry.path().map_err(from_io)?) else {
@@ -788,6 +794,13 @@ fn scan_entries(mut archive: Archive<impl Read>) -> FetchResult<Scanned> {
         if path == "DESCRIPTION" {
             let text = read_bounded(&mut entry, MAX_DOCUMENT_BYTES);
             description = Some(text.map_err(|err| err.of_document(&path))?);
+        } else if path == "NAMESPACE" {
+            namespace = match read_bounded(&mut entry, MAX_DOCUMENT_BYTES) {
+                Ok(text) => Namespace::of(&text),
+                // It proves nothing, and only the search for an older version reads it.
+                Err(FetchError::TooLarge { .. }) => Namespace::default(),
+                Err(err) => return Err(err),
+            };
         } else {
             includes.read(&path, &mut entry).map_err(from_io)?;
         }
@@ -796,6 +809,7 @@ fn scan_entries(mut archive: Archive<impl Read>) -> FetchResult<Scanned> {
         description,
         has_src,
         libraries: includes.libraries(),
+        namespace,
     })
 }
 

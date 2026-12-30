@@ -501,6 +501,7 @@ mod tests {
                 for_hosts: BTreeSet::new(),
                 moved: BTreeMap::new(),
                 repairs: Vec::new(),
+                lost_names: Vec::new(),
                 roots: vec![Root {
                     name: "r-demo".to_string(),
                     source,

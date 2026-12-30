@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use inflexa_catalog::corrections::Corrections;
 use inflexa_catalog::r_lock::{
-    LockedPackage, PublishedPin, RLock, bioconductor_archive_url, conda_name,
+    LockedPackage, PublishedPin, RLock, bioconductor_archive_url, conda_name, conda_version,
 };
 use inflexa_catalog::r_sources::{GitSource, GithubSource, validate_r_sources_file};
 use serde::Serialize;
@@ -26,7 +26,7 @@ use crate::fetch::{
     channel_versions, files_of_tarball, github_place, gunzip_bounded, is_commit_sha, is_github_ref,
     map_fetch_error, parse_github_ref, scan_tarball, url,
 };
-use crate::namespace::imports;
+use crate::namespace::Namespace;
 use crate::published::patch::SourceTree;
 use crate::published::{self, Copied, Published, Taken};
 use crate::recipe::{Recipe, SolverRequirements};
@@ -38,6 +38,7 @@ use crate::sysreqs::{
 };
 use inflexa_catalog::r_sources::is_valid_r_name;
 use inflexa_pkg::licenses::{LicenseFile, RLicense, Stated, files_in_field};
+use inflexa_pkg::lost_names::LostNames;
 use inflexa_pkg::repair::{Change, Repair};
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
@@ -53,6 +54,11 @@ const MAX_UNDECLARED_IMPORTS: usize = 100;
 /// A run keeps the text of each one. No package of CRAN and Bioconductor names more than one
 /// (2026-12-30).
 const MAX_LICENSE_FILES: usize = 10;
+/// The archives that a run reads to find an older version of one dependency.
+const MAX_OLDER_VERSIONS: usize = 10;
+/// The dependencies for which a run looks for an older version. Of 2485 packages of Bioconductor, none
+/// has more than one that lost a name (2026-12-30).
+const MAX_LOST: usize = 10;
 /// Source archives that download at the same time.
 const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 
@@ -159,21 +165,24 @@ pub struct GenerateReport {
     pub published: BTreeMap<String, Vec<String>>,
     /// `owner/repo@ref -> commit` of each GitHub ref that resolved to a commit.
     pub resolved: Vec<String>,
-    /// `name -> name_version.tar.gz` of each root that came from the CRAN archive.
+    /// `name -> name_version.tar.gz` of each package that came from the CRAN archive.
     pub archives: Vec<String>,
     /// The repairs of the request with no effect.
     pub without_effect: Vec<Repair>,
     /// The conda name of each package that a repair can add: the ones of the indexes and of `--lock`.
     pub known: BTreeSet<String>,
+    pub lost_names: Vec<LostNames>,
 }
 
 impl GenerateReport {
     /// The document of `--json`.
     pub fn to_json(&self) -> String {
         // `repairs` of the packages says which repairs have an effect. An install gives each repair of
-        // its project, also the ones of packages that this run does not have.
+        // its project, also the ones of packages that this run does not have. It also knows better which
+        // version it takes of a dependency that lost a name.
         let text = Self {
             without_effect: Vec::new(),
+            lost_names: Vec::new(),
             ..self.clone()
         }
         .to_string();
@@ -187,6 +196,7 @@ impl GenerateReport {
             "reasons": reasons,
             "libraries": library_names(),
             "known": self.known,
+            "lost_names": self.lost_names,
             "report": lines,
         });
         format!("{document}\n")
@@ -234,6 +244,9 @@ impl fmt::Display for GenerateReport {
         for repair in &self.without_effect {
             writeln!(f, "note {repair}: this repair has no effect")?;
         }
+        for lost in &self.lost_names {
+            writeln!(f, "note {lost}")?;
+        }
         for (package, notes) in &self.published {
             for note in notes {
                 writeln!(f, "note {package}: {}", Sanitized(note))?;
@@ -272,6 +285,7 @@ pub(crate) struct Built {
     from_published: Vec<String>,
     license: RLicense,
     unpacked: Option<u64>,
+    namespace: Namespace,
 }
 
 /// What a run knows about a package before it reads the source.
@@ -304,6 +318,7 @@ struct ArchiveFacts {
     libraries: BTreeSet<&'static str>,
     unpacked: u64,
     archive: Arc<TempPath>,
+    namespace: Namespace,
 }
 
 /// The facts of one package from its source.
@@ -317,6 +332,7 @@ struct SourceFacts {
     /// The R source archive, which goes with its last user. `None` for a git
     /// tree.
     archive: Option<Arc<TempPath>>,
+    namespace: Namespace,
 }
 
 /// What the published recipe of one compiled package gives.
@@ -354,6 +370,31 @@ pub(crate) struct Run<'a> {
     /// The packages that the `NAMESPACE` of each GitHub package imports and that its `Depends` and
     /// `Imports` do not name, by lowercase name of the package.
     imported: BTreeMap<String, BTreeSet<String>>,
+    /// The `NAMESPACE` of each GitHub package, by lowercase name.
+    namespaces: BTreeMap<String, Namespace>,
+    /// By lowercase name of the dependency.
+    lost: BTreeMap<String, Lost>,
+}
+
+/// A dependency whose newest version does not have a name that a package of the run imports.
+#[derive(Clone)]
+struct Lost {
+    name: String,
+    /// The newest version.
+    version: String,
+    /// The one of the newest version.
+    namespace: Namespace,
+    /// It takes the place of the newest version.
+    older: Option<CranArchive>,
+    /// The absent names, by the name of the package that imports them.
+    names: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// A file of the CRAN archive of one package.
+#[derive(Clone)]
+struct CranArchive {
+    file: String,
+    version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +420,8 @@ impl<'a> Run<'a> {
             corrections: None,
             repairs: BTreeSet::new(),
             imported: BTreeMap::new(),
+            namespaces: BTreeMap::new(),
+            lost: BTreeMap::new(),
         })
     }
 
@@ -400,6 +443,20 @@ impl<'a> Run<'a> {
                 },
             );
         }
+    }
+
+    fn lost_names(&self) -> Vec<LostNames> {
+        let of_dependency = |lost: &Lost| {
+            let of_package = |(package, names): (&String, &BTreeSet<String>)| LostNames {
+                package: conda_name(package),
+                dependency: conda_name(&lost.name),
+                newest: lost.version.clone(),
+                older: lost.older.as_ref().map(|older| older.version.clone()),
+                names: first_names(names),
+            };
+            lost.names.iter().map(of_package).collect::<Vec<_>>()
+        };
+        self.lost.values().flat_map(of_dependency).collect()
     }
 
     /// Undo `unlock`.
@@ -561,6 +618,29 @@ pub fn validate_request(request: &GenerateRequest) -> Result<ValidatedRequest> {
 
 /// Generate the recipes of the packages that the request selects.
 pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<GenerateReport> {
+    let mut lost: BTreeMap<String, Lost> = BTreeMap::new();
+    // It ends: a round that gives no report adds a dependency to `lost`, takes an `older` away for ever,
+    // or adds the bound of an `older` to one more package, which changes no version.
+    loop {
+        match generate_round(request, fetch, &mut lost).await {
+            Ok(Some(report)) => return Ok(report),
+            Ok(None) => {}
+            Err(err @ (RecipeError::Network { .. } | RecipeError::Io { .. })) => return Err(err),
+            // An older version can need what the run cannot have. The run must not fail because of it.
+            Err(_) if lost.values().any(|lost| lost.older.is_some()) => {
+                lost.values_mut().for_each(|lost| lost.older = None);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// `None` when the next round must take other versions, which it takes from `lost`.
+async fn generate_round(
+    request: &ValidatedRequest,
+    fetch: &dyn Fetch,
+    lost: &mut BTreeMap<String, Lost>,
+) -> Result<Option<GenerateReport>> {
     let mut roots = BTreeMap::new();
     let newest;
     let (mut run, packages) = match &request.packages {
@@ -589,6 +669,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
                     .map(|row| (row.key(), row.into()))
                     .collect()
             });
+            run.lost.clone_from(lost);
             let closure;
             (closure, roots) =
                 ad_hoc_closure(&mut run, cran_roots, bioc_roots, github_roots).await?;
@@ -647,7 +728,16 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
         roots.get(key).cloned()
     };
     let mut without_effect = run.repairs.clone();
-    for outcome in generate_packages(&run, &channel, packages).await? {
+    let outcomes = generate_packages(&run, &channel, packages).await?;
+    if matches!(request.packages, Packages::AdHoc { .. }) {
+        let is_final = hold_back(&mut run, &roots, &outcomes).await?;
+        lost.clone_from(&run.lost);
+        if !is_final {
+            return Ok(None);
+        }
+        run.report.lost_names = run.lost_names();
+    }
+    for outcome in outcomes {
         let built = match outcome {
             Outcome::Built(built) => built,
             Outcome::Skipped {
@@ -716,7 +806,7 @@ pub async fn generate(request: &ValidatedRequest, fetch: &dyn Fetch) -> Result<G
     run.report.skipped.sort();
     run.report.resolved.sort();
     run.report.archives.sort();
-    Ok(run.report)
+    Ok(Some(run.report))
 }
 
 /// The closure of the ad hoc roots, and the flag and the text of each root by lowercase
@@ -765,6 +855,16 @@ async fn ad_hoc_closure(
     Ok((closure, requests))
 }
 
+/// The names of a stranger in one text.
+fn first_names<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    let mut names: Vec<String> = names.into_iter().cloned().collect();
+    if let more @ 1.. = names.len().saturating_sub(MAX_NAMES_OF_A_NOTE) {
+        names.truncate(MAX_NAMES_OF_A_NOTE);
+        names.push(format!("and {more} more"));
+    }
+    names.join(", ")
+}
+
 /// The dependencies that the repairs of the run and each `NAMESPACE` give, by lowercase name of the
 /// package. A package that no source has is not one.
 fn undeclared(run: &Run<'_>, cran: &Index, bioc: &Index) -> BTreeMap<String, Vec<Dependency>> {
@@ -798,7 +898,145 @@ fn undeclared(run: &Run<'_>, cran: &Index, bioc: &Index) -> BTreeMap<String, Vec
             });
         }
     }
+    for lost in run.lost.values() {
+        let Some(older) = &lost.older else {
+            continue;
+        };
+        for package in lost.names.keys() {
+            let of_package = undeclared.entry(package.to_ascii_lowercase()).or_default();
+            of_package.push(Dependency {
+                name: lost.name.clone(),
+                constraint: Some(format!("<={}", older.version)),
+            });
+        }
+    }
     undeclared
+}
+
+/// Compare the names that the packages of `outcomes` import with the exports of the newest version of
+/// each dependency of CRAN, and select the older version of each one that lost a name. Returns whether
+/// the run has these versions already.
+async fn hold_back(
+    run: &mut Run<'_>,
+    roots: &BTreeMap<String, (RootFlag, String)>,
+    outcomes: &[Outcome],
+) -> Result<bool> {
+    let built = outcomes.iter().filter_map(|outcome| match outcome {
+        Outcome::Built(built) => Some((built.package.name.to_ascii_lowercase(), &**built)),
+        Outcome::Skipped { .. } => None,
+    });
+    let built: BTreeMap<String, &Built> = built.collect();
+    let mut is_final = true;
+    for (key, needed) in &built {
+        let package = &needed.package;
+        let known = run.lost.get(key);
+        if known.is_none() && package.origin != Origin::Cran {
+            continue;
+        }
+        let newest = known.map_or(&needed.namespace, |lost| &lost.namespace);
+        let mut imported = BTreeSet::new();
+        let mut names = BTreeMap::new();
+        for importer in built.values() {
+            let Some(of_importer) = importer.namespace.imports.get(&package.name) else {
+                continue;
+            };
+            imported.extend(of_importer);
+            let lost = of_importer.iter().filter(|name| newest.lacks(name));
+            let lost: BTreeSet<String> = lost.cloned().collect();
+            if !lost.is_empty() {
+                names.insert(importer.package.name.clone(), lost);
+            }
+        }
+        if names.is_empty() && known.is_none() {
+            continue;
+        }
+        let version = known.map_or(&package.version, |lost| &lost.version);
+        let is_older = Dependency {
+            name: package.name.clone(),
+            constraint: Some(format!("<{version}")),
+        };
+        let all = built.values().map(|built| &built.package);
+        let needs = all.flat_map(crate::resolve::Package::dependencies);
+        let needs = needs.filter(|of| of.name.eq_ignore_ascii_case(&package.name));
+        let needs: Vec<&Dependency> = needs.chain([&is_older]).collect();
+        let is_permitted = |version: &str| {
+            needs
+                .iter()
+                .all(|of| of.is_satisfied_by(version) == Ok(true))
+        };
+        let has_names = |namespace: &Namespace| {
+            namespace.exports_all(names.values().flatten())
+                && !imported.iter().any(|name| namespace.lacks(name))
+        };
+        if let Some(lost) = run.lost.get_mut(key) {
+            // The versions of this round can bring other packages, which import other names.
+            if lost.older.is_some() {
+                let mut own = package.dependencies();
+                let has_own = own.all(|of| {
+                    let of_run = built.get(&of.name.to_ascii_lowercase());
+                    of_run
+                        .is_none_or(|built| of.is_satisfied_by(&built.package.version) == Ok(true))
+                });
+                if names.is_empty()
+                    || !has_own
+                    || !is_permitted(&package.version)
+                    || !has_names(&needed.namespace)
+                {
+                    lost.older = None;
+                    is_final = false;
+                }
+                is_final &= lost.names.keys().eq(names.keys());
+            }
+            lost.names = names;
+            continue;
+        }
+        // A request of the person wins.
+        let older = if roots.contains_key(key) || run.lost.len() >= MAX_LOST {
+            None
+        } else {
+            older_version(run, &package.name, is_permitted, has_names).await?
+        };
+        is_final &= older.is_none();
+        let lost = Lost {
+            name: package.name.clone(),
+            version: package.version.clone(),
+            namespace: needed.namespace.clone(),
+            older,
+            names,
+        };
+        run.lost.insert(key.clone(), lost);
+    }
+    // The closure of this round does not have these dependencies. They stay, because a run looks one time
+    // for an older version.
+    let lost = run.lost.iter_mut();
+    let absent = lost.filter(|(key, _)| !built.contains_key(*key));
+    absent.for_each(|(_, lost)| lost.names.clear());
+    Ok(is_final)
+}
+
+/// The newest version in the CRAN archive that is permitted and has the names.
+async fn older_version(
+    run: &Run<'_>,
+    name: &str,
+    is_permitted: impl Fn(&str) -> bool,
+    has_names: impl Fn(&Namespace) -> bool,
+) -> Result<Option<CranArchive>> {
+    let archives = archives_of(run, name).await?.into_iter();
+    let archives = archives.filter(|archive| is_permitted(&archive.version));
+    for archive in archives.take(MAX_OLDER_VERSIONS) {
+        match read_archive(run, name, &archive.file).await {
+            Ok((package, facts))
+                if package.description.version == archive.version
+                    && has_names(&facts.namespace) =>
+            {
+                return Ok(Some(archive));
+            }
+            // An archive that is too large, or that is no package any more, gives no name.
+            Ok(_) | Err(RecipeError::Source(_) | RecipeError::Parse { .. }) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
 }
 
 /// Read the `NAMESPACE` of each GitHub package that the run did not read before. CRAN and
@@ -823,8 +1061,8 @@ async fn read_imports(run: &mut Run<'_>) -> Result<()> {
         let mut declared: BTreeSet<String> =
             declared.map(|of| of.name.to_ascii_lowercase()).collect();
         declared.insert(key.clone());
-        let text = String::from_utf8_lossy(&bytes);
-        let mut names = imports(&text);
+        let namespace = Namespace::of(&bytes);
+        let mut names: BTreeSet<&String> = namespace.imports.keys().collect();
         names.retain(|name| {
             !is_base_package(name) && !declared.contains(&name.to_ascii_lowercase())
         });
@@ -833,22 +1071,37 @@ async fn read_imports(run: &mut Run<'_>) -> Result<()> {
                 "{file}: it imports from more than {MAX_UNDECLARED_IMPORTS} packages that DESCRIPTION does not declare"
             )));
         }
-        let names = names.into_iter().map(str::to_string).collect();
+        let names = names.into_iter().cloned().collect();
         run.imported.insert(key.clone(), names);
+        run.namespaces.insert(key.clone(), namespace);
     }
     Ok(())
 }
 
-/// Read each CRAN root that the index lacks and that is not locked from the
-/// CRAN archive. A root that the archive also lacks stays unresolved.
-async fn load_archived_roots(run: &mut Run<'_>, cran: &Index, roots: &[Root]) -> Result<()> {
-    for root in roots {
-        if let Root::Cran(name) = root {
-            let key = name.to_ascii_lowercase();
-            let given = cran.contains_key(&key) || run.explicit.contains_key(&key);
-            if !given && !run.is_locked(&key) {
-                archive_root(run, name).await?;
-            }
+/// Read from the CRAN archive the older version of each dependency that lost a name, and each CRAN
+/// root that the index lacks and that is not locked. A root that the archive also lacks stays
+/// unresolved.
+async fn load_archived(run: &mut Run<'_>, cran: &Index, roots: &[Root]) -> Result<()> {
+    let older = run.lost.values();
+    let older = older.filter_map(|lost| Some((lost.name.clone(), Some(lost.older.clone()?.file))));
+    let mut wanted: Vec<(String, Option<String>)> = older.collect();
+    wanted.extend(roots.iter().filter_map(|root| match root {
+        Root::Cran(name) if !cran.contains_key(&name.to_ascii_lowercase()) => {
+            Some((name.clone(), None))
+        }
+        Root::Cran(_) | Root::Bioc(_) | Root::Explicit(_) => None,
+    }));
+    for (name, mut file) in wanted {
+        let key = name.to_ascii_lowercase();
+        if run.explicit.contains_key(&key) || run.is_locked(&key) {
+            continue;
+        }
+        if file.is_none() {
+            let newest = archives_of(run, &name).await?.into_iter().next();
+            file = newest.map(|archive| archive.file);
+        }
+        if let Some(file) = file {
+            take_archive(run, &name, &file).await?;
         }
     }
     Ok(())
@@ -1150,6 +1403,7 @@ async fn generate_package(
         description,
         unpacked,
         archive,
+        namespace,
     } = package_facts(run, known, &package).await?;
     if files_in_field(&description.license).len() > MAX_LICENSE_FILES {
         return Err(RecipeError::source(format!(
@@ -1286,7 +1540,10 @@ async fn generate_package(
         let mut declared = package.depends.iter().chain(&package.imports);
         declared.any(|of| of.name.eq_ignore_ascii_case(name))
     };
-    let undeclared = package.undeclared.iter().map(|of| of.name.as_str());
+    let undeclared = package.undeclared.iter();
+    // One with a constraint is the bound of a dependency that lost a name.
+    let undeclared = undeclared.filter(|of| of.constraint.is_none());
+    let undeclared = undeclared.map(|of| of.name.as_str());
     let undeclared = undeclared.filter(|name| !is_declared(name));
     repairs.extend(undeclared.map(|name| Change::Package(self::conda_name(name))));
     let has_source = |name: &&String| {
@@ -1295,15 +1552,11 @@ async fn generate_package(
     };
     let imported = run.imported.get(&package.name.to_ascii_lowercase());
     let unknown = imported.into_iter().flatten().filter(|of| !has_source(of));
-    let mut unknown: Vec<String> = unknown.cloned().collect();
+    let unknown: Vec<&String> = unknown.collect();
     if !unknown.is_empty() {
-        if let more @ 1.. = unknown.len().saturating_sub(MAX_NAMES_OF_A_NOTE) {
-            unknown.truncate(MAX_NAMES_OF_A_NOTE);
-            unknown.push(format!("and {more} more"));
-        }
         notes.push(format!(
             "its NAMESPACE imports from packages that no source has: {}",
-            unknown.join(", ")
+            first_names(unknown)
         ));
     }
     // A library that the recipe has already changes nothing, thus it is no repair.
@@ -1359,6 +1612,7 @@ async fn generate_package(
         repairs: repairs.collect(),
         from_published,
         license,
+        namespace,
         conda_name,
         version: package.version.clone(),
         package,
@@ -1575,6 +1829,7 @@ async fn package_facts(
                 description: explicit.description,
                 unpacked: None,
                 archive: None,
+                namespace: run.namespaces.get(&key).cloned().unwrap_or_default(),
             })
         }
         Origin::CranArchive { .. } => {
@@ -1592,6 +1847,7 @@ async fn package_facts(
                 description: explicit.description.clone(),
                 unpacked: Some(facts.unpacked),
                 archive: Some(Arc::clone(&facts.archive)),
+                namespace: facts.namespace.clone(),
             })
         }
         Origin::Cran | Origin::Bioc(_) => {
@@ -1656,6 +1912,7 @@ async fn package_facts(
                 description,
                 unpacked: Some(facts.unpacked),
                 archive: Some(Arc::new(tarball)),
+                namespace: facts.namespace,
             })
         }
     }
@@ -1981,27 +2238,34 @@ async fn read_explicit(fetch: &dyn Fetch, origin: Origin, label: &str) -> Result
     })
 }
 
-/// Resolve a root that the CRAN index lacks to the newest archive of
-/// `https://cran.r-project.org/src/contrib/Archive/<name>/`, when the archive
-/// has such a package.
-async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<()> {
-    let base = format!("{CRAN_URL}/src/contrib/Archive/{name}/");
-    let listing_url = url(base.clone());
-    let listing = match run.fetch.get(&listing_url, MAX_DOCUMENT_BYTES).await {
-        Ok(listing) => String::from_utf8_lossy(&listing).to_string(),
-        Err(FetchError::NotFound) => return Ok(()),
-        Err(err) => return Err(map_fetch_error(&base, err)),
-    };
-    let Some(file) = newest_archive(&listing, name) else {
-        return Ok(());
-    };
-    let url = url(format!("{base}{file}"));
+/// The files `name_<version>.tar.gz` of `https://cran.r-project.org/src/contrib/Archive/<name>/`, the
+/// newest one first.
+async fn archives_of(run: &Run<'_>, name: &str) -> Result<Vec<CranArchive>> {
+    let base = archive_folder(name);
+    match run.fetch.get(&url(base.clone()), MAX_DOCUMENT_BYTES).await {
+        Ok(listing) => Ok(archives_in(&String::from_utf8_lossy(&listing), name)),
+        Err(FetchError::NotFound) => Ok(Vec::new()),
+        Err(err) => Err(map_fetch_error(&base, err)),
+    }
+}
+
+fn archive_folder(name: &str) -> String {
+    format!("{CRAN_URL}/src/contrib/Archive/{name}/")
+}
+
+/// Download and scan one file of `archives_of`.
+async fn read_archive(
+    run: &Run<'_>,
+    name: &str,
+    file: &str,
+) -> Result<(ExplicitPackage, ArchiveFacts)> {
+    let url = url(format!("{}{file}", archive_folder(name)));
     let tarball = temp_path(run, &format!("archive-{file}"))?;
     run.fetch
         .download(&url, MAX_TARBALL_BYTES, &tarball)
         .await
         .map_err(|err| map_fetch_error(url.as_str(), err))?;
-    let facts = scan(&tarball, url.as_str(), &file)?;
+    let facts = scan(&tarball, url.as_str(), file)?;
     let file_label = format!("Archive/{name}/{file}/DESCRIPTION");
     let description = Description::parse(
         &text_to_string(&facts.description, &file_label)?,
@@ -2013,42 +2277,53 @@ async fn archive_root(run: &mut Run<'_>, name: &str) -> Result<()> {
             description.name
         )));
     }
-    let key = description.name.to_ascii_lowercase();
-    run.archive_facts.insert(
-        key.clone(),
-        ArchiveFacts {
-            sha256: facts.sha256,
-            has_src: facts.has_src,
-            libraries: facts.libraries,
-            unpacked: facts.unpacked,
-            archive: Arc::new(tarball),
+    let package = ExplicitPackage {
+        origin: Origin::CranArchive {
+            file: file.to_string(),
         },
-    );
-    run.explicit.insert(
-        key,
-        ExplicitPackage {
-            origin: Origin::CranArchive { file },
-            has_src: facts.has_src,
-            description,
-        },
-    );
+        has_src: facts.has_src,
+        description,
+    };
+    let facts = ArchiveFacts {
+        sha256: facts.sha256,
+        has_src: facts.has_src,
+        libraries: facts.libraries,
+        unpacked: facts.unpacked,
+        archive: Arc::new(tarball),
+        namespace: facts.namespace,
+    };
+    Ok((package, facts))
+}
+
+/// Make one archive of CRAN the source of its package.
+async fn take_archive(run: &mut Run<'_>, name: &str, file: &str) -> Result<()> {
+    let (package, facts) = read_archive(run, name, file).await?;
+    let key = package.description.name.to_ascii_lowercase();
+    run.archive_facts.insert(key.clone(), facts);
+    run.explicit.insert(key, package);
     Ok(())
 }
 
-/// The newest `name_<version>.tar.gz` of the HTML listing of a CRAN archive
-/// directory.
-pub fn newest_archive(listing: &str, name: &str) -> Option<String> {
-    let mut versions: Vec<(r_description::Version, String)> = Vec::new();
+/// The archives in the HTML listing of a CRAN archive directory, the newest one first.
+fn archives_in(listing: &str, name: &str) -> Vec<CranArchive> {
+    let mut archives: Vec<(r_description::Version, CranArchive)> = Vec::new();
     for (start, _) in listing.match_indices(&format!("href=\"{name}_")) {
         let rest = &listing[start + "href=\"".len()..];
-        let end = rest.find('"')?;
+        let Some(end) = rest.find('"') else {
+            break;
+        };
         let file = &rest[..end];
+        let text = file[name.len() + 1..].trim_end_matches(".tar.gz");
         if let Some((_, version)) = parse_archive_name(file) {
-            versions.push((version, file.to_string()));
+            let archive = CranArchive {
+                file: file.to_string(),
+                version: conda_version(text),
+            };
+            archives.push((version, archive));
         }
     }
-    versions.sort_by(|(a, _), (b, _)| a.cmp(b));
-    versions.pop().map(|(_, file)| file)
+    archives.sort_by(|(a, _), (b, _)| b.cmp(a));
+    archives.into_iter().map(|(_, archive)| archive).collect()
 }
 
 /// Resolve the closure. When a dependency is in no index and no source, the
@@ -2061,7 +2336,7 @@ async fn resolve_with_remotes(
     constraints: Constraints,
 ) -> Result<crate::resolve::Closure> {
     if constraints == Constraints::OfLocked {
-        load_archived_roots(run, cran, roots).await?;
+        load_archived(run, cran, roots).await?;
     }
     loop {
         if constraints == Constraints::OfLocked {
