@@ -187,7 +187,7 @@ The source cache of a build SHALL also try the `Archive/` URL of a Bioconductor 
 
 #### Scenario: A new version needs a package that no source has
 - **WHEN** the newest version of a locked package needs a package that no source has, and the closure does not resolve with another locked package
-- **THEN** the locked package keeps its version, and the run fails only when a package needs its newest version
+- **THEN** the locked package keeps its version, and the run fails only when a package that has no other version disagrees with it
 
 #### Scenario: A locked root does not need the CRAN archive
 - **WHEN** `generate --cran old --lock r-lock.json` runs, `old` has a row, and CRAN archived `old`

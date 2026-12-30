@@ -6,7 +6,7 @@ Defines `inflexa-r-recipes`, the library and command that turn CRAN, Bioconducto
 ## Requirements
 
 ### Requirement: The generator reads the upstream indexes and the pinned descriptions
-`inflexa-r-recipes lock`, and `generate` with ad hoc roots, SHALL read CRAN `PACKAGES` and the Bioconductor `PACKAGES` files of `bioc`, `data/annotation`, and `data/experiment` for the version that `bioconductor` in `r-sources.toml` names (for ad hoc roots, the version of the lock, or `3.24` without a lock), parse each record in Debian control format with a format library, and read the `DESCRIPTION` of each `[[github]]` and `[[git]]` source at its pinned `commit` (of `subdir` when the entry sets it). Each read SHALL be bounded in size, also the output of a git command, and a `DESCRIPTION` over 4 MiB SHALL fail the run at the limit with exit code `2` on each path. The generator SHALL read no file of a source tree other than `DESCRIPTION`, the `NAMESPACE` of a GitHub package and the license files of a package in a run for a user, the files that a published patch or the patch of an override names, and, in a source archive, the C and C++ files below `src`, of which it reads the names in `#include` in the first 4 MiB of each file. Of the rest of the tree it asks only for the paths, and whether the package directory has a `src` entry. The scan of a source archive SHALL read each gzip member, SHALL find `DESCRIPTION` (a regular file only) and `src` by the components of each path, SHALL refuse a PAX or GNU long-name record over 4 MiB and each sparse entry before `tar` reads them into memory, and SHALL stop at 8 GiB unpacked, the limit of an unpacked package. A source archive that a patch changes SHALL unpack to at most 1 GiB, because an install has this tree in memory. A source archive over 1 GiB before the unpack SHALL stop at that limit. The error SHALL name the limit that stopped the run. The generator SHALL remove the archive, the published archive, and the unpacked source of a patch check when the package is done, thus at most 4 packages have files on disk at one time, and an archive of the CRAN `Archive/` stays until the run ends. The first failure of a package SHALL stop the run: no other archive starts to download after it. An `MD5sum` of an index record SHALL be 32 hex digits. The archive of an index package SHALL have the name, the version, the `MD5sum`, and the `Depends`, `Imports`, and `LinkingTo` of its record, because the closure takes the dependencies from the record: a difference SHALL fail the run. A `git` command SHALL stop a transfer that stays under 1000 bytes a second for 60 seconds, and SHALL stop after 60 seconds in all. An error message SHALL show each character of upstream text that is not a letter, a digit, ASCII punctuation, or a space as its escape, so that upstream text cannot start a line of the log. `rattler-build` renders each string of the recipe as a template on the build host. Thus a `DESCRIPTION` field that holds `{{`, `{%`, or `{#` SHALL fail the parse, except `Title` and `Description`: in these two fields, which are text for a person, the generator SHALL put a space between the two characters of each delimiter, so that no delimiter stays. The token of `GITHUB_TOKEN` SHALL go to `https://api.github.com` only.
+`inflexa-r-recipes lock`, and `generate` with ad hoc roots, SHALL read CRAN `PACKAGES` and the Bioconductor `PACKAGES` files of `bioc`, `data/annotation`, and `data/experiment` for the version that `bioconductor` in `r-sources.toml` names (for ad hoc roots, the version of the lock, or `3.24` without a lock), parse each record in Debian control format with a format library, and read the `DESCRIPTION` of each `[[github]]` and `[[git]]` source at its pinned `commit` (of `subdir` when the entry sets it). Each read SHALL be bounded in size, also the output of a git command, and a `DESCRIPTION` over 4 MiB SHALL fail the run at the limit with exit code `2` on each path. The generator SHALL read no file of a source tree other than `DESCRIPTION`, the `NAMESPACE` of a GitHub package and the license files of a package in a run for a user, the files that a published patch or the patch of an override names, and, in a source archive, its `NAMESPACE` and the C and C++ files below `src`, of which it reads the names in `#include` in the first 4 MiB of each file. Of the rest of the tree it asks only for the paths, and whether the package directory has a `src` entry. The scan of a source archive SHALL read each gzip member, SHALL find `DESCRIPTION` (a regular file only) and `src` by the components of each path, SHALL refuse a PAX or GNU long-name record over 4 MiB and each sparse entry before `tar` reads them into memory, and SHALL stop at 8 GiB unpacked, the limit of an unpacked package. A source archive that a patch changes SHALL unpack to at most 1 GiB, because an install has this tree in memory. A source archive over 1 GiB before the unpack SHALL stop at that limit. The error SHALL name the limit that stopped the run. The generator SHALL remove the archive, the published archive, and the unpacked source of a patch check when the package is done, thus at most 4 packages have files on disk at one time, and an archive of the CRAN `Archive/` stays until the run ends. The first failure of a package SHALL stop the run: no other archive starts to download after it. An `MD5sum` of an index record SHALL be 32 hex digits. The archive of an index package SHALL have the name, the version, the `MD5sum`, and the `Depends`, `Imports`, and `LinkingTo` of its record, because the closure takes the dependencies from the record: a difference SHALL fail the run. A `git` command SHALL stop a transfer that stays under 1000 bytes a second for 60 seconds, and SHALL stop after 60 seconds in all. An error message SHALL show each character of upstream text that is not a letter, a digit, ASCII punctuation, or a space as its escape, so that upstream text cannot start a line of the log. `rattler-build` renders each string of the recipe as a template on the build host. Thus a `DESCRIPTION` field that holds `{{`, `{%`, or `{#` SHALL fail the parse, except `Title` and `Description`: in these two fields, which are text for a person, the generator SHALL put a space between the two characters of each delimiter, so that no delimiter stays. The token of `GITHUB_TOKEN` SHALL go to `https://api.github.com` only.
 
 #### Scenario: The indexes and the pinned sources load
 - **WHEN** `inflexa-r-recipes lock` runs with no `r-lock.json`
@@ -486,7 +486,7 @@ For each other recipe, the generator SHALL write no `files` rule. The rule that 
 - **THEN** the recipe has no `files` rule
 
 ### Requirement: The report of generate as JSON
-`inflexa-r-recipes generate --json` SHALL print the report as one JSON document on stdout. `packages` SHALL have each package of the closure, with its conda `name`, its `version`, its `kind` (`noarch` or `arch` for a recipe, `locked` for a package that keeps its row of `--lock`, `skipped` for a package of `--channel`), and `root`: the flag of the command line that names it (`cran`, `bioc`, or `github`), or null. It SHALL have `request`: the text of the argument of that flag, unchanged, or null when `root` is null. A package with a recipe SHALL also have `requirements`, with the `host` and the `run` requirements of the recipe, where a call of `pin_compatible` is the bare name of its package and a call of `compiler` is absent, `unmapped`, the rules of its `SystemRequirements` with no counterpart, `repairs`, the values of `--repair` that it took and each package that its `NAMESPACE` adds, in the same form, and `from_published`, the files of the recipe directory that the published script names and the patches. The document SHALL have `libraries`: for each rule of the table with a library, the headers, the names of `-l`, and the modules of `pkg-config` that its packages have. A header that only another package has SHALL not be there, also when an include of it shows that a source needs the library. The document SHALL have `known`, the conda name of each R package of the indexes that the run read and of `--lock`, and `reasons`, why each rule of an `unmapped` has no package. A package with a recipe SHALL also have `libraries`, the rules whose packages its recipe has in `host`. It SHALL have `unpacked`, the bytes of its unpacked source archive, or null when the source is a git tree. Without `--json`, stdout SHALL not change.
+`inflexa-r-recipes generate --json` SHALL print the report as one JSON document on stdout. `packages` SHALL have each package of the closure, with its conda `name`, its `version`, its `kind` (`noarch` or `arch` for a recipe, `locked` for a package that keeps its row of `--lock`, `skipped` for a package of `--channel`), and `root`: the flag of the command line that names it (`cran`, `bioc`, or `github`), or null. It SHALL have `request`: the text of the argument of that flag, unchanged, or null when `root` is null. A package with a recipe SHALL also have `requirements`, with the `host` and the `run` requirements of the recipe, where a call of `pin_compatible` is the bare name of its package and a call of `compiler` is absent, `unmapped`, the rules of its `SystemRequirements` with no counterpart, `repairs`, the values of `--repair` that it took and each package that its `NAMESPACE` adds, in the same form, and `from_published`, the files of the recipe directory that the published script names and the patches. The document SHALL have `libraries`: for each rule of the table with a library, the headers, the names of `-l`, and the modules of `pkg-config` that its packages have. A header that only another package has SHALL not be there, also when an include of it shows that a source needs the library. The document SHALL have `known`, the conda name of each R package of the indexes that the run read and of `--lock`, and `reasons`, why each rule of an `unmapped` has no package. It SHALL have `lost_names`: for each package and each of its dependencies whose newest version lost a name, the `package`, the `dependency`, `newest`, `older`, the version that the run takes in its place or null, and `names`. `plan` makes the text from it, thus `report` SHALL not have this text. A package with a recipe SHALL also have `libraries`, the rules whose packages its recipe has in `host`. It SHALL have `unpacked`, the bytes of its unpacked source archive, or null when the source is a git tree. Without `--json`, stdout SHALL not change.
 
 #### Scenario: A GitHub root has the name of its DESCRIPTION
 - **WHEN** a run gets `--github owner/Repo@<commit>` and `--json`
@@ -677,7 +677,7 @@ Each script that the generator writes SHALL install the package with `R CMD INST
 ### Requirement: The NAMESPACE of a GitHub package gives its undeclared imports
 In a run for a user, the generator SHALL read the `NAMESPACE` of each package that comes from GitHub, one time, at the commit of the package, and in its subfolder. This is a package of `--github` or of `Remotes:`, and not a package of the lock. The package SHALL need each package that `import`, `importFrom`, `importClassFrom`, `importClassesFrom`, or `importMethodsFrom` names there and that `Depends` and `Imports` do not name, in `host` and `run`, with no version. A package of `LinkingTo` or `Suggests` is not declared for this rule. The lock, an explicit source, CRAN, or Bioconductor SHALL give the package, in this order, thus a locked package keeps its version. A package that only the lock has is a package of the lock for this rule also when the run moves other locked packages.
 
-The generator SHALL read the text of the file and SHALL evaluate no part of it. An import below `if` SHALL add nothing, because only R knows the condition. A file that is absent SHALL add nothing. A file that has a text other than the directives that R knows, an unclosed string, a bracket without its partner, or more than 50 brackets or blocks in one another SHALL add nothing, also not the imports that the reader can see in it. A file over 4 MiB, or one that imports from more than 100 packages that `Depends` and `Imports` do not name, SHALL stop the run with exit code `2`, because the run keeps each name. A failure of the network SHALL stop the run with exit code `4`. Each of these errors SHALL name the file.
+The generator SHALL read the text of the file and SHALL evaluate no part of it. An import below `if` SHALL add nothing, because only R knows the condition. A file that is absent SHALL add nothing. A file that has a text other than the directives that R knows, an unclosed string, a bracket without its partner, more than 50 brackets, blocks, or branches in one another, or more than 10000 arguments SHALL add nothing, also not the imports that the reader can see in it. A file over 4 MiB, or one that imports from more than 100 packages that `Depends` and `Imports` do not name, SHALL stop the run with exit code `2`, because the run keeps each name. A failure of the network SHALL stop the run with exit code `4`. Each of these errors SHALL name the file.
 
 The report SHALL name each added package as the repair `<package>=package:<name>`. A name that no source has SHALL add nothing and SHALL not stop the run. A note SHALL give at most 5 such names of one package and the count of the others. A name of more than 100 bytes is no name of a package. A run for the catalog and `lock` SHALL not read the file, because the gate builds each package of the catalog.
 
@@ -727,3 +727,79 @@ The generator SHALL fail with exit code `2` when the `License` field of a packag
 #### Scenario: A License field names many files
 - **WHEN** `License` of a `--github` package names 11 files
 - **THEN** the run fails with exit code `2`, and a field with 10 files passes this check
+
+### Requirement: A dependency that lost a function gets an older version
+In a run for a user, the generator SHALL compare the names of `importFrom` in the `NAMESPACE` of each package that gets a recipe with the exports of the newest version of each dependency of CRAN that gets a recipe. A name is lost when an import that is not below `if` takes it, and the newest version of the dependency certainly does not export it. This is certain only when the `NAMESPACE` of the dependency has each of these properties:
+
+- The generator can read it: it is UTF-8 text of at most 4 MiB, with the directives that R knows and at most 10000 arguments.
+- It has no pattern, no argument that is not a plain name, and no name of more than 100 bytes.
+- The name is in no `export`, `exportMethods`, `exportClass`, or `exportClasses`, also not below `if`.
+
+The generator SHALL then take the newest file of the CRAN archive that has each of these properties:
+
+- Its version is older than the newest version, and its `DESCRIPTION` has the same version as the name of the file.
+- It has each lost name in an `export` or an `exportMethods` that is not below `if`.
+- It can export each other name that the packages of the run import from it.
+- It satisfies each constraint of the packages that get a recipe.
+
+The generator SHALL read at most 10 files for one dependency, and SHALL look for an older version of at most 10 dependencies in one run, one time for each. A file that is no R package, or that is over a limit, SHALL give no version. A failure of the network SHALL stop the run with exit code `4`.
+
+The recipe of each package that imports a lost name SHALL require at most the older version of the dependency. An older version can change the packages of the run. Thus the generator SHALL compare the names again with the packages that the older versions give. It SHALL go back to the newest version when no package imports a lost name any more, when the older version does not have a name, or when the older version and the packages of the run do not agree. When a run with an older version fails, but not with the network or the disk, the generator SHALL run again without an older version.
+
+Without an older version, the generator SHALL keep the newest one, and SHALL also keep it when `--cran` names the dependency. In each case the report SHALL have the package, the dependency, its newest version, the older version if the run has one, and the lost names, at most 5 and the count of the others. A dependency of Bioconductor or of GitHub, and one that keeps its row of the lock, SHALL keep its version. A run for the catalog SHALL take no older version.
+
+#### Scenario: The newest version of a dependency lost a function
+- **WHEN** a package has `importFrom(rvest, "%>%")`, `rvest` 1.1.0 does not export `%>%`, and 1.0.5 in the CRAN archive exports it
+- **THEN** the run writes the recipe of `rvest` 1.0.5, the package has `r-rvest <=1.0.5` in `host` and `run`, and the report says that the package imports `%>%`, that `r-rvest` 1.1.0 does not export it, and that the install takes 1.0.5
+
+#### Scenario: It is not certain that a name is absent
+- **WHEN** the newest version has `exportPattern`, exports the name below `if`, has more than 10000 arguments, or has a `NAMESPACE` that the generator cannot read
+- **THEN** the run takes the newest version, reads no file of the CRAN archive, and the report has no text about it
+
+#### Scenario: No older version has the name
+- **WHEN** no older version certainly exports the lost name, the older version lacks another name that a package imports from it, or a constraint of the closure excludes it
+- **THEN** the run takes the newest version, and the report names the lost name
+
+#### Scenario: A damaged archive is no older version
+- **WHEN** a file of the CRAN archive is no archive, or its `DESCRIPTION` has another version than its name
+- **THEN** the run takes the next older version that has the name
+
+#### Scenario: The older version cannot be in the run
+- **WHEN** the older version needs a package that no source has, or a version of a package that a locked package does not permit
+- **THEN** the run succeeds with the newest version, and the report names the lost name
+
+#### Scenario: An older version changes the packages of the run
+- **WHEN** the older version of `dep` needs `helper`, which the newest one does not need, and `helper` imports a name that the newest version of `bee` lost
+- **THEN** the run takes an older version of `bee` only when it has the names for each package of the run, also for `helper`, and the recipe of each one of these packages has the bound
+
+#### Scenario: A person requests the dependency that lost a function
+- **WHEN** a run gets the package and `--cran dep`, and `dep` lost a name that the package imports
+- **THEN** the run takes the newest version of `dep`, and the report names the lost name
+
+#### Scenario: The lock has the dependency that lost a function
+- **WHEN** `--lock` has the dependency
+- **THEN** the dependency keeps its row, and the report has no text about it
+
+#### Scenario: A dependency that lost a function left the lock
+- **WHEN** `--lock` has version 1.0 of the dependency, the package needs at least 1.1, 1.5 exports the lost name, and the newest version 2.0 does not
+- **THEN** the run writes the recipe of 1.5, and `moved` says that the dependency goes from 1.0 to 1.5
+
+#### Scenario: A dependency of Bioconductor lost a function
+- **WHEN** a package imports a name that its dependency of Bioconductor does not export, and the CRAN archive has a package with the name of the dependency
+- **THEN** the dependency keeps its version, and the run reads no file of the CRAN archive
+
+#### Scenario: The catalog has a dependency that lost a function
+- **WHEN** a run for the catalog has a package that imports a lost name
+- **THEN** the run writes the recipes of the lock
+
+#### Scenario: The search for an older version ends
+- **WHEN** the CRAN archive has 13 older versions, and only the oldest three export the lost name
+- **THEN** the run reads the 10 newest ones, and takes the newest version of CRAN
+
+#### Scenario: Many dependencies lost a function
+- **WHEN** a package imports a lost name from each of 11 dependencies, and an older version of each one has the name
+- **THEN** the run takes the older version of 10 of them, and the report names the lost name of each one
+
+#### Scenario: CRAN does not answer for an older version
+- **WHEN** the listing or a file of the CRAN archive fails with HTTP 500
+- **THEN** the run stops with exit code `4`
