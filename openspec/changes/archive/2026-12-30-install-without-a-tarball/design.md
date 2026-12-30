@@ -13,7 +13,7 @@ One command for each script that the generator writes. An install and the catalo
 | Id | Rule | Enforced by | Test |
 | --- | --- | --- | --- |
 | C1 | Each script that the generator writes has `R CMD INSTALL .`, with no `--build`. | `BUILD_SCRIPT` (`builder.rs`) | `a_github_root_with_a_subdir_enters_it`, `the_seedmatchr_case_builds_v8_from_the_static_archive`, `another_source_tree_gives_only_the_requirements` |
-| C2 | A package that the channel has is not built again. | `generate_package` (`generate.rs`), `is_published` (`dag_plan.rs`) | `the_channel_skips_the_packages_it_has`, `build_order_goes_through_a_noarch_recipe_that_the_target_does_not_build`, no change |
+| C2 | A package that the channel has is not built again. | `generate_package` (`generate.rs`), `is_published` (`dag_plan.rs`) | `the_channel_skips_the_packages_it_has`, `a_correction_builds_only_its_package_beside_the_published_one`, `the_command_compares_the_build_number_of_a_recipe_with_the_channel`, no change |
 | C3 | A package that such a script builds has the same files, without `SHA256`. | R | the comparison below |
 | C4 | A script of a published recipe stays as it is. | `published.rs` | `a_repair_takes_the_script_of_the_generator`, `a_published_script_brings_its_files_and_its_rpaths` |
 
