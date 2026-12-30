@@ -63,9 +63,17 @@ fn is_started(program: &Path) -> bool {
 
 /// The packages of a file, or of each file below a folder.
 fn of_path(files: &BTreeMap<PathBuf, Packages>, path: &Path) -> Packages {
-    let below = files.range(path.to_path_buf()..);
-    let below = below.take_while(|(file, _)| file.starts_with(path));
+    let below = below(files, path);
     below.flat_map(|(_, packages)| packages.clone()).collect()
+}
+
+/// `path` and each file below it, with the packages of each one.
+fn below<'a>(
+    files: &'a BTreeMap<PathBuf, Packages>,
+    path: &'a Path,
+) -> impl Iterator<Item = (&'a PathBuf, &'a Packages)> {
+    let from_path = files.range(path.to_path_buf()..);
+    from_path.take_while(move |(file, _)| file.starts_with(path))
 }
 
 /// The packages of a module and of each module below it, because Python loads the parents first.
@@ -187,6 +195,23 @@ impl Table {
     pub(super) fn with_name(&self, name: &str) -> Packages {
         let packages = self.names.get(&normalized(name));
         packages.cloned().unwrap_or_default()
+    }
+
+    pub(super) fn files_below<'a>(
+        &'a self,
+        folder: &'a Path,
+    ) -> impl Iterator<Item = (&'a PathBuf, &'a Packages)> {
+        below(&self.files, folder)
+    }
+
+    pub(super) fn namespaces_of(&self, package: &str) -> Vec<String> {
+        let owners = self.owners.iter();
+        owners
+            .filter(|((category, _), packages)| {
+                *category == CheckCategory::R && packages.contains(package)
+            })
+            .map(|((_, namespace), _)| namespace.clone())
+            .collect()
     }
 
     /// Whether the package has a target that the check loads. Ask before the code of a package runs.

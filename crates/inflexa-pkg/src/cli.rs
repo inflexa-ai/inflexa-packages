@@ -140,7 +140,9 @@ pub struct InstallPlanArgs {
 
     /// Change the recipe of an R package that this install builds (repeatable):
     /// `r-<name>=library:<library>`, `r-<name>=package:r-<name>`, or `r-<name>=script`. The result of a
-    /// failed `build` has the possible ones, and the project keeps the ones of a successful install
+    /// failed `build` has the possible ones, and the project keeps the ones of a successful install.
+    /// `r-<name>=data:<R code>` runs the code at the end of the build with the network, and the files that
+    /// it writes below `~` become a part of the package
     #[arg(long = "repair")]
     pub repairs: Vec<Repair>,
 

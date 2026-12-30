@@ -1999,6 +1999,7 @@ async fn the_json_report_has_each_package_of_the_closure() {
                 "from_published": [],
                 "libraries": [],
                 "license": { "stated": "MIT", "files": [] },
+                "source": "https://cran.r-project.org/src/contrib/helper_1.0-2.tar.gz",
                 "unpacked": 2048,
             },
             {
@@ -2013,6 +2014,7 @@ async fn the_json_report_has_each_package_of_the_closure() {
                 "from_published": [],
                 "libraries": [],
                 "license": { "stated": "MIT", "files": [] },
+                "source": format!("https://github.com/me/Repo@{COMMIT}"),
                 "unpacked": null,
             },
             { "name": "r-root", "version": "1.0_1", "kind": "locked", "root": "cran", "request": "Root" },

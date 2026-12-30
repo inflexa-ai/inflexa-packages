@@ -79,7 +79,8 @@ pub struct GenerateArgs {
     pub github: Vec<String>,
 
     /// A change of the recipe of one package (repeatable): `r-<name>=library:<library>`,
-    /// `r-<name>=package:r-<name>`, or `r-<name>=script`. One with no effect is a line of the report
+    /// `r-<name>=package:r-<name>`, `r-<name>=script`, or `r-<name>=data:<R code>`. One with no effect
+    /// is a line of the report
     #[arg(long = "repair", conflicts_with = "sources")]
     pub repairs: Vec<Repair>,
 

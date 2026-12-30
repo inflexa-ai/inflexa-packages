@@ -318,10 +318,10 @@ struct CommandResult {
     stderr: CapturedStream,
 }
 
-struct WorkerScratch {
-    _root: TempDir,
-    cwd: PathBuf,
-    home: PathBuf,
+pub(crate) struct WorkerScratch {
+    root: TempDir,
+    pub(crate) cwd: PathBuf,
+    pub(crate) home: PathBuf,
     tmp: PathBuf,
     mpl: PathBuf,
     numba: PathBuf,
@@ -330,7 +330,12 @@ struct WorkerScratch {
 
 impl WorkerScratch {
     fn new() -> std::result::Result<Self, String> {
-        let root = TempDir::new().map_err(|err| format!("failed to create scratch dir: {err}"))?;
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub(crate) fn new_in(folder: &Path) -> std::result::Result<Self, String> {
+        let root = TempDir::new_in(folder)
+            .map_err(|err| format!("failed to create scratch dir: {err}"))?;
         let cwd = root.path().join("cwd");
         let home = root.path().join("home");
         let tmp = root.path().join("tmp");
@@ -342,7 +347,7 @@ impl WorkerScratch {
                 .map_err(|err| format!("failed to create scratch subdir: {err}"))?;
         }
         Ok(Self {
-            _root: root,
+            root,
             cwd,
             home,
             tmp,
@@ -1357,6 +1362,46 @@ fn discover_r_namespaces(roots: Roots<'_>) -> (Vec<String>, Vec<CheckFailure>) {
     (packages.into_iter().collect(), failures)
 }
 
+/// Start a script with R of `prefix`, and with nothing from the environment of this process.
+fn r_command(prefix: &Path, path_env: &OsStr, script: &Path, scratch: &WorkerScratch) -> Command {
+    let mut cmd = Command::new(prefix.join("bin/Rscript"));
+    cmd.arg("--vanilla")
+        .arg(script)
+        .current_dir(&scratch.cwd)
+        .env_clear()
+        .env("PATH", path_env)
+        .env("HOME", &scratch.home)
+        .env("TMPDIR", &scratch.tmp)
+        .env("LC_ALL", "C")
+        .env("R_MAX_NUM_DLLS", "1000")
+        .env("R_LIBS_SITE", prefix.join("lib/R/library"))
+        // A path that does not exist, so `${R_HOME}/etc/Renviron` never falls back to a host user
+        // library (`~/R/...`).
+        .env("R_LIBS_USER", scratch.home.join("no-user-r-lib"))
+        .env("RGL_USE_NULL", "TRUE");
+    #[cfg(target_arch = "aarch64")]
+    cmd.env("NUMBA_CPU_NAME", "generic");
+    cmd
+}
+
+/// Run a script with R of `prefix`. The error has the output of a script that fails.
+pub(crate) async fn run_r(
+    prefix: &Path,
+    script: &str,
+    scratch: &WorkerScratch,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let path_env = production_path(&[prefix.to_path_buf()]).map_err(|err| err.to_string())?;
+    let file = scratch.root.path().join("script.R");
+    fs::write(&file, script).map_err(|err| format!("failed to write the script: {err}"))?;
+    let cmd = r_command(prefix, &path_env, &file, scratch);
+    match run_command_bounded(cmd, None, timeout, false).await {
+        Ok(res) if res.status.success() => Ok(()),
+        Ok(res) => Err(format_process_failure(&res)),
+        Err(err) => Err(err.into_detail()),
+    }
+}
+
 async fn check_r_namespaces(
     roots: Roots<'_>,
     namespaces: &[String],
@@ -1427,13 +1472,10 @@ async fn check_r_namespaces(
         )?;
     }
 
-    let r_lib_site = prefix.join("lib/R/library");
     let load = |batch_idx: usize, batch_pkgs: Vec<String>| {
         let permit = Arc::clone(&semaphore);
-        let rscript_bin = rscript_bin.clone();
         let r_script_path = r_script_path.clone();
         let prefix_owned = prefix.to_path_buf();
-        let r_lib_site = r_lib_site.clone();
         let path_env = path_env.to_os_string();
 
         async move {
@@ -1455,26 +1497,7 @@ async fn check_r_namespaces(
                 stdin_payload.push('\n');
             }
 
-            // Point R_LIBS_USER at a nonexistent path so `${R_HOME}/etc/Renviron` never falls back
-            // to a host user library (`~/R/...`).
-            let nonexistent_r_user_lib = scratch.home.join("no-user-r-lib");
-
-            let mut cmd = Command::new(&rscript_bin);
-            cmd.arg("--vanilla")
-                .arg(&r_script_path)
-                .current_dir(&scratch.cwd)
-                .env_clear()
-                .env("PATH", &path_env)
-                .env("HOME", &scratch.home)
-                .env("TMPDIR", &scratch.tmp)
-                .env("LC_ALL", "C")
-                .env("R_MAX_NUM_DLLS", "1000")
-                .env("R_LIBS_SITE", &r_lib_site)
-                .env("R_LIBS_USER", &nonexistent_r_user_lib)
-                .env("RGL_USE_NULL", "TRUE");
-            #[cfg(target_arch = "aarch64")]
-            cmd.env("NUMBA_CPU_NAME", "generic");
-
+            let cmd = r_command(&prefix_owned, &path_env, &r_script_path, &scratch);
             match run_command_bounded(cmd, Some(stdin_payload.into_bytes()), timeout, true).await {
                 Ok(res) => {
                     let mut parsed_any = false;

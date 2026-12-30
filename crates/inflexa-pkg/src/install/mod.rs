@@ -6,6 +6,7 @@ mod build;
 mod channels;
 mod check;
 pub(crate) mod cli;
+mod data;
 mod failure;
 mod jobs;
 mod layer;
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub use activate::{ActivateSummary, activate};
 pub use build::{BuildSummary, build};
 pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
+pub use data::{GetsData, SizeOfData};
 pub use failure::{BuildFailure, Cause, CauseKind, NotBuilt};
 pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
 pub use licenses::{LeftOut, NamedPackage, NeedsAttestation, UnclearPackage};
@@ -177,6 +179,8 @@ pub struct PlannedBuild {
     pub name: String,
     pub version: String,
     pub noarch: bool,
+    /// The address of the source that the build gets.
+    pub source: String,
 }
 
 impl Plan {

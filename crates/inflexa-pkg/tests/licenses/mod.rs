@@ -7,7 +7,7 @@ use super::*;
 const TERMS: &str = "Only for research.\n";
 
 /// The packages of a stop: `<ecosystem> <name> <version> <reason>`.
-fn asked(run: &JsonRun) -> Vec<String> {
+pub(super) fn asked(run: &JsonRun) -> Vec<String> {
     assert_eq!(run.code, 6, "{}\n{}", run.doc, run.stderr);
     assert_eq!(run.doc["outcome"], "needs-attestation");
     let packages = run.doc["packages"].as_array().expect("packages").iter();
@@ -24,7 +24,7 @@ fn asked(run: &JsonRun) -> Vec<String> {
 }
 
 /// A claim for each package of a stop.
-fn claims(run: &JsonRun) -> Vec<Value> {
+pub(super) fn claims(run: &JsonRun) -> Vec<Value> {
     let packages = run.doc["packages"].as_array().expect("packages").iter();
     let claims = packages.map(|of| {
         json!({
@@ -45,7 +45,7 @@ impl World {
         ["--attestations".to_string(), path.display().to_string()]
     }
 
-    fn plan_with(&self, id: &str, requests: &[&str], claims: &[Value]) -> JsonRun {
+    pub(super) fn plan_with(&self, id: &str, requests: &[&str], claims: &[Value]) -> JsonRun {
         let claims = self.attest(claims);
         let claims = claims.iter().map(String::as_str);
         self.plan(

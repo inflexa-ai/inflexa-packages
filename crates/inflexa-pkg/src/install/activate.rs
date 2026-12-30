@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -5,13 +6,14 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::data::{GetsData, SizeOfData};
 use super::licenses::{LeftOut, NamedPackage, named, warnings_of};
 use super::removed::{Changes, changes};
 use super::{
     ChangedPackage, InstallDir, LeftPackage, LoadWarning, Plan, RemovedRequest, active_generation,
     content_of, digest_of, generation_name, read_json,
 };
-use crate::error::{PkgError, Result};
+use crate::error::{PkgError, Result, sanitize_single_line};
 use crate::lost_names::LostNames;
 use crate::output::{Report, serialize_path};
 use crate::repair::Repair;
@@ -31,6 +33,10 @@ pub struct ActivateSummary {
     pub older: Vec<Older>,
     /// The ones of the result of `check`.
     pub warnings: Vec<LoadWarning>,
+    /// The packages with data that this install built.
+    pub data: Vec<PackageData>,
+    /// The ones of the result of `check`.
+    pub gets_data: Vec<GetsData>,
     /// The requests that left with this install.
     pub removed: Vec<RemovedRequest>,
     /// The other packages of the last generation that this one does not have.
@@ -43,11 +49,44 @@ pub struct ActivateSummary {
     pub left_out: Vec<LeftOut>,
 }
 
+/// The code is in `repairs`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PackageData {
+    #[serde(flatten)]
+    pub size: SizeOfData,
+    pub version: String,
+    /// The address of the source of the package.
+    pub source: String,
+}
+
+impl fmt::Display for PackageData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SizeOfData {
+            package,
+            files,
+            bytes,
+        } = &self.size;
+        let mib = bytes.div_ceil(1024 * 1024);
+        let text = format!(
+            "`{package}` {} from {} has the data of its `--data`: {files} files, {mib} MiB. Each session copies them into its home folder at its start",
+            self.version, self.source
+        );
+        f.write_str(&sanitize_single_line(&text))
+    }
+}
+
 impl Report for ActivateSummary {
     fn format_report(&self) -> String {
         let mut out = String::new();
         for repair in &self.repairs {
+            let repair = sanitize_single_line(&repair.to_string());
             out.push_str(&format!("repaired: {repair}\n"));
+        }
+        for data in &self.data {
+            out.push_str(&format!("{data}\n"));
+        }
+        for gets_data in &self.gets_data {
+            out.push_str(&format!("{gets_data}\n"));
         }
         for lost in &self.lost_names {
             out.push_str(&format!("{lost}\n"));
@@ -94,6 +133,10 @@ struct CheckResult {
     content: Option<String>,
     #[serde(default)]
     warnings: Vec<LoadWarning>,
+    #[serde(default)]
+    data: Vec<SizeOfData>,
+    #[serde(default)]
+    gets_data: Vec<GetsData>,
 }
 
 /// Make the new generation active with one rename. The rename also refuses a second install from
@@ -133,8 +176,21 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
     }
     // A rest of the folder is not read again.
     fs::remove_dir_all(dir.root()).ok();
+    let data = result.data.into_iter().filter_map(|size| {
+        let mut builds = plan.builds.iter();
+        let build = builds.find(|build| build.name == size.package)?;
+        Some(PackageData {
+            version: build.version.clone(),
+            source: build.source.clone(),
+            size,
+        })
+    });
+    let gets_data = result.gets_data.into_iter();
+    let gets_data = gets_data.filter_map(|of| of.confirmed_by(&plan.roots));
     Ok(ActivateSummary {
         generation: plan.generation,
+        data: data.collect(),
+        gets_data: gets_data.collect(),
         path,
         repairs: plan.repairs,
         lost_names: plan.lost_names,

@@ -50,7 +50,7 @@ else
   [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
   readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
 fi
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel jobs repair licenses ready)
+[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel jobs repair data licenses ready)
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
@@ -181,6 +181,12 @@ install() {
   return "${rc}"
 }
 
+# The claims of a person for each question of `result.json`.
+attest() {
+  jq '{schema: 1, attestations: [.packages[] | {ecosystem, name, license_sha256,
+    claim: "license-permits-use", person: "test-person", date: "2026-12-29"}]}' "${tmp}/result.json" >"${tmp}/claims.json"
+}
+
 # solve_catalog <name> <project.toml>: solve a project on `pixi.lock`, which has the PyPI packages
 # that a base from the channel does not have.
 solve_catalog() {
@@ -286,6 +292,10 @@ case_arguments() {
   refused "has no \`base.lock\`" --project "${dir}" --base "${dir}"
   refused "is not a file" --project "${dir}" --base "${base}" --config "${dir}/absent.toml"
   refused "is not a file" --project "${dir}" --base "${base}" --attestations "${dir}/absent.json"
+  local data
+  for data in "demo=code()" r-demo r-demo= "r-=code()"; do
+    refused "\`--data ${data}\` is not \`r-<name>=<R code>\`" --project "${dir}" --base "${base}" --data "${data}"
+  done
   local flags
   for flags in --build "--env legacy"; do
     # shellcheck disable=SC2086 # A flag and its value.
@@ -585,12 +595,109 @@ case_repair() {
   rounds 1
   jq -e '.repairs == ["r-old=script"]' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
 
+  # The second round takes the code of the caller again. The recipe does not run it, thus the check refuses it.
+  local code
+  for code in "--data r-old=x" "--repair r-old=data:x"; do
+    # shellcheck disable=SC2086 # A flag and its value.
+    ! GITHUB_TOKEN=canary install repair-stop repair-data --cran old ${code} || fail "no question: $(cat "${tmp}/result.json")"
+    attest
+    # shellcheck disable=SC2086
+    ! GITHUB_TOKEN=canary install repair-data repair-data --cran old ${code} --attestations "${tmp}/claims.json" ||
+      fail "the second round lost the code of '${code}': $(cat "${tmp}/result.json")"
+    rounds 2
+    grep -q "its archive has no data" "${tmp}/install.log" || fail "$(cat "${tmp}/install.log")"
+  done
+
   # Its result of `build` asks for a repair each time.
   image="${forges}"
   GITHUB_TOKEN=canary install repair-forged forged --cran old || rc=$?
   [[ "${rc}" -eq 1 ]] || fail "a forged result exits ${rc}"
   rounds 3
   [[ -z "$(ls -A "${tmp}/forged")" ]] || fail "a forged result left: $(ls -A "${tmp}/forged")"
+}
+
+# The code of `--data` writes a file one time, and each session has it.
+case_data() {
+  local dir="${tmp}/get-data" rc=0
+  # get <exit code> <last line of the output> <docker argument>... -- <code>...: the end of a build, with
+  # `sh` in place of R. `data` has the files of the home folder.
+  get() {
+    local expected="$1" line="$2" args=() rc=0 count=0 last
+    shift 2
+    while [[ "$1" != -- ]]; do args+=("$1"); shift; done
+    shift
+    rm -rf -- "${dir}"
+    mkdir -p "${dir}/recipe/inflexa-data" "${dir}/bin" "${dir}/prefix/share/inflexa/home"
+    cp -- "${root}/crates/inflexa-r-recipes/src/data/get.sh" "${dir}/recipe/inflexa-data/"
+    printf '#!/bin/sh\nexec sh "$2"\n' >"${dir}/bin/Rscript"
+    chmod +x "${dir}/bin/Rscript"
+    echo "of the host" >"${dir}/prefix/share/inflexa/home/host"
+    for code; do
+      printf '%s' "${code}" >"${dir}/recipe/inflexa-data/000${count}.R"
+      count=$((count + 1))
+    done
+    docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges --network none \
+      --read-only --tmpfs /tmp -e PREFIX=/data/prefix -e RECIPE_DIR=/data/recipe ${args[@]+"${args[@]}"} -v "${dir}:/data" \
+      "${provisioner}" bash -c 'PATH="/data/bin:${PATH}" exec bash "${RECIPE_DIR}/inflexa-data/get.sh"' >"${dir}/log" 2>&1 || rc=$?
+    last="$(tail -n 1 "${dir}/log")"
+    [[ "${rc}" -eq "${expected}" && "${last}" == "${line}" ]] || fail "exit ${rc}, not ${expected} with '${line}': $(cat "${dir}/log")"
+  }
+  get 1 "inflexa-data: error" -- 'echo 1 >~/first' 'echo "no network" >&2; exit 3'
+  get 1 "inflexa-data: no file" -- 'mkdir ~/folder; echo 2 >~/host'
+  # Bash takes the start of its clock from the environment.
+  get 1 "inflexa-data: time" -e SECONDS=1799 -- 'echo 1 >~/first; sleep 20; echo 2 >~/late'
+  [[ ! -e "${dir}/prefix/share/inflexa/home/late" ]] || fail "the code runs after its limit"
+  get 1 "inflexa-data: time" -e SECONDS=1797 -- 'echo 1 >~/first; sleep 3' 'echo 2 >~/second'
+  get 1 "inflexa-data: size" -- 'truncate -s 1G ~/first' 'echo 2 >~/second'
+  # The copy of a session has the bytes of each link.
+  get 1 "inflexa-data: size" -- 'truncate -s 600M ~/first; ln ~/first ~/second'
+  get 0 "" -- 'truncate -s 1G ~/.first'
+  get 0 "" -e XDG_CACHE_HOME=/tmp/other -e R_USER_DATA_DIR=/tmp/other -- \
+    'mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/a b" "${R_USER_DATA_DIR:-$HOME/data}"; echo 1 >"$HOME/.cache/a b/first"' 'cat ~/.cache/*/first >~/data/second'
+  [[ "$(cat "${dir}/prefix/share/inflexa/home/data/second")" == 1 ]] || fail "the second code does not see the file of the first one"
+
+  # The first line has characters that a shell and `rattler-build` change in a text of a recipe.
+  local packages code
+  code="$(cat <<'EOF'
+stopifnot(nchar("$HOME `id` it's") == 15)
+file <- "~/.cache/praise/license"
+if (!file.exists(file)) {
+  dir.create(dirname(file), recursive = TRUE)
+  download.file("https://cran.r-project.org/web/licenses/MIT", file)
+}
+EOF
+  )"
+  packages=(--cran praise --data "r-praise=${code}")
+  install data-stop data "${packages[@]}" || rc=$?
+  [[ "${rc}" -eq 6 && -z "$(ls -A "${tmp}/data")" ]] || fail "exit ${rc}, not 6: $(ls -A "${tmp}/data")"
+  ! grep -qx "project-install: build" "${tmp}/install.log" || fail "a build starts before the stop"
+  attest
+  install data-first data "${packages[@]}" --attestations "${tmp}/claims.json"
+  jq -e --arg repair "r-praise=data:${code}" '.repairs == [$repair] and .gets_data == [] and
+    (.data | length == 1 and .[0].package == "r-praise" and .[0].files == 1 and .[0].bytes > 1000
+      and (.[0].source | startswith("https://cran.r-project.org/")))' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
+  # The commands of a session, from ARCHITECTURE.md.
+  # shellcheck disable=SC2016 # The shell in the container expands them.
+  local session='cp -Rn /opt/env/share/inflexa/home/. "$HOME/" && Rscript --vanilla -e "$1"'
+  use data/gen-1 default bash -c "${session}" bash "${code}; stopifnot(any(grepl('MIT', readLines(file))))"
+
+  # An install without `--data` keeps the archive with the data.
+  install data-later data --conda r-hexbin
+  jq -e '.data == []' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
+  use data/gen-2 default bash -c "${session}" bash "${code}"
+
+  packages=(--cran praise --data 'r-praise=download.file("https://cran.r-project.org/web/licenses/MIT", "~/license")')
+  ! install data-network-stop network "${packages[@]}" || fail "no question: $(cat "${tmp}/result.json")"
+  attest
+  rc=0
+  install data-network network "${packages[@]}" --attestations "${tmp}/claims.json" || rc=$?
+  [[ "${rc}" -eq 1 && -z "$(ls -A "${tmp}/network")" ]] || fail "exit ${rc}, not 1: $(ls -A "${tmp}/network")"
+  grep -q "does not work in a session" "${tmp}/install.log" || fail "$(cat "${tmp}/install.log")"
+
+  local image="${hostile}"
+  GITHUB_TOKEN=canary install data-first-use first-use --cran firstuse --cran jobs-r
+  jq -e '.gets_data == [{package: "r-firstuse", namespace: "firstuse",
+    arguments: "--cran firstuse --data \u0027r-firstuse=<R code>\u0027"}]' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
 }
 
 # A package of CRAN and one of conda-forge that do not permit commercial use, and a wheel whose license
@@ -604,8 +711,7 @@ case_licenses() {
     [["conda", "pymixbox", "limited"], ["conda", "r-fishstat", "limited"], ["pypi", "supervisor", "unknown"]])
     and all(.packages[]; .text != "")' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
 
-  jq '{schema: 1, attestations: [.packages[] | {ecosystem, name, license_sha256,
-    claim: "license-permits-use", person: "test-person", date: "2026-12-29"}]}' "${tmp}/result.json" >"${tmp}/claims.json"
+  attest
   install licenses-attested licenses "${packages[@]}" --attestations "${tmp}/claims.json"
   use licenses/gen-1 default Rscript --vanilla -e 'stopifnot(nrow(fishstat::species) > 1000)'
   use licenses/gen-1 default python -c 'import mixbox, supervisor'

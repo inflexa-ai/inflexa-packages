@@ -19,7 +19,7 @@ use crate::fetch::{
     DOWNLOAD_CONCURRENCY_LIMIT, LockedArchive, archives_to_fetch, base_digests, fetch_archive,
     http_client,
 };
-use crate::licenses::{Attestations, Decision, Package, RLicense, Stated, Unclear, decide};
+use crate::licenses::{Attestations, Decision, Package, Stated, Unclear, decide};
 use crate::lockfile::pypi_sha256;
 use crate::output::variant_name;
 use crate::project::{ProjectManifest, Section};
@@ -153,18 +153,13 @@ pub(super) fn checked_dir(dir: &InstallDir, environment: &str) -> PathBuf {
 }
 
 impl LicenseCheck<'_> {
-    /// Check each archive that the base and the active generation do not have, and each of `builds`.
-    pub(super) async fn run(&self, builds: &[(NamedPackage, &RLicense)]) -> Result<Checked> {
-        let mut decisions = Vec::new();
-        for (package, license) in builds {
-            let stated = Stated::of_field(&package.name, Some(&license.stated));
-            let files = Some(license.files.clone());
-            decisions.push((
-                None,
-                package.clone(),
-                decide(package.into(), &stated, files),
-            ));
-        }
+    /// Check each archive that the base and the active generation do not have, and add the decisions
+    /// for the builds.
+    pub(super) async fn run(&self, of_builds: Vec<(NamedPackage, Decision)>) -> Result<Checked> {
+        let of_builds = of_builds.into_iter();
+        let mut decisions: Vec<_> = of_builds
+            .map(|(of, decision)| (None, of, decision))
+            .collect();
         let client = http_client()?;
         let client = &client;
         let archives = self.new_archives()?;

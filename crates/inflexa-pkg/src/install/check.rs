@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::channels::{is_own, read_environments};
+use super::data::{GetsData, SizeOfData, check_data, find_first_use};
 use super::table::{Packages, Table, normalized};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, content_digest,
@@ -27,7 +28,8 @@ use crate::materialize::{
     refuse_existing_prefix,
 };
 use crate::output::{Report, serialize_redacted};
-use crate::project::ProjectManifest;
+use crate::project::{ProjectFile, ProjectManifest};
+use crate::repair::Repair;
 use crate::solve::{InstalledEnv, pypi_names};
 
 #[derive(Debug, Clone)]
@@ -58,6 +60,10 @@ pub struct CheckSummary {
     /// The dependencies, the packages of the base in a named environment, and the side parts of the
     /// other packages, that do not load. They do not stop the install.
     pub warnings: Vec<LoadWarning>,
+    /// The data of each package that has it.
+    pub data: Vec<SizeOfData>,
+    /// The requested R packages that can get data at their first use. A session has no network.
+    pub gets_data: Vec<GetsData>,
 }
 
 /// What does not load, and does not stop the install.
@@ -161,22 +167,18 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
     }
     let dir = &request.dir;
     let plan = Plan::read(dir)?;
-    let content = content_digest(&dir.generation())?;
-
-    let mut environments = Vec::new();
-    let mut warnings = Vec::new();
+    let mut summary = CheckSummary {
+        content: content_digest(&dir.generation())?,
+        environments: Vec::new(),
+        warnings: Vec::new(),
+        data: Vec::new(),
+        gets_data: Vec::new(),
+    };
     let mut failed = LoadCheckFailure {
         prefixes: Vec::new(),
         failures: Vec::new(),
     };
-    let result = check_environments(
-        &request,
-        &plan,
-        &mut environments,
-        &mut warnings,
-        &mut failed,
-    )
-    .await;
+    let result = check_environments(&request, &plan, &mut summary, &mut failed).await;
     if !failed.failures.is_empty() {
         // The code of a broken package can also cause an error of the check after it.
         if let Err(err) = result {
@@ -185,11 +187,7 @@ pub async fn check(request: CheckRequest) -> Result<CheckSummary> {
         return Err(PkgError::LoadCheck(failed));
     }
     result?;
-    Ok(CheckSummary {
-        content,
-        environments,
-        warnings,
-    })
+    Ok(summary)
 }
 
 /// An environment of the new generation that the check loads.
@@ -199,6 +197,8 @@ pub(super) struct ToCheck {
     base_names: HashSet<String>,
     requests: BTreeSet<String>,
     packages: Packages,
+    /// The ones of the project. Each of them is for a package of `default`.
+    repairs: BTreeSet<Repair>,
 }
 
 impl ToCheck {
@@ -247,7 +247,8 @@ pub(super) fn environments_to_check(
 ) -> Result<Vec<ToCheck>> {
     let generation = dir.generation();
     let base = read_lockfile(base_lock)?;
-    let project = ProjectManifest::from_file(&generation.join(PROJECT_FILE))?;
+    let file = ProjectFile::read(&generation.join(PROJECT_FILE))?;
+    let project = file.manifest()?;
     let active = match plan.active(dir) {
         Some(active) => {
             let project = ProjectManifest::from_file(&active.join(PROJECT_FILE))?;
@@ -284,6 +285,7 @@ pub(super) fn environments_to_check(
         });
         if !packages.is_empty() && !is_active {
             to_check.push(ToCheck {
+                repairs: file.repairs().clone(),
                 environment,
                 base_names,
                 requests,
@@ -297,8 +299,7 @@ pub(super) fn environments_to_check(
 async fn check_environments(
     request: &CheckRequest,
     plan: &Plan,
-    environments: &mut Vec<EnvironmentCheck>,
-    warnings: &mut Vec<LoadWarning>,
+    summary: &mut CheckSummary,
     failed: &mut LoadCheckFailure,
 ) -> Result<()> {
     let exceptions = read_exceptions(&request.exceptions)?;
@@ -355,13 +356,17 @@ async fn check_environments(
             if !loaded.of_base.is_empty() {
                 eprintln!("warning: {}", line_of_base(name, &loaded.of_base));
             }
-            warnings.extend(loaded.warnings);
-            environments.extend(loaded.report.map(|report| EnvironmentCheck {
-                environment: name.to_string(),
-                packages: packages.iter().cloned().collect(),
-                ready: is_ready,
-                report,
-            }));
+            summary.warnings.extend(loaded.warnings);
+            summary.data.extend(loaded.data);
+            summary.gets_data.extend(loaded.gets_data);
+            summary
+                .environments
+                .extend(loaded.report.map(|report| EnvironmentCheck {
+                    environment: name.to_string(),
+                    packages: packages.iter().cloned().collect(),
+                    ready: is_ready,
+                    report,
+                }));
         } else {
             failed.prefixes.extend(loaded.report);
             let failures = loaded.failures.into_iter().map(|mut failure| {
@@ -385,6 +390,8 @@ struct Loaded {
     /// The packages of the other ones. A request in a named environment can move many packages of the
     /// base, thus they have one line.
     of_base: Packages,
+    data: Vec<SizeOfData>,
+    gets_data: Vec<GetsData>,
 }
 
 /// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the side
@@ -489,6 +496,17 @@ async fn load_in(
     }
     let lines = lines_of_side_parts(&loaded.warnings);
     loaded.texts.extend(lines);
+    // A named environment can have the package of a channel, which has no data.
+    if environment == "default" && loaded.failures.is_empty() {
+        let repairs = &of.repairs;
+        let (sizes, failures) = check_data(prefix, &table, repairs).await;
+        loaded.data = sizes;
+        loaded.failures = failures;
+        if loaded.failures.is_empty() {
+            let roots = &plan.roots;
+            loaded.gets_data = find_first_use(prefix, &table, packages, roots, repairs).await;
+        }
+    }
     Ok(loaded)
 }
 
@@ -531,6 +549,7 @@ fn claims_of(of: &ToCheck, plan: &Plan, table: &Table) -> Claims {
         base_names,
         requests,
         packages,
+        repairs: _,
     } = of;
     let is_of_channel = |url: &Url| {
         plan.r2_channel
@@ -789,6 +808,8 @@ mod tests {
                 },
             }],
             warnings: Vec::new(),
+            data: Vec::new(),
+            gets_data: Vec::new(),
         }
         .format_report();
         assert_eq!(

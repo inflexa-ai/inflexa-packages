@@ -2137,6 +2137,56 @@ async fn a_repair_takes_the_script_of_the_generator() {
     assert!(recipe.contains("  - R CMD INSTALL .\n"), "{recipe}");
 }
 
+/// The shell and `rattler-build` would change this code in a text of the recipe.
+#[tokio::test]
+async fn each_code_of_data_is_a_file_that_the_end_of_the_build_runs() {
+    const RUNS: &str = "bash \"$RECIPE_DIR/inflexa-data/get.sh\"";
+    let quoted = "x <- \"$HOME `id` 'a' ${PREFIX} \\\\ ((1))\"\nf(x)";
+    let codes = [quoted, "msigdbr::msigdbr()"];
+    let data = codes.map(|code| format!("r-demo=data:{code}"));
+    let mut data: Vec<&str> = data.iter().map(String::as_str).collect();
+    for is_published in [true, false] {
+        if !is_published {
+            data.insert(0, "r-demo=script");
+        }
+        let world = demo_with_an_old_file();
+        let report = world.ad_hoc_with(&["demo", "extra"], &[], &data).await;
+        let report = report.expect("generates");
+        assert!(report.without_effect.is_empty(), "{report}");
+        let package = package_of(&report, "r-demo");
+        assert_eq!(
+            package["repairs"].as_array().map(Vec::len),
+            Some(data.len())
+        );
+        assert_eq!(
+            package["source"],
+            "https://cran.r-project.org/src/contrib/demo_1.0.tar.gz"
+        );
+        let text = |file: &str| {
+            let path = world.out().join("r-demo").join(file);
+            std::fs::read_to_string(path).expect("a file of the recipe")
+        };
+        // The order of the texts is the order of the runs.
+        assert_eq!(text("inflexa-data/0000.R"), codes[1]);
+        assert_eq!(text("inflexa-data/0001.R"), codes[0]);
+        assert!(text("inflexa-data/get.sh").starts_with("#!/usr/bin/env bash\n"));
+        let recipe = text("recipe.yaml");
+        assert!(!recipe.contains("msigdbr"), "{recipe}");
+        if is_published {
+            assert_eq!(text("build.sh"), format!("{OLD_FILE_SCRIPT}\n{RUNS}\n"));
+        } else {
+            let script = world.recipe("r-demo")["build"]["script"].clone();
+            let last = script.as_array().and_then(|commands| commands.last());
+            assert_eq!(last, Some(&serde_json::json!(RUNS)), "{recipe}");
+        }
+        let without = world.files("r-extra");
+        assert!(
+            !without.iter().any(|file| file.contains("inflexa-data")),
+            "{without:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_repair_adds_a_library_to_a_published_recipe() {
     let world = demo_with_an_old_file();

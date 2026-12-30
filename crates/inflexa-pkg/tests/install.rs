@@ -5,6 +5,7 @@
 
 #[expect(dead_code, reason = "these tests need only `write_file`")]
 mod common;
+mod data;
 #[expect(dead_code, reason = "these tests need only `run_json_in`")]
 mod json;
 mod licenses;
@@ -29,6 +30,9 @@ use rattler_conda_types::compression_level::CompressionLevel;
 use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+/// The source of each recipe of the fake generator.
+const SOURCE: &str = "https://cran.test/demo_1.0.tar.gz";
 
 const PLATFORM: &str = "linux-64";
 const STARTS: &str = "#!/bin/sh\nexit 0\n";
@@ -612,6 +616,7 @@ done
         for package in packages.iter_mut().filter(|of| of["kind"] != "locked") {
             let empty = json!({
                 "libraries": [], "from_published": [], "repairs": [], "unpacked": null,
+                "source": SOURCE,
                 "license": { "stated": "MIT", "files": [] },
             });
             add_missing(package, &empty);
@@ -1082,8 +1087,8 @@ fn scenario_the_first_install_makes_the_first_generation() {
     assert_eq!(
         plan.doc["builds"],
         json!([
-            { "name": "r-dep", "version": "0.2", "noarch": false },
-            { "name": "r-demo", "version": "0.1", "noarch": true },
+            { "name": "r-dep", "version": "0.2", "noarch": false, "source": SOURCE },
+            { "name": "r-demo", "version": "0.1", "noarch": true, "source": SOURCE },
         ])
     );
     assert!(world.text("generate.args").contains("--github=me/Demo@abc"));
@@ -3266,7 +3271,7 @@ fn a_dependency_does_not_replace_the_commit_of_an_earlier_install() {
     let plan = passed(world.plan("two", &["--cran", "more"]));
     assert_eq!(
         plan.doc["builds"],
-        json!([{ "name": "r-more", "version": "1.0", "noarch": true }])
+        json!([{ "name": "r-more", "version": "1.0", "noarch": true, "source": SOURCE }])
     );
     let recipes = world.install_dir("two").join("build/in/recipes");
     assert_eq!(names(&recipes), ["r-more"]);

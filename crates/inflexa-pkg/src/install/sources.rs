@@ -114,6 +114,7 @@ impl Recipe {
             name,
             version,
             noarch,
+            source: _,
         } = &self.build;
         let invalid = |err: String| PkgError::Install(format!("the recipe of `{name}`: {err}"));
         let mut record = PackageRecord::new(

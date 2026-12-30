@@ -29,7 +29,7 @@ use crate::fetch::{
 use crate::namespace::Namespace;
 use crate::published::patch::SourceTree;
 use crate::published::{self, Copied, Published, Taken};
-use crate::recipe::{Recipe, SolverRequirements};
+use crate::recipe::{Recipe, Script, SolverRequirements, address};
 use crate::resolve::{
     BiocRepo, ExplicitPackage, Index, IndexSlot, Origin, Resolver, Root, Unresolved, bioc_path,
 };
@@ -142,6 +142,8 @@ pub struct RecipeFacts {
     /// The rules of `library_names` whose packages the recipe has in `host`.
     pub libraries: Vec<&'static str>,
     pub license: RLicense,
+    /// The address of the source, with the commit of a git tree.
+    pub source: String,
     /// The bytes of the unpacked source archive. `None` for a git tree.
     pub unpacked: Option<u64>,
 }
@@ -776,6 +778,7 @@ async fn generate_round(
                 repairs: built.repairs.clone(),
                 from_published: built.from_published.clone(),
                 license: built.license.clone(),
+                source: address(&built.recipe.source),
                 unpacked: built.unpacked,
             }),
         });
@@ -1567,6 +1570,7 @@ async fn generate_package(
                 let system = taken.as_mut().map_or(&mut rules, |taken| &mut taken.system);
                 system.add_library(rule)
             }
+            Change::Data(_) => true,
             Change::Library(_) | Change::Package(_) | Change::Script => false,
         };
         if is_change {
@@ -1590,6 +1594,7 @@ async fn generate_package(
     if let Some(patch) = patch {
         files.insert(patch.file.to_string(), patch.text.as_bytes().to_vec());
     }
+    get_data(&mut recipe.build.script, &mut files, &repairs);
     if matches!(&package.origin, Origin::GitHub { subdir, .. } if subdir.is_some()) {
         // `rattler-build` looks for a license file at the root of the repository, and it copies a
         // link as a link. Thus the recipe directory has the text.
@@ -1624,6 +1629,40 @@ async fn generate_package(
         notes,
         unpacked,
     })))
+}
+
+/// Run the code of each `data:` repair at the end of the build. The code is a file, because
+/// `rattler-build` and the shell change a text in `script`.
+fn get_data(script: &mut Script, files: &mut BTreeMap<String, Vec<u8>>, repairs: &[Change]) {
+    const COMMAND: &str = "bash \"$RECIPE_DIR/inflexa-data/get.sh\"";
+    let codes = repairs.iter().filter_map(|change| match change {
+        Change::Data(code) => Some(code),
+        Change::Library(_) | Change::Package(_) | Change::Script => None,
+    });
+    let codes: Vec<_> = codes
+        .enumerate()
+        .map(|(index, code)| {
+            (
+                format!("inflexa-data/{index:04}.R"),
+                code.as_bytes().to_vec(),
+            )
+        })
+        .collect();
+    if codes.is_empty() {
+        return;
+    }
+    files.extend(codes);
+    files.insert(
+        "inflexa-data/get.sh".to_string(),
+        include_bytes!("data/get.sh").to_vec(),
+    );
+    match script {
+        Script::Commands(commands) => commands.push(COMMAND.to_string()),
+        Script::File { file, .. } => {
+            let text = files.entry(file.clone()).or_default();
+            text.extend(format!("\n{COMMAND}\n").into_bytes());
+        }
+    }
 }
 
 /// The license files that decide when `field` alone is not clear: the ones that it names, else the ones

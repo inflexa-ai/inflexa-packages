@@ -14,6 +14,7 @@ use tokio::process::Command;
 
 use super::build::{BuildInput, RECIPES_DIR, RecipeInput};
 use super::channels::{Installed, is_own, planned_packages, versions_of, write_build_channels};
+use super::data;
 use super::failure::{After, Knowledge, OfRecipe};
 use super::licenses::{Checked, LeftOut, LicenseCheck, NamedPackage, named, warnings_of};
 use super::sources::{self, Recipe, Requirements, Sources};
@@ -25,7 +26,7 @@ use crate::config::ChannelConfig;
 use crate::error::{
     EXIT_NETWORK, EXIT_USAGE, PkgError, Result, sanitize_single_line, write_atomic,
 };
-use crate::licenses::{Attestations, RLicense};
+use crate::licenses::{Attestations, RLicense, Stated, decide};
 use crate::lockfile::{
     extract_env_records, read_lockfile, require_env_records, strip_url_credentials,
 };
@@ -178,6 +179,7 @@ impl Report for PlanSummary {
             out.push_str(&format!("  build {} {}\n", build.name, build.version));
         }
         for repair in &self.repairs {
+            let repair = sanitize_single_line(&repair.to_string());
             out.push_str(&format!("  repair {repair}\n"));
         }
         for lost in &self.lost_names {
@@ -283,7 +285,8 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
     };
     // Another install can give the package to the project between two rounds, thus a recipe with no
     // build is sufficient here.
-    refuse_without_effect("--after", &after.repairs, &recipes)?;
+    let taken = recipes.iter().flat_map(|of| &of.repairs);
+    refuse_without_effect("--after", &after.repairs, taken)?;
     write_atomic(&dir.generation().join(PROJECT_FILE), &project.to_toml()?)?;
     let Asked {
         places,
@@ -316,6 +319,8 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         let not_pinned: Vec<&Recipe> = recipes
             .iter()
             .filter(|recipe| !matches!(recipe.root, Some(Source::Github)))
+            // A channel has the package without its data.
+            .filter(|recipe| !recipe.repairs.iter().any(Repair::is_data))
             .collect();
         let channels: Vec<Channel> = channels.clone().cloned().collect();
         let cache_dir = request.cache_dir.join("solve");
@@ -330,6 +335,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         recipes: &recipes,
         in_channels: &in_channels,
         r_versions: &r_versions,
+        stored: &knowledge.stored,
     };
     let requests = Requested {
         plan: plan.clone(),
@@ -376,11 +382,6 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
     plan.builds = sources::build_order(&sources.builds, &hosts)?;
     let of_builds: BTreeMap<&str, &Recipe> =
         sources.builds.iter().map(|of| (of.name(), *of)).collect();
-    refuse_without_effect(
-        "--repair",
-        &request.requests.repairs,
-        of_builds.values().copied(),
-    )?;
     let checked = check_licenses(dir, &plan, &base_lock, &planned, &of_builds, given).await?;
     plan.open_not_stated = checked.open_not_stated;
     plan.left_out = checked.left_out;
@@ -480,13 +481,18 @@ async fn check_licenses(
 ) -> Result<Checked> {
     let mut attestations = plan.active_attestations(dir)?;
     attestations.extend(given);
-    let builds = builds.values().map(|recipe| {
+    let of_builds = builds.values().flat_map(|recipe| {
         let package = NamedPackage {
             ecosystem: Ecosystem::Conda,
             name: recipe.build.name.clone(),
             version: recipe.build.version.clone(),
         };
-        (package, &recipe.license)
+        let license = &recipe.license;
+        let stated = Stated::of_field(&package.name, Some(&license.stated));
+        let of_package = decide((&package).into(), &stated, Some(license.files.clone()));
+        let of_data = data::questions(&recipe.build, &recipe.repairs);
+        let decisions = std::iter::once(of_package).chain(of_data);
+        decisions.map(move |decision| (package.clone(), decision))
     });
     let checked = LicenseCheck {
         dir,
@@ -495,7 +501,7 @@ async fn check_licenses(
         locks,
         attestations: &attestations,
     }
-    .run(&builds.collect::<Vec<_>>())
+    .run(of_builds.collect())
     .await?;
     // Also a claim that `plan` does not need: `lock` can ask for a package that only a built archive names.
     if !attestations.is_empty() {
@@ -508,17 +514,22 @@ async fn check_licenses(
 fn refuse_without_effect<'a>(
     flag: &str,
     repairs: &[Repair],
-    recipes: impl IntoIterator<Item = &'a Recipe>,
+    taken: impl IntoIterator<Item = &'a Repair>,
 ) -> Result<()> {
-    let taken: BTreeSet<&Repair> = recipes.into_iter().flat_map(|of| &of.repairs).collect();
-    let lost: Vec<String> = repairs
+    let taken: BTreeSet<&Repair> = taken.into_iter().collect();
+    let (data, lost): (Vec<&Repair>, Vec<&Repair>) = repairs
         .iter()
         .filter(|repair| !taken.contains(repair))
-        .map(|repair| format!("`{repair}`"))
-        .collect();
+        .partition(|repair| repair.is_data());
+    if let Some(Repair { package, .. }) = data.first() {
+        return Err(PkgError::Usage(format!(
+            "`--data`: this install does not build `{package}` for the project, thus the project cannot get its data. Request the package from its source in the same install, with `--cran`, `--bioc`, or `--github`, and not with `--conda`. An install never builds a package that the base has: give the code to an R package of this install that needs it"
+        )));
+    }
     if lost.is_empty() {
         return Ok(());
     }
+    let lost: Vec<String> = lost.iter().map(|repair| format!("`{repair}`")).collect();
     Err(PkgError::Usage(format!(
         "`{flag}`: no recipe of this install can take {}. A repair is for a package that this install builds (`--build` when a channel has the package), and its library, its R package, or its published recipe must exist",
         lost.join(", ")
@@ -638,6 +649,8 @@ struct Inputs<'a> {
     /// The names of the recipes that a channel makes unnecessary.
     in_channels: &'a BTreeSet<String>,
     r_versions: &'a BTreeMap<String, Version>,
+    /// The repairs of the active generation.
+    stored: &'a BTreeSet<Repair>,
 }
 
 type Hosts = BTreeMap<String, Vec<RepoDataRecord>>;
@@ -677,6 +690,7 @@ impl<'a> Inputs<'a> {
                 Turn::Solved(hosts) => {
                     attempt.for_hosts = added.iter().map(|of| of.name().to_string()).collect();
                     attempt.sources.builds.extend(added);
+                    self.refuse_lost(&attempt, requests.plan.generation)?;
                     return Ok((attempt, hosts));
                 }
                 Turn::Adds(recipe) => added.push(recipe),
@@ -688,6 +702,28 @@ impl<'a> Inputs<'a> {
                 }
             }
         }
+    }
+
+    /// Only `decide` asks this, because a hint must not name an install that stops here.
+    fn refuse_lost(&self, attempt: &Attempt<'_>, generation: u64) -> Result<()> {
+        data::refuse_lost(self.stored, &attempt.records, generation)?;
+        let of_lock: BTreeMap<String, Version> = versions_of(&attempt.records).collect();
+        let taken = attempt.sources.builds.iter().flat_map(|recipe| {
+            // A package that only a build needs can be absent from the project, or have another
+            // version there. Then the project does not get the archive with the data.
+            let version = of_lock.get(recipe.name());
+            let gets_data = version.is_some_and(|of| recipe.has_version(of));
+            let repairs = recipe.repairs.iter();
+            repairs.filter(move |of| gets_data || !of.is_data())
+        });
+        // The caller can give a code again whose data the project keeps.
+        let kept = self.stored.iter();
+        let kept = kept.filter(|of| of.is_data() && of_lock.contains_key(&of.package));
+        refuse_without_effect(
+            "--repair",
+            &self.request.requests.repairs,
+            taken.chain(kept),
+        )
     }
 
     /// The recipes that a `host` can add to the builds. The build of a package that the lock has can
@@ -1047,6 +1083,7 @@ struct RecipeFacts {
     from_published: Vec<String>,
     libraries: BTreeSet<String>,
     license: RLicense,
+    source: String,
     /// Serde takes an absent key of an `Option` as `None`, and here `None` says that no size is known.
     #[serde(deserialize_with = "Option::deserialize")]
     unpacked: Option<u64>,
@@ -1141,6 +1178,7 @@ async fn generate_recipes(
             name: package.name,
             version: package.version,
             noarch,
+            source: facts.source,
         };
         recipes.push(Recipe::new(
             build,

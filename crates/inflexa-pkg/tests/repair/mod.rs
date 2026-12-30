@@ -164,6 +164,10 @@ fn scenario_a_channel_has_a_package_with_a_stored_repair() {
     let plan = passed(world.plan("one", &["--cran", "demo"]));
     assert_eq!(plan.doc["builds"], json!([]));
     assert_eq!(plan.doc["repairs"], json!([]));
+
+    // The package of the channel does not have the repair.
+    let run = world.plan("two", &["--cran", "demo", "--repair", LZMA]);
+    assert!(refused(&run, 2).contains(&format!("`{LZMA}`")));
 }
 
 #[test]
