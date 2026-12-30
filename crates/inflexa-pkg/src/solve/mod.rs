@@ -17,26 +17,31 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rattler_conda_types::{
-    Channel, GenericVirtualPackage, PackageName, RepoDataRecord, Subdir, Version,
+    BuildNumberSpec, Channel, GenericVirtualPackage, MatchSpec, OrdOperator, PackageName,
+    RepoDataRecord, Subdir, Version,
 };
 use rattler_lock::{
     Channel as LockChannel, CondaPackageData, LockFile, LockFileBuilder, PlatformData, PypiIndexes,
     PypiPackageData,
 };
+use rattler_repodata_gateway::Gateway;
 use serde::Deserialize;
 use serde::de::value::{Error as SerdeValueError, StrDeserializer};
 use tempfile::TempDir;
 use url::Url;
 
 use crate::config::{
-    ChannelConfig, DEFAULT_PYPI_INDEX, is_forbidden_tools_r_package, is_supported_platform,
+    ChannelConfig, DEFAULT_PYPI_INDEX, R_BASE, is_forbidden_tools_r_package, is_r_itself,
+    is_supported_platform,
 };
 use crate::error::{PkgError, Result, write_atomic};
 pub(crate) use crate::lockfile::strip_url_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::{ProjectManifest, RequestPlace};
-use crate::solve::conda::{CondaSolveInput, holders, solve_conda};
+use crate::solve::conda::{
+    CondaSolveInput, CondaSolveOutput, holders, pinned, requested_releases, solve_conda, virtual_r,
+};
 pub(crate) use crate::solve::conda::{build_gateway, conda_root, map_gateway_error};
 pub(crate) use crate::solve::hint::{conda_request_hint, gives_package};
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver, with_libraries};
@@ -51,8 +56,9 @@ pub use crate::solve::result::{
     SolveResult, SolveSummary, Solver, Suggestion,
 };
 pub(crate) use crate::solve::result::{nullable, section};
-/// Each search has at most three solves of its environment, which take 2 s each on the catalog, and a
-/// `project.toml` has no limit for its requests.
+/// Each search has at most three trials of its environment. On the catalog, a trial of `default` takes
+/// 2 s, and one of `tools` can search minutes for the packages to drop. A `project.toml` has no limit
+/// for its requests.
 pub const MAX_SEARCHES_FOR_NEWER: usize = 10;
 /// A conda solve of the catalog takes 0.1 s to 0.5 s.
 pub const MAX_SOLVES_FOR_HOLDERS: usize = 40;
@@ -135,6 +141,18 @@ struct SolvedPlatformPackages {
     pypi: Vec<PypiPackageData>,
 }
 
+/// The packages of an environment on each platform, by the name of the platform.
+type SolvedEnv = BTreeMap<String, SolvedPlatformPackages>;
+/// The R of a `default` on each platform that has one.
+type ROfDefault = BTreeMap<String, GenericVirtualPackage>;
+
+fn r_of(default: &SolvedEnv) -> ROfDefault {
+    let solved = default.iter();
+    solved
+        .filter_map(|(platform, of)| Some((platform.clone(), virtual_r(&of.conda)?)))
+        .collect()
+}
+
 /// What a solve does to the base.
 #[derive(Default)]
 struct Changes {
@@ -170,7 +188,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
 
     let mut changes = Changes::default();
 
-    let solver = ProjectSolver {
+    let mut solver = ProjectSolver {
         gateway: &gateway,
         base_lock: &base_lock,
         targets: &target_platforms,
@@ -180,6 +198,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         installed: &request.installed,
         solves_for_holders: Cell::new(request.solves_for_holders),
         for_conda: &request.for_conda,
+        r_of_tools: None,
     };
     let default_solved = solver
         .env_or_hint(
@@ -189,16 +208,23 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
             &mut changes,
         )
         .await?;
+    let r_of_default = r_of(&default_solved);
 
     let include_tools =
         base_lock.environment("tools").is_some() || !request.manifest.tools_conda.is_empty();
     let tools_solved = if include_tools {
         solver
-            .tools(&request.manifest.tools_conda, true, Some(&mut changes))
+            .tools(
+                &r_of_default,
+                &request.manifest.tools_conda,
+                true,
+                Some(&mut changes),
+            )
             .await?
     } else {
         BTreeMap::new()
     };
+    solver.r_of_tools = Some(r_of_default);
 
     // Solve all Tier 3 named environments in memory before writing any lockfile to disk.
     let mut rendered_named_locks: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
@@ -221,8 +247,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         rendered_named_locks.insert(env_name.clone(), (path, lock));
     }
 
-    let mut primary_envs: Vec<(&str, &BTreeMap<String, SolvedPlatformPackages>, bool)> =
-        vec![("default", &default_solved, true)];
+    let mut primary_envs: Vec<(&str, &SolvedEnv, bool)> = vec![("default", &default_solved, true)];
     if include_tools {
         primary_envs.push(("tools", &tools_solved, false));
     }
@@ -268,6 +293,8 @@ struct ProjectSolver<'a> {
     /// The solves that `holders` can still do.
     solves_for_holders: Cell<usize>,
     for_conda: &'a BTreeSet<RequestPlace>,
+    /// The R of `default` with which `tools` solved. None until then.
+    r_of_tools: Option<ROfDefault>,
 }
 
 impl ProjectSolver<'_> {
@@ -278,7 +305,7 @@ impl ProjectSolver<'_> {
         requested_conda: &[rattler_conda_types::MatchSpec],
         requested_pypi: &[pep508_rs::Requirement],
         changes: &mut Changes,
-    ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
+    ) -> Result<SolvedEnv> {
         match self
             .env(
                 env_name,
@@ -306,7 +333,7 @@ impl ProjectSolver<'_> {
         requested_pypi: &[pep508_rs::Requirement],
         may_drop: bool,
         mut changes: Option<&mut Changes>,
-    ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
+    ) -> Result<SolvedEnv> {
         let mut solved = BTreeMap::new();
         let base_indexes = base_indexes(self.base_lock);
         for target in self.targets {
@@ -323,6 +350,9 @@ impl ProjectSolver<'_> {
                 kept: (env_name == "default").then_some(&self.installed.kept),
                 are_replaceable: self.installed.are_replaceable,
                 virtual_packages: &target.virtual_packages,
+                r_of_default: None,
+                refuses_r_packages: false,
+                not_lower: None,
                 base_records: &base_conda,
                 previous_records: previous.map_or(&[], |env| &env.conda),
                 released_records: previous.map_or(&[], |env| &env.released),
@@ -438,12 +468,40 @@ impl ProjectSolver<'_> {
         Ok(solved)
     }
 
+    /// `env` with other requests than the project, without an explanation. The R of `default` is an
+    /// input of `tools`, thus `tools` must have a solution with the R of the trial.
+    async fn trial(
+        &self,
+        env_name: &str,
+        requested_conda: &[rattler_conda_types::MatchSpec],
+        requested_pypi: &[pep508_rs::Requirement],
+        may_drop: bool,
+    ) -> Option<SolvedEnv> {
+        let solved = self
+            .env(env_name, requested_conda, requested_pypi, may_drop, None)
+            .await
+            .ok()?;
+        if env_name == "default" {
+            let r = r_of(&solved);
+            if self.r_of_tools.as_ref() != Some(&r) {
+                // Before `tools` is solved, a drop there is one of the project and not of the trial.
+                let may_drop = may_drop || self.r_of_tools.is_none();
+                self.tools(&r, &self.manifest.tools_conda, may_drop, None)
+                    .await
+                    .ok()?;
+            }
+        }
+        Some(solved)
+    }
+
+    /// Solves `tools`. A tool starts the R of `default`, because `/opt/env/bin` is first on `PATH`.
     async fn tools(
         &self,
+        r_of_default: &ROfDefault,
         requested: &[rattler_conda_types::MatchSpec],
         may_drop: bool,
         mut changes: Option<&mut Changes>,
-    ) -> Result<BTreeMap<String, SolvedPlatformPackages>> {
+    ) -> Result<SolvedEnv> {
         let mut solved = BTreeMap::new();
         for target in self.targets {
             let (base_conda, base_pypi) =
@@ -456,29 +514,31 @@ impl ProjectSolver<'_> {
                     names.join(", ")
                 )));
             }
+            let r = r_of_default.get(target.data.name.as_str());
             let previous = self.installed.env("tools", target.data.subdir);
-            let conda_out = solve_conda(
-                self.gateway,
-                &CondaSolveInput {
-                    environment: "tools",
-                    subdir: target.data.subdir,
-                    channels: &self.config.tools.conda_channels,
-                    r2_channel: None,
-                    private_channel: None,
-                    kept: None,
-                    are_replaceable: false,
-                    virtual_packages: &target.virtual_packages,
-                    base_records: &base_conda,
-                    previous_records: previous.map_or(&[], |env| &env.conda),
-                    released_records: previous.map_or(&[], |env| &env.released),
-                    requested,
-                    explains: changes.is_some(),
-                    may_drop,
-                },
-            )
-            .await?;
-
-            validate_tools_records(&conda_out.records, target.data.subdir, requested)?;
+            let input = CondaSolveInput {
+                environment: "tools",
+                subdir: target.data.subdir,
+                channels: &self.config.tools.conda_channels,
+                r2_channel: None,
+                private_channel: None,
+                kept: None,
+                are_replaceable: false,
+                virtual_packages: &target.virtual_packages,
+                r_of_default: r,
+                refuses_r_packages: false,
+                not_lower: None,
+                base_records: &base_conda,
+                previous_records: previous.map_or(&[], |env| &env.conda),
+                released_records: previous.map_or(&[], |env| &env.released),
+                requested,
+                explains: changes.is_some(),
+                may_drop,
+            };
+            let conda_out = solve_tools(self.gateway, &input)
+                .await
+                .and_then(|out| validate_tools_records(&out.records, &input).map(|()| out))
+                .map_err(|err| with_r_of_default(err, r))?;
             if let Some(changes) = &mut changes {
                 changes.dropped.extend(conda_out.dropped);
                 changes.moved.extend(conda_out.moved);
@@ -497,25 +557,265 @@ impl ProjectSolver<'_> {
     }
 }
 
-fn validate_tools_records(
+/// The solver permits an old version of a tool when the newest one cannot use the R of `default`. A
+/// person does not get this old version: the solution without that R shows the newer one, and it is
+/// the result, or its conflict.
+pub(crate) async fn solve_tools(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+) -> Result<CondaSolveOutput> {
+    if input.r_of_default.is_none() {
+        return solve_conda(gateway, input).await;
+    }
+    let with_r = CondaSolveInput {
+        refuses_r_packages: true,
+        ..*input
+    };
+    // The comparison permits drops also in a trial, because the real run compares with them.
+    let without_r = CondaSolveInput {
+        r_of_default: None,
+        explains: false,
+        may_drop: true,
+        ..*input
+    };
+    let keeps_base = CondaSolveInput {
+        may_drop: false,
+        ..with_r
+    };
+    let mut other = None;
+    let mut may_drop = false;
+    let solved = match solve_conda(gateway, &keeps_base).await {
+        Ok(solved) => solved,
+        Err(err) if !matches!(err, PkgError::Conflict(_)) => return Err(err),
+        Err(_) if requests_alone(gateway, &with_r).await?.is_none() => {
+            return solve_without_r(gateway, input).await;
+        }
+        Err(err) if !input.may_drop => return Err(err),
+        Err(_) => {
+            may_drop = true;
+            // The search for the packages that an old version drops takes minutes.
+            if let Some(alone) = requests_alone(gateway, &without_r).await?
+                && refusal(gateway, input, &alone.records).await?.is_some()
+            {
+                let solved = solution(gateway, &without_r).await?;
+                if let Some(solved) = &solved
+                    && let Some(err) = refusal(gateway, input, &solved.records).await?
+                {
+                    return Err(err);
+                }
+                other = Some(solved);
+            }
+            solve_conda(gateway, &with_r).await?
+        }
+    };
+    if !solved.has_newer {
+        return Ok(solved);
+    }
+    let other = match other {
+        Some(other) => other,
+        None => solution(gateway, &without_r).await?,
+    };
+    let Some(other) = other.filter(|of| has_newer(input, &of.records, &solved.records)) else {
+        return Ok(solved);
+    };
+    if let Some(err) = refusal(gateway, input, &other.records).await? {
+        return Err(err);
+    }
+    if validate_tools_records(&other.records, input).is_err()
+        || has_newer(input, &solved.records, &other.records)
+    {
+        return Ok(solved);
+    }
+    // Without a drop, this is the solve of `other`, or it has no solution.
+    let result = CondaSolveInput {
+        explains: input.explains,
+        may_drop,
+        ..without_r
+    };
+    Ok(solution(gateway, &result).await?.unwrap_or(solved))
+}
+
+/// The result for requests that have no solution with the R of `default` and without an R package.
+/// Only a tool that excludes this R, and needs none, installs.
+async fn solve_without_r(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+) -> Result<CondaSolveOutput> {
+    let without_r = CondaSolveInput {
+        r_of_default: None,
+        ..*input
+    };
+    let no_r = CondaSolveInput {
+        refuses_r_packages: true,
+        ..without_r
+    };
+    if requests_alone(gateway, &no_r).await?.is_some() {
+        return solve_conda(gateway, &no_r).await;
+    }
+    let with = requests_alone(gateway, input).await?;
+    let without = requests_alone(gateway, &without_r).await?;
+    // The package of the newer tool is the cause, and not the one of a version that is years old.
+    let refused = match (with, without) {
+        (Some(with), Some(without)) if has_newer(input, &without.records, &with.records) => {
+            Some(without)
+        }
+        (with, without) => with.or(without),
+    };
+    if let Some(refused) = refused {
+        validate_tools_records(&refused.records, input)?;
+    }
+    solve_conda(gateway, input).await
+}
+
+/// Whether `records` have a newer version or build of a requested package than `others`.
+fn has_newer(
+    input: &CondaSolveInput<'_>,
     records: &[RepoDataRecord],
-    subdir: Subdir,
-    requested: &[rattler_conda_types::MatchSpec],
-) -> Result<()> {
-    for record in records {
-        let name = record.package_record.name.as_normalized();
-        if is_forbidden_tools_r_package(name) {
-            let version = &record.package_record.version;
-            return Err(PkgError::Conflict(Box::new(SolveConflict::new(
-                conda_root("tools", subdir, requested),
-                Vec::new(),
-                format!(
-                    "resolved `tools` environment contains forbidden R package {name:?} {version}; `tools` must contain zero R packages"
-                ),
-            ))));
+    others: &[RepoDataRecord],
+) -> bool {
+    let others = requested_releases(input.requested, others);
+    requested_releases(input.requested, records)
+        .iter()
+        .any(|(name, release)| others.get(name).is_some_and(|other| other < release))
+}
+
+async fn solution(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+) -> Result<Option<CondaSolveOutput>> {
+    match solve_conda(gateway, input).await {
+        Ok(solved) => Ok(Some(solved)),
+        Err(PkgError::Conflict(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The conflict of a solution without the R of `default` that has an R package. None when each
+/// requested tool can use that R in the version of `records`, or comes in no lower version or build
+/// from a solution of all requests with that R and without an R package.
+async fn refusal(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+    records: &[RepoDataRecord],
+) -> Result<Option<PkgError>> {
+    let Err(err) = validate_tools_records(records, input) else {
+        return Ok(None);
+    };
+    let releases = requested_releases(input.requested, records);
+    let with_r = CondaSolveInput {
+        refuses_r_packages: true,
+        not_lower: Some(&releases),
+        ..*input
+    };
+    if requests_alone(gateway, &with_r).await?.is_some() {
+        return Ok(None);
+    }
+    if input.requested.len() == 1 {
+        return Ok(Some(err));
+    }
+    for tool in input.requested {
+        let of_tool = requested_releases(std::slice::from_ref(tool), records);
+        let Some((name, (version, build_number))) = of_tool.iter().next() else {
+            continue;
+        };
+        let exactly = MatchSpec {
+            version: pinned(name, version).version,
+            build_number: Some(BuildNumberSpec::new(OrdOperator::Eq, *build_number)),
+            ..tool.clone()
+        };
+        // A tool that can use the R is older only because of another tool.
+        let alone = CondaSolveInput {
+            requested: &[exactly],
+            not_lower: None,
+            ..with_r
+        };
+        let not_older = CondaSolveInput {
+            not_lower: Some(&of_tool),
+            ..with_r
+        };
+        if requests_alone(gateway, &alone).await?.is_none()
+            && requests_alone(gateway, &not_older).await?.is_none()
+        {
+            return Ok(Some(err));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The stored archives stay candidates, because a channel can withdraw one.
+async fn requests_alone(
+    gateway: &Gateway,
+    input: &CondaSolveInput<'_>,
+) -> Result<Option<CondaSolveOutput>> {
+    let stored = [
+        input.base_records,
+        input.previous_records,
+        input.released_records,
+    ];
+    solution(
+        gateway,
+        &CondaSolveInput {
+            base_records: &[],
+            previous_records: &[],
+            released_records: &stored.concat(),
+            explains: false,
+            may_drop: false,
+            ..*input
+        },
+    )
+    .await
+}
+
+/// Names the R of the project in a conflict about R.
+fn with_r_of_default(err: PkgError, r: Option<&GenericVirtualPackage>) -> PkgError {
+    let (mut conflict, r) = match (err, r) {
+        (PkgError::Conflict(conflict), Some(r)) => (conflict, r),
+        (err, _) => return err,
+    };
+    let is_in_name = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    let mut words = conflict.reason.split(|c| !is_in_name(c));
+    if words.any(|word| word == R_BASE) {
+        conflict.reason = format!(
+            "{}\n`tools` uses the R of `default`, which is {}.",
+            conflict.reason.trim_end(),
+            r.version
+        );
+    }
+    PkgError::Conflict(conflict)
+}
+
+fn validate_tools_records(records: &[RepoDataRecord], input: &CondaSolveInput<'_>) -> Result<()> {
+    let forbidden = records
+        .iter()
+        .map(|record| &record.package_record)
+        .filter(|package| is_forbidden_tools_r_package(package.name.as_normalized()));
+    let requested: Vec<_> = input
+        .requested
+        .iter()
+        .filter_map(|spec| spec.name.as_exact())
+        .collect();
+    let needed: BTreeSet<PackageName> = records
+        .iter()
+        .map(|record| &record.package_record)
+        .filter(|package| requested.contains(&&package.name))
+        .flat_map(|package| &package.depends)
+        .map(|spec| PackageName::from_matchspec_str_unchecked(spec))
+        .collect();
+    let Some(package) = forbidden.min_by_key(|package| {
+        let name = &package.name;
+        (is_r_itself(name.as_normalized()), !needed.contains(name))
+    }) else {
+        return Ok(());
+    };
+    Err(PkgError::Conflict(Box::new(SolveConflict::new(
+        conda_root(input.environment, input.subdir, input.requested),
+        Vec::new(),
+        format!(
+            "resolved `tools` environment contains forbidden R package {:?} {}; `tools` must contain zero R packages",
+            package.name.as_normalized(),
+            package.version
+        ),
+    ))))
 }
 
 fn resolve_target_platforms(
@@ -699,7 +999,7 @@ fn paths_collide(a: &Path, b: &Path) -> bool {
 
 fn render_lockfile(
     platforms: &[TargetPlatform],
-    environments: &[(&str, &BTreeMap<String, SolvedPlatformPackages>, bool)],
+    environments: &[(&str, &SolvedEnv, bool)],
     config: &ChannelConfig,
 ) -> Result<String> {
     let mut builder = LockFileBuilder::new()
