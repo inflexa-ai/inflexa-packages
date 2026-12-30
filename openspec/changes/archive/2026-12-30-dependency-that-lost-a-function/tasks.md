@@ -6,4 +6,4 @@
 - [x] 1.4 Name the lost names in the results of `plan` and `activate`.
 - [x] 1.5 Compare the reader again with `parse()` of R.
 - [x] 1.6 Compare the results of random package worlds with the rules of the map.
-- [ ] 1.7 Install `TCGAbiolinks` with its plain request on linux-64 and linux-aarch64. Its survey test passes.
+- [x] 1.7 Install `TCGAbiolinks` with its plain request on linux-64 and linux-aarch64. Its survey test passes (run 52833575048).
