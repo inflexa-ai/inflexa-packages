@@ -20,7 +20,7 @@
 - **THEN** the generator fails with exit code `2`, names the entry, `DESCRIPTION`, and the limit
 
 #### Scenario: An archive document over the limit fails the run
-- **WHEN** the `DESCRIPTION` or the license file of a source archive of the closure is larger than 4 MiB
+- **WHEN** the `DESCRIPTION` of a source archive of the closure, or a license file that the generator reads from it, is larger than 4 MiB
 - **THEN** the generator fails with exit code `2`, names the package, the file, and the limit, and writes no recipe
 
 #### Scenario: A record of an archive over the limit fails the run
