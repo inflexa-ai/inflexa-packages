@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 VOLUME = "inflexa-packages-1000-large"
 ROOT = f"/var/lib/docker/volumes/{VOLUME}/_data"
@@ -25,6 +26,8 @@ TELL, STOP, STOP_IN_STEP = 25, 15, 12
 EVERY = 50
 MAX_USES = 6
 MAX_FAULTS = 3
+# GiB. A known peak gets a part more, because it is of another run. 8 of 10 packages of the calibration stay below 2.6.
+MORE, LEAST, UNKNOWN = 1.15, 0.5, 2.6
 LIMIT_OF_THE_MAC = ("memory", "time", "machine", "harness", "disk")
 REAL = ("example", "docstring")
 
@@ -103,10 +106,47 @@ def free_gb():
     return state.f_bavail * state.f_frsize / 2**30
 
 
+def need_of(peaks, name, part):
+    """GiB for a part of a package. `peaks` has [install, uses] of an earlier run, for example of the one on GitHub."""
+    if name not in peaks:
+        return UNKNOWN
+    return max(LEAST, peaks[name][0 if part == "install" else 1] * MORE)
+
+
+class Budget:
+    """A part waits until its need fits into the rest. A smaller one that fits goes on beside it, but nothing
+    passes a part that waited longer than `patience`. A part that needs more than all waits until nothing else runs. The limit of the cgroup holds when a need is wrong."""
+
+    def __init__(self, total, patience=1200):
+        self.total, self.patience, self.used, self.waiting, self.changed = total, patience, 0, [], threading.Condition()
+
+    def fits(self, me):
+        first = min(self.waiting)
+        return self.used + me[1] <= self.total + 1e-9 and (first is me or time.time() - first[0] < self.patience)
+
+    @contextmanager
+    def of(self, need):
+        need = min(need, self.total)
+        with self.changed:
+            me = (time.time(), need, threading.get_ident())
+            self.waiting.append(me)
+            self.changed.wait_for(lambda: self.fits(me))
+            self.waiting.remove(me)
+            self.used += need
+            self.changed.notify_all()
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.used = round(self.used - need, 6)
+                self.changed.notify_all()
+
+
 class Run:
     """The slot `large` has the large project, and each slot `alone-<n>` has one empty project at a time."""
 
-    def __init__(self, status, folder, free=free_gb):
+    def __init__(self, status, folder, free=free_gb, memory=5.5, peaks=None):
+        self.budget, self.peaks = Budget(memory), peaks or {}
         self.status, self.folder, self.free = status, folder, free
         self.lock, self.told, self.ended, self.faults = threading.Lock(), None, threading.Event(), 0
 
@@ -166,11 +206,12 @@ class Run:
             self.end(f"needs-decision: the harness failed in {what}: {why}")
         return None if why else answer
 
-    def measure(self, slot, part, line, commands, what):
+    def measure(self, slot, part, line, commands, what, whole=False):
         """The answer of the last command. A fault of the harness is a record too, and three in a row end the run."""
         answer = None
         for command in commands:
-            answer, why = self.step(slot, command, json.dumps(line))
+            with self.budget.of(self.budget.total if whole else max(need_of(self.peaks, line[0], c) for c in ("install", "uses")) if command == "step" else need_of(self.peaks, line[0], command)):
+                answer, why = self.step(slot, command, json.dumps(line))
             if why == "disk":
                 self.end(f"needs-decision: disk: less than {STOP_IN_STEP} GB were free in {what}, thus the run stopped. This package has no result")
                 return None
@@ -183,6 +224,8 @@ class Run:
                 return self.ask(slot, "failed", json.dumps(line), part, why, what=what)
         with self.lock:
             self.faults = 0
+        if answer.get("oom") and part == "alone" and not whole:
+            return self.measure(slot, part, line, commands, what, whole=True)
         return answer
 
     def write(self, **numbers):
@@ -276,5 +319,11 @@ if __name__ == "__main__":
     arguments.add_argument("folder")
     arguments.add_argument("--workers", type=int, default=2)
     arguments.add_argument("--alone-only", action="store_true")
+    arguments.add_argument("--memory", type=float, default=5.5, help="GiB for all containers of the survey, as the cgroup has it")
+    arguments.add_argument("--peaks", help="a JSON file {id: [GiB of the install, GiB of the uses]}")
     given = arguments.parse_args()
-    Run(given.status, given.folder).main(read_list(given.list), given.count, given.workers, given.alone_only)
+    known = {}
+    if given.peaks:
+        with open(given.peaks) as of_peaks:
+            known = json.load(of_peaks)
+    Run(given.status, given.folder, memory=given.memory, peaks=known).main(read_list(given.list), given.count, given.workers, given.alone_only)

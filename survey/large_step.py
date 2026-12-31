@@ -98,6 +98,8 @@ def run_uses(line):
     shutil.rmtree(package.work, ignore_errors=True)
     record = record_alone(name)
     return dict(id=name, result=record["result"], with_test_by_hand=record["with_test_by_hand"], seconds=record["seconds"], cause=(record.get("cause") or {}).get("key"), volume_peak=record["disk_peak"],
+                # The kernel took a process of a build or a use, because the packages together needed more than all have.
+                oom=any(r["oom_kills"] for r in record["runs"]) or sum((u.get("cause") or {}).get("kind") == "memory" for u in record["uses"]) > 2,
                 memory={k: v["memory"] for k, v in record["resources"].items()})
 
 

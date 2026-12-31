@@ -155,6 +155,64 @@ class Loop(unittest.TestCase):
         self.assertEqual((calls, text[:20]), ([("install", "a")], "needs-decision: disk"))
 
 
+class Memory(unittest.TestCase):
+    def test_a_large_package_waits_and_a_small_one_goes_on_beside_it(self):
+        budget, log = large.Budget(10), []
+
+        def one(name, need, seconds):
+            with budget.of(need):
+                log.append(("in", name))
+                time.sleep(seconds)
+                log.append(("out", name))
+        threads = [threading.Thread(target=one, args=a) for a in (("half", 6, 0.2), ("large", 8, 0.01), ("small", 2, 0.01))]
+        for thread in threads:
+            thread.start()
+            time.sleep(0.03)
+        for thread in threads:
+            thread.join(5)
+        self.assertLess(log.index(("in", "small")), log.index(("out", "half")))
+        self.assertGreater(log.index(("in", "large")), log.index(("out", "half")))
+
+    def test_nothing_passes_a_package_that_waited_too_long(self):
+        budget, log = large.Budget(10, patience=0.05), []
+
+        def one(name, need, seconds):
+            with budget.of(need):
+                log.append(name)
+                time.sleep(seconds)
+        threads = [threading.Thread(target=one, args=a) for a in (("half", 6, 0.3), ("large", 8, 0.01), ("late", 2, 0.01))]
+        for thread in threads:
+            thread.start()
+            time.sleep(0.1)
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(log, ["half", "large", "late"])
+
+    def test_a_package_that_needs_more_than_all_runs_alone(self):
+        budget = large.Budget(10)
+        with budget.of(50):
+            self.assertEqual(budget.used, 10)
+        self.assertEqual(budget.used, 0)
+
+    def test_the_need_comes_from_the_known_peak(self):
+        peaks = dict(rstan=[4.0, 11.0], small=[0.4, 0.2])
+        self.assertAlmostEqual(large.need_of(peaks, "rstan", "uses"), 11 * large.MORE)
+        self.assertAlmostEqual(large.need_of(peaks, "small", "install"), large.LEAST)
+        self.assertEqual(large.need_of(peaks, "new", "install"), large.UNKNOWN)
+
+    def test_a_part_that_the_memory_stopped_runs_again_with_all_of_it(self):
+        needs = []
+
+        class False_(large.Run):
+            def step(self, slot, command, *arguments):
+                needs.append((command, self.budget.used))
+                return dict(result="works", seconds=1, oom=len(needs) == 2), None
+        with tempfile.TemporaryDirectory() as folder:
+            run = False_(f"{folder}/status", folder, lambda: 40, memory=10)
+            run.measure("alone-0", "alone", ["a", "--cran", "a", ""], ("install", "uses"), "a alone")
+        self.assertEqual(needs, [("install", large.UNKNOWN), ("uses", large.UNKNOWN), ("install", 10), ("uses", 10)])
+
+
 class Time(unittest.TestCase):
     def test_the_uses_of_a_package_end_at_the_deadline(self):
         import use
