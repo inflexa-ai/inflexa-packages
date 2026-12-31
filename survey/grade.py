@@ -42,7 +42,7 @@ def of_raw(raw, out):
     for i, d in enumerate(done):
         entry = dict(name=d["use"]["name"], what=d["use"]["what"], part=d["use"].get("part"), state=d["state"], seconds=d["first"]["seconds"], met=d["met"])
         entry.update({k: d[k] for k in ("cause", "fault", "fact", "then", "also", "in_order") if d.get(k) is not None})
-        if d["state"] != "ok":
+        if d["state"] != "ok" or d["met"]:
             entry["log"] = f"uses/{i:04d}.log"
             os.makedirs(f"{out}/uses", exist_ok=True)
             with open(f"{out}/{entry['log']}", "w") as log:

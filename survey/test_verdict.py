@@ -1,8 +1,10 @@
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import grade
 import verdict
 
 OK = dict(rc=0, ok=True, runnable=True, out="")
@@ -84,6 +86,15 @@ class Verdict(unittest.TestCase):
     def test_an_example_that_finds_no_python_or_no_network_and_does_nothing_is_no_proof(self):
         self.assertEqual(self.result(use(OK | dict(out="Downloading uv... cannot open URL 'https://astral.sh/uv/install.sh'"))), "does not work")
         self.assertEqual(self.result(use(OK | dict(out="Could not resolve host: x.org"))), "not measured")
+
+    def test_a_pass_with_no_python_keeps_its_log(self):
+        first = OK | dict(seconds=1.0, facts=None, out="cannot open URL 'https://astral.sh/uv/install.sh'")
+        raw = dict(uses=[use(first), use(OK | dict(seconds=1.0, facts=None))], about={}, public=None, found=dict(name="mypkg", version="1.0"), versions={}, has_tests=False)
+        with tempfile.TemporaryDirectory() as folder:
+            _, (idle, good) = grade.of_raw(raw, folder)
+            with open(f"{folder}/{idle['log']}") as log:
+                self.assertIn("astral.sh", log.read())
+        self.assertNotIn("log", good)
 
     def test_the_test_by_hand_counts_only_when_it_is_asked(self):
         hand = use(failed("odd"), failed("odd"), failed("odd"), what="by hand")
