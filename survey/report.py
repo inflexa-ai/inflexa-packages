@@ -229,7 +229,8 @@ def truth(records):
             if use["what"] == "by hand" and use["state"] != "ok" and use.get("cause"):
                 keys = causes_of(r)
                 then = (use.get("then") or use["cause"])["key"]
-                found = "yes" if use["cause"]["key"] in keys or then in keys else ("only another one: " + cell(", ".join(keys), 100) if keys else "**no**")
+                in_code = r["id"] in callers({(None, r["id"]): r}, then, set())
+                found = "yes" if use["cause"]["key"] in keys or then in keys else "yes, in its code (it has no example)" if in_code else ("only another one: " + cell(", ".join(keys), 100) if keys else "**no**")
                 out.append(f"| {link(r, use['log'])} | `{cell(then, 100)}` | {found} |")
     return out
 
