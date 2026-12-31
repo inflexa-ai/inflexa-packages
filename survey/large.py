@@ -28,6 +28,7 @@ MAX_USES = 6
 MAX_FAULTS = 3
 # GiB. A known peak gets a part more, because it is of another run. 8 of 10 packages of the calibration stay below 2.6.
 MORE, LEAST, UNKNOWN = 1.15, 0.5, 2.6
+SWAP = 1
 LIMIT_OF_THE_MAC = ("memory", "time", "machine", "harness", "disk")
 REAL = ("example", "docstring")
 
@@ -142,6 +143,38 @@ class Budget:
                 self.changed.notify_all()
 
 
+def swap_gb():
+    text = sp.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout
+    found = re.search(r"used = ([\d.]+)M", text)
+    return float(found[1]) / 1024 if found else 0
+
+
+class Workers:
+    """How many empty projects run at the same time. Each time that the swap of macOS grows by `SWAP` more, one less."""
+
+    def __init__(self, count, swap=swap_gb):
+        self.count, self.swap, self.at, self.active, self.changed = count, swap, swap(), 0, threading.Condition()
+
+    def look(self):
+        now = self.swap()
+        if now - self.at > SWAP and self.count > 1:
+            self.count, self.at = self.count - 1, now
+        return self.count
+
+    @contextmanager
+    def turn(self):
+        with self.changed:
+            self.look()
+            self.changed.wait_for(lambda: self.active < self.count)
+            self.active += 1
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.active -= 1
+                self.changed.notify_all()
+
+
 class Run:
     """The slot `large` has the large project, and each slot `alone-<n>` has one empty project at a time."""
 
@@ -241,9 +274,13 @@ class Run:
         ready = {line[0]: threading.Event() for line in lines}
         for name in set(done["alone"]) & set(ready):
             ready[name].set()
-        slots = [f"alone-{i}" for i in range(workers)]
+        slots, turns = [f"alone-{i}" for i in range(workers)], Workers(workers)
 
         def alone(line):
+            with turns.turn():
+                alone_now(line, turns.count)
+
+        def alone_now(line, at_the_same_time):
             name = line[0]
             if not self.may_start(f"{name} alone"):
                 return
@@ -254,7 +291,7 @@ class Run:
             with self.lock:
                 slots.append(slot)
             if answer:
-                self.write(part="alone", id=name, mac_before=round(before, 2), mac_after=round(self.free(), 2), **{k: v for k, v in answer.items() if k != "id"})
+                self.write(part="alone", id=name, workers=at_the_same_time, swap=round(swap_gb(), 2), mac_before=round(before, 2), mac_after=round(self.free(), 2), **{k: v for k, v in answer.items() if k != "id"})
                 ready[name].set()
 
         with ThreadPoolExecutor(workers) as pool:
@@ -319,7 +356,7 @@ if __name__ == "__main__":
     arguments.add_argument("folder")
     arguments.add_argument("--workers", type=int, default=2)
     arguments.add_argument("--alone-only", action="store_true")
-    arguments.add_argument("--memory", type=float, default=5.5, help="GiB for all containers of the survey, as the cgroup has it")
+    arguments.add_argument("--memory", type=float, default=10, help="GiB for all containers of the survey, as the cgroup has it")
     arguments.add_argument("--peaks", help="a JSON file {id: [GiB of the install, GiB of the uses]}")
     given = arguments.parse_args()
     known = {}

@@ -194,6 +194,28 @@ class Memory(unittest.TestCase):
             self.assertEqual(budget.used, 10)
         self.assertEqual(budget.used, 0)
 
+    def test_the_swap_of_the_mac_takes_workers_away(self):
+        swap = iter([1.0, 1.4, 2.1, 2.2, 3.3, 9.0, 9.0])
+        workers = large.Workers(4, lambda: next(swap))
+        self.assertEqual([workers.look() for _ in range(6)], [4, 3, 3, 2, 1, 1])
+
+    def test_fewer_workers_run_fewer_packages(self):
+        workers, now, most = large.Workers(3, lambda: 0), [0], [0]
+        workers.count = 1
+
+        def one():
+            with workers.turn():
+                now[0] += 1
+                most[0] = max(most[0], now[0])
+                time.sleep(0.02)
+                now[0] -= 1
+        threads = [threading.Thread(target=one) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(most[0], 1)
+
     def test_the_need_comes_from_the_known_peak(self):
         peaks = dict(rstan=[4.0, 11.0], small=[0.4, 0.2])
         self.assertAlmostEqual(large.need_of(peaks, "rstan", "uses"), 11 * large.MORE)
