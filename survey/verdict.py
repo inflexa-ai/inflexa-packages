@@ -20,7 +20,8 @@ def python_needs(about):
     hard, optional = set(), set()
     for line in about.get("requires") or []:
         name = causes.normal(re.split(r"[\s;<>=!~\[(]", line, maxsplit=1)[0])
-        (optional if re.search(r";.*\bextra\s*==", line) else hard).add(name)
+        # A marker can say that this machine does not need it.
+        (optional if ";" in line else hard).add(name)
     return hard, optional - hard
 
 
@@ -85,7 +86,7 @@ def of_uses(done, about, public, tested, version, version_of):
     def cause_of(d, run):
         found = causes.of_use(d["use"] | run, tested, version_of)
         if d["use"]["language"] == "python":
-            return causes.declared(found, *python_needs(about), causes.normal)
+            return causes.declared(found, *python_needs(about), causes.normal, causes.distributions_of)
         if d["use"]["language"] == "R":
             optional = names_of(about, "Suggests", "Enhances")
             return causes.declared(causes.named_in_text(found, optional, version_of), names_of(about, "Depends", "Imports", "LinkingTo"), optional)
@@ -117,8 +118,11 @@ def of_uses(done, about, public, tested, version, version_of):
             d["cause"] = causes.shown_by_network(d["cause"], (again or first)["out"])
         if d["cause"]["kind"] == "network" and network and not network["ok"]:
             then = cause_of(d, network)
+            if then["sentence"] == d["cause"]["sentence"]:
+                # The two runs end with one error, and only the first one has a text about the network.
+                d["cause"] = then
             # The first fault hides the next one, and only the next one stays when a project has the data.
-            if then["kind"] != "network":
+            elif then["kind"] != "network":
                 # The text of a program can name the network with no harm, and the run with the network shows that.
                 if d["use"]["language"] == "program":
                     d["cause"] = then
@@ -126,7 +130,7 @@ def of_uses(done, about, public, tested, version, version_of):
                     d["then"] = then
         d["fault"], d["fact"] = fault_of(d, d["cause"], about, public, version, version_of)
         if d["cause"]["kind"] == "network" and d["fault"] == "unknown":
-            d["fault"], d["fact"] = "needs the network", "the text of the error, because it fails with the network too"
+            d["fault"], d["fact"] = "needs the network", "the text of the error, because it fails with the network too" if network else "only the text of the error: no run with the network"
     return done
 
 
@@ -142,7 +146,7 @@ def of_package(done, by_hand):
     good = [d for d in real if d["state"] == "ok" and not d.get("met")]
     hand = [d for d in real if d["use"]["what"] == "by hand"]
     # A failure of the code that an author marks as not for a check counts only when its cause is sure.
-    bad = [d for d in ran if d["state"] == "failed" and d["fault"] in COUNTS or d.get("met") == "no Python"]
+    bad = [d for d in ran if d["state"] == "failed" and d["fault"] in COUNTS or d.get("met") == "no Python" or d["state"] == "failed" and d.get("also")]
     if hand and all(d["state"] == "ok" for d in hand):
         # A person looked at this test and at what it proves.
         good = good + hand
@@ -152,7 +156,10 @@ def of_package(done, by_hand):
         return "not stable"
     if good:
         return "works in part" if bad else "works"
-    if any(d["use"]["what"] in REAL and d["fault"] != "needs the network" for d in bad):
+    if any(d["use"]["what"] in REAL and (d["fault"] in ("ours", "too old for the base") or d.get("met")) for d in bad):
+        return "does not work"
+    tops = [d for d in ran if d["use"]["what"] == "import" and "." not in d["use"]["module"]]
+    if tops and all(d["state"] == "failed" and d["fault"] in ("ours", "too old for the base") for d in tops):
         return "does not work"
     loads = [d for d in ran if d["use"]["what"] in ("import", "program") and d["state"] == "ok"]
     if loads:

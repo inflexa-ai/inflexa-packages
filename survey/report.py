@@ -16,12 +16,13 @@ GROUPS = {"--cran": "CRAN", "--bioc": "Bioconductor", "--github": "GitHub", "--p
 RESULTS = ["works", "works in part", "loads", "does not work", "does not install", "not stable", "not measured"]
 PLATFORM = {"amd64": "linux-64", "arm64": "linux-aarch64"}
 ROWS = 10
-BEHIND = "only after the network"
+BEHIND, NO_SOURCE = "only after the network", "no source"
 SECTIONS = [
     ("ours", "What we must repair", "Our install or our image causes these."),
+    (NO_SOURCE, "Packages that need a package that no source gives", "CRAN archived it, or its author has it only at another place. A new source is a decision of ours, and no repair."),
     ("too old for the base", "Packages that are too old for our base", "The author did not adapt the package to a newer version that our base has."),
     ("needs the network", "Packages that need the network", "A session has none. Data can come with the install (`--data`), and a web service can not."),
-    ("needs one more package", "Packages that need one more package, and do not say it", "The person must install it too, and nothing tells them before the first call fails."),
+    ("needs one more package", "Packages with a part that needs one more package, and that do not say it", "The package itself can work without it. The person learns it only when a call fails."),
     ("unknown", "The cause is clear, and whose fault it is, is not", "No public check shows if the same failure occurs elsewhere."),
     (BEHIND, "Failures that the network hides today", "With the network, the same example goes on and fails here.")]
 OPEN = ("ours", "too old for the base", "needs the network", "unknown")
@@ -65,14 +66,15 @@ def causes_of(record):
     """{key: (cause, fault, log)} of one package: what stopped its install, and what its uses showed."""
     found = {}
     if record.get("cause"):
-        found[record["cause"]["key"]] = (record["cause"], "ours" if record["cause"]["kind"] not in ("machine", "harness") else "unknown", None)
+        found[record["cause"]["key"]] = (record["cause"], {"machine": "unknown", "harness": "unknown", "no-source": NO_SOURCE}.get(record["cause"]["kind"], "ours"), None)
     for use in record["uses"]:
         if use.get("also") and use["what"] != "by hand":
             found.setdefault(use["also"]["key"], (use["also"], "ours", use["log"]))
         if use["state"] == "failed" and use.get("cause") and (use["fault"] in OPEN or use["cause"]["kind"] == "undeclared-package" and use["what"] != "docstring") and use["what"] != "by hand":
             if use["fault"] == "unknown" and use.get("part") in ("dontrun", "donttest") or use["fault"] == "unknown" and use["what"] == "docstring":
                 continue
-            found.setdefault(use["cause"]["key"], (use["cause"], use["fault"], use["log"]))
+            cause = use["cause"]
+            found.setdefault((cause["key"], cause["sentence"]) if cause["kind"] == "unknown" else cause["key"], (cause, use["fault"], use["log"]))
             if use.get("also"):
                 found.setdefault(use["also"]["key"], (use["also"], "ours", use["log"]))
             if use.get("then") and use["then"]["kind"] not in ("time", "unknown"):
@@ -147,8 +149,8 @@ def page(run, folder, downloads_path=None, with_tests=False):
                 out.append(f"| {PLATFORM[arch]} | {group} | {len(some)} | " + " | ".join(str(of[name]) for name in RESULTS) + " |")
     groups = defaultdict(list)
     for name, record in count.items():
-        for key, (cause, fault, log) in causes_of(record).items():
-            groups[key].append((record, cause, fault, log))
+        for cause, fault, log in causes_of(record).values():
+            groups[cause["key"]].append((record, cause, fault, log))
     ways = [r for r in count.values() if r.get("way_out")]
     of_fault = defaultdict(list)
 
@@ -186,6 +188,10 @@ def page(run, folder, downloads_path=None, with_tests=False):
                 f"- Examples that did not run in the time: {sum(max(0, (r.get('installed') or {}).get('about', {}).get('uses', 0) - (r.get('installed') or {}).get('about', {}).get('ran', 0)) for r in count.values())}"]
         optional = sorted({r["id"] for r in count.values() for u in r["uses"] if (u.get("cause") or {}).get("kind") == "optional-package" and u["what"] != "docstring" and u.get("part") != "dontrun"})
         out.append(f"- Packages with an example that needs an optional package, which we do not install: {len(optional)}: {', '.join(optional) or 'none'}")
+        proved = Counter(bool(re.search("passes (?:with it|in the order)", u.get("fact") or "")) for r in count.values() for u in r["uses"] if u.get("fault") == "needs the network" and u["what"] != "by hand")
+        out.append(f"- {proved[True]} of {proved[True] + proved[False]} examples that need the network have a run that proves it. The others have only the text of their error")
+        odd = sorted({r["id"] for r in count.values() if r["result"] == "works" and any(u.get("fault") == "unknown" and u["state"] == "failed" and u["what"] == "example" and u.get("part") == "plain" for u in r["uses"])})
+        out.append(f"- Packages with the result **works** that also have an example with an unknown reason: {len(odd)}: {', '.join(odd) or 'none'}")
         stopped = {r["id"]: sum((u.get("cause") or {}).get("kind") in ("time", "memory") for u in r["uses"]) for r in count.values()}
         out.append("- Examples that a limit of time or memory stopped: " + (", ".join(f"{name} {n}" for name, n in sorted(stopped.items(), key=lambda i: -i[1]) if n) or "none"))
     if lost:
@@ -232,7 +238,7 @@ def truth(records):
                 keys = causes_of(r)
                 then = (use.get("then") or use["cause"])["key"]
                 in_code = r["id"] in callers({(None, r["id"]): r}, then, set())
-                found = "yes" if use["cause"]["key"] in keys or then in keys else "yes, in its code (it has no example)" if in_code else ("only another one: " + cell(", ".join(keys), 100) if keys else "**no**")
+                found = "yes" if use["cause"]["key"] in keys or then in keys else "yes, in its code (it has no example)" if in_code else ("only another one: " + cell(", ".join(c["key"] for c, *_ in keys.values()), 100) if keys else "**no**")
                 out.append(f"| {link(r, use['log'])} | `{cell(then, 100)}` | {found} |")
     return out
 

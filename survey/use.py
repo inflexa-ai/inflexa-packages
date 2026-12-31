@@ -20,7 +20,7 @@ import causes  # noqa: E402
 
 NOT_RUNNABLE = 90
 BUDGET = int(os.environ.get("SURVEY_USE_BUDGET", 300))
-AGAIN_BUDGET = BUDGET
+AGAIN_BUDGET, NETWORK_BUDGET = BUDGET, 2 * BUDGET
 LIMIT, LIMIT_AGAIN, LIMIT_BY_HAND = 60, 180, 900
 SAME = 3
 PARTS = ["plain", "donttest", "dontrun"]
@@ -204,16 +204,22 @@ def is_real(use):
 
 
 def ordered(uses, seed):
-    """The import of each top module and the programs first, then all others in a random order. The code that the
-    author marks as not for a check comes last."""
+    """The import of each top module and the programs first, then the examples in the order of their proof: plain,
+    `donttest`, `dontrun`. The other modules of Python and its docstrings take turns, because each of the two can use
+    all the time. The order in each kind is random."""
     uses = sorted(uses, key=lambda use: use["name"])
     random.Random(seed).shuffle(uses)
 
     def place(use):
         if use["what"] == "import" and (use["language"] == "R" or "." not in use["module"]):
             return 0
-        return {"program": 1}.get(use["what"], 3 if use.get("part") == "dontrun" else 2)
-    return sorted(uses, key=place)
+        return {"program": 1}.get(use["what"], 2 + PARTS.index(use.get("part") or "plain"))
+    seen, keys = {}, []
+    for use in uses:
+        kind = place(use), use["what"]
+        seen[kind] = seen.get(kind, 0) + 1
+        keys.append((kind[0], seen[kind]))
+    return [use for _, use in sorted(zip(keys, uses), key=lambda pair: pair[0])]
 
 
 def message_of(run):
@@ -221,13 +227,22 @@ def message_of(run):
     return causes.plain((run.get("facts") or {}).get("message") or "\n".join(lines[-2:]))
 
 
-def tried(done, key, run):
+def experiment_of(d):
+    """What a run with the network can show. One message can stand for many services, thus the host is a part of it,
+    and a use with no name of a host stands for itself."""
+    run = d["first"]
+    host = causes.host_of(message_of(run)) or causes.host_of(run["out"])
+    return message_of(run), host or (d["use"]["name"] if causes.NETWORK.search(run["out"]) else None)
+
+
+def tried(done, key, run, group_of=lambda d: message_of(d["first"])):
     """Fills `key` of the failed uses with `run(uses)`. Many uses can have one failure, thus some of them stand for all.
-    When one of those has another result, each other use of the group runs too."""
+    When one of those has another result, each other use of the group runs too. One use of each group comes first,
+    because the time can end."""
     groups = {}
     for d in done:
-        groups.setdefault(message_of(d["first"]), []).append(d)
-    some = [d for group in groups.values() for d in group[:SAME]]
+        groups.setdefault(group_of(d), []).append(d)
+    some = [group[i] for i in range(SAME) for group in groups.values() if len(group) > i]
     for d, result in zip(some, run(some)):
         d[key] = result
     others = [d for group in groups.values() if any(d[key] and d[key]["ok"] for d in group[:SAME]) for d in group[SAME:]]
@@ -270,10 +285,11 @@ def use_package(place, kind, name, tests, seed, folder):
     results = [run_use(place, use, folder, LIMIT_BY_HAND, memory="12g") for use in by_hand] + run_all(place, uses, folder, BUDGET, LIMIT)
     done = [dict(use=use, first=first, again=None, with_network=None, in_order=None) for use, first in zip(by_hand + uses, results) if first]
     failed = [d for d in done if not d["first"]["ok"] and d["first"]["runnable"]]
-    for key, network in (("again", False), ("with_network", True)):
-        waiting = [d for d in failed if key == "again" or not (d["again"] and d["again"]["ok"])]
-        # More time and memory, thus a slow machine is no reason of a failure.
-        tried(waiting, key, lambda some, network=network: run_all(place, [d["use"] for d in some], folder, AGAIN_BUDGET, LIMIT_AGAIN, 2, network=network, memory="6g"))
+    # More time and memory, thus a slow machine is no reason of a failure.
+    tried(failed, "again", lambda some: run_all(place, [d["use"] for d in some], folder, AGAIN_BUDGET, LIMIT_AGAIN, 2, memory="6g"))
+    waiting = [d for d in failed if not (d["again"] and d["again"]["ok"])]
+    # As the first run, thus only the network is different. No other step of the survey can give this fact later.
+    tried(waiting, "with_network", lambda some: run_all(place, [d["use"] for d in some], folder, NETWORK_BUDGET, LIMIT_AGAIN, network=True), experiment_of)
     waiting = [d for d in failed if d["use"].get("part") == "plain" and not (d["again"] and d["again"]["ok"])]
     if waiting:
         order = in_public_order(place, folder)

@@ -6,7 +6,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grade
 import verdict
-from use import heaviest, tried
+from use import experiment_of, heaviest, ordered, tried
 
 OK = dict(rc=0, ok=True, runnable=True, out="")
 PUBLIC = dict(examples="ok", version="1.0", date="2026-12-31")
@@ -38,6 +38,32 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=public)["fault"], "theirs")
         self.assertEqual(verdict.of_public(public, "a"), "passes")
         self.assertEqual(verdict.of_public(public, "z"), "not known")
+
+    def test_the_same_error_with_the_network_is_not_the_network(self):
+        first = failed("odd") | dict(out="no internet connection, thus no news\nError: odd")
+        found = self.one(use(first, first, failed("odd"), None), public=None)
+        self.assertEqual((found["cause"]["key"], found["fault"], found.get("then")), ("unknown", "unknown", None))
+
+    def test_a_label_with_no_run_says_so(self):
+        bad = failed("Could not resolve host: x.org")
+        found = self.one(use(bad, bad, None, None), public=None)
+        self.assertEqual((found["fault"], found["fact"]), ("needs the network", "only the text of the error: no run with the network"))
+
+    def test_an_example_that_fails_because_r_has_no_python_counts(self):
+        bad = failed("odd") | dict(out="Installation of Python not found\nError: odd")
+        good, one = self.one(use(OK)), self.one(use(bad, bad, bad, None), public=None)
+        self.assertEqual(verdict.of_package([good, one], False), "works in part")
+        self.assertEqual(verdict.of_package([one], False), "not measured")
+
+    def test_a_top_module_that_does_not_import_is_no_package_that_loads(self):
+        gone = dict(rc=1, ok=False, runnable=True, out="", facts=dict(type="AttributeError", message="module 'numpy' has no attribute 'int'", frames=[]))
+        def one(module, run):
+            return use(run, run if run is gone else None, None, name=f"import {module}", what="import", language="python", module=module, part=None)
+        def result(*uses):
+            return verdict.of_package(verdict.of_uses(list(uses), {}, None, "mypkg", "1", lambda name: "2"), False)
+        program = use(OK, name="program x", what="program", language="program", part=None)
+        self.assertEqual(result(one("mypkg", gone), program), "does not work")
+        self.assertEqual(result(one("mypkg", OK), one("mypkg.old", gone), program), "loads")
 
     def test_the_network_and_an_optional_package(self):
         bad = failed("Could not resolve host: x.org")
@@ -130,7 +156,7 @@ class Verdict(unittest.TestCase):
 
     def test_works_needs_a_real_use(self):
         self.assertEqual(self.result(), "not measured")
-        self.assertEqual(self.result(use(OK, what="import", language="python")), "loads")
+        self.assertEqual(self.result(use(OK, what="import", language="python", module="mypkg")), "loads")
         self.assertEqual(self.result(use(OK)), "works")
         self.assertEqual(self.result(use(OK), use(failed("no more"), failed("no more"), failed("no more"))), "works")
         gone = failed("'f' is not an exported object from 'namespace:x'")
@@ -139,7 +165,7 @@ class Verdict(unittest.TestCase):
 
     def test_a_package_whose_examples_only_need_the_network_is_no_failure(self):
         bad = failed("Could not resolve host: x.org")
-        self.assertEqual(self.result(use(bad, bad, OK), use(OK, what="import", language="python")), "loads")
+        self.assertEqual(self.result(use(bad, bad, OK), use(OK, what="import", language="python", module="mypkg")), "loads")
 
     def test_an_example_that_finds_no_python_or_no_network_and_does_nothing_is_no_proof(self):
         self.assertEqual(self.result(use(OK | dict(out="Downloading uv... cannot open URL 'https://astral.sh/uv/install.sh'"))), "does not work")
@@ -158,6 +184,23 @@ class Verdict(unittest.TestCase):
         hand = use(failed("odd"), failed("odd"), failed("odd"), what="by hand")
         self.assertEqual(self.result(use(OK), hand), "works")
         self.assertEqual(self.result(use(OK), hand, by_hand=True), "does not work")
+
+
+class Experiments(unittest.TestCase):
+    def test_each_service_gets_a_run_with_the_network_before_a_second_example_of_one(self):
+        text = "[Errno -3] Temporary failure in name resolution"
+        def d(name, host):
+            return dict(use=dict(name=name), first=dict(failed(text), out=f"{text} https://{host}/a" if host else text))
+        done = [d("a", "x.org"), d("b", "x.org"), d("c", "y.org"), d("d", None), d("e", None)]
+        asked = []
+        tried(done, "with_network", lambda uses: asked.extend(u["use"]["name"] for u in uses) or [None] * len(uses), experiment_of)
+        self.assertEqual(asked, ["a", "c", "d", "e", "b"])
+
+    def test_the_proof_comes_before_the_code_that_no_check_runs(self):
+        parts = [dict(name=f"{part}{i}", what="example", language="R", part=part) for part in ("dontrun", "donttest", "plain") for i in range(5)]
+        self.assertEqual([u["part"] for u in ordered(parts, 1)], ["plain"] * 5 + ["donttest"] * 5 + ["dontrun"] * 5)
+        python = [dict(name=f"d{i}", what="docstring", language="python") for i in range(300)] + [dict(name=f"i{i}", what="import", language="python", module=f"a.b{i}") for i in range(30)]
+        self.assertEqual(sum(u["what"] == "import" for u in ordered(python, 1)[:60]), 30)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,60 @@ class RecordedFailures(unittest.TestCase):
         self.assertEqual(seen, set(EXPECTED))
 
 
+class ClaimsOfTheAdvisors(unittest.TestCase):
+    def use(self, language="R", tested="mypkg", facts=None, **more):
+        return causes.of_use(dict(language=language, rc=1, out="", facts=facts) | more, tested)
+
+    def test_a_download_that_failed_before_the_error_is_the_cause(self):
+        frames = [dict(package="mypkg", function="f"), dict(package="base", function="paste")]
+        out = "[WARN] Failed to download `https://www.x.org/a.tsv` (attempt 1/3); error: cannot open the connection\nError"
+        for text, stack in (("subscript out of bounds", frames), ("cannot open the connection", frames[:1])):
+            found = self.use(facts=dict(message=text, frames=stack), out=out)
+            self.assertEqual((found["key"], found["host"], found["sentence"]), ("network", "www.x.org", text))
+        self.assertEqual(self.use(facts=dict(message="subscript out of bounds", frames=frames))["kind"], "refused")
+
+    def test_data_table_has_functions_that_only_give_an_error_on(self):
+        frames = [dict(package="mypkg", function="f")] + [dict(package="data.table", function=f) for f in ("setDT", "stopf", "raise_condition")] + [dict(package="base", function="signal")]
+        self.assertEqual(self.use(facts=dict(message="odd", frames=frames))["object"], "data.table::setDT: odd")
+
+    def test_a_slot_that_the_class_does_not_have(self):
+        frames = [dict(package="mypkg", function="f"), dict(package="methods", function="<function>"), dict(package="base", function="stop")]
+        self.assertEqual(self.use(facts=dict(message="'method' is not a slot in class \"jaccard\"", frames=frames))["key"], "absent-slot: jaccard@method")
+
+    def test_a_missing_method_has_one_key_for_each_caller(self):
+        keys = {self.use(facts=dict(message="no applicable method for 'filter' applied to an object of class \"list\"", frames=[dict(package="mypkg", function="f"), dict(package="dplyr", function=name)]))["key"]
+                for name in ("distinct", "bind_rows")}
+        self.assertEqual(keys, {"refused: no method `filter` for list"})
+
+    def test_a_language_is_no_package(self):
+        for name in ("Java", "Python"):
+            self.assertEqual(self.use(facts=dict(message=f"Please install {name} first", frames=[]))["key"], f"absent-program: {name}")
+
+    def test_a_word_of_an_error_is_no_package(self):
+        found = causes.cause("unknown", None, "the units of the columns are not equal")
+        self.assertEqual(causes.named_in_text(found, {"units"}, lambda name: None)["kind"], "unknown")
+        found = causes.cause("unknown", None, "this needs the units package")
+        self.assertEqual(causes.named_in_text(found, {"units"}, lambda name: None)["key"], "optional-package: units")
+        found = causes.cause("unknown", None, 'Error in f(ref_genome = "BSgenome.Hsapiens.UCSC.hg19", :')
+        self.assertEqual(causes.named_in_text(found, {"BSgenome.Hsapiens.UCSC.hg19"}, lambda name: None)["kind"], "optional-package")
+
+    def test_a_module_can_have_another_name_than_its_distribution(self):
+        def one(module, hard=(), optional=()):
+            return causes.declared(causes.cause("absent-package", module, "x"), set(hard), set(optional), causes.normal, causes.distributions_of)["kind"]
+        self.assertEqual(one("faiss", optional=["faiss-cpu"]), "optional-package")
+        self.assertEqual(one("cv2", hard=["opencv-python"]), "absent-package")
+        self.assertEqual(one("polars", hard=["numpy"]), "undeclared-package")
+        self.assertEqual(one("torch", hard=["torch-geometric"]), "undeclared-package")
+
+    def test_an_absent_column_or_an_own_argument_is_no_removed_function(self):
+        def one(name):
+            return self.use("python", facts=dict(type="AttributeError", message=f"'DataFrame' object has no attribute '{name}'", name=name, object_type="pandas.DataFrame", object_top="pandas", frames=[]))["kind"]
+        self.assertEqual((one("append"), one("leiden")), ("removed", "refused"))
+        def argument(module):
+            return self.use("python", facts=dict(type="TypeError", message="scrub() got an unexpected keyword argument 'x'", frames=[dict(module=module, function="g")]))["kind"]
+        self.assertEqual((argument("mypkg.a"), argument("<script>")), ("removed", "refused"))
+
+
 class Rules(unittest.TestCase):
     def use(self, language="R", tested="mypkg", facts=None, **more):
         return causes.of_use(dict(language=language, rc=1, out="", facts=facts) | more, tested)

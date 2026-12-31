@@ -59,6 +59,25 @@ class Report(unittest.TestCase):
         self.assertEqual(text.count("| `removed: x::f"), report.ROWS)
         self.assertIn("4 more causes are in the second file, with 1 packages.", text)
 
+    def test_each_unknown_text_is_on_the_page(self):
+        bad = [dict(name=f"program {i}", what="program", state="failed", seconds=1, cause=dict(kind="unknown", key="unknown", object=None, sentence=text), fault="unknown", log=f"uses/{i}.log") for i, text in enumerate(("odd", "strange", "odd"))]
+        text = self.page([record("meme", "loads", bad)])
+        self.assertIn("1 of 1 packages with a failure", text)
+        self.assertEqual((text.count("| odd |"), text.count("| strange |")), (1, 1))
+
+    def test_a_package_that_no_source_gives_is_not_our_repair(self):
+        text = self.page([record("SPATA2", "does not install", state="does not install", cause=GONE | dict(kind="no-source", key="no-source: ggalt", version=None))])
+        self.assertIn("## Packages that need a package that no source gives: 1", text)
+        self.assertNotIn("## What we must repair", text)
+
+    def test_the_page_says_what_no_run_proved(self):
+        def bad(fact):
+            return dict(name="example a", what="example", part="plain", state="failed", seconds=1, cause=dict(kind="network", key="network", object=None, sentence="x"), fault="needs the network", fact=fact, log="uses/1.log")
+        odd = dict(name="example b", what="example", part="plain", state="failed", seconds=1, cause=dict(kind="unknown", key="unknown", object=None, sentence="odd"), fault="unknown", log="uses/2.log")
+        text = self.page([record("a", "works", [bad("it fails two times without the network, and passes with it"), bad("only the text of the error: no run with the network"), odd])])
+        self.assertIn("1 of 2 examples that need the network have a run that proves it", text)
+        self.assertIn("Packages with the result **works** that also have an example with an unknown reason: 1: a", text)
+
     def test_a_package_with_no_record_has_its_name_on_the_page(self):
         text = self.page([record("a")], ["a\t--cran\ta\t\t\tamd64", "b\t--cran\tb\t\t\tamd64"])
         self.assertIn("1 have a result, 1 have none", text)

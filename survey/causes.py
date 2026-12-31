@@ -13,17 +13,26 @@ NETWORK = re.compile(
     r"could not resolve host|couldn'?t resolve host|name or service not known|temporary failure in name resolution|"
     r"network is unreachable|couldn'?t connect to server|failed to connect to|could not connect to server|connection refused|max retries exceeded|"
     r"nameresolutionerror|gaierror|nodename nor servname|cannot open url|no internet|internet connection|"
-    r"timeout was reached|urlopen error|failed to establish a new connection|network error for|cannot open the connection to .?https?:", re.I)
+    r"timeout was reached|urlopen error|failed to establish a new connection|network error for|cannot open the connection to .?https?:|failed to download .?(?:https?|ftp):|failed to perform http request", re.I)
 NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|astral\.sh/uv/install")
 NO_CODE = re.compile(r"^unexpected (?:symbol|input|string constant|numeric constant|assignment|end of input|'[^']+')|is an unrecognized escape in character string")
 OWN_CONDA = re.compile(r"/Miniconda3-|Unable to find a conda binary")
 HOST = re.compile(r"(?:https?|ftp)://([A-Za-z0-9.-]+)|resolve host(?:name)?:? \[?([A-Za-z0-9.-]+)|host='([^']+)'")
+LANGUAGES = {"Java", "Python", "Perl", "Julia", "Conda", "conda", "Miniconda", "miniconda"}
+# A name of a column is an attribute of these too, thus only the names that pandas removed are sure.
+PANDAS = {"DataFrame", "Series"}
+REMOVED_OF_PANDAS = {"append", "iteritems", "ix", "as_matrix", "mad", "lookup", "applymap", "get_value", "set_value", "swaplevels", "to_msgpack", "is_monotonic", "slice_shift", "tshift"}
+# The name of a module that differs from the name of its distribution.
+DISTRIBUTIONS = {"cv2": ("opencv-python", "opencv-python-headless", "opencv-contrib-python"), "sklearn": ("scikit-learn",), "skimage": ("scikit-image",),
+                 "pil": ("pillow",), "yaml": ("pyyaml",), "bio": ("biopython",), "bs4": ("beautifulsoup4",), "igraph": ("python-igraph",),
+                 "tables": ("pytables",), "umap": ("umap-learn",), "louvain": ("louvain-igraph",), "attr": ("attrs",), "dateutil": ("python-dateutil",), "git": ("gitpython",)}
 INTERACTIVE = {"runApp", "shinyApp", "runGadget", "readline", "menu", "browseURL", "open3d"}
 OF_R = {"base", "stats", "utils", "methods", "graphics", "grDevices", "grid", "tools", "parallel", "stats4", "splines", "compiler"}
 SIGNALS = {4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV"}
 # A function of this list only gives an error on, thus the frame before it is the one that refuses.
 GIVES_ON = {"base": {"stop", ".handleSimpleError", ".Defunct", ".signalSimpleWarning", "signalCondition", "stopifnot", "match.arg",
-                     "abort", "warning", "h", "match.fun"},
+                     "abort", "warning", "h", "match.fun", "signal"},
+            "data.table": {"stopf", "raise_condition"},
             "rlang": None, "cli": None, "lifecycle": None, "vctrs": {"stop_vctrs", "stop_incompatible", "vec_abort"},
             "methods": {"validObject", "initialize", "new", ".local"}, "checkmate": None, "assertthat": None,
             "SeuratObject": {".Deprecate"}}
@@ -117,7 +126,8 @@ def r_cause(facts, tested, version_of):
         or re.search(rf"\b({NAME}) package is (?:needed|required)", message) \
         or re.search(rf"install\.packages\({Q}({NAME}){Q}\)", message)
     if found:
-        return cause("absent-package", found[1].rstrip("."), message)
+        name = found[1].rstrip(".")
+        return cause("absent-program" if name in LANGUAGES else "absent-package", name, message)
     if found := re.search(rf"{Q}([^'’]+){Q} is not an exported object from {Q}namespace:({NAME}){Q}", message) \
             or re.search(rf"object {Q}([^'’]+){Q} is not exported by {Q}namespace:({NAME}){Q}", message):
         return cause("removed", f"{found[2]}::{found[1]}", message, **of_function(found[2], found[1], version(found[2])))
@@ -154,6 +164,8 @@ def r_cause(facts, tested, version_of):
         return cause("absent-program", "conda", message)
     if found := re.search(rf"no slot of name {Q}([^'\"]+){Q} for this object of class {Q}([^'\"]+){Q}", message):
         return cause("absent-slot", f"{found[2]}@{found[1]}", message)
+    if found := re.search(rf"{Q}([^'\"]+){Q} is not a slot in class {Q}([^'\"]+){Q}", message):
+        return cause("absent-slot", f"{found[2]}@{found[1]}", message)
     if NO_PYTHON_IN_R.search(message):
         return cause("no-python-in-r", None, message)
     if NETWORK.search(message) or re.search(r"download", message, re.I) and NETWORK.search(facts.get("out") or ""):
@@ -177,6 +189,8 @@ def r_cause(facts, tested, version_of):
         name = facts["call"].split("(")[0]
         if name in R_ITSELF:
             raiser = dict(package="base", function=name)
+    if found := re.search(rf"no applicable method for {Q}([^'\"]+){Q} applied to an object of class {Q}(.+?){Q}(?:$|\s)", message):
+        return cause("refused", f"no method `{found[1]}` for {found[2]}", message)
     if raiser and raiser["package"] != tested:
         package, function = raiser["package"], raiser["function"]
         by = f"{caller['package']}::{caller['function']}" if caller else "the script"
@@ -234,8 +248,13 @@ def py_cause(facts, tested, version_of):
         if dist(found[1]) != tested:
             return removed(found[1], f"{found[1]}.{found[2]}", found[2])
     if kind == "AttributeError" and facts.get("object_top") and dist(facts["object_top"]) not in (tested, "python", "builtins", "--main--"):
+        if facts["object_type"].split(".")[-1] in PANDAS and facts.get("name") not in REMOVED_OF_PANDAS:
+            return cause("refused", f"{facts['object_type']}: {plain(message)}", text)
         return removed(facts["object_top"], f"{facts['object_type']}.{facts.get('name')}", facts.get("name"))
     if found := re.search(r"([\w.]+)\(\) got an unexpected keyword argument '(\w+)'", message):
+        # An example calls the functions of its own package, and nothing tells which package has this one.
+        if (facts.get("frames") or [{}])[-1].get("module") == "<script>":
+            return cause("refused", f"{found[1]}({found[2]})", text, **of_function(None, found[1]))
         return cause("removed", f"{found[1]}({found[2]})", text, **of_function(None, found[1]))
     if NETWORK.search(text) or kind in ("gaierror", "ConnectionError", "URLError", "ConnectError"):
         return cause("network", None, text, host=host_of(text) or host_of(facts.get("out")))
@@ -287,12 +306,18 @@ def program_cause(out, tested, version_of):
 
 # ---- A use
 
-def declared(found, hard, optional, normalize=str):
+def distributions_of(module):
+    """The names that a distribution with this module can have."""
+    name = normal(module)
+    return {name, f"{name}-cpu", f"{name}-gpu", f"{name}-headless", f"python-{name}", f"{name}-python", f"py{name}", *DISTRIBUTIONS.get(name, ())}
+
+
+def declared(found, hard, optional, normalize=str, names_of=lambda name: {name}):
     """Makes the kind of an absent package exact, from the metadata of the tested one."""
     if found["kind"] == "absent-package" and found["object"]:
-        name = normalize(found["object"])
-        if name not in hard:
-            kind = "optional-package" if name in optional else "undeclared-package"
+        names = names_of(normalize(found["object"]))
+        if not names & hard:
+            kind = "optional-package" if names & optional else "undeclared-package"
             return found | dict(kind=kind, key=f"{kind}: {found['object']}")
     return found
 
@@ -301,8 +326,9 @@ def named_in_text(found, optional, version_of):
     """An author has many words for "this needs a package". The absent optional package in the text is the fact."""
     if found["kind"] not in ("unknown", "refused", "absent-function", "absent-object"):
         return found
+    about_packages = re.search(r"\b(?:packages?|install(?:ed)?|library|namespace|requires?|required|needs?|needed)\b", found["sentence"], re.I)
     words = re.findall(NAME, found["sentence"])
-    names = [n for n in dict.fromkeys(w.rstrip(".") for w in words) if n in optional and not version_of(n)]
+    names = [n for n in dict.fromkeys(w.rstrip(".") for w in words) if n in optional and not version_of(n) and (about_packages or "." in n)]
     return found | cause("optional-package", names[-1], found["sentence"]) if names else found
 
 
@@ -347,7 +373,9 @@ def of_use(use, tested, version_of=lambda name: None):
             found = facts and py_cause(facts | {"out": out}, tested, version_of)
         else:
             found = program_cause(out, tested, version_of)
-        if not found and language != "program" and (seen := NETWORK.search(out)):
+        # A download that failed gives the next function no data, and that function then stops. `reticulate` also
+        # tries a download when it finds no Python, and that one says nothing about the error.
+        if (not found or found["kind"] == "refused" and not NO_PYTHON_IN_R.search(out)) and language != "program" and (seen := NETWORK.search(out)):
             text = one_line(facts and facts.get("message") or seen[0])
             found = cause("network", None, text, host=host_of(out))
         if not found:

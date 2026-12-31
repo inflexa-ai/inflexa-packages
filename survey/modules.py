@@ -10,7 +10,7 @@ from importlib import metadata
 
 name, folder = sys.argv[1:3]
 dist = metadata.distribution(name)
-NO_USE = re.compile(r"(^|\.)(_[^.]*|tests?|testing|conftest|setup|examples?|docs?|benchmarks?|vendor|third_party|test_[^.]*|[^.]*_tests?)(\.|$)")
+NO_USE = re.compile(r"(^|\.)(_[^.]*|tests?|testing|conftest|setup|doctests?|examples?|docs?|benchmarks?|vendor|third_party|test_[^.]*|[^.]*_tests?)(\.|$)")
 MAX_SOURCE = 2 * 1024 * 1024
 modules, sources = set(), {}
 for file in dist.files or []:
