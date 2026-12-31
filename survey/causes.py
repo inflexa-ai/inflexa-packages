@@ -14,7 +14,7 @@ NETWORK = re.compile(
     r"network is unreachable|couldn'?t connect to server|failed to connect to|could not connect to server|connection refused|max retries exceeded|"
     r"nameresolutionerror|gaierror|nodename nor servname|cannot open url|no internet|internet connection|"
     r"timeout was reached|urlopen error|failed to establish a new connection|network error for", re.I)
-NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|astral\.sh/uv/install")
+NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|Miniconda3-latest|astral\.sh/uv/install")
 HOST = re.compile(r"(?:https?|ftp)://([A-Za-z0-9.-]+)|resolve host(?:name)?:? \[?([A-Za-z0-9.-]+)|host='([^']+)'")
 INTERACTIVE = {"runApp", "shinyApp", "runGadget", "readline", "menu", "browseURL", "open3d"}
 OF_R = {"base", "stats", "utils", "methods", "graphics", "grDevices", "grid", "tools", "parallel", "stats4", "splines", "compiler"}
@@ -104,13 +104,17 @@ def r_cause(facts, tested, version_of):
         return versions.get(package) or version_of(package)
 
     raiser, caller = r_raiser(facts.get("frames", []))
+    if found := re.search(rf"{Q}([\w.-]+){Q}.*reticulate::(?:conda_install|py_install)", message):
+        return cause("absent-python-module", found[1], message)
+    if found := re.search(r"Failed to install the package\(s\): (\S+?)\.?(?:,\S*|\s|$)", message):
+        return cause("absent-package", found[1].split("/")[-1], message)
     found = re.search(rf"there is no package called {Q}({NAME}){Q}", message) \
         or re.search(rf"[Pp]ackages? {Q}({NAME}){Q},? (?:is |are |must be |needs to be )?(?:required|needed|not installed|not available|not found|installed)", message) \
         or re.search(rf"{Q}({NAME}){Q} (?:package )?(?:is required|is needed|needed for|required for|must be installed|is not installed|needs to be installed)", message) \
-        or re.search(rf"[Pp]lease install (?:the )?(?:R )?(?:package )?{Q}?({NAME}){Q}?", message) \
+        or re.search(rf"[Pp]lease install (?:the )?(?:R )?(?:package )?{Q}?(?!manually)({NAME}){Q}?", message) \
         or re.search(rf"install\.packages\({Q}({NAME}){Q}\)", message)
     if found:
-        return cause("absent-package", found[1], message)
+        return cause("absent-package", found[1].rstrip("."), message)
     if found := re.search(rf"{Q}([^'’]+){Q} is not an exported object from {Q}namespace:({NAME}){Q}", message) \
             or re.search(rf"object {Q}([^'’]+){Q} is not exported by {Q}namespace:({NAME}){Q}", message):
         return cause("removed", f"{found[2]}::{found[1]}", message, **of_function(found[2], found[1], version(found[2])))
@@ -127,6 +131,8 @@ def r_cause(facts, tested, version_of):
         name = (facts.get("call") or "?").split("(")[0]
         package = facts.get("call_package") or (name.split(":")[0] if "::" in name else None)
         name = name.split(":")[-1]
+        if package == tested:
+            return cause("own-example", None, f"it calls its own function `{name}` with an argument that it does not have: {message}")
         arguments = ", ".join(re.findall(r"(?:^|, )([\w.]+) = ", found[1])) or "one more"
         return cause("removed", f"{package or '?'}::{name}({arguments})", message, **of_function(package, name, package and version(package)))
     if "namespaceImportFrom" in (facts.get("calls") or "") or any(f["function"] == "namespaceImportFrom" for f in facts.get("frames", [])):
@@ -138,7 +144,7 @@ def r_cause(facts, tested, version_of):
         return cause("absent-function", found[1], message, **of_function(None, found[1]))
     if NO_PYTHON_IN_R.search(message):
         return cause("no-python-in-r", None, message)
-    if NETWORK.search(message):
+    if NETWORK.search(message) or re.search(r"download", message, re.I) and NETWORK.search(facts.get("out") or ""):
         return cause("network", None, message, host=host_of(message) or host_of(facts.get("out")))
     if re.search(r"cannot allocate (?:vector|memory)|std::bad_alloc", message, re.I):
         return cause("memory", None, message)

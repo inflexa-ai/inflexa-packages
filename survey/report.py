@@ -26,6 +26,7 @@ WORDS = {
     "absent-in-index": "The index does not have it", "memory": "It needs more memory", "time": "It did not end in the time",
     "compile": "Its source does not compile", "crash": "It crashes", "unknown": "**No rule knows this error**",
     "absent-object": "It uses an object that nothing defines", "absent-function": "It uses a function that nothing defines",
+    "own-example": "Its own example does not fit its own function", "absent-python-module": "It needs a module of Python that the environment does not have",
     "no-python-in-r": "R does not find the Python of our base", "machine": "The machine failed", "harness": "The harness failed"}
 
 
@@ -178,6 +179,8 @@ def page(run, folder, downloads_path=None, with_tests=False):
                 "- Largest project: " + ", ".join(f"{r['id']} {r['installed'].get('disk', 0) / 2**20:.0f} MiB" for r in large),
                 f"- Packages with a license question: {', '.join(sorted({r['id'] for r in count.values() if r['asked']})) or 'none'}",
                 f"- Examples that did not run in the time: {sum(max(0, (r.get('installed') or {}).get('about', {}).get('uses', 0) - (r.get('installed') or {}).get('about', {}).get('ran', 0)) for r in count.values())}"]
+        stopped = {r["id"]: sum((u.get("cause") or {}).get("kind") in ("time", "memory") for u in r["uses"]) for r in count.values()}
+        out.append("- Examples that a limit of time or memory stopped: " + (", ".join(f"{name} {n}" for name, n in sorted(stopped.items(), key=lambda i: -i[1]) if n) or "none"))
     if lost:
         out += ["", "## No result", "", ", ".join(f"`{name}` ({PLATFORM[arch]})" for arch, name in lost)]
     return "\n".join(out) + "\n"

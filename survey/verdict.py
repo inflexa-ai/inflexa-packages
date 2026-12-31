@@ -50,6 +50,8 @@ def fault_of(done, cause, about, public, version):
         return "optional package", f"no metadata of the package names `{cause['object']}`"
     if cause["kind"] == "no-python-in-r":
         return "ours", "the base has Python, and the image does not show it to R"
+    if cause["kind"] == "own-example":
+        return "theirs", "the example does not fit the function of its own package"
     if network and network["ok"]:
         return "needs the network", "it fails two times without the network, and passes with it"
     if cause["kind"] == "removed":

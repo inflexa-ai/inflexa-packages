@@ -17,6 +17,7 @@ NOT_RUNNABLE = 90
 BUDGET = int(os.environ.get("SURVEY_USE_BUDGET", 300))
 AGAIN_BUDGET = BUDGET
 LIMIT, LIMIT_AGAIN, LIMIT_BY_HAND = 60, 180, 900
+PARTS = ["plain", "donttest", "dontrun"]
 MAX_LOG = 100_000
 WORKERS = os.cpu_count() or 2
 LANGUAGE = {"R": "R", "py": "python", "sh": "program"}
@@ -203,6 +204,15 @@ def ordered(uses, seed):
     return sorted(uses, key=place)
 
 
+def heaviest(done):
+    """The one use that gets the whole machine: of a package whose own examples stop at a limit two times, the first
+    in the order of the parts. Without it, a package with only heavy examples has no proof."""
+    def stopped(run):
+        return run and (run["timeout"] or run["oom_kills"])
+    some = [d for d in done if d["use"].get("part") in PARTS and stopped(d["first"]) and (not d["again"] or stopped(d["again"]))]
+    return min(some, key=lambda d: PARTS.index(d["use"]["part"]), default=None)
+
+
 def in_public_order(place, folder):
     """{page: (ok, message)} of the plain examples under the conditions of the public check: in its order, in
     one process, and with the network."""
@@ -240,6 +250,8 @@ def use_package(place, kind, name, tests, seed, folder):
         about["in_order"] = order["state"]
         for d in waiting:
             d["in_order"] = order["pages"].get(d["use"]["page"])
+    if heavy := heaviest(done):
+        heavy["again"] = run_use(place, heavy["use"], folder, LIMIT_BY_HAND, memory="12g")
     calls = f"{folder}/calls.tsv"
     if os.path.exists(calls):
         with open(calls, "rb") as source, gzip.open(f"{folder}/calls.tsv.gz", "wb") as copy:

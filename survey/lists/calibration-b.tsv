@@ -48,3 +48,4 @@ faiss-cpu+seq-b	--pypi	faiss-cpu		seq=b	arm64
 bio3d+seq-b	--cran	bio3d		seq=b	arm64
 alakazam+seq-b	--cran	alakazam		seq=b	arm64
 ChIPseeker+seq-b	--bioc	ChIPseeker		seq=b	arm64
+ChAMP	--bioc	ChAMP			amd64

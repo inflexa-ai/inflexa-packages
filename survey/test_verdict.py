@@ -6,6 +6,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grade
 import verdict
+from use import heaviest
 
 OK = dict(rc=0, ok=True, runnable=True, out="")
 PUBLIC = dict(examples="ok", version="1.0", date="2026-12-31")
@@ -64,12 +65,22 @@ class Verdict(unittest.TestCase):
         bad = failed("setting scipen=1e+11 is out of range", "base") | dict(out="cannot open URL 'https://astral.sh/uv/install.sh'\n")
         found = self.one(use(bad, bad, bad))
         self.assertEqual((found["cause"]["kind"], found["also"]["key"]), ("refused", "no-python-in-r"))
+        bad = failed("cannot open URL 'https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh'")
+        self.assertEqual(self.one(use(bad, bad, failed("odd", "reticulate")))["cause"]["key"], "no-python-in-r")
+        wrong = dict(rc=1, ok=False, runnable=True, out="", facts=dict(message="unused argument (a = 1)", call="f(a = 1)", call_package="mypkg", frames=[]))
+        self.assertEqual(self.one(use(wrong, wrong, wrong))["fault"], "theirs")
         bad = failed("Unable to find conda binary. Is Anaconda installed?")
         self.assertEqual(self.one(use(bad, bad, OK))["fault"], "ours")
 
     def test_two_results_are_not_stable_but_a_limit_is_not_a_result(self):
         self.assertEqual(self.one(use(failed("odd"), OK))["state"], "not stable")
         self.assertEqual(self.one(use(dict(rc=137, ok=False, runnable=True, out="", timeout=60), OK))["state"], "ok")
+
+    def test_a_package_with_only_heavy_examples_gets_the_machine_for_one(self):
+        slow = dict(rc=137, ok=False, runnable=True, out="", timeout=60, oom_kills=0)
+        done = [use(slow, slow, part="dontrun"), use(slow, slow | dict(timeout=None, oom_kills=1), part="donttest"), use(slow | dict(timeout=None), part="plain")]
+        self.assertIs(heaviest(done), done[1])
+        self.assertIsNone(heaviest(done[2:]))
 
     def result(self, *done, by_hand=False):
         return verdict.of_package(verdict.of_uses(list(done), {}, PUBLIC, "mypkg", "1.0", lambda name: None), by_hand)

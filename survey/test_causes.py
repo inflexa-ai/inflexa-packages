@@ -87,6 +87,23 @@ class Rules(unittest.TestCase):
         frames = [dict(package="Seurat", function="FindVariableFeatures"), dict(package="base", function=".handleSimpleError")]
         self.assertEqual(self.use(facts=dict(message="object 'pbmc_small' not found", frames=frames))["key"], "absent-object: pbmc_small")
 
+    def test_a_text_that_names_an_absent_package(self):
+        def key(message, **more):
+            return self.use(facts=dict(message=message, frames=[dict(package="GiottoUtils", function="package_check"), dict(package="base", function="stop")]), **more)["key"]
+        self.assertEqual(key("Failed to install the package(s): ragg. Please install manually."), "absent-package: ragg")
+        self.assertEqual(key("Failed to install the package(s): quadbiolab/simspec,qlcMatrix. Please install manually."), "absent-package: simspec")
+        self.assertEqual(key("Please install harmony."), "absent-package: harmony")
+        self.assertEqual(key("package 'skimage' is not yet installed To install: reticulate::conda_install(envname = 'x')"), "absent-python-module: skimage")
+
+    def test_an_example_that_does_not_fit_its_own_package(self):
+        found = self.use(facts=dict(message='unused argument (envname = "x")', call='run(envname = "x")', call_package="mypkg", frames=[]))
+        self.assertEqual(found["key"], "own-example")
+
+    def test_a_download_that_hides_the_reason(self):
+        facts = dict(message="Download failed.", frames=[dict(package="mypkg", function="download"), dict(package="base", function="stop")])
+        self.assertEqual(self.use(facts=facts, out="curl: (6) Could not resolve host: x.org\n")["key"], "network")
+        self.assertEqual(self.use(facts=facts, out="odd\n")["key"], "unknown")
+
     def test_python(self):
         def key(**facts):
             return self.use("python", facts=dict(frames=[]) | facts)["key"]
