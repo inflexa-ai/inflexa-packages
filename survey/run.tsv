@@ -1,44 +1,53 @@
-leiden	--cran	leiden			amd64
-SCP	--github	zhanghao-njmu/SCP			amd64
-sceasy	--github	cellgeni/sceasy			amd64
-liana	--github	saezlab/liana			amd64
-monocle	--bioc	monocle			amd64
-msigdbr	--cran	msigdbr			amd64
-STRINGdb	--bioc	STRINGdb			amd64
-monocle3	--github	cole-trapnell-lab/monocle3			amd64
-ReactomePA	--bioc	ReactomePA			amd64
-TCGAbiolinks	--bioc	TCGAbiolinks			amd64
-SnapATAC	--github	r3fang/SnapATAC			amd64
-hnswlib	--pypi	hnswlib			amd64
-mappy	--pypi	mappy			amd64
-seurat-wrappers	--github	satijalab/seurat-wrappers			amd64
+leiden	--cran	leiden			arm64
+SCP	--github	zhanghao-njmu/SCP			arm64
+sceasy	--github	cellgeni/sceasy			arm64
+liana	--github	saezlab/liana			arm64
+hdbscan	--pypi	hdbscan			arm64
+edlib	--pypi	edlib			arm64
+openmm	--pypi	openmm			arm64
+sf	--cran	sf			
+emmeans	--cran	emmeans			amd64
+rstan	--cran	rstan			amd64
+lavaan	--cran	lavaan			amd64
+mice	--cran	mice			amd64
+survey	--cran	survey			amd64
+gt	--cran	gt			amd64
+dbscan	--cran	dbscan			amd64
+gprofiler2	--cran	gprofiler2			amd64
+enrichR	--cran	enrichR			amd64
+graphite	--bioc	graphite			
+SingleR	--bioc	SingleR			amd64
+AUCell	--bioc	AUCell			
+DropletUtils	--bioc	DropletUtils			amd64
+maftools	--bioc	maftools			amd64
+topGO	--bioc	topGO			amd64
+DEXSeq	--bioc	DEXSeq			amd64
+OmnipathR	--bioc	OmnipathR			amd64
+CellChat	--github	jinworks/CellChat			
+DoubletFinder	--github	chris-mcginnis-ucsf/DoubletFinder			amd64
+hdWGCNA	--github	smorabit/hdWGCNA			amd64
+BPCells	--github	bnprks/BPCells/r			amd64
+cytotrace2	--github	digitalcytometry/cytotrace2/cytotrace2_r			amd64
+polars	--pypi	polars			
+duckdb	--pypi	duckdb			
+biotite	--pypi	biotite			
+hmmlearn	--pypi	hmmlearn			amd64
+mdanalysis	--pypi	mdanalysis			amd64
 picard	--tool	picard			amd64
-janitor+no-network	--cran	janitor		fault=no-network	amd64
-terra+time	--cran	terra		fault=time:60	amd64
-terra+memory	--cran	terra		fault=memory:300m	amd64
-janitor+machine	--cran	janitor		fault=machine	amd64
-leiden+python	--cran	leiden		python-in-r=repaired	amd64
-sceasy+python	--github	cellgeni/sceasy		python-in-r=repaired	amd64
-SCP+python	--github	zhanghao-njmu/SCP		python-in-r=repaired	amd64
-Giotto	--github	giotto-suite/Giotto			amd64
-Giotto+python	--github	giotto-suite/Giotto		python-in-r=repaired	amd64
-geepack	--cran	geepack			amd64
-Epi	--cran	Epi			amd64
-mstate	--cran	mstate			amd64
-gee	--cran	gee			amd64
+bowtie2	--tool	bowtie2			
+meme	--tool	meme			amd64
+star	--tool	star			amd64
+diamond	--tool	diamond			amd64
+hmmer+seq-a	--tool	hmmer		seq=a	amd64
+ChIPseeker+seq-a	--bioc	ChIPseeker		seq=a	amd64
+scop+seq-a	--github	mengxu98/scop		seq=a	amd64
+harmony+seq-a	--cran	harmony		seq=a	amd64
+MAST+seq-a	--bioc	MAST		seq=a	amd64
+lubridate+seq-b	--cran	lubridate		seq=b	arm64
+faiss-cpu+seq-b	--pypi	faiss-cpu		seq=b	arm64
+bio3d+seq-b	--cran	bio3d		seq=b	arm64
+alakazam+seq-b	--cran	alakazam		seq=b	arm64
+ChIPseeker+seq-b	--bioc	ChIPseeker		seq=b	arm64
+ChAMP	--bioc	ChAMP			amd64
 PerformanceAnalytics	--cran	PerformanceAnalytics			amd64
-pasilla	--bioc	pasilla			amd64
-decontX	--bioc	decontX			amd64
-celda	--bioc	celda			amd64
-TxDb.Mmusculus.UCSC.mm10.knownGene	--bioc	TxDb.Mmusculus.UCSC.mm10.knownGene			amd64
-TxDb.Hsapiens.UCSC.hg38.knownGene	--bioc	TxDb.Hsapiens.UCSC.hg38.knownGene			amd64
-ASCAT	--github	VanLoo-lab/ascat/ASCAT			amd64
-SPATA2	--github	theMILOlab/SPATA2			amd64
-VISION	--github	YosefLab/VISION			amd64
-ggsankey	--github	davidsjoberg/ggsankey			amd64
-sccoda	--pypi	sccoda			amd64
-stardist	--pypi	stardist			amd64
-mordred	--pypi	mordred			amd64
-openbabel-wheel	--pypi	openbabel-wheel			amd64
-sirius-csifingerid	--tool	sirius-csifingerid			amd64
-deepvariant	--tool	deepvariant			amd64
+flowCore	--bioc	flowCore			amd64
