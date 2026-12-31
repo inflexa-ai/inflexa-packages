@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   BASE_RUN: "52982254549"
-  SHARDS: "30"
+  SHARDS: "8"
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       max-parallel: 15
       matrix:
-        arch: [amd64, arm64]
+        arch: [amd64]
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 350
@@ -43,14 +43,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Mount the base image and get the two images
-        timeout-minutes: 20
+        timeout-minutes: 60
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           for name in "base-catalog-${ARCH}" "trial-images-${ARCH}"; do
             for try in 1 2 3; do
-              timeout 360 gh run download "${BASE_RUN}" --repo "${GITHUB_REPOSITORY}" --name "${name}" --dir "${RUNNER_TEMP}/${name}-${try}" && break
+              timeout 1500 gh run download "${BASE_RUN}" --repo "${GITHUB_REPOSITORY}" --name "${name}" --dir "${RUNNER_TEMP}/${name}-${try}" && break
               [ "${try}" -lt 3 ] || exit 1
             done
             mkdir -p "${RUNNER_TEMP}/base"
