@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -171,6 +171,13 @@ pub struct SolveConflict {
     /// The PyPI name of the one conda request of a conflict that keeps the R packages of the base.
     #[serde(skip)]
     pub(crate) wheel: Option<pep508_rs::PackageName>,
+    /// The Python for which PyPI has no solution for the one request of the chain, also when each
+    /// package of the base that excludes it is gone.
+    #[serde(skip)]
+    pub(crate) absent_with_python: Option<String>,
+    /// The packages that the failed solve names.
+    #[serde(skip)]
+    pub(crate) named: BTreeSet<String>,
 }
 
 // `schemars` drops `null` from a required `Option`, but a field of this schema is always present
@@ -223,6 +230,8 @@ impl SolveConflict {
             hint: None,
             is_library: false,
             wheel: None,
+            absent_with_python: None,
+            named: BTreeSet::new(),
         }
     }
 
@@ -249,6 +258,12 @@ pub struct Dropped {
     #[serde(serialize_with = "serialize_redacted")]
     pub reason: String,
     pub needed_by: Vec<Requirement>,
+}
+
+impl Dropped {
+    pub(crate) fn key(&self) -> (String, Ecosystem, String) {
+        (self.environment.clone(), self.ecosystem, self.name.clone())
+    }
 }
 
 /// One base package whose solved version differs from its base version.

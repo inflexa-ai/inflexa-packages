@@ -265,6 +265,7 @@ async fn execute_solve(args: SolveArgs) -> Result<SolveSummary> {
         solves_for_holders: solve::MAX_SOLVES_FOR_HOLDERS,
         reports_older_of: None,
         searches_for_newer: solve::MAX_SEARCHES_FOR_NEWER,
+        for_conda: std::collections::BTreeSet::new(),
     };
 
     solve::solve_project(request).await

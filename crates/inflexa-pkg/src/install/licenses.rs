@@ -350,7 +350,7 @@ async fn decide_archive(
         return Ok(decide((&package).into(), &stated, Some(Vec::new())));
     }
     create_dir(dir)?;
-    fetch_archive(client, archive, &[dir.to_path_buf()], dir).await?;
+    fetch_archive(client, archive, &[], dir).await?;
     let path = dir.join(&archive.file_name);
     let failed = |err: String| PkgError::Install(format!("the license files of {package}: {err}"));
     let of = package.clone();

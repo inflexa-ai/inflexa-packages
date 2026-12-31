@@ -10,8 +10,8 @@ use super::data::{GetsData, SizeOfData};
 use super::licenses::{LeftOut, NamedPackage, named, warnings_of};
 use super::removed::{Changes, changes};
 use super::{
-    ChangedPackage, InstallDir, LeftPackage, LoadWarning, Plan, RemovedRequest, active_generation,
-    content_of, digest_of, generation_name, read_json,
+    ChangedPackage, FromConda, InstallDir, LeftPackage, LoadWarning, Plan, RemovedRequest,
+    active_generation, content_of, digest_of, generation_name, read_json,
 };
 use crate::error::{PkgError, Result, sanitize_single_line};
 use crate::lost_names::LostNames;
@@ -31,6 +31,8 @@ pub struct ActivateSummary {
     pub lost_names: Vec<LostNames>,
     /// The ones of the result of `plan`.
     pub older: Vec<Older>,
+    /// The ones of the result of `plan`.
+    pub from_conda: Vec<FromConda>,
     /// The ones of the result of `check`.
     pub warnings: Vec<LoadWarning>,
     /// The packages with data that this install built.
@@ -93,6 +95,9 @@ impl Report for ActivateSummary {
         }
         for older in &self.older {
             out.push_str(&format!("{older}\n"));
+        }
+        for from_conda in &self.from_conda {
+            out.push_str(&format!("{from_conda}\n"));
         }
         for removed in &self.removed {
             out.push_str(&format!("{removed}\n"));
@@ -195,6 +200,7 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
         repairs: plan.repairs,
         lost_names: plan.lost_names,
         older: plan.older,
+        from_conda: plan.from_conda,
         warnings: result.warnings,
         removed,
         left,

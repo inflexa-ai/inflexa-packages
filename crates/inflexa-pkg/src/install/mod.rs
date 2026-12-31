@@ -8,6 +8,7 @@ mod check;
 pub(crate) mod cli;
 mod data;
 mod failure;
+mod from_conda;
 mod jobs;
 mod layer;
 mod licenses;
@@ -31,6 +32,7 @@ pub use build::{BuildSummary, build};
 pub use check::{CheckRequest, CheckSummary, EnvironmentCheck, LoadWarning, check};
 pub use data::{GetsData, SizeOfData};
 pub use failure::{BuildFailure, Cause, CauseKind, NotBuilt};
+pub use from_conda::FromConda;
 pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
 pub use licenses::{LeftOut, NamedPackage, NeedsAttestation, UnclearPackage};
 pub use lock::{LockRequest, LockSummary, lock};
@@ -43,7 +45,7 @@ use crate::licenses::Attestations;
 use crate::lost_names::LostNames;
 use crate::project::{RequestPlace, Section};
 use crate::repair::Repair;
-use crate::solve::{MAX_SOLVES_FOR_HOLDERS, Older, SolveRequest};
+use crate::solve::{Ecosystem, MAX_SOLVES_FOR_HOLDERS, Older, SolveRequest};
 
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const PROJECT_FILE: &str = "project.toml";
@@ -131,6 +133,11 @@ pub(crate) struct Plan {
     /// The new requests whose package is older than the newest one of its channel. No step decides
     /// with it.
     pub(crate) older: Vec<Older>,
+    /// The requests that PyPI cannot give.
+    pub(crate) from_conda: Vec<FromConda>,
+    pub(crate) archives: BTreeSet<ProvenArchive>,
+    /// The environment, the source, and the name of each package of the base that the requests drop.
+    pub(crate) dropped: BTreeSet<(String, Ecosystem, String)>,
     /// The packages that the result of `activate` names. `lock` solves again and corrects it.
     pub(crate) open_not_stated: Vec<NamedPackage>,
     /// As `open_not_stated`.
@@ -143,6 +150,17 @@ pub(crate) struct MovedForBuild {
     pub(crate) name: String,
     pub(crate) of_lock: Version,
     pub(crate) of_build: Version,
+}
+
+/// The archive of a package of `from-pypi`, which a proof permits.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProvenArchive {
+    pub(crate) environment: String,
+    pub(crate) name: String,
+    pub(crate) sha256: String,
+    /// The folder in the archive whose metadata is the proof. Another Python can have another one.
+    pub(crate) site_packages: PathBuf,
 }
 
 /// A request of this install for a package of `default`.
@@ -294,6 +312,7 @@ fn solve_request(
         solves_for_holders: MAX_SOLVES_FOR_HOLDERS,
         reports_older_of: Some(BTreeSet::new()),
         searches_for_newer: 0,
+        for_conda: BTreeSet::new(),
     }
 }
 

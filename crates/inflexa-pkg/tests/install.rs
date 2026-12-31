@@ -6,6 +6,7 @@
 #[expect(dead_code, reason = "these tests need only `write_file`")]
 mod common;
 mod data;
+mod from_conda;
 #[expect(dead_code, reason = "these tests need only `run_json_in`")]
 mod json;
 mod licenses;
@@ -57,6 +58,8 @@ struct Pkg {
     license: Option<&'static str>,
     /// The files below `info/licenses/`.
     licenses: Vec<(&'static str, String)>,
+    /// `info/recipe/meta.yaml`.
+    recipe: Option<String>,
 }
 
 fn pkg(name: &str, version: &str) -> Pkg {
@@ -78,6 +81,7 @@ fn pkg(name: &str, version: &str) -> Pkg {
         host: Some(vec![used("host-tool", "1.0")]),
         license: Some("MIT"),
         licenses: Vec::new(),
+        recipe: None,
     }
 }
 
@@ -186,7 +190,12 @@ impl Pkg {
             "purls": self.purls,
         });
         if self.subdir == "noarch" {
-            index["noarch"] = "generic".into();
+            // The files of such a package are for each Python.
+            let is_python = self
+                .files
+                .iter()
+                .any(|of| of.0.starts_with("site-packages/"));
+            index["noarch"] = if is_python { "python" } else { "generic" }.into();
         }
         let mut info = vec![
             ("index.json", index.clone()),
@@ -210,6 +219,11 @@ impl Pkg {
         for (name, text) in &self.licenses {
             let path = tree.path().join("info/licenses").join(name);
             write_file(&path, text);
+            paths.push(path);
+        }
+        if let Some(recipe) = &self.recipe {
+            let path = tree.path().join("info/recipe/meta.yaml");
+            write_file(&path, recipe);
             paths.push(path);
         }
         let archive = dir.join(self.subdir).join(self.file_name());
@@ -655,7 +669,7 @@ done
         for entry in entries {
             assert_eq!(
                 entry["replaces"].as_str().map(ToString::to_string),
-                active.as_ref().and_then(|of| request_at(of, entry)),
+                active.as_ref().and_then(|of| replaced_by(of, entry)),
                 "{entry}"
             );
             assert_eq!(
@@ -927,6 +941,29 @@ fn r_requests<'a>(requests: &[&'a str]) -> Vec<(&'static str, &'a str)> {
         .into_iter()
         .flat_map(|flag| of_flag(requests, flag).map(move |text| (flag, text)))
         .collect()
+}
+
+/// The request of the active project that an entry replaces. A `--pypi` request and the conda request
+/// that an install made for one replace each other, and a conda request of a person stays.
+fn replaced_by(active: &toml::Value, entry: &Value) -> Option<String> {
+    let in_section = |section: &str| {
+        let mut entry = entry.clone();
+        entry["section"] = json!(section);
+        request_at(active, &entry)
+    };
+    if entry["flag"] != "pypi" {
+        return request_at(active, entry);
+    }
+    let table = match text_of(entry, "environment") {
+        "default" => Some(active),
+        name => active.get("envs").and_then(|envs| envs.get(name)),
+    };
+    let from_pypi = table.and_then(|table| table.get("from-pypi"));
+    let is_from_pypi = from_pypi.is_some_and(|of| of.get(text_of(entry, "name")).is_some());
+    in_section("pypi").or_else(|| {
+        let is_replaced = is_from_pypi || entry["section"] == "conda";
+        in_section("conda").filter(|_| is_replaced)
+    })
 }
 
 /// The request of `project.toml` at the place of an entry, as the text of a command line.
@@ -4863,6 +4900,9 @@ type Routes = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
 /// A path with this body gives HTTP 500.
 const SERVER_ERROR: &[u8] = b"server error";
+const NOT_IMPLEMENTED: &[u8] = b"not implemented";
+/// A path with this body redirects to itself.
+const REDIRECT: &[u8] = b"redirect";
 
 /// An HTTP server that gives HTTP 404 for a path that `routes` does not have.
 fn serve(routes: &Routes) -> String {
@@ -4882,6 +4922,8 @@ fn serve(routes: &Routes) -> String {
             let body = routes.lock().expect("routes").get(path).cloned();
             let status = match body.as_deref() {
                 Some(SERVER_ERROR) => "500 Internal Server Error",
+                Some(NOT_IMPLEMENTED) => "501 Not Implemented",
+                Some(REDIRECT) => &format!("302 Found\r\nLocation: {path}"),
                 Some(_) => "200 OK",
                 None => "404 Not Found",
             };

@@ -4448,6 +4448,7 @@ packages:
         solves_for_holders: inflexa_pkg::solve::MAX_SOLVES_FOR_HOLDERS,
         reports_older_of: None,
         searches_for_newer: 0,
+        for_conda: std::collections::BTreeSet::new(),
     })
     .await
     .expect("marker solve must succeed");
@@ -6964,6 +6965,7 @@ impl LocalProject {
             solves_for_holders,
             reports_older_of: None,
             searches_for_newer: 0,
+            for_conda: std::collections::BTreeSet::new(),
         })
         .await
         .expect("the limit stops only the explanation");

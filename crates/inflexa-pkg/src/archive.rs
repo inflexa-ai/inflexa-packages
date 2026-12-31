@@ -116,24 +116,65 @@ impl OpenArchive {
     /// the name of a license file in `info/`, which old archives have. `None` when they have more than
     /// `MAX_LICENSE_BYTES`.
     pub(crate) fn conda_licenses(&mut self) -> Result<Option<Vec<LicenseFile>>, String> {
+        let mut files = LicenseFiles::default();
+        self.read_parts(|part| files.read_tar(part))?;
+        Ok(files.within_limit())
+    }
+
+    /// The content of each file of a conda archive whose path `is_wanted` permits, in each part. More
+    /// than `max_bytes` of these paths and contents, with `ENTRY_BYTES` for each file, is an error.
+    pub(crate) fn conda_files(
+        &mut self,
+        is_wanted: impl Fn(&Path) -> bool,
+        max_bytes: usize,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        let mut files = Vec::new();
+        let mut left = max_bytes;
+        self.read_parts(|part| {
+            let mut archive = tar::Archive::new(part);
+            for entry in archive.entries().map_err(|err| err.to_string())? {
+                let entry = entry.map_err(|err| err.to_string())?;
+                let path = entry.path().map_err(|err| err.to_string())?.into_owned();
+                let path = path.strip_prefix(".").unwrap_or(&path);
+                if !entry.header().entry_type().is_file() || !is_wanted(path) {
+                    continue;
+                }
+                let of_path = path.as_os_str().len() + ENTRY_BYTES;
+                left = left
+                    .checked_sub(of_path)
+                    .ok_or_else(|| unpacks_past(max_bytes))?;
+                let mut content = Vec::new();
+                Bounded::new(entry, left)
+                    .read_to_end(&mut content)
+                    .map_err(|err| read_error(&err, max_bytes))?;
+                left -= content.len();
+                files.push((path.to_path_buf(), content));
+            }
+            Ok(())
+        })?;
+        Ok(files)
+    }
+
+    /// Read each tar of a conda archive, after the check of its size.
+    fn read_parts(
+        &mut self,
+        mut read: impl FnMut(&mut dyn Read) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.check_conda()?;
         self.file.rewind().map_err(|err| err.to_string())?;
         let format = self.conda_format()?;
         let mut reader = BufReader::new(&self.file);
-        let mut files = LicenseFiles::default();
         if format == CondaArchiveType::TarBz2 {
-            files.read_tar(stream_tar_bz2(reader).into_inner())?;
-            return Ok(files.within_limit());
+            return read(&mut stream_tar_bz2(reader).into_inner());
         }
         while let Some(entry) =
             read_zipfile_from_stream(&mut reader).map_err(|err| format_error_chain(&err))?
         {
             if tar_part(&entry)?.is_some() {
-                files
-                    .read_tar(zstd::Decoder::new(entry).map_err(|err| format_error_chain(&err))?)?;
+                read(&mut zstd::Decoder::new(entry).map_err(|err| format_error_chain(&err))?)?;
             }
         }
-        Ok(files.within_limit())
+        Ok(())
     }
 
     /// The metadata of a wheel, and its license files as in `conda_licenses`: each file of
@@ -397,7 +438,7 @@ fn check_tar_size(decoder: impl Read, used: usize, limit: usize) -> Result<usize
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::io::Write;
 
@@ -431,7 +472,7 @@ mod tests {
         assert_eq!(fs::read(dest.join("demo.py")).expect("read"), b"checked");
     }
 
-    fn tar_header(kind: tar::EntryType, name: &str, size: u64) -> tar::Header {
+    pub(crate) fn tar_header(kind: tar::EntryType, name: &str, size: u64) -> tar::Header {
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(kind);
         header.set_path(name).expect("header path");
@@ -441,13 +482,13 @@ mod tests {
         header
     }
 
-    fn tar_with(append: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    pub(crate) fn tar_with(append: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         append(&mut builder);
         builder.into_inner().expect("finish tar")
     }
 
-    fn conda(path: &Path, info_tar: &[u8]) {
+    pub(crate) fn conda(path: &Path, info_tar: &[u8]) {
         conda_parts(path, &[("info", info_tar)]);
     }
 
@@ -533,6 +574,29 @@ mod tests {
         }
         assert_eq!(files.files.len(), 3);
         assert_eq!(files.within_limit(), None);
+    }
+
+    #[test]
+    fn the_paths_of_the_files_of_a_conda_archive_have_the_limit_too() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("demo-1-0.conda");
+        let archive = tar_with(|tar| {
+            for name in ["info/one", "info/two"] {
+                let header = tar_header(tar::EntryType::Regular, name, 2);
+                tar.append(&header, &b"ab"[..]).expect("append");
+            }
+        });
+        conda(&path, &archive);
+        let files = |max_bytes| {
+            let mut open = OpenArchive::open(&path).expect("open");
+            open.conda_files(|_| true, max_bytes)
+        };
+        let of_two = 2 * ENTRY_BYTES + 20;
+        assert_eq!(files(of_two).expect("files").len(), 2);
+        // The second path, and then its content.
+        for max_bytes in [of_two - 3, of_two - 1] {
+            assert_eq!(files(max_bytes), Err(unpacks_past(max_bytes)));
+        }
     }
 
     #[test]
