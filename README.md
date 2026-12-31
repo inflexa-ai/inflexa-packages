@@ -55,7 +55,27 @@ Give the name that `project.toml` has: an R package is `r-<name>`, for example `
 
 If `conda-forge` has the version of CRAN or Bioconductor for the R of the base, the script takes that package. Else it builds the package from source. The same rule applies to each package that a build needs. If a package comes from `conda-forge`, the packages that it needs come from there too. A package of `--github` is always built. With `--build`, the script builds each new R package.
 
-If no version that a `--pypi` request permits installs from the wheels of PyPI on this platform, the script takes the package of conda. It does this only when the archive of conda proves that it is the same project, because an equal name does not. The proof is the source archive of PyPI, or the same home page or repository. The result names the version of conda and the newest version of PyPI. The request goes into `[dependencies]`, thus a later install keeps the source. The table `from-pypi` has its name and the limit of the `--pypi` request, and a new `--pypi` request for the package replaces it. A later install also obeys this limit. If a new request forces another version, or an archive that is not proven to be the same project, the install stops, and the `hint:` names the removal of the package. The install stops when there is no such proof, when the request has extras, or when this package needs another Python. It also stops when the install drops a package of the base. If another request needs this drop, install that request first. A `--conda` request permits the two effects. The `hint:` names it when the base has the package under this name, when it is the only package that comes from conda, when the project has no earlier request for it, and when no earlier package gets another archive that needs a proof. It also stops when `--config` names an index that does not give the facts of a project. The message says why. One install takes at most 10 packages in this way. A package of `--pypi` that another conda package already brings gets no proof and no such line.
+If no version that a `--pypi` request permits installs from the wheels of PyPI on this platform, the script takes the package of conda. It does this only when the archive of conda proves that it is the same project, because an equal name does not. The proof is the source archive of PyPI, or the same home page or repository. The version of a conda package can be another one than the version of its Python package. The request must permit the version of the Python package, and the result names the two, with the channel and the newest version of PyPI.
+
+The request goes into `[dependencies]`, thus a later install keeps the source. The table `from-pypi` has the `--pypi` request for it, and a new `--pypi` request for the package replaces it. If the package has no solution any more, for example after an update of the base to a new Python, this `--pypi` request decides again. A later install also obeys this limit. If a new request forces another version, or an archive that is not proven to be the same project, the install stops, and the `hint:` names the removal of the package.
+
+If no package of `conda-forge` or of the Inflexa channel solves, the script asks `bioconda` for this one package. Only the requested package comes from there, and never a package that needs R. Each dependency comes from the other channels, thus a package with a dependency that only `bioconda` has stops, and the message names the dependency. `bioconda` can have the package under another name, for example `python-edlib` for `edlib`. Then only the source archive of PyPI is a proof.
+
+The install stops in these cases, and the message says why:
+
+- There is no such proof, or the request has extras.
+- The package needs another Python, or the install drops a package of the base. If another request needs this drop, install that request first.
+- `--config` names an index that does not give the facts of a project.
+- One install requests more than 10 packages that come from conda.
+
+For a package of `conda-forge` or of the Inflexa channel, a `--conda` request permits another Python and a drop. The `hint:` names it when these conditions are true:
+
+- The base has the package under this name.
+- It is the only package that comes from conda.
+- The project has no earlier request for it.
+- No earlier package gets another archive that needs a proof.
+
+A package of `--pypi` that another conda package already brings gets no proof and no such line.
 
 A request without a version keeps the packages of the base, and `/opt/tools` gets no R package. Thus it can give an older version than the newest one of the channel. Then the script names the newest version, and a request that gives a newer one, for example `meme >=5.5.9`. If it finds no such request, it names only the newest version. It does not search for a request in an install with an R package, because only the build can prove one. Each request is proved alone, thus two of them can exclude each other. A package of PyPI has no such message.
 

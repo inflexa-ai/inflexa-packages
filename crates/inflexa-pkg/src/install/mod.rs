@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rattler_conda_types::{Subdir, Version};
+use rattler_conda_types::{RepoDataRecord, Subdir, Version};
 use rattler_digest::{Sha256, compute_bytes_digest, compute_file_digest};
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +135,8 @@ pub(crate) struct Plan {
     pub(crate) older: Vec<Older>,
     /// The requests that PyPI cannot give.
     pub(crate) from_conda: Vec<FromConda>,
+    /// The archives of these packages that no channel of the environment has. Each solve gets them.
+    pub(crate) offered: Vec<Offered>,
     pub(crate) archives: BTreeSet<ProvenArchive>,
     /// The environment, the source, and the name of each package of the base that the requests drop.
     pub(crate) dropped: BTreeSet<(String, Ecosystem, String)>,
@@ -142,6 +144,14 @@ pub(crate) struct Plan {
     pub(crate) open_not_stated: Vec<NamedPackage>,
     /// As `open_not_stated`.
     pub(crate) left_out: Vec<LeftOut>,
+}
+
+/// An archive of bioconda for one request of an environment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Offered {
+    pub(crate) environment: String,
+    pub(crate) record: RepoDataRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

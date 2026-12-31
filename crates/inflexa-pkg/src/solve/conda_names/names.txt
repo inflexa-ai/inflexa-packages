@@ -1,27 +1,44 @@
-# The Python packages of each conda package of conda-forge that gives another one than its own name.
+# The Python packages of each conda package of conda-forge and bioconda that gives another one than its own name.
 # `inflexa-catalog conda-names` writes this file from the data of https://github.com/prefix-dev/parselmouth
-# (BSD-3-Clause, see LICENSE), read on Fri, 25 Dec 2026 22:57:54 GMT.
+# (BSD-3-Clause, see LICENSE), read on Wed, 30 Dec 2026 22:56:23 GMT and Wed, 30 Dec 2026 22:56:56 GMT.
 _dvc dvc
+abacus-str abacus
 absolv-base absolv
+aci amplicon-coverage-inspector
+acidbase acidgenomics-acidbase
+acidgenomes acidgenomics-acidgenomes
+acidplyr acidgenomics-acidplyr
 ada-py-core ada-py
+adapt adapt-diagnostics
 aeppl-base aeppl
 aesara-base aesara
+afp run-afp
 agriculture-vlab avl
 ahead_python ahead
 aihwkit-gpu aihwkit
 alchemiscale-client alchemiscale
 alchemiscale-compute alchemiscale
 alchemiscale-server alchemiscale
+allo bio-allo
 alpenglow alpenglow alpenglow-sip
 ambertools amberutils edgembar fetkutils mmpbsa-py ndfes packmol-memgen pdb4amber proprep pymsmt pytraj rismtools sander
+amira amira-amr
+amplicon_coverage_plot amplicov
+ampliconsuite ampliconclassifier bfbarchitect unknown
 analytics-python segment-analytics-python
 ancestree ancestree-popgen
+anglerfish bio-anglerfish
+antismash-lite antismash
 antlr-python-runtime antlr4-python3-runtime
+anvio-minimal anvio
 apache-sedona-core apache-sedona
 apoc-backend apoc
+aquila_sv aquilasv
+arcane sc-arcane
 arch-py arch
 aria-tools ariatools
 arrakis-python arrakis
+artic-porechop porechop
 artificial-adversary adversary
 arviz-bokeh arviz
 arviz-plotly arviz
@@ -30,16 +47,27 @@ asap asap3
 asapdiscovery asapdiscovery-alchemy asapdiscovery-cli asapdiscovery-data asapdiscovery-dataviz asapdiscovery-docking asapdiscovery-ml asapdiscovery-modeling asapdiscovery-simulation asapdiscovery-spectrum asapdiscovery-workflows unknown
 ascii-art art
 asf_search-base asf-search
+ashleys-qc ashleys
 astropy-base astropy
+athena_meta athena
+augur nextstrain-augur
 authzed-py authzed
 autorift geo-autorift
+aviary aviary-genome
+avro-python2 avro
 backblaze-b2 b2
+bactopia-py bactopia
 bake bake-cli
+barrnap-python barrnap
+basic basic-immune-assembler
 basictools-core basictools
 batman ot-batman
+bcl2fastq-nextseq bcl2fastq
+bigscape big-scape
 biomechanical-analysis-framework-kpi baf-kpi
 biomechanical-analysis-framework-python biomechanical-analysis-framework
 bipedal-locomotion-framework-python bipedal-locomotion-framework
+bird_tool_utils_python bird-tool-utils
 birdy birdhouse-birdy
 blandify-python blandify
 blender-mathutils mathutils
@@ -48,30 +76,53 @@ bmf babitmf
 boruta_py boruta
 bowtie-py bowtie
 braggedgemodeling bem
+braid pybraid
 brotli-python brotli
+bugseq-porechop porechop
 bullet-python bullet
 caelus py-caelus
+captainslog captainslog-ngs
 carterbox-torch-radon torch-radon
+cassiopeia cassiopeia-lineage
+cath-af-cli cath-alphaflow
 ccc cost-of-capital-calculator
 cccl-python cuda-cccl
 ccxt-py ccxt
+cdna_cupcake cupcake
+cdst cdst-genome
+ceas ceas-package
+cellosaurus acidgenomics-cellosaurus
+cenote-taker3 cenotetaker3
+cgat-apps cgat
+cgat-report cgatreport
+cgat-scripts cgat
+chamois chamois-tool
 chemfiles-python chemfiles
 chi2comb-py chi2comb
 cibots cibot
+cistrome-ceas ceas-package
+cistrome_beta beta-package
 cityimage-base cityimage
 clingo-dl clingodl
 clingo-lpx clingolpx
+clinker-py clinker
 cmake-format cmake-annotate cmake-format cmake-lint cmake-parse
 cmiles-base cmiles
 cobs-python cobs
 cockroachdb-python cockroachdb
+colabfold alphafold-colabfold colabfold
 colcon-core colcon-core colcon-distutils-commands
 collatex-python collatex
+combined-pvalues cpv
+comparative-annotation-toolkit cat
 compass-interface-http compass-interface
 compass-interface-pandas compass-interface
 cookiecutter-django-core cookiecutter-django
 copc-lib copclib
+copybara-cf copybara
+corgi bio-corgi
 couchdb-python couchdb
+cov-lineages lineages
 cppcheck cppcheck-htmlreport
 craftr craftr-build
 crosshair crosshair-tool
@@ -91,7 +142,12 @@ cylc-flow-base cylc-flow
 cylc-uiserver-base cylc-uiserver
 cylc-uiserver-hub-base cylc-uiserver
 cython-blis blis
+cytotrace2-python cytotrace2-py
+cyushuffle ushuffle
+cyvcf cyvcf2
 daal4py scikit-learn-intelex
+dampa dampa pypangraph
+danpos3 danpos
 dask-core dask
 datadotworld-py datadotworld
 datalab datalab-platform
@@ -100,7 +156,11 @@ datapackage-py datapackage
 dave usedave
 de-forcefields deforcefields
 decoupler-py decoupler
+deepfplearn dfpl
+deepsig deepsig-biocomp
 deepspeech deepspeech-training
+deepvariant tf-slim
+defense-finder mdmparis-defense-finder
 delegator delegator-py
 delta-sharing-python delta-sharing
 des-desimage desimage
@@ -131,14 +191,22 @@ dirac-grid dirac
 distcc include-server
 django-emailhub emailhub
 docker-py docker
+domino domino-python
+dram dram-bio
 dry-attr attr
 duet-python duet
 dvc-base dvc
 dydxprotocol-v4-proto-py v4-proto
+eagle gi-eagle
+echidna sc-echidna
+ecmwfapi ecmwf-api-client
 edgedb-python edgedb
+el_gato elgato
 emsarray-core emsarray
+emu-pca emu-popgen
 ensmallen_graph ensmallen
 enso_metrics ensometrics
+epic bioepic
 epiweeks4cf epiweeks
 eppy-core eppy
 esmvaltool-base esmvaltool
@@ -146,67 +214,98 @@ esprima-python esprima
 evalml-core evalml
 evaml-core evalml
 facilyst-core facilyst
+fairease-source source
 fastapi_utils-core fastapi-utils
 fastbdt pyfastbdt
 fastscapelib-f2py fastscapelib-fortran
 fastscapelib-python fastscapelib
 fasttext-for-deepsearch-glm fasttext
+fatslim_biobb fatslim
 felyxcontrib-metrics-workflow felyxcontribs-metrics-workflow
 fenics-oasis oasis
 fief-client-fastapi fief-client
 fileinspector python-fileinspector
 filesendercli filesender
 filesystem-spec fsspec
+finaletoolkit finaletoolkit loess plotbin
+find_differential_primers find-differential-primers-py
+firecloud cffi crcmod cryptography firecloud google-crc32c grpcio packaging pip pycparser pyopenssl typing-extensions wheel
+flair flair-brookslab
 fleche-base fleche
 flex-swagger flex
+flexiplex flexiplex-filter
 fmpy-base fmpy
+focus metagenomics-focus
 freesasa-python freesasa
 freud freud-analysis
 freva-rest-server freva-rest
 frozendict-noarch frozendict
 fts-rest fts3-rest
+galaxy-files-full galaxy-files
 gel-python gel
 gems3k solmod4rkt
+gene-trajectory-python gene-trajectory
+genometools-genometools genometools
 geoalchemy-odm2 geoalchemy
 geojsonio.py geojsonio
 geopandas-base geopandas
 geoviews-core geoviews
 getdaft daft
+gimmemotifs-minimal gimmemotifs
 git-privacy gitprivacy
 gitflow nu-gitflow
 glmnet_py glmnet-python
 glow glow-py
+gmwi2 gmwi2-package
 gnupg-py gnupg
+goalie acidgenomics-goalie
 google-cloud-bigquery-core google-cloud-bigquery
 google-cloud-bigquery-storage-core google-cloud-bigquery-storage
 googlesearch google
 gpiod-python gpiod
 grace-tensorpotential tensorpotential
+graph-boink boink
+graph_embed graphembed
 graphvite-mini graphvite
 gravitools-dashboard gravitools
 groovy-python groovy
 groundingdino-py groundingdino
+grz-check-python grz-check
 gw-sklearn-xarray sklearn-xarray
 h2o-py h2o
 h3-py h3
+haddock_biobb haddock3
 hapi hapi-nile
+haplotype-lso hlso
+happy-python happy-antoineho
+harvest-variants harvestvariants-bkille
+hashbrown hashbrown-assembly
 helios pyhelios
+hesslab-gambit gambit
+hint hint-package
 hist-base hist
 hjson-py hjson
+hmftools-cuppa pycuppa
 hpc hpc-utils
 human-dynamics-estimation-python hde wearables
 hyperspy-base hyperspy
+hyplas hyplas unicycler-hyplas-modified
 i-pi ipi
 ibis-framework-core ibis-framework
+ice-cream icecream-pkg
+icfree-ml icfree
 idyntree-python idyntree
 igl libigl
+im-pipelines pipelines
 image-meta-tag imagemetatag
 impactutils earthquake-impact-utils
 inferno inferno-pytorch
 intake-accumulo intake-astro
 ipbus uhal uhal-gui
+iphop iphop tensorflow tensorflow-decision-forests
 ipyleaflet-gl-vector-layer-plugin ipyleaflet-gl-vector-layer
 ira ira-mod
+irida-uploader iridauploader
 iris scitools-iris
 iris-esmf-regrid esmf-regrid
 irma-sqw irma
@@ -222,6 +321,7 @@ isaaclab-viser isaaclab-extra-viser
 isaaclab-wandb isaaclab-extra-wandb
 ismip6-antarctic-ocean-forcing ismip6-ocean-forcing
 ismrmrd-python ismrmrd
+isovar datacache isovar
 itk itk itk-core itk-filtering itk-io itk-numerics itk-registration itk-segmentation
 itt-python itt
 jacqq pyjacqq
@@ -233,10 +333,17 @@ jupyter_pivottablejs pivottablejs
 jupyterhub-base jupyterhub
 jupyterlab-transient-display-data transient-display-data
 jupyterlab-variableinspector lckr-jupyterlab-variableinspector
+jupytour-core jupytour
 kalpy kalpy-kaldi
 kernprof line-profiler
 kikuchipy-base kikuchipy
+kin kin kingaroo
+kmertools pykmertools
+knot-asm-analysis knot
+kplexity kplex
 kraken-ocr kraken
+kraut krautils
+kronos kronos-pipeliner
 krtc lcls-krtc
 labjack labjackpython
 langfuse-python langfuse
@@ -244,6 +351,7 @@ lantz lantz-drivers lantz-ino lantz-qt lantz-sims lantzdev
 lava lava-nc
 lazrs-python lazrs
 legacy-suitcase suitcase
+lib-pod5 lib-pod5 pod5version
 lib3mf-python lib3mf
 libbladerf-python bladerf
 libnacl-python-bindings libnacl
@@ -254,13 +362,16 @@ libssr-py libssr
 libsvm-python libsvm
 libtiledb-sql-py tiledb-sql
 libvalkey-py libvalkey
+ligand-validation pdb-validation
 light-curve-python light-curve
 lightpath-base lightpath
 liknorm-py liknorm
 lit-nlp lit
 llmtuner llamafactory
 locustio locust
+lofreq lofreq-star
 lomap2-base lomap2
+lsabgc lsabgc-pan
 lsst-ts-xml ts-xml
 lsstdesc-augur augur
 lsstdesc-bpz desc-bpz
@@ -274,20 +385,32 @@ lume-gpt gpt
 mache e3sm-mache
 magics-python magics
 mambular deeptab
+mango bdgenomics-adam bdgenomics-mango bdgenomics-mango-pileup
+mantis_pfa mantis
+mapdamage2 mapdamage
 mapserver mapscript
+marbel insilicoseq-marbeldep marbel
 marray-python marray
 mathics3-frontend-cli mathicsscript
 matplotlib-base matplotlib
 mbuild-base mbuild
+md-cogent cogent
 mdahole2-base mdahole2
 mdal-python mdal
+medusa-data-fusion medusa
+mehari-python mehari
 meilisearch-python meilisearch
 meld meld meldplugin
 meshcat-python meshcat
 mesmer mesmer-emulator
+metacerberus-lite metacerberus
+metasmash antismash
 metis-python metis
 metomi-rose-base metomi-rose
 metview-python metview
+mgnify-genome-search mgnify-search
+mhcflurry datacache mhcflurry
+mimodd setuptools
 mlflow-ui mlflow
 mmengine mmengine-lite
 mmgp-core mmgp
@@ -295,26 +418,38 @@ mne-base mne
 modal modal-python
 modal-client modal
 modin-core modin
+moments moments-popgen
+moods mira-moods
 moreau-runtime moreau-cpu
+motus motus-tool
 mpl-probscale probscale
 mq-bridge-py mq-bridge
 msg-extractor extract-msg
 msgpack-python msgpack
 mss open-mss
 mt940 mt-940
+mtb-snp-it snpit
 mujoco-python mujoco
 mule mule um-packing um-ppibm um-spiral-search um-utils
+multi-omics-classification multiclasspredict
 multicore-tsne multicoretsne
 musepy-lmsal muse
+naibr-plus naibr
 namaster pymaster
+nanopore_simulation simulation
 napari-base napari
+ndex-python ndex
+neat neat-genreads
 neo4j-python-driver neo4j
 neo4j-python-driver-rust-ext neo4j-rust-ext
 neper-python neper
+neptune-signature neptune
+netmd karateclub netmd
 nexus-passoft nexus
 ngmix-core ngmix
 nidaqmx-python nidaqmx
 nodejs-wheel nodejs-wheel-binaries
+nordic bonesis mpbn nordic
 nputop ascend-nputop
 nsbm trisbm
 numcosmo numcosmo-py
@@ -331,9 +466,11 @@ obcanonicalradicals obcr
 oliver stjudecloud-oliver
 ollama-python ollama
 omnisci-pytools jupyterlab-omnisci
+oncoref datacache oncoref
 onnxruntime onnxruntime onnxruntime-gpu
 onnxruntime-novec onnxruntime
 open3d open3d open3d-cpu
+openduck duck-xchem
 openexr-python openexr
 openfe-base openfe-pypi
 openff-evaluator-base openff-evaluator
@@ -358,32 +495,55 @@ openusd usd-core
 oq-engine openquake-engine
 oras-py oras
 orekit orekit orekit-stubs
+orfdata datacache orfdata
 orix-base orix
 orthopy orthopy-gpl
 ortools-python ortools
 osl-dynamics-base osl-dynamics
 osmnx-base osmnx
 otter-grader-base otter-grader
+pacbio_falcon falcon-kit
+pairix pypairix
 pandera-base pandera
 pandera-core pandera
 pandora-geno pandora
 panel-core panel
+parasail-python parasail
 pardiso4py pypardiso
 parquet-python parquet
 partsgenieclient partsgenie-client
+pb-falcon falcon-kit falcon-phase falcon-unzip
+pegas-lite pegas
 pennylane-core pennylane
 pennylane-lightning-core pennylane-lightning
+pepdata datacache pepdata
+perseus perseus-metagenomics
 perspective perspective-python
 pgadmin4-python pgadmin4
+pgr-tk pgrtk
 pgure-svt pguresvt
 pgvector-python pgvector
+phabox phabox2
+phanotate fastpath phanotate
+phantasm-xenogi xenogi
+phigaro phigaro singleton
 photutils-base photutils
+physiofit_data_manager physiofit-manager
+piaso piaso-tools
+pictrust picrust
+pie pie-phasing-eval
 pink pin-pink
 pinocchio-python pin
+pipette acidgenomics-pipette
+piranha-polio piranha
 pisces-db pisces
+pixelator pixelgen-pixelator
 plaid-viewer plaid
 planktonclas-base planktonclas
 plant-seg plantseg
+plasclass plasclass-dpellow
+plasflow plasflow tensorflow
+platon cb-platon
 playwright-python playwright
 pocketsphinx-python pocketsphinx
 podman-py podman
@@ -391,6 +551,8 @@ polaris polaris-lib
 polars-default polars
 poli poli-core
 polyhedral-gravity-model polyhedral-gravity
+portcullis junctools portcullis
+president pypresident
 presto-fit presto
 presto-pulsar presto
 prince-factor-analysis prince
@@ -402,10 +564,12 @@ pseudorandom python-pseudorandom
 psiresp-base psiresp
 ptychodus-core ptychodus
 pulse fenics-pulse
+purge-dups-runner runner
 pvcaptest captest
 py-bash-completion bash-completion
 py-bgzip bgzip
 py-fann2 fann2
+py-gloci gloci
 py-lief lief
 py-maidr maidr
 py-openalpr openalpr
@@ -431,9 +595,12 @@ pycgns-core pycgns
 pycrlibm crlibm
 pyct-core pyct
 pycycle om-pycycle
+pydna_repeatfinder pydnarepeatfinder
 pyebsdindex-base pyebsdindex
+pyensembl datacache pyensembl
 pyfai-base pyfai
 pyfim fim
+pyfingerprintscan fingerprintscan
 pyfit-sne fitsne
 pyflann flann
 pygaze python-pygaze
@@ -457,9 +624,12 @@ pymbar-core pymbar
 pymc-base pymc
 pymca pymca5
 pymecom mecom
+pymisc-utils misc
 pymol-open-source pymol
+pymvpa pymvpa2
 pynco nco
 pyosmium osmium
+pypiper piper
 pyposeidon-base pyposeidon
 pypy3.9 hpy
 pyqt pyqt5
@@ -483,6 +653,8 @@ pyside6qtads pyside6-qtads
 pysoundcard soundcard
 pysoundfile soundfile
 pysox sox
+pyspoars spoars
+pysvmlight svmlight
 pytables tables
 pytensor-base pytensor
 pytest_parallel_mpi pytest-parallel
@@ -496,20 +668,25 @@ python-attr attr
 python-avro avro-python3
 python-backtrace backtrace
 python-bioc bioc
+python-bioext bioext
 python-blockbuster blockbuster
 python-blosc blosc
 python-blosc2 blosc2
 python-build build
 python-cdo cdo
+python-chado chado
 python-chromedriver-binary chromedriver-binary
 python-cityhash cityhash
 python-clingox clingox
+python-cluster cluster
 python-confluent-kafka confluent-kafka
+python-consensuscore2 consensuscore2
 python-coreapi coreapi
 python-coreschema coreschema
 python-couchdb couchdb
 python-couchdb3 couchdb3
 python-cppcolormap cppcolormap
+python-crypt4gh crypt4gh
 python-cudnn-frontend nvidia-cudnn-frontend
 python-cufflinks cufflinks
 python-cvmfsutils cvmfsutils
@@ -520,9 +697,13 @@ python-dokuwiki dokuwiki
 python-dremio-client dremio-client
 python-duckdb duckdb
 python-eccodes eccodes
+python-edlib edlib
+python-eel eel
 python-embree embree
 python-exif exif
+python-fakemp fakemp
 python-fastjsonschema fastjsonschema
+python-ferro-hgvs ferro-hgvs
 python-fitparse fitparse
 python-flair flair
 python-flanker flanker
@@ -543,6 +724,7 @@ python-gmatelastoplasticqpot3d gmatelastoplasticqpot3d
 python-gmatnonlinearelastic gmatnonlinearelastic
 python-gmattensor gmattensor
 python-gmsh gmsh
+python-goenrichment goenrichment
 python-gooseepm gooseepm
 python-gooseeye gooseeye
 python-goosefem goosefem
@@ -550,12 +732,17 @@ python-graphviz graphviz
 python-gssapi gssapi
 python-hdfs hdfs
 python-help2man help2man
+python-hivclustering hivclustering
+python-hppy hppy
 python-htcondor htcondor
+python-htsget htsget
 python-hyperscan hyperscan
+python-hyphy-python hyphy-python
 python-icc icc
 python-igraph igraph
 python-infomap infomap
 python-installer installer
+python-intervaltree intervaltree
 python-isal isal
 python-javapackages-conda-aarch64 javapackages
 python-javapackages-conda-ppc64le javapackages
@@ -583,12 +770,17 @@ python-metatensor-operations metatensor-operations
 python-metatensor-torch metatensor-torch
 python-metatomic-ase metatomic-ase
 python-metatomic-torch metatomic-torch
+python-minibwa minibwa
 python-miranda miranda
 python-moocore moocore
+python-msgpack msgpack
 python-mss mss
 python-nemo-relay nemo-relay
 python-neo neo
+python-newick newick
+python-nextflow nextflowpy
 python-node-semver node-semver
+python-omero omero-py
 python-packit packit
 python-paragraph paragraph
 python-patinae patinae
@@ -604,6 +796,7 @@ python-ruff ruff
 python-security security
 python-selinux selinux
 python-snap snap
+python-sortedcontainers sortedcontainers
 python-sounddevice sounddevice
 python-spake2 spake2
 python-spams spams
@@ -619,6 +812,8 @@ python-taplo taplo
 python-termstyle termstyle
 python-tetgen tetgen
 python-tlsh py-tlsh
+python-tripal tripal
+python-tsalign tsalign
 python-tzdata tzdata
 python-uhdm uhdm
 python-unicorn unicorn
@@ -643,6 +838,7 @@ pytorch_sparse torch-sparse
 pytorch_spline_conv torch-spline-conv
 pytorchrl torchrl
 pytrack pytrack-lib
+pywdl wdl
 pywebp webp
 qcfractal-core qcfractal
 qdatamatrix python-qdatamatrix
@@ -653,11 +849,14 @@ qscintilla2 pyqt6-qscintilla
 qtconsole-base qtconsole
 quantlib-python quantlib
 quantumlib-stim stim
+quartet-bio quartet
+quartet-pattern-counter quartetpatterncountermodule
 quaternion numpy-quaternion
 quest erdc-quest
 quetz quetz-server
 quilt quilt3
 quippy quippy-ase
+raccoon artic-raccoon
 raider-base raider
 raven-wps birdhouse-raven
 ray-core ray
@@ -670,13 +869,17 @@ rerun-sdk rerun-notebook rerun-sdk
 rethinkdb-python rethinkdb
 rever re-ver
 richdem richdem2
+rigel rigel-rnaseq
 ringdecomposerlib-python py-rdl
 river-py river
 robotraconteur_companion_python robotraconteurcompanion
+root_base root
+rop suffix-tree
 rosettasciio-base rosettasciio
 rpy2 rpy2 rpy2-rinterface rpy2-robjects
 rtxpy pyoptix-contrib rtxpy
 ruamel_yaml ruamel-yaml-conda
+runjob batchcompute runjob
 runpod-python runpod
 rush-throttle rush
 s2geometry-python s2geometry
@@ -686,8 +889,13 @@ sagemaker-pytorch-container sagemaker-pytorch-training
 sagemaker-pytorch-serving-container sagemaker-pytorch-inference
 sagemaker-tensorflow-container sagemaker-tensorflow-training
 sagemaker_mxnet_container sagemaker-mxnet-training
+samrefiner sam-refiner
+sapling sapling-phylogeny
 sardana-core sardana
+sbg-cwl-runner sevenbridges-cwl-runner
+scapp scapp-dpellow
 scikit-geometry skgeom
+scikits-datasmooth scikit-datasmooth
 scikits.odes scikits-odes scikits-odes-core scikits-odes-daepack
 scine-database-python scine-database
 scine-readuct-python scine-readuct
@@ -697,15 +905,22 @@ scine-xtb-python scine-xtb-wrapper
 scrapbook-build scrapbook
 scripting py-scripting
 seaborn-base seaborn
+seabreeze-genomics seabreeze
 seekr2_openmm_plugin seekr2plugin
 segment-anything segment-anything-py
+segmentation-fold segmentation-fold-utils
 seispy python-seispy
 sentencepiece-python sentencepiece
+seshat tp53
 sf-hamilton-sdk apache-hamilton-sdk
 sf-hamilton-ui apache-hamilton-ui
 sfsutils sfsutils-popgen
 shedsidewinder shed-sidewinder
+sicer2 sicer
+sierra-local sierralocal
 silx-base silx
+simba_pbg torchbiggraph
+sis scaffoldsis
 skprogs-python sktools
 skypilot-aws skypilot
 skypilot-cloudflare skypilot
@@ -720,6 +935,7 @@ skypilot-scp skypilot
 skypilot-vsphere skypilot
 slac-rogue rogue
 smee-base smee
+snakemake-minimal snakemake
 solidcraft-python solidcraft
 sourmash-minimal sourmash
 soxr-python soxr
@@ -810,18 +1026,28 @@ spherematch smatch
 sphinx-releases releases
 spiceql pyspiceql
 spotify-voyager voyager
+spreadgltools processing-toolkit
 spyder-base spyder
 spyre dataspyre
 sqlalchemy-utils-base sqlalchemy-utils
 sqlite-vec-python sqlite-vec
 sqlite-zstd-python sqlite-zstd
 ssl_match_hostname backports-ssl-match-hostname
+stampede stampede-sc
 stare-atlas stare
 starlette-base starlette
+steamboat steamboat-binf
+straglr-ont straglr
+straindesign straindesign-local
 straindesign-cobra straindesign
+strmie-hd strmie
+summit summit-genetics
+super-focus superfocus
 superset apache-superset
 surrealdb-python surrealdb
+svtyper-python3 svtyper
 symopt sympot
+syntactic acidgenomics-syntactic
 tabicl-base tabicl
 tableschema-py tableschema
 tabulator-py tabulator
@@ -829,22 +1055,31 @@ tango ai2-tango
 tantivy-py tantivy
 tardis-sn tardis
 taurus-core taurus
+tb-profiler tbprofiler
 tbb4py tbb
 tblite-python tblite
+telescope telescope-ngs
 tensorflow-base tensorflow
 tensorflow-probability tfp-nightly
+tesorter tesorter2
 tf_object_detection object-detection
 tibi-python tibi
 tikzmagic ipython-tikzmagic
 tiled-base tiled
 tiledb-py tiledb
 tiledbsoma-py tiledbsoma
+tiny-count tinyrna
 tiny-cuda-nn tinycudann
 tinyobjloader-python tinyobjloader
+tmb pytmb
+tmhg tmhg-finder
 tox-uv tox-uv-bare
 tracy-client-python tracy-client
 tracy-profiler-client-python tracy-client
+traitar traitar3
 transformer-engine-torch transformer-engine
+transit transit1
+treetime phylo-treetime
 trends_earth_algorithms te-algorithms
 trends_earth_schemas te-schemas
 trino-python-client trino
@@ -854,22 +1089,35 @@ tvm-py tvm
 typst-py typst
 u8darts darts
 unidock unidock-tools
+upd click coloredlogs humanfriendly
 uproot-base uproot
+uqcme-cli uqcme
 uritemplate.py uritemplate
 usearch-python usearch
+uvp reseqtb-uvp
 uxarray-base uxarray
 valkey-py valkey
+varcode datacache varcode
 varys varys-client
+vcfkit vcf-kit
+velocyto.py velocyto
 verilator-python verilator
+vgp-processcuration processcuration
 vipaccess python-vipaccess
+virsorter2-pyhmmeracc virsorter
 virtualengineering virtual-engineering-toolbox
 virtue virtue-skill
 visp-python visp visp-stubs
+vitessce-python vitessce
+vomix-mega vomix
 vsts-python-api vsts
 vtk-base vtk
+vtools v-tools
 wagtail-pdf wagtail-pdf-view
 warpx pywarpx
 wasmtime-py wasmtime
+weirdo datacache weirdo
+wes-service-client wes-service
 wgpu-py wgpu
 wibl-python wibl-manager wibl-python
 xatlas-python xatlas
@@ -887,7 +1135,10 @@ yapss-dev yapss
 yarp-python yarp
 yggdrasil yggdrasil-framework
 yjs-widgets-collection yjs-widget-controls
+yleaf-pipelines yleaf
 yodatools yoda-tools
 zaber-motion zaber-bson zaber-motion
+zavolan-multiqc-plugins multiqc-plugins
 zerorpc-python zerorpc
+zol gravis zol
 zxing-cpp-python zxing-cpp

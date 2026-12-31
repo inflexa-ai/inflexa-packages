@@ -633,16 +633,13 @@ pub(crate) async fn explain_conflict<N: Clone + Ord, S: RootSolver<N>>(
     requirement: impl Fn(&RootItem<N>) -> Requirement,
 ) -> PkgError {
     match facts.explain(fixed, candidates, forcing).await {
-        Ok(explanation) => PkgError::Conflict(Box::new(SolveConflict::new(
-            root,
-            explanation
-                .set
-                .iter()
-                .chain(fixed)
-                .map(requirement)
-                .collect(),
-            explanation.derivation.text,
-        ))),
+        Ok(explanation) => {
+            let Explanation { set, derivation } = explanation;
+            let chain = set.iter().chain(fixed).map(requirement).collect();
+            let mut conflict = SolveConflict::new(root, chain, derivation.text);
+            conflict.named = derivation.named.iter().map(S::name).collect();
+            PkgError::Conflict(Box::new(conflict))
+        }
         Err(err) => err,
     }
 }

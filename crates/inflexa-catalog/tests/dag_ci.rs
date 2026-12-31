@@ -4289,18 +4289,67 @@ async fn scenario_conda_names_takes_the_names_of_the_newest_archive() {
         let body = json!({"conda_name": "x", "pypi_normalized_names": names});
         routes.insert(format!("/names/{sha256}"), (200, bytes(body)));
     }
+    // The second channel: only a name that the first source does not know has a row.
+    let of_second = json!({
+        "tomli": ["other"],
+        "fastjsonschema": ["other"],
+        "python-edlib": ["edlib"],
+        "unread": ["other"],
+        "unread-2": ["other"],
+    });
+    routes.insert("/second/map".to_string(), (200, bytes(of_second)));
+    let mut second = serde_json::Map::new();
+    for name in [
+        "tomli",
+        "fastjsonschema",
+        "python-edlib",
+        "unread",
+        "unread-2",
+    ] {
+        let sha256 = format!("second-{name}");
+        second.insert(format!("{name}-1.conda"), archive(name, &sha256, 1));
+        if !name.starts_with("unread") {
+            let names = if name == "python-edlib" {
+                "edlib"
+            } else {
+                "other"
+            };
+            let body = json!({"conda_name": "x", "pypi_normalized_names": [names]});
+            routes.insert(format!("/names/{sha256}"), (200, bytes(body)));
+        }
+    }
+    for (subdir, packages) in [
+        ("noarch", second),
+        ("linux-64", serde_json::Map::new()),
+        ("linux-aarch64", serde_json::Map::new()),
+    ] {
+        routes.insert(
+            format!("/second/channel/{subdir}/current_repodata.json"),
+            (200, bytes(json!({"packages.conda": packages}))),
+        );
+    }
     let tmp = TempDir::new().expect("tempdir");
     let out = tmp.path().join("names.txt");
     fs::write(&out, "the old list").expect("old list");
 
     let write = async |routes| {
         let (port, server) = spawn_http_server(routes).await;
-        let source = CondaNamesSource {
-            map_url: &format!("http://127.0.0.1:{port}/map"),
-            archives_url: &format!("http://127.0.0.1:{port}/names"),
-            channel_url: &format!("http://127.0.0.1:{port}/channel"),
+        let address = format!("http://127.0.0.1:{port}");
+        let source = |path: &str| {
+            ["map", "names", "channel"].map(|of| match of {
+                "names" => format!("{address}/names"),
+                of => format!("{address}{path}/{of}"),
+            })
         };
-        let written = write_conda_names(&source, &out).await;
+        let sources = [source(""), source("/second")];
+        let sources = sources
+            .each_ref()
+            .map(|[map, names, channel]| CondaNamesSource {
+                map_url: map,
+                archives_url: names,
+                channel_url: channel,
+            });
+        let written = write_conda_names(&sources, &out).await;
         server.abort();
         written
     };
@@ -4312,10 +4361,10 @@ async fn scenario_conda_names_takes_the_names_of_the_newest_archive() {
     assert_eq!(fs::read_to_string(&out).expect("list"), "the old list");
 
     let unknown = write(routes).await.expect("list");
-    assert_eq!(unknown, ["too-new", "unread"]);
+    assert_eq!(unknown, ["too-new", "unread", "unread-2"]);
     let text = fs::read_to_string(&out).expect("list");
     assert!(
-        text.contains("read on Fri, 25 Dec 2026 12:00:00 GMT"),
+        text.contains("read on Fri, 25 Dec 2026 12:00:00 GMT and Fri, 25 Dec 2026 12:00:00 GMT"),
         "{text}"
     );
     let rows: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
@@ -4325,6 +4374,7 @@ async fn scenario_conda_names_takes_the_names_of_the_newest_archive() {
             "cvxpy-base cvxpy",
             "new-upload new-name",
             "py-opencv opencv-python opencv-python-headless",
+            "python-edlib edlib",
             "pytorch_scatter torch-scatter",
         ]
     );
