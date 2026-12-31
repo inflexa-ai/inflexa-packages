@@ -108,6 +108,8 @@ class Rules(unittest.TestCase):
         facts = dict(message="Download failed.", frames=[dict(package="mypkg", function="download"), dict(package="base", function="stop")])
         self.assertEqual(self.use(facts=facts, out="curl: (6) Could not resolve host: x.org\n")["key"], "network")
         self.assertEqual(self.use(facts=facts, out="odd\n")["key"], "unknown")
+        facts["message"] = "cannot open the connection to 'https://zenodo.org/record/1/files/a.rds'"
+        self.assertEqual(self.use(facts=facts)["key"], "network")
         facts["message"] = "GDC server down, try to use this package later"
         self.assertEqual(self.use(facts=facts, out="URL 'https://x.org/status': status was 'Could not resolve hostname'\n")["key"], "network")
 

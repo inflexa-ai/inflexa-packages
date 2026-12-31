@@ -13,7 +13,7 @@ NETWORK = re.compile(
     r"could not resolve host|couldn'?t resolve host|name or service not known|temporary failure in name resolution|"
     r"network is unreachable|couldn'?t connect to server|failed to connect to|could not connect to server|connection refused|max retries exceeded|"
     r"nameresolutionerror|gaierror|nodename nor servname|cannot open url|no internet|internet connection|"
-    r"timeout was reached|urlopen error|failed to establish a new connection|network error for", re.I)
+    r"timeout was reached|urlopen error|failed to establish a new connection|network error for|cannot open the connection to .?https?:", re.I)
 NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|astral\.sh/uv/install")
 NO_CODE = re.compile(r"^unexpected (?:symbol|input|string constant|numeric constant|assignment|end of input|'[^']+')|is an unrecognized escape in character string")
 OWN_CONDA = re.compile(r"/Miniconda3-|Unable to find a conda binary")
