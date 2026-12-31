@@ -184,6 +184,8 @@ def page(run, folder, downloads_path=None, with_tests=False):
                 "- Largest project: " + ", ".join(f"{r['id']} {r['installed'].get('disk', 0) / 2**20:.0f} MiB" for r in large),
                 f"- Packages with a license question: {', '.join(sorted({r['id'] for r in count.values() if r['asked']})) or 'none'}",
                 f"- Examples that did not run in the time: {sum(max(0, (r.get('installed') or {}).get('about', {}).get('uses', 0) - (r.get('installed') or {}).get('about', {}).get('ran', 0)) for r in count.values())}"]
+        optional = sorted({r["id"] for r in count.values() for u in r["uses"] if (u.get("cause") or {}).get("kind") == "optional-package" and u["what"] != "docstring" and u.get("part") != "dontrun"})
+        out.append(f"- Packages with an example that needs an optional package, which we do not install: {len(optional)}: {', '.join(optional) or 'none'}")
         stopped = {r["id"]: sum((u.get("cause") or {}).get("kind") in ("time", "memory") for u in r["uses"]) for r in count.values()}
         out.append("- Examples that a limit of time or memory stopped: " + (", ".join(f"{name} {n}" for name, n in sorted(stopped.items(), key=lambda i: -i[1]) if n) or "none"))
     if lost:
