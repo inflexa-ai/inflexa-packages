@@ -822,3 +822,14 @@ When `tools` resolves an R package, the conflict SHALL name an R package that is
 #### Scenario: The newer version of an old tool needs R
 - **WHEN** `tools` of the base has `lib` 2.0, `[tools.dependencies]` requests `atool`, `atool` 1.0 needs nothing, and `atool` 2.0 needs `r-base` and `lib <2`
 - **THEN** `older` has `atool` with the version 1.0, the newest version 2.0, and the request `atool >=2.0`, and a solve with this request gives `atool` 2.0 and no R package
+
+### Requirement: The list of names has the packages of bioconda
+`inflexa-catalog conda-names` SHALL write a row for each package of `conda-forge` and then for each package of `bioconda`, with the same rules for the two channels. A name that the source knows for `conda-forge` SHALL get no row for the package of `bioconda`, also when `conda-forge` has no Python package of this name. The list SHALL state the date of each of the two answers.
+
+#### Scenario: A package that only bioconda has
+- **WHEN** the source gives `edlib` for `python-edlib` of bioconda, and it does not know `python-edlib` of conda-forge
+- **THEN** the list has the row `python-edlib edlib`
+
+#### Scenario: A name that the two channels have
+- **WHEN** the source gives another Python package for `tomli` of bioconda, and it knows `tomli` of conda-forge
+- **THEN** the list has no row of bioconda for `tomli`
