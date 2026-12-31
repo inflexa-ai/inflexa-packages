@@ -1,6 +1,1 @@
-seqinr	--cran	seqinr
-ggVennDiagram	--cran	ggVennDiagram
-MAST	--bioc	MAST
-snpStats	--bioc	snpStats
-SeuratExtend	--github	huayc09/SeuratExtend
-schard	--github	cellgeni/schard
+scop+before	--github	mengxu98/scop@83d3cc71fcd4caaf10ca7cfd0ae151594ca2a49e

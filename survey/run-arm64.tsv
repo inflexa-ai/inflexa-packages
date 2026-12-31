@@ -1,15 +1,1 @@
-mice	--cran	mice
-FactoMineR	--cran	FactoMineR
-seqinr	--cran	seqinr
-enrichR	--cran	enrichR
-ReactomePA	--bioc	ReactomePA
-TCGAbiolinks	--bioc	TCGAbiolinks
-MAST	--bioc	MAST
-maftools	--bioc	maftools
-SCENIC	--github	aertslab/SCENIC
-hdWGCNA	--github	smorabit/hdWGCNA
-SeuratExtend	--github	huayc09/SeuratExtend
-ShinyCell	--github	SGDDNB/ShinyCell
-openmm	--pypi	openmm
-mdanalysis	--pypi	mdanalysis
-viennarna	--pypi	viennarna
+scop+before	--github	mengxu98/scop@83d3cc71fcd4caaf10ca7cfd0ae151594ca2a49e
