@@ -115,6 +115,11 @@ class Rules(unittest.TestCase):
         for text in ("cannot open URL 'https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh'", "Unable to find a conda binary. Use `installGiottoEnvironment()`"):
             self.assertEqual(self.use(facts=dict(message=text, frames=[]))["key"], "absent-program: conda")
 
+    def test_code_that_a_newer_r_refuses(self):
+        for text in ("the condition has length > 1", "'length = 2' in coercion to 'logical(1)'"):
+            found = self.use(facts=dict(message=text, call='if (class(beta) == "data.frame") {', frames=[dict(package="mypkg", function="f")]))
+            self.assertEqual(found["key"], "removed: R::if (a condition with more than one value)")
+
     def test_an_old_object_of_a_class(self):
         frames = [dict(package="mypkg", function="show"), dict(package="base", function="cat"), dict(package="base", function=".handleSimpleError")]
         self.assertEqual(self.use(facts=dict(message='no slot of name "mmat" for this object of class "snap"', frames=frames))["key"], "absent-slot: snap@mmat")

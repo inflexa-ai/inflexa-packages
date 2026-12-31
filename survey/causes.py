@@ -145,6 +145,9 @@ def r_cause(facts, tested, version_of):
         return cause("absent-object", found[1], message)
     if found := re.search(rf"could not find function {Q}([^'\"’”]+){Q}", message):
         return cause("absent-function", found[1], message, **of_function(None, found[1]))
+    # R 4.2 and 4.3 made these an error. A matrix has two classes since R 4.0, thus `class(x) == "..."` gives two values.
+    if re.search(r"the condition has length > 1|^'length = \d+' in coercion to 'logical\(1\)'", message):
+        return cause("removed", "R::if (a condition with more than one value)", f"{facts.get('call') or ''}: {message}", **of_function("R", "if", version("r-base") or version("base")))
     if NO_CODE.search(message):
         return cause("own-example", None, f"its text is no code of R: {message}")
     if OWN_CONDA.search(message):
