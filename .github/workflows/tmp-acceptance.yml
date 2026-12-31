@@ -1,0 +1,64 @@
+name: Temporary acceptance with the pinned images
+
+# Never on main. It publishes nothing. It runs the acceptance suite with the images that
+# scripts/project-install/images.sh pins, on the base catalog image of the trial.
+on:
+  push:
+    branches: [chore/9-trial-of-the-release]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: tmp-release-trial-full
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: ${{ matrix.part }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        part: [suite, repair]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mount the base of the trial
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for try in 1 2 3; do
+            timeout 1500 gh run download 52982254549 --repo "${GITHUB_REPOSITORY}" --name "base-catalog-${{ matrix.arch }}" --dir "${RUNNER_TEMP}/base-${try}" && break
+            rm -rf "${RUNNER_TEMP}/base-${try}"
+            [ "${try}" -lt 3 ] || exit 1
+          done
+          sudo mkdir /mnt/base-catalog
+          sudo mount -t squashfs -o loop,ro "${RUNNER_TEMP}"/base-*/*.sqfs /mnt/base-catalog
+          cat scripts/project-install/images.sh
+          df -h /
+      - name: Run the acceptance suite
+        id: suite
+        if: matrix.part == 'suite'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/acceptance/run.sh --channel https://packages.inflexa.dev --out "${RUNNER_TEMP}/acceptance" --base /mnt/base-catalog
+      - name: Write the summary
+        if: always() && steps.suite.outcome != 'skipped'
+        run: cat "${RUNNER_TEMP}/acceptance/summary.md" | tee -a "${GITHUB_STEP_SUMMARY}"
+      - name: A real package that builds only after a repair
+        if: matrix.part == 'repair'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "${RUNNER_TEMP}/repair"
+          scripts/project-install.sh --json --project "${RUNNER_TEMP}/repair" --base /mnt/base-catalog --cran Rhpc >"${RUNNER_TEMP}/repair.json" ||
+            { cat "${RUNNER_TEMP}/repair.json"; exit 1; }
+          jq -c '{outcome, generation, repairs}' "${RUNNER_TEMP}/repair.json" | tee -a "${GITHUB_STEP_SUMMARY}"
+          jq -e '.outcome == "activated" and (.repairs | length) == 1' "${RUNNER_TEMP}/repair.json"
