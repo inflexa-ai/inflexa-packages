@@ -735,6 +735,7 @@ A `host` that solves with the packages of the lock SHALL add no build. An error 
 When a build fails, `build` SHALL exit `1` or `7` with the outcome `not-built`, and SHALL leave no archive. The message SHALL name the package, its version, the probable cause, and the next step. `build` SHALL find the cause in the output of the last build of the package, and SHALL still write this output to stderr. The kinds of a cause SHALL be, and the first one with a fact SHALL win:
 
 - `no-output`: the build wrote nothing for 60 minutes. `build` SHALL stop such a build
+- `data-error`, `data-time`, `data-size`, or `data-no-file`: the code of `--data` gave no data (see "The code of the caller gets the data of an R package"). Only a package with such a code SHALL have these causes
 - `memory`: the kernel stopped a compiler or a linker, or it got no memory
 - `library`: a header, a name of `-l`, or a module of `pkg-config` is absent, and our table has a library for it
 - `file`: the same, and our table does not have it
@@ -770,7 +771,7 @@ The message and the document SHALL have no text of the output, except the name o
 - **THEN** `build` stops it, and the cause is `no-output`
 
 ### Requirement: An install repairs one clear failure
-A repair SHALL be `<package>=library:<rule>`, with a rule of the table of the generator, `<package>=package:<name>`, with an R package that the package uses and does not declare, or `<package>=script`, which takes the build command of the generator and no script, file, or patch of the published recipe. The possible repairs of a failed build SHALL be the library of each absent header, name of `-l`, and module of our table, each absent R package that the lock of the R packages, CRAN, or Bioconductor has, and `script` when the published recipe brought a script with a file, or a patch, and the cause is `library`, `file`, `compiler`, or `unknown`. No repair SHALL be possible for the causes `no-output` and `memory`, and `script` SHALL not be possible for an archive with another checksum than the recipe has. A repair that the recipe already has, a library or an R package that the recipe names without a repair, and a library for a `noarch` package SHALL not be possible. The message SHALL name the repairs of this install that the project does not have beside each possible one. When the project has a repair of the package that failed, and no round comes after, the message SHALL name this repair and the way to a build without it. The result SHALL have each possible repair, and `repair`, the one that the next round takes, or null.
+A repair SHALL be `<package>=library:<rule>`, with a rule of the table of the generator, `<package>=package:<name>`, with an R package that the package uses and does not declare, `<package>=script`, which takes the build command of the generator and no script, file, or patch of the published recipe, or `<package>=data:<code>`, which only the caller gives. The possible repairs of a failed build SHALL be the library of each absent header, name of `-l`, and module of our table, each absent R package that the lock of the R packages, CRAN, or Bioconductor has, and `script` when the published recipe brought a script with a file, or a patch, and the cause is `library`, `file`, `compiler`, or `unknown`. No repair SHALL be possible for the causes `no-output` and `memory` and for the causes of `--data`, and `script` SHALL not be possible for an archive with another checksum than the recipe has. A repair that the recipe already has, a library or an R package that the recipe names without a repair, and a library for a `noarch` package SHALL not be possible. The message SHALL name the repairs of this install that the project does not have beside each possible one. When the project has a repair of the package that failed, and no round comes after, the message SHALL name this repair and the way to a build without it. The result SHALL have each possible repair, and `repair`, the one that the next round takes, or null.
 
 `build` SHALL exit `7` only when there is exactly one possible repair, this repair is no R package or the lock that `plan` solved has the R package, the cause is not the one of the last build of the package in the round before, the package had less than 3 builds in the rounds where it failed, and this is not the third round. In each other case it SHALL exit `1`, and `repair` SHALL be null. `plan --after <file>` SHALL plan with the repairs of the active generation, with the ones of such a result, and with `repair`. It SHALL exit `2` for a result without `repair`, or with one for another package than the last failed one. An error for the file SHALL not quote its text. When the plan with a repair of `--after` fails, the message SHALL also name the failed build, the name of its cause, and the repair, for each kind of error. A conflict SHALL have them in `reason`, and its `hint` SHALL stay as the solve gave it. When a package failed two times in one round, its build in the next round SHALL have one job. `plan --repair <package>=<repair>` SHALL plan with the repair of the caller, and SHALL exit `2` when no package that the install builds takes it. `plan --after` SHALL exit `2` when no recipe of the install takes one of the repairs of the result. The recipe SHALL have the library of a repair as one of `SystemRequirements`, thus `plan` and `lock` treat the two in the same way.
 
@@ -858,7 +859,7 @@ A repair SHALL be `<package>=library:<rule>`, with a rule of the table of the ge
 - **THEN** `project.toml` of the active generation has no new repair
 
 #### Scenario: A stored repair has no effect any more
-- **WHEN** the active generation has a repair with a rule that the table does not have, or for a package that a channel has now
+- **WHEN** the active generation has a repair with a rule that the table does not have, or one that is no `data:<code>` for a package that a channel has now
 - **THEN** the install succeeds without it
 
 #### Scenario: A package that NAMESPACE adds
@@ -972,3 +973,83 @@ When a source archive of a recipe unpacks to more than 1 GiB, `install build` SH
 #### Scenario: The install builds none of the two packages
 - **WHEN** a channel gives `r-demo` and `r-dep`
 - **THEN** `lost_names` has no object
+
+### Requirement: The code of the caller gets the data of an R package
+`scripts/project-install.sh --data <package>=<code>` (repeatable) SHALL give the repair `<package>=data:<code>` to each `plan` of the install, also after a failed `build`, and also when the caller writes it as `--repair <package>=data:<code>`. The build of the package SHALL run the code, and the files that the code writes below its home folder SHALL be files of the archive, below `share/inflexa/home`. The package SHALL be built, also when a channel has it. A later install that does not build the package SHALL keep its archive.
+
+Only the caller SHALL give code. The result of a failed `build` SHALL have no `data:<code>` in `repairs`, `candidates`, and `repair`. `plan --after` SHALL exit `2` when `repair` of the result has one, and SHALL ignore one in `repairs`. The message of a failed build SHALL name the `--data` of the package without the code, also when the project has the code from an earlier install. For a cause of `--data`, the message SHALL have the limit or the next step, no repair SHALL be possible, and `build` SHALL not build the package again with one job.
+
+`plan` SHALL exit `2` when the install does not build the package of a `--data`, and when the project does not get the archive of this build, because only the build of another package needs it, in this version. The message SHALL name the package and the ways out, also for a package of the base, and SHALL not have the code. A code whose data the project keeps is no fault. `lock` SHALL exit `1` and name the package when the new lock does not have the archive of this build.
+
+#### Scenario: An install puts data into the project
+- **WHEN** an install has `--cran demo` and `--data r-demo=<code>`, and a later install has another request
+- **THEN** the project has the archive with the data after the first install, the second install takes the same archive and runs no code, and `--remove r-demo` takes the archive and the code out of the project
+
+#### Scenario: A channel has a package with data
+- **WHEN** a channel has the same version of the package
+- **THEN** the install builds the package
+
+#### Scenario: A new version of a package with data
+- **WHEN** a later install without `--data` builds a new version of the package
+- **THEN** the build runs the stored code again, and when the check of the new data fails, the project does not change
+
+#### Scenario: The code gives no data
+- **WHEN** the code ends with an error, reaches the limit of the time or of the size, or writes no file
+- **THEN** the cause is `data-error`, `data-time`, `data-size`, or `data-no-file`, the message names the next step and does not have the code, and the package has one build
+
+#### Scenario: The result of a build has code
+- **WHEN** a build script writes a result with `data:<code>` in `repair`, or in `repairs`
+- **THEN** `plan --after` exits `2` for the first one, and gives no code to the generator for the second one
+
+#### Scenario: A built archive needs less than its recipe
+
+- **WHEN** an install gives `--data` for `r-demo`, which only the recipe of another package needs, and the built archive of that package does not need `r-demo`, or needs an older one that the project has without data
+- **THEN** `lock` exits `1`, the message names `r-demo`, and the project does not change
+
+#### Scenario: The install does not build the package of the code
+- **WHEN** an install has `--data r-demo=<code>` with `--conda r-demo`, with no request that needs `r-demo`, or with a request whose build alone needs `r-demo`, also in another version than the one that the project keeps
+- **THEN** `plan` exits `2` and names the package, `--cran`, `--bioc`, and `--github`
+
+### Requirement: The check runs the code of `--data` with no network
+When an install changes `default`, `check` SHALL run the code of each package with data of `default` again, also of a package that an earlier install built. The container has no network. The home folder SHALL be a copy of `share/inflexa/home` of the environment, and the codes SHALL run one after the other in this copy, each one with a limit of 30 minutes. When a code fails, `check` SHALL give `failed` with the package. The detail SHALL say that a session cannot use the data, and SHALL have the output of the code. When other packages have data too, the detail SHALL name them, and SHALL say that packages with one cache need their codes in one package. The detail SHALL also have the way out for a code of an earlier install. A package with a stored code whose archive has no file below `share/inflexa/home` SHALL fail the check too.
+
+#### Scenario: The code needs the network each time
+- **WHEN** the code of a package works in the build, and fails with no network
+- **THEN** the check fails for the package, and the project does not change
+
+#### Scenario: Two packages have one file
+- **WHEN** the project has a package with data, and an install adds a package with data that has a file with the same path and other content
+- **THEN** the check runs the codes of the two, and when one fails, the detail names the other package
+
+#### Scenario: The code changes a file of another package
+- **WHEN** the code of a build changes a data file of a package that the build uses, and needs the change in a session
+- **THEN** the check fails, and the detail names the other package
+
+#### Scenario: The script of a build ends before the code
+- **WHEN** the archive of a package with a stored code has no data
+- **THEN** the check fails, and the detail says that the script of the build ended before the code
+
+### Requirement: No install loses data in silence
+When the project has a `data:<code>` for a package, and the new lock takes this package from a channel, `plan` and `lock` SHALL exit `2`. The message SHALL name the package, the version, the channel, and the two ways out: a request for its source in the same install, or `--remove` of each request for the package and of each request that needs it, in an install of its own. The hint of a conflict SHALL name no install that stops for this reason.
+
+#### Scenario: An install would lose data
+- **WHEN** the project has data for `r-demo` 1.0, and an install requests `r-demo` with `--conda`, or a package that needs `r-demo >=1.1` of a channel, also with `--remove r-demo` in the same install
+- **THEN** `plan` exits `2`, and after an install with `--remove r-demo` the same request succeeds
+
+### Requirement: A person confirms the license of the data
+Before a build gets data, `plan` SHALL exit `6` with one entry for each code that no claim of a person covers. The entry SHALL have the ecosystem `conda`, the package and its version, `license` null, and the reason `unknown`. Its `text` SHALL have the package, the version, the address of the source of the package, the code, and that the program does not know the license of the data. A claim SHALL count for this text only.
+
+#### Scenario: A person confirms the license of the data
+- **WHEN** an install has `--data` with no claim, and then with the claim of a person, and a later install has another code for the package
+- **THEN** the first one exits `6` before a build, the second one activates a generation, and the later one asks for the other code only
+
+### Requirement: An install names each package that gets data at its first use
+`check` SHALL look at the functions of each R package that a request of this install names and that the base does not have, also at the methods of its S4, R5, and R6 classes. When they name a cache folder (`R_user_dir`, `user_cache_dir`, or `BiocFileCache`) and a function that gets a file from the network, `passed` and `activated` SHALL name the package in `gets_data`. The text SHALL say that a session has no network, that the code must write below `~`, and SHALL have the arguments of the install that gets the data, with one gap for the code, and for a package of GitHub one more for its repository. `activate` SHALL make these arguments from the requests of the plan, because the code of a package can forge the result of `check`. A package with a `data:<code>` SHALL not be there. A failure of this search SHALL be a warning on stderr and SHALL not stop the install.
+
+#### Scenario: A plain request names the package that gets data
+- **WHEN** an install requests `--cran demo`, and the functions of `demo` name a cache folder and a download
+- **THEN** `gets_data` has `r-demo` with the arguments `--cran demo --data 'r-demo=<R code>'`, and the install succeeds
+
+#### Scenario: The search fails
+- **WHEN** R stops during the search
+- **THEN** the install succeeds with a warning, and `gets_data` is empty
