@@ -271,16 +271,16 @@ class Containers(unittest.TestCase):
             os.chmod(f"{folder}/docker", 0o755)
             sp.run([sys.executable, "-c", "import large; large.stop_containers('alone-1')"], check=True, cwd=HERE, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
             with open(f"{folder}/calls") as handle:
-                self.assertEqual(handle.read().splitlines(), ["ps -q --filter label=survey-driver=large-alone-1", "ps -q --filter label=survey=large-alone-1"])
+                self.assertEqual(handle.read().splitlines(), ["ps -aq --filter label=survey-driver=large-alone-1", "ps -aq --filter label=survey=large-alone-1"])
 
     def test_a_start_stops_what_a_dead_run_left_and_nothing_else(self):
         with tempfile.TemporaryDirectory() as folder:
             with open(f"{folder}/docker", "w") as handle:
-                handle.write(f'#!/bin/bash\necho "$*" >>{folder}/calls\n[ "$2" != --format ] || printf "%s\\n" "large-alone-1 " " large-alone-1" " large-check" " other" " "\n[ "$2" != -q ] || echo "id-${{4##*=}}"\n')
+                handle.write(f'#!/bin/bash\necho "$*" >>{folder}/calls\n[ "$3" != --format ] || printf "%s\\n" "large-alone-1 " " large-alone-1" " large-check" " other" " "\n[ "$2" != -aq ] || echo "id-${{4##*=}}"\n')
             os.chmod(f"{folder}/docker", 0o755)
             sp.run([sys.executable, "-c", "import large; large.stop_leftovers()"], check=True, cwd=HERE, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
             with open(f"{folder}/calls") as handle:
-                self.assertEqual([c for c in handle.read().splitlines() if c.startswith("kill")], ["kill id-large-alone-1"] * 2)
+                self.assertEqual([c for c in handle.read().splitlines() if c.startswith("rm")], ["rm -fv id-large-alone-1"] * 2)
 
     def test_the_events_of_docker_name_each_container(self):
         with open(f"{HERE}/one.py") as handle:

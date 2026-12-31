@@ -251,7 +251,7 @@ def py_cause(facts, tested, version_of):
         if dist(found[1]) != tested:
             return removed(found[1], f"{found[1]}.{found[2]}", found[2])
     if kind == "AttributeError" and facts.get("object_top") and dist(facts["object_top"]) not in (tested, "python", "builtins", "--main--"):
-        if facts["object_type"].split(".")[-1] in PANDAS and facts.get("name") not in REMOVED_OF_PANDAS:
+        if facts["object_type"].split(".")[-1] not in PANDAS or facts.get("name") not in REMOVED_OF_PANDAS:
             return cause("refused", f"{facts['object_type']}: {plain(message)}", text)
         return removed(facts["object_top"], f"{facts['object_type']}.{facts.get('name')}", facts.get("name"))
     if found := re.search(r"([\w.]+)\(\) got an unexpected keyword argument '(\w+)'", message):

@@ -72,6 +72,10 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         self.assertEqual(self.use("python", facts=dict(type="ImportError", message=text, frames=[]))["key"], "optional-package: mypkg[hyena]")
         self.assertEqual(self.use("python", facts=dict(type="ImportError", message="To support pdfs, please install 'pdfplumber'.", frames=[]))["key"], "absent-package: pdfplumber")
 
+    def test_an_object_without_an_attribute_is_no_proof_that_the_base_removed_it(self):
+        found = self.use("python", facts=dict(type="AttributeError", message="'Tensor' object has no attribute 'x'", name="x", object_type="torch.Tensor", object_top="torch", frames=[]))
+        self.assertEqual(found["kind"], "refused")
+
     def test_the_check_of_the_product_puts_a_bar_before_each_line(self):
         detail = "in the environment `default`: exited with status 1: Traceback (most recent call last):\n      |   File \"<string>\", line 5" + "\n      |   File \"/opt/env/lib/python3.12/site-packages/keras/a.py\", line 1, in <module>" * 40 + "\n      | ModuleNotFoundError: No module named 'tensorflow'"
         result = dict(outcome="failed", failures=[dict(category="python", target="keras", detail=detail)])

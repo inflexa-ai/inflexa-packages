@@ -337,14 +337,14 @@ class Run:
 def stop_containers(slot):
     """The driver has a label of its own, because a step stops its containers at a time limit and goes on."""
     for label in ("survey-driver", "survey"):
-        names = sp.run(["docker", "ps", "-q", "--filter", f"label={label}=large-{slot}"], capture_output=True, text=True).stdout.split()
+        names = sp.run(["docker", "ps", "-aq", "--filter", f"label={label}=large-{slot}"], capture_output=True, text=True).stdout.split()
         if names:
-            sp.run(["docker", "kill", *names], capture_output=True)
+            sp.run(["docker", "rm", "-fv", *names], capture_output=True)
 
 
 def stop_leftovers():
     """The containers of a run that died, for example with the Mac. They would write beside the new run."""
-    labels = sp.run(["docker", "ps", "--format", '{{.Label "survey-driver"}} {{.Label "survey"}}'], capture_output=True, text=True).stdout.split()
+    labels = sp.run(["docker", "ps", "-a", "--format", '{{.Label "survey-driver"}} {{.Label "survey"}}'], capture_output=True, text=True).stdout.split()
     for label in sorted(set(labels)):
         if re.fullmatch(r"large-(large|alone-\d+)", label):
             stop_containers(label.removeprefix("large-"))
