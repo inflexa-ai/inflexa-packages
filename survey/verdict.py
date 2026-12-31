@@ -152,11 +152,9 @@ def of_package(done, by_hand):
         return "not stable"
     if good:
         return "works in part" if bad else "works"
-    if any(d["use"]["what"] in REAL for d in bad):
+    if any(d["use"]["what"] in REAL and d["fault"] != "needs the network" for d in bad):
         return "does not work"
     loads = [d for d in ran if d["use"]["what"] in ("import", "program") and d["state"] == "ok"]
-    if bad and not loads:
-        return "does not work"
     if loads:
         return "loads"
-    return "not measured"
+    return "does not work" if any(d["fault"] in ("ours", "too old for the base") for d in bad) else "not measured"

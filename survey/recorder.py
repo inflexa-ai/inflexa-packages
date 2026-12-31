@@ -75,7 +75,7 @@ if __name__ == "__main__":
         # A docstring often names data and files that only its text has.
         in_script = not facts["frames"] or facts["frames"][-1]["module"] == SCRIPT
         sys.stdout.flush()
-        if is_example and (facts["type"] in ("NameError", "FileNotFoundError") or in_script and facts["type"] in ("SyntaxError", "IndentationError")):
+        if is_example and (facts["type"] in ("NameError", "FileNotFoundError") or in_script and (facts["type"] in ("SyntaxError", "IndentationError") or facts["type"] == "AttributeError" and str(error).startswith("module "))):
             os._exit(NOT_RUNNABLE)
         # A library of C beside the modules is no module.
         if sys.argv[1] == "--import" and "does not define module export function" in str(error):

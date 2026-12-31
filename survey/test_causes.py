@@ -93,16 +93,23 @@ class Rules(unittest.TestCase):
         self.assertEqual(key("Failed to install the package(s): ragg. Please install manually."), "absent-package: ragg")
         self.assertEqual(key("Failed to install the package(s): quadbiolab/simspec,qlcMatrix. Please install manually."), "absent-package: simspec")
         self.assertEqual(key("Please install harmony."), "absent-package: harmony")
+        self.assertEqual(key("EDASeq package is needed for this function to work. Please install it."), "absent-package: EDASeq")
         self.assertEqual(key("package 'skimage' is not yet installed To install: reticulate::conda_install(envname = 'x')"), "absent-python-module: skimage")
 
     def test_an_example_that_does_not_fit_its_own_package(self):
         found = self.use(facts=dict(message='unused argument (envname = "x")', call='run(envname = "x")', call_package="mypkg", frames=[]))
         self.assertEqual(found["key"], "own-example")
 
+    def test_a_text_that_is_no_code_is_the_own_example(self):
+        for text in ('unexpected symbol in "to add"', "unexpected '->' in \"mat -->\"", "'\\d' is an unrecognized escape in character string (<input>:2:5)"):
+            self.assertEqual(self.use(facts=dict(message=text, frames=[]))["key"], "own-example")
+
     def test_a_download_that_hides_the_reason(self):
         facts = dict(message="Download failed.", frames=[dict(package="mypkg", function="download"), dict(package="base", function="stop")])
         self.assertEqual(self.use(facts=facts, out="curl: (6) Could not resolve host: x.org\n")["key"], "network")
         self.assertEqual(self.use(facts=facts, out="odd\n")["key"], "unknown")
+        facts["message"] = "GDC server down, try to use this package later"
+        self.assertEqual(self.use(facts=facts, out="URL 'https://x.org/status': status was 'Could not resolve hostname'\n")["key"], "network")
 
     def test_a_package_that_brings_its_own_conda(self):
         for text in ("cannot open URL 'https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh'", "Unable to find a conda binary. Use `installGiottoEnvironment()`"):
@@ -131,6 +138,8 @@ class Rules(unittest.TestCase):
                          "removed: pandas.DataFrame.append")
         self.assertEqual(key(type="ImportError", message="cannot import name 'x' from partially initialized module 'mypkg.a' (circular)"), "unknown")
         self.assertEqual(key(type="ValueError", message="odd", frames=[dict(module="mypkg.a", function="f")]), "unknown")
+        self.assertEqual(key(type="ImportError", message="'pymol' is not installed"), "absent-package: pymol")
+        self.assertEqual(key(type="ImportError", message="MDAnalysisTests package not installed."), "absent-package: MDAnalysisTests")
         # The module `sklearn` is of the distribution `scikit-learn`.
         frames = [dict(module="mypkg.a", function="f"), dict(module="sklearn.base", function="fit"), dict(module="sklearn.utils", function="check")]
         self.assertEqual(key(type="ValueError", message="odd", frames=frames, dists={"sklearn": "scikit-learn"}), "refused: sklearn.fit: ValueError: odd")
@@ -141,16 +150,20 @@ class Rules(unittest.TestCase):
         self.assertEqual(key("x: error while loading shared libraries: libbz2.so.1.0: cannot open shared object file"), "absent-library: libbz2.so.1.0")
         self.assertEqual(key("Can't locate Bio/SeqIO.pm in @INC (you may"), "absent-perl-module: Bio::SeqIO")
         self.assertEqual(key("/opt/tools/bin/x: line 3: java: command not found"), "absent-program: java")
+        self.assertEqual(key("--- plotgen --help: exit 127\ntimeout: failed to run command 'plotgen': No such file or directory\ninterpreter: #!/usr/bin/env python2\n"), "absent-interpreter: /usr/bin/env python2")
+        self.assertEqual(key("env: 'python2': No such file or directory"), "absent-program: python2")
 
     def test_a_warning_about_the_locale_is_no_broken_program(self):
-        def rc(text):
+        def rc(text, code=1):
             with tempfile.TemporaryDirectory() as folder:
                 with open(f"{folder}/tool", "w") as handle:
-                    handle.write(f"#!/bin/sh\necho '{text}' >&2\necho 'USAGE: tool'\nexit 1\n")
+                    handle.write(f"#!/bin/sh\necho '{text}' >&2\necho 'USAGE: tool'\nexit {code}\n")
                 os.chmod(f"{folder}/tool", 0o755)
                 script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "program.sh")
                 return subprocess.run(["bash", script, f"{folder}/tool"], capture_output=True).returncode
         self.assertEqual(rc("tool: line 5: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8): No such file or directory"), 0)
+        self.assertEqual(rc("odd", 255), 0)
+        self.assertEqual(rc("odd", 139), -11)
         self.assertEqual(rc("tool: line 5: /opt/x/java: No such file or directory"), 1)
 
     def test_a_kill_of_the_kernel_is_memory_also_when_the_product_does_not_know_it(self):

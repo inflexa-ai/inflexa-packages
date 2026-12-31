@@ -137,6 +137,10 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.result(use(OK), use(gone, gone, gone)), "works in part")
         self.assertEqual(self.result(use(gone, gone, gone)), "does not work")
 
+    def test_a_package_whose_examples_only_need_the_network_is_no_failure(self):
+        bad = failed("Could not resolve host: x.org")
+        self.assertEqual(self.result(use(bad, bad, OK), use(OK, what="import", language="python")), "loads")
+
     def test_an_example_that_finds_no_python_or_no_network_and_does_nothing_is_no_proof(self):
         self.assertEqual(self.result(use(OK | dict(out="Downloading uv... cannot open URL 'https://astral.sh/uv/install.sh'"))), "does not work")
         self.assertEqual(self.result(use(OK | dict(out="Could not resolve host: x.org"))), "not measured")

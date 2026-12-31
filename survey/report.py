@@ -35,6 +35,7 @@ WORDS = {
     "absent-in-index": "The index does not have it", "memory": "It needs more memory", "time": "It did not end in the time",
     "compile": "Its source does not compile", "crash": "It crashes", "unknown": "**No rule knows this error**",
     "absent-object": "It uses an object that nothing defines", "absent-function": "It uses a function that nothing defines",
+    "absent-interpreter": "Its script names an interpreter that the environment does not have", "absent-perl-module": "It needs a module of Perl that the environment does not have",
     "absent-program": "It needs a program that the environment does not have", "absent-slot": "It has data that an older version of its class made",
     "same-file": "Two packages have the same file, and one of them is in our base", "lost-in-check": "The check of our install loses a package", "own-example": "Its own example does not fit its own function", "absent-python-module": "It needs a module of Python that the environment does not have",
     "no-python-in-r": "R does not find the Python of our base", "machine": "The machine failed", "harness": "The harness failed"}
@@ -68,7 +69,7 @@ def causes_of(record):
     for use in record["uses"]:
         if use.get("also") and use["what"] != "by hand":
             found.setdefault(use["also"]["key"], (use["also"], "ours", use["log"]))
-        if use["state"] == "failed" and use.get("cause") and (use["fault"] in OPEN or use["cause"]["kind"] == "undeclared-package") and use["what"] != "by hand":
+        if use["state"] == "failed" and use.get("cause") and (use["fault"] in OPEN or use["cause"]["kind"] == "undeclared-package" and use["what"] != "docstring") and use["what"] != "by hand":
             if use["fault"] == "unknown" and use.get("part") in ("dontrun", "donttest") or use["fault"] == "unknown" and use["what"] == "docstring":
                 continue
             found.setdefault(use["cause"]["key"], (use["cause"], use["fault"], use["log"]))

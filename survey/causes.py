@@ -15,6 +15,7 @@ NETWORK = re.compile(
     r"nameresolutionerror|gaierror|nodename nor servname|cannot open url|no internet|internet connection|"
     r"timeout was reached|urlopen error|failed to establish a new connection|network error for", re.I)
 NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|astral\.sh/uv/install")
+NO_CODE = re.compile(r"^unexpected (?:symbol|input|string constant|numeric constant|assignment|end of input|'[^']+')|is an unrecognized escape in character string")
 OWN_CONDA = re.compile(r"/Miniconda3-|Unable to find a conda binary")
 HOST = re.compile(r"(?:https?|ftp)://([A-Za-z0-9.-]+)|resolve host(?:name)?:? \[?([A-Za-z0-9.-]+)|host='([^']+)'")
 INTERACTIVE = {"runApp", "shinyApp", "runGadget", "readline", "menu", "browseURL", "open3d"}
@@ -112,7 +113,8 @@ def r_cause(facts, tested, version_of):
     found = re.search(rf"there is no package called {Q}({NAME}){Q}", message) \
         or re.search(rf"[Pp]ackages? {Q}({NAME}){Q},? (?:is |are |must be |needs to be )?(?:required|needed|not installed|not available|not found|installed)", message) \
         or re.search(rf"{Q}({NAME}){Q} (?:package )?(?:is required|is needed|needed for|required for|must be installed|is not installed|needs to be installed)", message) \
-        or re.search(rf"[Pp]lease install (?:the )?(?:R )?(?:package )?{Q}?(?!manually)({NAME}){Q}?", message) \
+        or re.search(rf"[Pp]lease install (?:the )?(?:R )?(?:package )?{Q}?(?!manually|(?:it|them|this)\b)({NAME}){Q}?", message) \
+        or re.search(rf"\b({NAME}) package is (?:needed|required)", message) \
         or re.search(rf"install\.packages\({Q}({NAME}){Q}\)", message)
     if found:
         return cause("absent-package", found[1].rstrip("."), message)
@@ -143,6 +145,8 @@ def r_cause(facts, tested, version_of):
         return cause("absent-object", found[1], message)
     if found := re.search(rf"could not find function {Q}([^'\"’”]+){Q}", message):
         return cause("absent-function", found[1], message, **of_function(None, found[1]))
+    if NO_CODE.search(message):
+        return cause("own-example", None, f"its text is no code of R: {message}")
     if OWN_CONDA.search(message):
         return cause("absent-program", "conda", message)
     if found := re.search(rf"no slot of name {Q}([^'\"]+){Q} for this object of class {Q}([^'\"]+){Q}", message):
@@ -234,6 +238,8 @@ def py_cause(facts, tested, version_of):
         return cause("network", None, text, host=host_of(text) or host_of(facts.get("out")))
     if found := re.search(r"(?:pip|conda|uv pip) install (?:-\S+ )*[\"'`]?([\w.-]+)", message):
         return cause("absent-package", found[1], text)
+    if found := re.search(r"^['\"`]?([\w.-]+)['\"`]? (?:package |module )?(?:is )?not installed", message):
+        return cause("absent-package", found[1], text)
     if kind == "MemoryError":
         return cause("memory", None, text)
     if re.search(r"read-only file system|permission denied", text, re.I):
@@ -261,6 +267,8 @@ def program_cause(out, tested, version_of):
         return cause("absent-library", found[1], found[0])
     if found := re.search(r"Can't locate (\S+?)\.pm in @INC", out):
         return cause("absent-perl-module", found[1].replace("/", "::"), found[0])
+    if found := re.search(r"failed to run command .+?: No such file or directory\ninterpreter: #! ?(.+)", out):
+        return cause("absent-interpreter", found[1].strip(), found[0])
     if found := re.search(r"(?:env: |exec: |bash: |sh: |line \d+: )[‘']?([\w./+-]+)[’']?: (?:command not found|No such file or directory|not found)", out):
         return cause("absent-program", found[1].rsplit("/", 1)[-1], found[0])
     if found := re.search(r"UnsupportedClassVersionError.*|Unable to locate a Java Runtime.*|UnsatisfiedLinkError.*", out):
@@ -336,6 +344,9 @@ def of_use(use, tested, version_of=lambda name: None):
             found = facts and py_cause(facts | {"out": out}, tested, version_of)
         else:
             found = program_cause(out, tested, version_of)
+        if not found and language != "program" and (seen := NETWORK.search(out)):
+            text = one_line(facts and facts.get("message") or seen[0])
+            found = cause("network", None, text, host=host_of(out))
         if not found:
             text = one_line((facts or {}).get("message")) or one_line("\n".join(out.strip().splitlines()[-3:]))
             found = cause("unknown", None, text or f"exit code {use.get('rc')}, and no output")

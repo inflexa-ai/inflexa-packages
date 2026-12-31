@@ -43,6 +43,10 @@ class Report(unittest.TestCase):
         self.assertIn("| `undeclared-package: tf_keras` |", text)
         self.assertNotIn("knitr", text)
 
+    def test_a_package_that_only_a_docstring_needs_is_no_cause(self):
+        text = self.page([record("duckdb", "works", [dict(name="example a", what="docstring", state="failed", seconds=1, cause=GONE | dict(kind="undeclared-package", key="undeclared-package: pyspark"), fault="needs one more package", log="uses/1.log")])])
+        self.assertNotIn("pyspark", text)
+
     def test_a_failure_behind_the_network_is_no_failure_of_today(self):
         net = GONE | dict(kind="network", key="network", version=None)
         text = self.page([record("rstan", "works in part", [dict(name="example a", what="example", part="plain", state="failed", seconds=1, cause=net, then=GONE, fault="needs the network", log="uses/1.log")])])
