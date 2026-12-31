@@ -1,53 +1,6 @@
-leiden	--cran	leiden			arm64
-SCP	--github	zhanghao-njmu/SCP			arm64
-sceasy	--github	cellgeni/sceasy			arm64
-liana	--github	saezlab/liana			arm64
-hdbscan	--pypi	hdbscan			arm64
-edlib	--pypi	edlib			arm64
-openmm	--pypi	openmm			arm64
-sf	--cran	sf			
-emmeans	--cran	emmeans			amd64
-rstan	--cran	rstan			amd64
-lavaan	--cran	lavaan			amd64
-mice	--cran	mice			amd64
-survey	--cran	survey			amd64
-gt	--cran	gt			amd64
-dbscan	--cran	dbscan			amd64
-gprofiler2	--cran	gprofiler2			amd64
-enrichR	--cran	enrichR			amd64
-graphite	--bioc	graphite			
-SingleR	--bioc	SingleR			amd64
-AUCell	--bioc	AUCell			
-DropletUtils	--bioc	DropletUtils			amd64
-maftools	--bioc	maftools			amd64
-topGO	--bioc	topGO			amd64
-DEXSeq	--bioc	DEXSeq			amd64
 OmnipathR	--bioc	OmnipathR			amd64
-CellChat	--github	jinworks/CellChat			
-DoubletFinder	--github	chris-mcginnis-ucsf/DoubletFinder			amd64
-hdWGCNA	--github	smorabit/hdWGCNA			amd64
-BPCells	--github	bnprks/BPCells/r			amd64
-cytotrace2	--github	digitalcytometry/cytotrace2/cytotrace2_r			amd64
-polars	--pypi	polars			
-duckdb	--pypi	duckdb			
-biotite	--pypi	biotite			
-hmmlearn	--pypi	hmmlearn			amd64
-mdanalysis	--pypi	mdanalysis			amd64
-picard	--tool	picard			amd64
-bowtie2	--tool	bowtie2			
+TCGAbiolinks	--bioc	TCGAbiolinks			amd64
+bio3d	--cran	bio3d			amd64
+polars	--pypi	polars			amd64
+biotite	--pypi	biotite			amd64
 meme	--tool	meme			amd64
-star	--tool	star			amd64
-diamond	--tool	diamond			amd64
-hmmer+seq-a	--tool	hmmer		seq=a	amd64
-ChIPseeker+seq-a	--bioc	ChIPseeker		seq=a	amd64
-scop+seq-a	--github	mengxu98/scop		seq=a	amd64
-harmony+seq-a	--cran	harmony		seq=a	amd64
-MAST+seq-a	--bioc	MAST		seq=a	amd64
-lubridate+seq-b	--cran	lubridate		seq=b	arm64
-faiss-cpu+seq-b	--pypi	faiss-cpu		seq=b	arm64
-bio3d+seq-b	--cran	bio3d		seq=b	arm64
-alakazam+seq-b	--cran	alakazam		seq=b	arm64
-ChIPseeker+seq-b	--bioc	ChIPseeker		seq=b	arm64
-ChAMP	--bioc	ChAMP			amd64
-PerformanceAnalytics	--cran	PerformanceAnalytics			amd64
-flowCore	--bioc	flowCore			amd64
