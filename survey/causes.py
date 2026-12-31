@@ -14,7 +14,8 @@ NETWORK = re.compile(
     r"network is unreachable|couldn'?t connect to server|failed to connect to|could not connect to server|connection refused|max retries exceeded|"
     r"nameresolutionerror|gaierror|nodename nor servname|cannot open url|no internet|internet connection|"
     r"timeout was reached|urlopen error|failed to establish a new connection|network error for", re.I)
-NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|Miniconda3-latest|astral\.sh/uv/install")
+NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|astral\.sh/uv/install")
+OWN_CONDA = re.compile(r"/Miniconda3-|Unable to find a conda binary")
 HOST = re.compile(r"(?:https?|ftp)://([A-Za-z0-9.-]+)|resolve host(?:name)?:? \[?([A-Za-z0-9.-]+)|host='([^']+)'")
 INTERACTIVE = {"runApp", "shinyApp", "runGadget", "readline", "menu", "browseURL", "open3d"}
 OF_R = {"base", "stats", "utils", "methods", "graphics", "grDevices", "grid", "tools", "parallel", "stats4", "splines", "compiler"}
@@ -142,6 +143,10 @@ def r_cause(facts, tested, version_of):
         return cause("absent-object", found[1], message)
     if found := re.search(rf"could not find function {Q}([^'\"’”]+){Q}", message):
         return cause("absent-function", found[1], message, **of_function(None, found[1]))
+    if OWN_CONDA.search(message):
+        return cause("absent-program", "conda", message)
+    if found := re.search(rf"no slot of name {Q}([^'\"]+){Q} for this object of class {Q}([^'\"]+){Q}", message):
+        return cause("absent-slot", f"{found[2]}@{found[1]}", message)
     if NO_PYTHON_IN_R.search(message):
         return cause("no-python-in-r", None, message)
     if NETWORK.search(message) or re.search(r"download", message, re.I) and NETWORK.search(facts.get("out") or ""):
@@ -371,6 +376,8 @@ def of_message(message, tested):
         return cause("no-source", ", ".join(names), message, package=names[0] if names else None)
     if found := re.search(r"([\w.\-]+): response exceeds the limit of (\d+) bytes", message):
         return cause("limit", "size of an archive", message, package=found[1])
+    if found := re.search(r"the check does not find the package `([^`]+)`", message):
+        return cause("lost-in-check", None, message, package=found[1])
     if re.search(r"exceeds (?:the|maximum|a) |more than \d+ bytes", message):
         return cause("limit", plain(message, 60), message)
     if found := re.search(r"a system requirement has no package of conda-forge that we can use[^:]*: (.+?)\. Look for", message):

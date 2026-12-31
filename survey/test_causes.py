@@ -104,6 +104,19 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.use(facts=facts, out="curl: (6) Could not resolve host: x.org\n")["key"], "network")
         self.assertEqual(self.use(facts=facts, out="odd\n")["key"], "unknown")
 
+    def test_a_package_that_brings_its_own_conda(self):
+        for text in ("cannot open URL 'https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh'", "Unable to find a conda binary. Use `installGiottoEnvironment()`"):
+            self.assertEqual(self.use(facts=dict(message=text, frames=[]))["key"], "absent-program: conda")
+
+    def test_an_old_object_of_a_class(self):
+        frames = [dict(package="mypkg", function="show"), dict(package="base", function="cat"), dict(package="base", function=".handleSimpleError")]
+        self.assertEqual(self.use(facts=dict(message='no slot of name "mmat" for this object of class "snap"', frames=frames))["key"], "absent-slot: snap@mmat")
+
+    def test_a_package_that_the_check_loses(self):
+        text = "install error: the check does not find the package `google-cloud-sdk` in the environment `tools`"
+        found = causes.of_install(dict(rc=1, step="check", result=dict(outcome="error", error={"class": "io", "message": text})), "deepvariant")
+        self.assertEqual((found["key"], found["package"]), ("lost-in-check", "google-cloud-sdk"))
+
     def test_python(self):
         def key(**facts):
             return self.use("python", facts=dict(frames=[]) | facts)["key"]

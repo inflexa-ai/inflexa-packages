@@ -6,7 +6,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grade
 import verdict
-from use import heaviest
+from use import heaviest, tried
 
 OK = dict(rc=0, ok=True, runnable=True, out="")
 PUBLIC = dict(examples="ok", version="1.0", date="2026-12-31")
@@ -52,6 +52,10 @@ class Verdict(unittest.TestCase):
         found = self.one(use(bad, bad, bad, (False, "odd")), about=dict(Suggests="flowStats"))
         self.assertEqual((found["cause"]["key"], found["fault"]), ("optional-package: flowStats", "needs one more package"))
 
+    def test_the_public_check_says_nothing_about_a_package_that_uses_python(self):
+        bad = failed("odd")
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), about=dict(Imports="Matrix, reticulate"))["fault"], "unknown")
+
     def test_a_version_of_r_with_a_dash_is_the_same_in_conda(self):
         bad = failed("odd")
         self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=PUBLIC | dict(version="4.13-31"), version="4.13_31")["fault"], "ours")
@@ -75,7 +79,7 @@ class Verdict(unittest.TestCase):
         found = self.one(use(bad, bad, bad))
         self.assertEqual((found["cause"]["kind"], found["also"]["key"]), ("refused", "no-python-in-r"))
         bad = failed("cannot open URL 'https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh'")
-        self.assertEqual(self.one(use(bad, bad, failed("odd", "reticulate")))["cause"]["key"], "no-python-in-r")
+        self.assertEqual(self.one(use(bad, bad, failed("odd", "reticulate")))["cause"]["key"], "absent-program: conda")
         wrong = dict(rc=1, ok=False, runnable=True, out="", facts=dict(message="unused argument (a = 1)", call="f(a = 1)", call_package="mypkg", frames=[]))
         self.assertEqual(self.one(use(wrong, wrong, wrong))["fault"], "theirs")
         bad = failed("Unable to find conda binary. Is Anaconda installed?")
@@ -84,6 +88,18 @@ class Verdict(unittest.TestCase):
     def test_two_results_are_not_stable_but_a_limit_is_not_a_result(self):
         self.assertEqual(self.one(use(failed("odd"), OK))["state"], "not stable")
         self.assertEqual(self.one(use(dict(rc=137, ok=False, runnable=True, out="", timeout=60), OK))["state"], "ok")
+
+    def test_the_same_failure_of_many_uses_is_tried_again_some_times(self):
+        def run(passes):
+            done, seen = [use(failed("same 1")) for _ in range(9)] + [use(failed("other"))], []
+
+            def one(some):
+                seen.extend(some)
+                return [OK if d is done[passes] else failed("same 1") for d in some] if passes is not None else [failed("x") for _ in some]
+            tried(done, "again", one)
+            return len(seen), sum(d["again"] is not None for d in done)
+        self.assertEqual(run(None), (4, 4))
+        self.assertEqual(run(1), (10, 10))
 
     def test_a_package_with_only_heavy_examples_gets_the_machine_for_one(self):
         slow = dict(rc=137, ok=False, runnable=True, out="", timeout=60, oom_kills=0)

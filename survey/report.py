@@ -26,7 +26,8 @@ WORDS = {
     "absent-in-index": "The index does not have it", "memory": "It needs more memory", "time": "It did not end in the time",
     "compile": "Its source does not compile", "crash": "It crashes", "unknown": "**No rule knows this error**",
     "absent-object": "It uses an object that nothing defines", "absent-function": "It uses a function that nothing defines",
-    "own-example": "Its own example does not fit its own function", "absent-python-module": "It needs a module of Python that the environment does not have",
+    "absent-program": "It needs a program that the environment does not have", "absent-slot": "It has data that an older version of its class made",
+    "lost-in-check": "The check of our install loses a package", "own-example": "Its own example does not fit its own function", "absent-python-module": "It needs a module of Python that the environment does not have",
     "no-python-in-r": "R does not find the Python of our base", "machine": "The machine failed", "harness": "The harness failed"}
 
 

@@ -65,6 +65,8 @@ def fault_of(done, cause, about, public, version):
         if check == "fails":
             return "theirs", f"the public check fails at the same example ({public['date']})"
         if check == "passes" and order and not order[0]:
+            if "reticulate" in names_of(about, "Depends", "Imports"):
+                return "unknown", "the public check passes, but its machine can have no Python for R, and then the example does nothing"
             # conda has no dash in a version: `4.13-31` of CRAN is `4.13_31` there.
             if public["version"].replace("-", "_") != version:
                 return "unknown", f"the public check passes with version {public['version']}, and this one is {version}"

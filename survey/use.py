@@ -8,15 +8,20 @@ import os
 import random
 import shutil
 import subprocess as sp
+import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import causes  # noqa: E402
+
 NOT_RUNNABLE = 90
 BUDGET = int(os.environ.get("SURVEY_USE_BUDGET", 300))
 AGAIN_BUDGET = BUDGET
 LIMIT, LIMIT_AGAIN, LIMIT_BY_HAND = 60, 180, 900
+SAME = 3
 PARTS = ["plain", "donttest", "dontrun"]
 MAX_LOG = 100_000
 WORKERS = os.cpu_count() or 2
@@ -136,7 +141,7 @@ def list_uses(place, kind, name, folder):
         with open(f"{folder}/description.tsv") as handle:
             about = dict(line.rstrip("\n").split("\t", 1) for line in handle)
         about["pages"] = int(about["pages"])
-        return uses, about
+        return uses + [dict(name=f"library {name}", what="import", language="R", module=name)], about
     with open(f"{folder}/index.json") as handle:
         about = json.load(handle)
     uses = [dict(name=f"example {what}", what="docstring", language="python", file=file) for file, what in about.pop("examples")]
@@ -149,6 +154,8 @@ def command_of(use):
     if use["what"] == "by hand":
         run = {"R": "Rscript --vanilla /facts/script.R", "python": "python /survey/recorder.py /by-hand/{file}", "program": "bash -euo pipefail /by-hand/{file}"}
         return run[use["language"]].format(file=use["file"])
+    if use["what"] == "import" and use["language"] == "R":
+        return f"Rscript --vanilla -e 'library({use['module']})'"
     if use["what"] == "import":
         return f"python /survey/recorder.py --import {use['module']}"
     if use["what"] == "program":
@@ -162,7 +169,7 @@ def run_use(place, use, folder, limit, network=False, memory="3500m"):
     mounts = ["-v", f"{facts}:/facts", "-e", "SURVEY_FACTS=/facts/facts", "-v", f"{folder}:/uses:ro"]
     if use["what"] == "by hand":
         mounts += ["-v", f"{HERE}/tests:/by-hand:ro"]
-    if use["language"] == "R":
+    if use["language"] == "R" and use["what"] != "import":
         source = f"{HERE}/tests/{use['file']}" if use["what"] == "by hand" else f"{folder}/{use['file']}"
         with open(f"{facts}/script.R", "wb") as out:
             for path in (f"{HERE}/recorder.R", source):
@@ -198,10 +205,29 @@ def ordered(uses, seed):
     random.Random(seed).shuffle(uses)
 
     def place(use):
-        if use["what"] == "import" and "." not in use["module"]:
+        if use["what"] == "import" and (use["language"] == "R" or "." not in use["module"]):
             return 0
         return {"program": 1}.get(use["what"], 3 if use.get("part") == "dontrun" else 2)
     return sorted(uses, key=place)
+
+
+def message_of(run):
+    lines = run["out"].strip().splitlines()
+    return causes.plain((run.get("facts") or {}).get("message") or "\n".join(lines[-2:]))
+
+
+def tried(done, key, run):
+    """Fills `key` of the failed uses with `run(uses)`. Many uses can have one failure, thus some of them stand for all.
+    When one of those has another result, each other use of the group runs too."""
+    groups = {}
+    for d in done:
+        groups.setdefault(message_of(d["first"]), []).append(d)
+    some = [d for group in groups.values() for d in group[:SAME]]
+    for d, result in zip(some, run(some)):
+        d[key] = result
+    others = [d for group in groups.values() if any(d[key] and d[key]["ok"] for d in group[:SAME]) for d in group[SAME:]]
+    for d, result in zip(others, run(others) if others else []):
+        d[key] = result
 
 
 def heaviest(done):
@@ -242,9 +268,8 @@ def use_package(place, kind, name, tests, seed, folder):
     for key, network in (("again", False), ("with_network", True)):
         waiting = [d for d in failed if key == "again" or d["again"] and not d["again"]["ok"]]
         # More time and memory, thus a slow machine is no reason of a failure.
-        for d, result in zip(waiting, run_all(place, [d["use"] for d in waiting], folder, AGAIN_BUDGET, LIMIT_AGAIN, 2, network=network, memory="6g")):
-            d[key] = result
-    waiting = [d for d in failed if d["use"].get("part") == "plain" and d["again"] and not d["again"]["ok"]]
+        tried(waiting, key, lambda some, network=network: run_all(place, [d["use"] for d in some], folder, AGAIN_BUDGET, LIMIT_AGAIN, 2, network=network, memory="6g"))
+    waiting = [d for d in failed if d["use"].get("part") == "plain" and not (d["again"] and d["again"]["ok"])]
     if waiting:
         order = in_public_order(place, folder)
         about["in_order"] = order["state"]

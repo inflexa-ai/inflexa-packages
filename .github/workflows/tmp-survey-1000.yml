@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   SURVEY_SLOTS: "4"
-  BASE_RUN: "52982254549"
+  BASE_RUN: "53000436291"
   PRODUCT: a8f74c3525f7624ea1817aef94f07d5fa21da8b3
 jobs:
   plan:
@@ -40,19 +40,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Mount the base image and get the two images
-        timeout-minutes: 20
+        id: base
+        timeout-minutes: 30
         env:
           GH_TOKEN: ${{ github.token }}
           JOB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/job/${{ job.check_run_id }}
         run: |
           set -euo pipefail
           for name in "base-catalog-${ARCH}" "trial-images-${ARCH}"; do
-            for try in 1 2 3; do
-              timeout 360 gh run download "${BASE_RUN}" --repo "${GITHUB_REPOSITORY}" --name "${name}" --dir "${RUNNER_TEMP}/${name}-${try}" && break
-              [ "${try}" -lt 3 ] || exit 1
-            done
-            mkdir -p "${RUNNER_TEMP}/base"
-            mv "${RUNNER_TEMP}/${name}-${try}"/* "${RUNNER_TEMP}/base/"
+            python3 -I survey/get_artifact.py "${BASE_RUN}" "${name}" "${RUNNER_TEMP}/${name}.zip"
+            unzip -q -o "${RUNNER_TEMP}/${name}.zip" -d "${RUNNER_TEMP}/base"
+            rm "${RUNNER_TEMP}/${name}.zip"
           done
           base="$(cd "${RUNNER_TEMP}/base" && echo *.sqfs)"
           digest="$(sha256sum "${RUNNER_TEMP}/base/${base}" | cut -d' ' -f1)"
@@ -72,28 +70,28 @@ jobs:
           sudo cp -R scripts survey "${ROOT}/"
           sudo chown -R 1000:1000 "${ROOT}"
           nproc; free -g; df -h /; lscpu | grep 'Model name'
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "1", token: "${{ github.token }}"}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "2", token: "${{ github.token }}"}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "3", token: "${{ github.token }}"}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "4", token: "${{ github.token }}"}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "5", token: "${{ github.token }}"}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "6", token: "${{ github.token }}"}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "7", token: "${{ github.token }}"}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         uses: ./.github/actions/survey-one
         with: {slot: "8", token: "${{ github.token }}"}
   report:
