@@ -7,6 +7,7 @@ on:
 permissions:
   contents: read
 env:
+  SURVEY_SLOTS: "5"
   BASE_RUN: "52982254549"
   PRODUCT: a8f74c3525f7624ea1817aef94f07d5fa21da8b3
 jobs:

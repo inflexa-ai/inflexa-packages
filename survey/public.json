@@ -22,6 +22,7 @@
 "mstate": {"source": "CRAN", "version": "0.3.3", "date": "2026-12-31", "examples": "ok", "failed_page": null},
 "gee": {"source": "CRAN", "version": "4.13-31", "date": "2026-12-31", "examples": "ok", "failed_page": null},
 "PerformanceAnalytics": {"source": "CRAN", "version": "2.1.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
+"SomaDataIO": {"source": "CRAN", "version": "6.6.1", "date": "2026-12-31", "examples": "ok", "failed_page": null},
 "monocle": {"source": "Bioconductor 3.24", "version": "2.42.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
 "STRINGdb": {"source": "Bioconductor 3.24", "version": "2.26.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
 "ReactomePA": {"source": "Bioconductor 3.24", "version": "2.0.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
@@ -37,5 +38,9 @@
 "ChIPseeker": {"source": "Bioconductor 3.24", "version": "1.50.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
 "MAST": {"source": "Bioconductor 3.24", "version": "1.40.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
 "decontX": {"source": "Bioconductor 3.24", "version": "1.12.1", "date": "2026-12-31", "examples": "ok", "failed_page": null},
-"celda": {"source": "Bioconductor 3.24", "version": "1.30.1", "date": "2026-12-31", "examples": "ok", "failed_page": null}
+"celda": {"source": "Bioconductor 3.24", "version": "1.30.1", "date": "2026-12-31", "examples": "ok", "failed_page": null},
+"CATALYST": {"source": "Bioconductor 3.24", "version": "1.38.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
+"ChAMP": {"source": "Bioconductor 3.24", "version": "2.44.0", "date": "2026-12-31", "examples": "not known", "failed_page": null},
+"diffcyt": {"source": "Bioconductor 3.24", "version": "1.34.0", "date": "2026-12-31", "examples": "ok", "failed_page": null},
+"flowCore": {"source": "Bioconductor 3.24", "version": "2.26.0", "date": "2026-12-31", "examples": "ok", "failed_page": null}
 }

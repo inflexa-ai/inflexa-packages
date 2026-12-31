@@ -1,44 +1,5 @@
-leiden	--cran	leiden			amd64
-SCP	--github	zhanghao-njmu/SCP			amd64
-sceasy	--github	cellgeni/sceasy			amd64
-liana	--github	saezlab/liana			amd64
-monocle	--bioc	monocle			amd64
-msigdbr	--cran	msigdbr			amd64
-STRINGdb	--bioc	STRINGdb			amd64
-monocle3	--github	cole-trapnell-lab/monocle3			amd64
-ReactomePA	--bioc	ReactomePA			amd64
-TCGAbiolinks	--bioc	TCGAbiolinks			amd64
-SnapATAC	--github	r3fang/SnapATAC			amd64
-hnswlib	--pypi	hnswlib			amd64
-mappy	--pypi	mappy			amd64
-seurat-wrappers	--github	satijalab/seurat-wrappers			amd64
-picard	--tool	picard			amd64
-janitor+no-network	--cran	janitor		fault=no-network	amd64
-terra+time	--cran	terra		fault=time:60	amd64
-terra+memory	--cran	terra		fault=memory:300m	amd64
-janitor+machine	--cran	janitor		fault=machine	amd64
-leiden+python	--cran	leiden		python-in-r=repaired	amd64
-sceasy+python	--github	cellgeni/sceasy		python-in-r=repaired	amd64
-SCP+python	--github	zhanghao-njmu/SCP		python-in-r=repaired	amd64
-Giotto	--github	giotto-suite/Giotto			amd64
-Giotto+python	--github	giotto-suite/Giotto		python-in-r=repaired	amd64
-geepack	--cran	geepack			amd64
-Epi	--cran	Epi			amd64
-mstate	--cran	mstate			amd64
-gee	--cran	gee			amd64
-PerformanceAnalytics	--cran	PerformanceAnalytics			amd64
-pasilla	--bioc	pasilla			amd64
-decontX	--bioc	decontX			amd64
-celda	--bioc	celda			amd64
-TxDb.Mmusculus.UCSC.mm10.knownGene	--bioc	TxDb.Mmusculus.UCSC.mm10.knownGene			amd64
-TxDb.Hsapiens.UCSC.hg38.knownGene	--bioc	TxDb.Hsapiens.UCSC.hg38.knownGene			amd64
-ASCAT	--github	VanLoo-lab/ascat/ASCAT			amd64
-SPATA2	--github	theMILOlab/SPATA2			amd64
-VISION	--github	YosefLab/VISION			amd64
-ggsankey	--github	davidsjoberg/ggsankey			amd64
-sccoda	--pypi	sccoda			amd64
-stardist	--pypi	stardist			amd64
-mordred	--pypi	mordred			amd64
-openbabel-wheel	--pypi	openbabel-wheel			amd64
-sirius-csifingerid	--tool	sirius-csifingerid			amd64
-deepvariant	--tool	deepvariant			amd64
+CATALYST	--bioc	CATALYST			amd64
+ChAMP	--bioc	ChAMP			amd64
+diffcyt	--bioc	diffcyt			amd64
+flowCore	--bioc	flowCore			amd64
+SomaDataIO	--cran	SomaDataIO			amd64
