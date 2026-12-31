@@ -27,21 +27,33 @@ class Report(unittest.TestCase):
             with open(f"{folder}/run.tsv", "w") as handle:
                 handle.writelines(line + "\n" for line in lines or [f"{r['id']}\t--cran\t{r['id']}\t\t\tamd64" for r in records])
             os.makedirs(f"{folder}/r", exist_ok=True)
-            return report.page(f"{folder}/run.tsv", f"{folder}/r")
+            return report.page(f"{folder}/run.tsv", f"{folder}/r")[0]
 
     def test_one_cause_is_one_row_with_each_package_and_its_text_cannot_break_the_table(self):
         bad = dict(name="example a", what="example", part="plain", state="failed", seconds=1, cause=GONE, fault="too old for the base", log="uses/1.log")
         text = self.page([record("SCP", "works in part", [bad]), record("liana", "does not work", [bad, bad])])
-        row = next(line for line in text.splitlines() if line.startswith("| `removed"))
+        row = next(line for line in text.splitlines() if "| `removed" in line)
         self.assertIn("| 2 |", row)
-        self.assertEqual(row.replace("¦", "").count("|"), 8)
+        self.assertEqual(row.replace("¦", "").count("|"), 7)
 
     def test_a_package_that_no_metadata_names_is_on_the_page(self):
         def bad(kind, name):
             return dict(name="import a", what="import", state="failed", seconds=1, cause=GONE | dict(kind=kind, key=f"{kind}: {name}", version=None), fault="needs one more package", log="uses/1.log")
         text = self.page([record("sccoda", "loads", [bad("undeclared-package", "tf_keras"), bad("optional-package", "knitr")])])
-        self.assertIn("| `undeclared-package: tf_keras` | 1 |", text)
+        self.assertIn("| `undeclared-package: tf_keras` |", text)
         self.assertNotIn("knitr", text)
+
+    def test_a_failure_behind_the_network_is_no_failure_of_today(self):
+        net = GONE | dict(kind="network", key="network", version=None)
+        text = self.page([record("rstan", "works in part", [dict(name="example a", what="example", part="plain", state="failed", seconds=1, cause=net, then=GONE, fault="needs the network", log="uses/1.log")])])
+        self.assertIn("## Failures that the network hides today: 1", text)
+        self.assertNotIn("## Packages that are too old", text)
+
+    def test_the_page_stays_short_and_counts_what_it_leaves_out(self):
+        bad = [dict(name=f"example {i}", what="example", part="plain", state="failed", seconds=1, cause=GONE | dict(key=f"removed: x::f{i}"), fault="too old for the base", log="uses/1.log") for i in range(14)]
+        text = self.page([record("a", "works in part", bad)])
+        self.assertEqual(text.count("| `removed: x::f"), report.ROWS)
+        self.assertIn("4 more causes are in the second file, with 1 packages.", text)
 
     def test_a_package_with_no_record_has_its_name_on_the_page(self):
         text = self.page([record("a")], ["a\t--cran\ta\t\t\tamd64", "b\t--cran\tb\t\t\tamd64"])
@@ -52,7 +64,7 @@ class Report(unittest.TestCase):
         hand = dict(name="by hand", what="by hand", state="failed", seconds=1, cause=GONE, fault="too old for the base", log="uses/0.log")
         text = self.page([record("sceasy", "not measured", [hand], with_test_by_hand="does not work")])
         self.assertIn("| **no** |", text)
-        self.assertNotIn("| `removed: SeuratObject::GetAssayData(slot)` | 1 |", text)
+        self.assertNotIn("## Packages that are too old", text)
 
     def test_records_of_two_products_give_no_page(self):
         other = record("b")

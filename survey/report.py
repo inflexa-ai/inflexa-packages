@@ -15,6 +15,15 @@ import plan  # noqa: E402
 GROUPS = {"--cran": "CRAN", "--bioc": "Bioconductor", "--github": "GitHub", "--pypi": "PyPI", "--tool": "Tools", "--conda": "conda"}
 RESULTS = ["works", "works in part", "loads", "does not work", "does not install", "not stable", "not measured"]
 PLATFORM = {"amd64": "linux-64", "arm64": "linux-aarch64"}
+ROWS = 10
+BEHIND = "only after the network"
+SECTIONS = [
+    ("ours", "What we must repair", "Our install or our image causes these."),
+    ("too old for the base", "Packages that are too old for our base", "The author did not adapt the package to a newer version that our base has."),
+    ("needs the network", "Packages that need the network", "A session has none. Data can come with the install (`--data`), and a web service can not."),
+    ("needs one more package", "Packages that need one more package, and do not say it", "The person must install it too, and nothing tells them before the first call fails."),
+    ("unknown", "The cause is clear, and whose fault it is, is not", "No public check shows if the same failure occurs elsewhere."),
+    (BEHIND, "Failures that the network hides today", "With the network, the same example goes on and fails here.")]
 OPEN = ("ours", "too old for the base", "needs the network", "unknown")
 WORDS = {
     "removed": "The package uses a function or an argument that a newer version in our base does not have",
@@ -62,9 +71,11 @@ def causes_of(record):
         if use["state"] == "failed" and use.get("cause") and (use["fault"] in OPEN or use["cause"]["kind"] == "undeclared-package") and use["what"] != "by hand":
             if use["fault"] == "unknown" and use.get("part") in ("dontrun", "donttest") or use["fault"] == "unknown" and use["what"] == "docstring":
                 continue
-            for cause in (use["cause"], use.get("then"), use.get("also")):
-                if cause:
-                    found.setdefault(cause["key"], (cause, use["fault"], use["log"]))
+            found.setdefault(use["cause"]["key"], (use["cause"], use["fault"], use["log"]))
+            if use.get("also"):
+                found.setdefault(use["also"]["key"], (use["also"], "ours", use["log"]))
+            if use.get("then") and use["then"]["kind"] not in ("time", "unknown"):
+                found.setdefault(use["then"]["key"], (use["then"], BEHIND, use["log"]))
     return found
 
 
@@ -138,32 +149,24 @@ def page(run, folder, downloads_path=None, with_tests=False):
         for key, (cause, fault, log) in causes_of(record).items():
             groups[key].append((record, cause, fault, log))
     ways = [r for r in count.values() if r.get("way_out")]
-    out += ["", "## The causes, the largest first", "", "One package can have more than one cause. The way out is what the message of the install names, and we did it.", "",
-            "| Cause | Packages | Downloads a month | In words | Whose fault | Examples, with the log | Way out |", "| --- | --- | --- | --- | --- | --- | --- |"]
+    of_fault = defaultdict(list)
 
     def weight(item):
         names = {r["id"] for r, *_ in item[1]}
         return -len(names), -sum(downloads.get(n, 0) for n in names), item[0]
     for key, items in sorted(groups.items(), key=weight):
-        if key == "unknown":
-            continue
-        names = {r["id"] for r, *_ in items}
-        more = callers(records, key, names)
-        words = WORDS.get(items[0][1]["kind"], items[0][1]["kind"])
-        if version := items[0][1].get("version"):
-            words += f" ({items[0][1]['function_package']} {version})"
-        words += f". \"{cell(items[0][1]['sentence'])}\""
-        if more:
-            words += f" **The same call is in the code of {len(more)} more, with no example that shows it:** {', '.join(sorted(more)[:8])}"
-        done = [r["way_out"] for r, *_ in items if r.get("way_out")]
-        good = sum(w["installs"] and w.get("result") in ("works", "works in part", "loads") for w in done)
-        total = sum(downloads.get(n, 0) for n in names)
-        seen, some = set(), []
-        for record, _, _, log in items:
-            if record["id"] not in seen and len(some) < 3:
-                seen.add(record["id"])
-                some.append(link(record, log))
-        out.append(f"| `{cell(key, 120)}` | {len(names)} | {total or '-'} | {words} | {', '.join(sorted({f for _, _, f, _ in items}))} | {', '.join(some)} | {f'{good} of {len(done)}' if done else 'none named'} |")
+        if key != "unknown":
+            faults_of = Counter(f for _, _, f, _ in items)
+            of_fault[next(f for f, *_ in SECTIONS if f in faults_of)].append((key, items))
+    details = ["# Each cause, with each package", ""]
+    for fault, title, words in SECTIONS:
+        some = of_fault.get(fault)
+        if some:
+            names = {r["id"] for _, items in some for r, *_ in items}
+            head = ["", f"## {title}: {len(names)}", "", words, "", "| Packages | Downloads a month | In words | Examples, with the log | Way out | Key |", "| --- | --- | --- | --- | --- | --- |"]
+            rows = [row(key, items, records, downloads) for key, items in some]
+            out += head + rows[:ROWS] + ([f"\n{len(rows) - ROWS} more causes are in the second file, with {len({r['id'] for _, items in some[ROWS:] for r, *_ in items})} packages."] if len(rows) > ROWS else [])
+            details += [f"## {title}", ""] + [f"- `{cell(key, 160)}`: " + ", ".join(sorted({link(r, log) for r, _, _, log in items})) for key, items in some] + [""]
     unknown = groups.get("unknown", [])
     names = {r["id"] for r, *_ in unknown}
     everything = {r["id"] for items in groups.values() for r, *_ in items}
@@ -184,7 +187,25 @@ def page(run, folder, downloads_path=None, with_tests=False):
         out.append("- Examples that a limit of time or memory stopped: " + (", ".join(f"{name} {n}" for name, n in sorted(stopped.items(), key=lambda i: -i[1]) if n) or "none"))
     if lost:
         out += ["", "## No result", "", ", ".join(f"`{name}` ({PLATFORM[arch]})" for arch, name in lost)]
-    return "\n".join(out) + "\n"
+    return "\n".join(out) + "\n", "\n".join(details) + "\n"
+
+
+def row(key, items, records, downloads):
+    names = {r["id"] for r, *_ in items}
+    more = callers(records, key, names)
+    words = WORDS.get(items[0][1]["kind"], items[0][1]["kind"])
+    if version := items[0][1].get("version"):
+        words += f" ({items[0][1]['function_package']} {version})"
+    words += f". \"{cell(items[0][1]['sentence'], 160)}\""
+    if more:
+        words += f" **The same call is in the code of {len(more)} more, with no example that shows it:** {', '.join(sorted(more)[:8])}"
+    done = [r["way_out"] for r in {r["folder"]: r for r, *_ in items}.values() if r.get("way_out")]
+    good = sum(w["installs"] and w.get("result") in ("works", "works in part", "loads") for w in done)
+    total = sum(downloads.get(n, 0) for n in names)
+    some = {}
+    for record, _, _, log in items:
+        some.setdefault(record["id"], link(record, log))
+    return f"| {len(names)} | {total or '-'} | {words} | {', '.join(list(some.values())[:3])} | {f'{good} of {len(done)}' if done else 'none named'} | `{cell(key, 120)}` |"
 
 
 def truth(records):
@@ -264,6 +285,7 @@ def faults(records):
 if __name__ == "__main__":
     with_tests = "--with-tests-by-hand" in sys.argv
     arguments = [a for a in sys.argv[1:] if not a.startswith("--")]
-    text = page(arguments[0], arguments[1], arguments[3] if len(arguments) > 3 else None, with_tests)
-    with open(arguments[2], "w") as handle:
-        handle.write(text)
+    texts = page(arguments[0], arguments[1], arguments[3] if len(arguments) > 3 else None, with_tests)
+    for path, text in zip((arguments[2], arguments[2].removesuffix(".md") + "-details.md"), texts):
+        with open(path, "w") as handle:
+            handle.write(text)
