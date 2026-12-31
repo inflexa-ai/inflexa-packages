@@ -1,5 +1,5 @@
 name: Temporary survey of installs
-# Deleted after the measurement (scop with thisplot). `survey/run.tsv` has the packages of a run.
+# Deleted after the measurement (scop with thisplot and thisutils). `survey/run.tsv` has the packages of a run.
 on:
   push:
     branches: [tmp/survey-108]
