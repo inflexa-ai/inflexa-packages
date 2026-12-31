@@ -38,7 +38,7 @@ WORDS = {
     "absent-object": "It uses an object that nothing defines", "absent-function": "It uses a function that nothing defines",
     "absent-interpreter": "Its script names an interpreter that the environment does not have", "absent-perl-module": "It needs a module of Perl that the environment does not have",
     "absent-program": "It needs a program that the environment does not have", "absent-slot": "It has data that an older version of its class made",
-    "same-file": "Two packages have the same file, and one of them is in our base", "lost-in-check": "The check of our install loses a package", "own-example": "Its own example does not fit its own function", "absent-python-module": "It needs a module of Python that the environment does not have",
+    "same-file": "Two packages have the same file, and one of them is in our base", "lost-in-check": "The check of our install loses a package", "own-example": "Its own example does not fit its own function", "own-module": "It names a module or a name of its own that it does not have", "absent-python-module": "It needs a module of Python that the environment does not have",
     "no-python-in-r": "R does not find the Python of our base", "machine": "The machine failed", "harness": "The harness failed"}
 
 

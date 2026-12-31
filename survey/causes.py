@@ -236,10 +236,13 @@ def py_cause(facts, tested, version_of):
 
     if found := re.search(r"No module named '?([\w.]+)", message):
         top = found[1].split(".")[0]
+        if "." in found[1] and dist(top) == tested:
+            return cause("own-module", found[1], text)
         return removed(top, found[1], found[1]) if facts.get("top_exists") else cause("absent-package", top, text)
     if found := re.search(r"cannot import name '(\w+)' from (?:partially initialized module )?'([\w.]+)'", message):
         if dist(found[2]) != tested:
             return removed(found[2], f"{found[2]}.{found[1]}", found[1])
+        return cause("own-module", f"{found[2]}.{found[1]}", text)
     if found := re.search(r"([\w.+-]+\.so[\w.]*): cannot open shared object file", message):
         return cause("absent-library", found[1], text)
     if found := re.search(r"undefined symbol: (\w+)", message):
@@ -258,8 +261,10 @@ def py_cause(facts, tested, version_of):
         return cause("removed", f"{found[1]}({found[2]})", text, **of_function(None, found[1]))
     if NETWORK.search(text) or kind in ("gaierror", "ConnectionError", "URLError", "ConnectError"):
         return cause("network", None, text, host=host_of(text) or host_of(facts.get("out")))
-    if found := re.search(r"(?:pip|conda|uv pip) install (?:-\S+ )*[\"'`]?([\w.-]+)", message):
-        return cause("absent-package", found[1], text)
+    if found := re.search(r"(?:pip|conda|uv pip) install (?:-\S+ )*[\"'`]?([\w.-]+)(\[[\w,.-]+\])?|[Pp]lease install ['\"`]([\w.-]+)['\"`]", message):
+        if found[2] and normal(found[1]) == tested:
+            return cause("optional-package", found[1] + found[2], text)
+        return cause("absent-package", found[1] or found[3], text)
     if found := re.search(r"^['\"`]?([\w.-]+)['\"`]? (?:package |module )?(?:is )?not installed", message):
         return cause("absent-package", found[1], text)
     if kind == "MemoryError":
@@ -470,7 +475,7 @@ def of_install(run, tested, version_of=lambda name: None):
             by = "product" if kind == "compiler" else "harness"
     elif outcome == "failed" and result.get("failures"):
         first = result["failures"][0]
-        package, detail = first["target"], first["detail"]
+        package, detail = first["target"], re.sub(r"^ *\| ?", "", first["detail"], flags=re.M)
         if first["category"] == "r":
             facts = r_facts_of_text(detail) or dict(message=detail)
             found = r_cause(facts, package, version_of)

@@ -10,7 +10,7 @@ for argument in --help --version -h ''; do
   all="${all}--- $1 ${argument}: exit ${rc}"$'\n'"$(printf '%s' "${text}" | head -n 40)"$'\n'
   # 255 is `exit(-1)`, and no signal.
   if [ "${rc}" -ge 128 ] && [ "${rc}" -lt 192 ] || printf '%s' "${text}" | grep -Eq "${broken}"; then continue; fi
-  if [ "${rc}" -eq 0 ] && [ -n "${text}" ] || printf '%s' "${text}" | grep -Eiq "${usage}"; then
+  if [ "${rc}" -eq 0 ] || printf '%s' "${text}" | grep -Eiq "${usage}"; then
     printf '%s' "${all}"
     exit 0
   fi

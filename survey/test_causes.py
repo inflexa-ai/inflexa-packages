@@ -59,6 +59,24 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
     def use(self, language="R", tested="mypkg", facts=None, **more):
         return causes.of_use(dict(language=language, rc=1, out="", facts=facts) | more, tested)
 
+    def test_a_module_that_the_package_itself_does_not_have_says_nothing_about_the_base(self):
+        for text in ("No module named 'mypkg.sklearn'", "cannot import name 'Old' from 'mypkg.base' (/opt/env/x.py)"):
+            kind = "ModuleNotFoundError" if "named" in text else "ImportError"
+            found = self.use("python", facts=dict(type=kind, message=text, top_exists=True, frames=[]))
+            self.assertEqual(found["kind"], "own-module", text)
+        found = self.use("python", facts=dict(type="ModuleNotFoundError", message="No module named 'other.old'", top_exists=True, frames=[]))
+        self.assertEqual(found["key"], "removed: other.old")
+
+    def test_an_extra_of_the_package_itself_is_an_optional_package(self):
+        text = "HyenaND operators require the optional 'nv' package. Install it with: pip install 'mypkg[hyena]' (equivalently: pip install 'nv>=0.1.1')"
+        self.assertEqual(self.use("python", facts=dict(type="ImportError", message=text, frames=[]))["key"], "optional-package: mypkg[hyena]")
+        self.assertEqual(self.use("python", facts=dict(type="ImportError", message="To support pdfs, please install 'pdfplumber'.", frames=[]))["key"], "absent-package: pdfplumber")
+
+    def test_the_check_of_the_product_puts_a_bar_before_each_line(self):
+        detail = "in the environment `default`: exited with status 1: Traceback (most recent call last):\n      |   File \"<string>\", line 5" + "\n      |   File \"/opt/env/lib/python3.12/site-packages/keras/a.py\", line 1, in <module>" * 40 + "\n      | ModuleNotFoundError: No module named 'tensorflow'"
+        result = dict(outcome="failed", failures=[dict(category="python", target="keras", detail=detail)])
+        self.assertEqual(causes.of_install(dict(rc=1, step="check", result=result), "keras")["key"], "absent-package: tensorflow")
+
     def test_a_download_that_failed_before_the_error_is_the_cause(self):
         frames = [dict(package="mypkg", function="f"), dict(package="base", function="paste")]
         out = "[WARN] Failed to download `https://www.x.org/a.tsv` (attempt 1/3); error: cannot open the connection\nError"
@@ -197,7 +215,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(key(type="AttributeError", message="module 'numpy' has no attribute 'float_'"), "removed: numpy.float_")
         self.assertEqual(key(type="AttributeError", message="'DataFrame' object has no attribute 'append'", object_type="pandas.DataFrame", object_top="pandas", name="append"),
                          "removed: pandas.DataFrame.append")
-        self.assertEqual(key(type="ImportError", message="cannot import name 'x' from partially initialized module 'mypkg.a' (circular)"), "unknown")
+        self.assertEqual(key(type="ImportError", message="cannot import name 'x' from partially initialized module 'mypkg.a' (circular)"), "own-module: mypkg.a.x")
         self.assertEqual(key(type="ValueError", message="odd", frames=[dict(module="mypkg.a", function="f")]), "unknown")
         self.assertEqual(key(type="ImportError", message="'pymol' is not installed"), "absent-package: pymol")
         self.assertEqual(key(type="ImportError", message="MDAnalysisTests package not installed."), "absent-package: MDAnalysisTests")

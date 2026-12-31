@@ -1,2 +1,18 @@
-export NXF_OFFLINE=true NXF_HOME="$PWD/n"; printf 'process A { output: stdout\n script: "echo hi" }\nworkflow { A() | view }\n' >m.nf; nextflow -q run m.nf | grep -q hi
+export NXF_OFFLINE=true NXF_HOME="$PWD/n"
+cat >m.nf <<'EOF'
+process A {
+    output:
+    stdout
+
+    script:
+    """
+    echo hi
+    """
+}
+
+workflow {
+    A().view()
+}
+EOF
+nextflow -q run m.nf | grep -q hi
 echo OK

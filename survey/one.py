@@ -262,7 +262,7 @@ class Package:
             if os.path.basename(path)[:-5].rsplit("-", 2)[0] == name:
                 with open(path) as handle:
                     files = json.load(handle).get("files") or []
-                programs = sorted(f[4:] for f in files if re.fullmatch(r"bin/[\w.+-]+", f))
+                programs = sorted(f[4:] for f in files if re.fullmatch(r"bin/(?!\.)[\w.+-]+", f))
         return programs, name
 
     def try_uses(self, run, project):
