@@ -36,6 +36,13 @@ class Report(unittest.TestCase):
         self.assertIn("| 2 |", row)
         self.assertEqual(row.replace("¦", "").count("|"), 8)
 
+    def test_a_package_that_no_metadata_names_is_on_the_page(self):
+        def bad(kind, name):
+            return dict(name="import a", what="import", state="failed", seconds=1, cause=GONE | dict(kind=kind, key=f"{kind}: {name}", version=None), fault="needs one more package", log="uses/1.log")
+        text = self.page([record("sccoda", "loads", [bad("undeclared-package", "tf_keras"), bad("optional-package", "knitr")])])
+        self.assertIn("| `undeclared-package: tf_keras` | 1 |", text)
+        self.assertNotIn("knitr", text)
+
     def test_a_package_with_no_record_has_its_name_on_the_page(self):
         text = self.page([record("a")], ["a\t--cran\ta\t\t\tamd64", "b\t--cran\tb\t\t\tamd64"])
         self.assertIn("1 have a result, 1 have none", text)

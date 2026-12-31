@@ -45,9 +45,9 @@ def fault_of(done, cause, about, public, version):
     if cause["kind"] == "absent-package":
         return "ours", f"the package needs `{cause['object']}`, and the environment does not have it"
     if cause["kind"] == "optional-package":
-        return "optional package", f"the package names `{cause['object']}` as optional"
+        return "needs one more package", f"the package names `{cause['object']}` as optional"
     if cause["kind"] == "undeclared-package":
-        return "optional package", f"no metadata of the package names `{cause['object']}`"
+        return "needs one more package", f"no metadata of the package names `{cause['object']}`"
     if cause["kind"] == "no-python-in-r":
         return "ours", "the base has Python, and the image does not show it to R"
     if cause["kind"] == "own-example":
@@ -65,7 +65,8 @@ def fault_of(done, cause, about, public, version):
         if check == "fails":
             return "theirs", f"the public check fails at the same example ({public['date']})"
         if check == "passes" and order and not order[0]:
-            if public["version"] != version:
+            # conda has no dash in a version: `4.13-31` of CRAN is `4.13_31` there.
+            if public["version"].replace("-", "_") != version:
                 return "unknown", f"the public check passes with version {public['version']}, and this one is {version}"
             return "ours", f"it also fails here in the order of the public check and with the network, and the public check passes ({public['date']})"
         if order and order[0]:

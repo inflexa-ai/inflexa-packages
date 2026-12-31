@@ -58,7 +58,7 @@ def causes_of(record):
     for use in record["uses"]:
         if use.get("also") and use["what"] != "by hand":
             found.setdefault(use["also"]["key"], (use["also"], "ours", use["log"]))
-        if use["state"] == "failed" and use.get("cause") and use["fault"] in OPEN and use["what"] != "by hand":
+        if use["state"] == "failed" and use.get("cause") and (use["fault"] in OPEN or use["cause"]["kind"] == "undeclared-package") and use["what"] != "by hand":
             if use["fault"] == "unknown" and use.get("part") in ("dontrun", "donttest") or use["fault"] == "unknown" and use["what"] == "docstring":
                 continue
             for cause in (use["cause"], use.get("then"), use.get("also")):

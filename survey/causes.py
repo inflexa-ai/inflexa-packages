@@ -287,6 +287,15 @@ def behind(use, found):
     return cause("no-python-in-r", None, text) if text and use["language"] == "R" and found["kind"] != "no-python-in-r" else None
 
 
+def named_by_warning(found, out):
+    """`require()` only warns about an absent package, and a later line then misses what the package has."""
+    if found["kind"] in ("absent-function", "absent-object"):
+        names = re.findall(rf"there is no package called {Q}({NAME}){Q}", ANSI.sub("", out or ""))
+        if names:
+            return cause("absent-package", names[-1], f"there is no package called '{names[-1]}', and then: {found['sentence']}")
+    return found
+
+
 def shown_by_network(found, out):
     """The same use passes with the network, thus the network is the cause, whatever its text says."""
     return found | dict(kind="network", object=None, key="network", host=found.get("host") or host_of(out))
@@ -307,6 +316,7 @@ def of_use(use, tested, version_of=lambda name: None):
         if language == "R":
             facts = facts or r_facts_of_text(out)
             found = facts and r_cause(facts | {"out": out}, tested, version_of)
+            found = found and named_by_warning(found, out)
         elif language == "python":
             facts = facts or py_facts_of_text(out)
             found = facts and py_cause(facts | {"out": out}, tested, version_of)

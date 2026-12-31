@@ -44,8 +44,17 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.one(use(bad, bad, OK))["fault"], "needs the network")
         self.assertEqual(self.one(use(failed("are you offline?"), failed("are you offline?"), OK))["cause"]["key"], "network")
         absent = failed("there is no package called ‘pbapply’")
-        self.assertEqual(self.one(use(absent, absent, absent), about=dict(Suggests="knitr, pbapply (>= 1.0)"))["fault"], "optional package")
+        self.assertEqual(self.one(use(absent, absent, absent), about=dict(Suggests="knitr, pbapply (>= 1.0)"))["fault"], "needs one more package")
         self.assertEqual(self.one(use(absent, absent, absent), about=dict(Imports="pbapply"))["fault"], "ours")
+
+    def test_a_package_that_only_a_warning_names_is_the_cause(self):
+        bad = failed('could not find function "norm2Filter"') | dict(out="Loading required package: flowStats\nWarning in library(package) :\n  there is no package called 'flowStats'\nError")
+        found = self.one(use(bad, bad, bad, (False, "odd")), about=dict(Suggests="flowStats"))
+        self.assertEqual((found["cause"]["key"], found["fault"]), ("optional-package: flowStats", "needs one more package"))
+
+    def test_a_version_of_r_with_a_dash_is_the_same_in_conda(self):
+        bad = failed("odd")
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=PUBLIC | dict(version="4.13-31"), version="4.13_31")["fault"], "ours")
 
     def test_the_failure_behind_the_one_of_the_network_is_visible(self):
         bad = failed("Could not resolve host: x.org")
