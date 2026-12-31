@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import random
+import re
 import shutil
 import subprocess as sp
 import sys
@@ -141,6 +142,10 @@ def list_uses(place, kind, name, folder):
         with open(f"{folder}/description.tsv") as handle:
             about = dict(line.rstrip("\n").split("\t", 1) for line in handle)
         about["pages"] = int(about["pages"])
+        suggests = {re.split(r"[\s(]", part.strip())[0] for part in (about.get("Suggests") or "").split(",")} - {""}
+        for use in uses:
+            with open(f"{folder}/{use['file']}", errors="replace") as handle:
+                use["suggests"] = sorted(suggests & set(re.findall(r"[A-Za-z][\w.]*", handle.read())))
         return uses + [dict(name=f"library {name}", what="import", language="R", module=name)], about
     with open(f"{folder}/index.json") as handle:
         about = json.load(handle)
@@ -266,7 +271,7 @@ def use_package(place, kind, name, tests, seed, folder):
     done = [dict(use=use, first=first, again=None, with_network=None, in_order=None) for use, first in zip(by_hand + uses, results) if first]
     failed = [d for d in done if not d["first"]["ok"] and d["first"]["runnable"]]
     for key, network in (("again", False), ("with_network", True)):
-        waiting = [d for d in failed if key == "again" or d["again"] and not d["again"]["ok"]]
+        waiting = [d for d in failed if key == "again" or not (d["again"] and d["again"]["ok"])]
         # More time and memory, thus a slow machine is no reason of a failure.
         tried(waiting, key, lambda some, network=network: run_all(place, [d["use"] for d in some], folder, AGAIN_BUDGET, LIMIT_AGAIN, 2, network=network, memory="6g"))
     waiting = [d for d in failed if d["use"].get("part") == "plain" and not (d["again"] and d["again"]["ok"])]

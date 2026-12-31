@@ -286,6 +286,15 @@ def declared(found, hard, optional, normalize=str):
     return found
 
 
+def named_in_text(found, optional, version_of):
+    """An author has many words for "this needs a package". The absent optional package in the text is the fact."""
+    if found["kind"] not in ("unknown", "refused", "absent-function", "absent-object"):
+        return found
+    words = re.findall(NAME, found["sentence"])
+    names = [n for n in dict.fromkeys(w.rstrip(".") for w in words) if n in optional and not version_of(n)]
+    return found | cause("optional-package", names[-1], found["sentence"]) if names else found
+
+
 def behind(use, found):
     """R looked for Python and did not find it, and then another error ended the use. None when there is no such fact."""
     text = next((line for line in ANSI.sub("", use.get("out") or "").splitlines() if NO_PYTHON_IN_R.search(line)), None)
@@ -376,6 +385,8 @@ def of_message(message, tested):
         return cause("no-source", ", ".join(names), message, package=names[0] if names else None)
     if found := re.search(r"([\w.\-]+): response exceeds the limit of (\d+) bytes", message):
         return cause("limit", "size of an archive", message, package=found[1])
+    if found := re.search(r"PyPI wheel `(.+?)-\d[^`]*` and conda package `(.+)-[^-`]+-[^-`]+` both install", message):
+        return cause("same-file", f"{found[1]} and {found[2]}", message)
     if found := re.search(r"the check does not find the package `([^`]+)`", message):
         return cause("lost-in-check", None, message, package=found[1])
     if re.search(r"exceeds (?:the|maximum|a) |more than \d+ bytes", message):

@@ -39,7 +39,7 @@ def of_public(public, page):
     return "not known"
 
 
-def fault_of(done, cause, about, public, version):
+def fault_of(done, cause, about, public, version, version_of):
     """(fault, the fact that shows it) of a use that failed two times."""
     use, network = done["use"], done.get("with_network")
     if cause["kind"] == "absent-package":
@@ -65,12 +65,16 @@ def fault_of(done, cause, about, public, version):
         if check == "fails":
             return "theirs", f"the public check fails at the same example ({public['date']})"
         if check == "passes" and order and not order[0]:
+            if absent := [n for n in use.get("suggests") or [] if not version_of(n)]:
+                return "unknown", f"the example names `{absent[0]}`, which is optional and absent"
             if "reticulate" in names_of(about, "Depends", "Imports"):
                 return "unknown", "the public check passes, but its machine can have no Python for R, and then the example does nothing"
             # conda has no dash in a version: `4.13-31` of CRAN is `4.13_31` there.
             if public["version"].replace("-", "_") != version:
                 return "unknown", f"the public check passes with version {public['version']}, and this one is {version}"
             return "ours", f"it also fails here in the order of the public check and with the network, and the public check passes ({public['date']})"
+        if order and order[0] and cause["kind"] == "network":
+            return "needs the network", "it fails without the network, and passes in the order of the public check with it"
         if order and order[0]:
             return "not alone", "it passes in the order of the public check"
     return "unknown", "no positive fact"
@@ -83,7 +87,8 @@ def of_uses(done, about, public, tested, version, version_of):
         if d["use"]["language"] == "python":
             return causes.declared(found, *python_needs(about), causes.normal)
         if d["use"]["language"] == "R":
-            return causes.declared(found, names_of(about, "Depends", "Imports", "LinkingTo"), names_of(about, "Suggests", "Enhances"))
+            optional = names_of(about, "Suggests", "Enhances")
+            return causes.declared(causes.named_in_text(found, optional, version_of), names_of(about, "Depends", "Imports", "LinkingTo"), optional)
         return found
 
     for d in done:
@@ -119,7 +124,7 @@ def of_uses(done, about, public, tested, version, version_of):
                     d["cause"] = then
                 else:
                     d["then"] = then
-        d["fault"], d["fact"] = fault_of(d, d["cause"], about, public, version)
+        d["fault"], d["fact"] = fault_of(d, d["cause"], about, public, version, version_of)
         if d["cause"]["kind"] == "network" and d["fault"] == "unknown":
             d["fault"], d["fact"] = "needs the network", "the text of the error, because it fails with the network too"
     return done

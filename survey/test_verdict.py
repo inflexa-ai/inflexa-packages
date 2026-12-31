@@ -21,8 +21,8 @@ def use(first, again=None, network=None, order=None, **more):
 
 
 class Verdict(unittest.TestCase):
-    def one(self, done, public=PUBLIC, about=None, version="1.0"):
-        return verdict.of_uses([done], about or {}, public, "mypkg", version, lambda name: None)[0]
+    def one(self, done, public=PUBLIC, about=None, version="1.0", installed=()):
+        return verdict.of_uses([done], about or {}, public, "mypkg", version, lambda name: "1" if name in installed else None)[0]
 
     def test_ours_needs_a_failure_under_the_conditions_of_the_public_check(self):
         bad = failed("odd")
@@ -56,9 +56,27 @@ class Verdict(unittest.TestCase):
         bad = failed("odd")
         self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), about=dict(Imports="Matrix, reticulate"))["fault"], "unknown")
 
+    def test_an_absent_optional_package_in_the_words_of_an_error_is_the_cause(self):
+        about = dict(Suggests="hexbin, RaggedExperiment, MultiAssayExperiment (>= 1.0), knitr")
+        for text, name in (("hex plots require the hexbin package", "hexbin"), ("Converting requires RaggedExperiment and MultiAssayExperiment packages!", "MultiAssayExperiment")):
+            bad = failed(text)
+            found = self.one(use(bad, bad, bad, (False, text)), about=about)
+            self.assertEqual((found["cause"]["key"], found["fault"]), (f"optional-package: {name}", "needs one more package"))
+            self.assertEqual(self.one(use(bad, bad, bad, (False, text)), about=about, installed=("hexbin", "RaggedExperiment", "MultiAssayExperiment"))["fault"], "ours")
+
+    def test_an_example_that_names_an_absent_optional_package_is_not_ours(self):
+        bad = failed("odd")
+        found = self.one(use(bad, bad, bad, (False, "odd"), suggests=["hexbin"]), about=dict(Suggests="hexbin"))
+        self.assertEqual((found["fault"], found["fact"]), ("unknown", "the example names `hexbin`, which is optional and absent"))
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd"), suggests=["hexbin"]), installed=("hexbin",))["fault"], "ours")
+
     def test_a_version_of_r_with_a_dash_is_the_same_in_conda(self):
         bad = failed("odd")
         self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=PUBLIC | dict(version="4.13-31"), version="4.13_31")["fault"], "ours")
+
+    def test_a_text_of_the_network_that_passes_in_the_public_order_needs_the_network(self):
+        bad = failed("cannot download pathway data: are you offline?") | dict(out="Could not resolve host: x.org")
+        self.assertEqual(self.one(use(bad, None, None, (True, "")))["fault"], "needs the network")
 
     def test_the_failure_behind_the_one_of_the_network_is_visible(self):
         bad = failed("Could not resolve host: x.org")

@@ -112,6 +112,11 @@ class Rules(unittest.TestCase):
         frames = [dict(package="mypkg", function="show"), dict(package="base", function="cat"), dict(package="base", function=".handleSimpleError")]
         self.assertEqual(self.use(facts=dict(message='no slot of name "mmat" for this object of class "snap"', frames=frames))["key"], "absent-slot: snap@mmat")
 
+    def test_two_packages_with_one_file(self):
+        text = "materialize error: PyPI wheel `mordredcommunity-2.1.0-py3-none-any.whl` and conda package `mordred-1.2.0-py_1` both install `lib/python3.12/site-packages/mordred/ABCIndex.py`"
+        found = causes.of_install(dict(rc=1, step="check", result=dict(outcome="error", error={"class": "io", "message": text})), "mordred")
+        self.assertEqual(found["key"], "same-file: mordredcommunity and mordred")
+
     def test_a_package_that_the_check_loses(self):
         text = "install error: the check does not find the package `google-cloud-sdk` in the environment `tools`"
         found = causes.of_install(dict(rc=1, step="check", result=dict(outcome="error", error={"class": "io", "message": text})), "deepvariant")
