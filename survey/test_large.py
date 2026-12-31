@@ -1,0 +1,188 @@
+import json
+import os
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import large
+
+PASSED = [dict(name=n, what=w, state="ok") for n, w in
+          [("import a.b", "import"), ("example 1", "example"), ("example 2", "example"), ("example 3", "example"), ("example 4", "example"),
+           ("example 5", "example"), ("example 6", "example"), ("by hand x.R", "by hand"), ("program p", "program")]]
+
+
+def alone(state="installs", version="1.0", uses=PASSED):
+    return dict(state=state, installed=dict(version=version) if state == "installs" else None, uses=uses)
+
+
+def here(state="installs", version="1.0", failed=(), ran=("example 1",), kind=None):
+    return dict(state=state, version=version, ran=list(ran), failed=[dict(use=n) for n in failed], cause=dict(kind=kind) if kind else None)
+
+
+class Rules(unittest.TestCase):
+    def test_the_free_space_of_the_mac_decides(self):
+        self.assertEqual([large.decide(gb) for gb in (26, 25, 24.9, 15, 14.9)], ["go", "go", "tell", "tell", "stop"])
+        self.assertEqual([large.decide(gb, True) for gb in (24, 12, 11.9)], ["go", "go", "stop"])
+
+    def test_the_uses_are_six_that_passed_alone_and_the_proof_comes_first(self):
+        failed = [dict(name="example 0", what="example", state="failed"), dict(name="example 9", what="example", state="ok", met="no network")]
+        self.assertEqual(large.wanted(alone(uses=failed + PASSED)), ["by hand x.R", "example 1", "example 2", "example 3", "example 4", "example 5"])
+        self.assertEqual(large.wanted(alone(uses=PASSED[:1])), ["import a.b"])
+        self.assertEqual(large.wanted(None), [])
+
+    def test_a_failure_counts_only_against_the_same_package_alone(self):
+        self.assertEqual(large.outcome(alone(), here()), "works")
+        self.assertEqual(large.outcome(alone(), here(failed=["example 1"])), "fails only here")
+        self.assertEqual(large.outcome(alone(version="1.1"), here(failed=["example 1"])), "another version, and it fails")
+        self.assertEqual(large.outcome(alone(version="1.1"), here()), "works, in another version")
+        self.assertEqual(large.outcome(alone(uses=[]), here(ran=[])), "installs, and no use passed alone")
+        self.assertEqual(large.outcome(alone(), here("does not install", kind="conflict")), "cannot join")
+        self.assertEqual(large.outcome(alone("does not install"), here("does not install", kind="no-wheel")), "does not install alone too")
+        self.assertEqual(large.outcome(alone("does not install"), here(ran=[])), "installs only here")
+        self.assertEqual(large.outcome(None, here(ran=[])), "no result alone")
+
+    def test_a_limit_of_this_mac_is_no_fault_of_a_package(self):
+        for kind in ("memory", "time", "machine", "harness", "disk"):
+            self.assertEqual(large.outcome(alone(), here("does not install", kind=kind)), "not measured")
+
+    def test_a_move_is_silent_when_the_result_does_not_name_it(self):
+        old = {"r-a": "1", "pypi:b": "1", "c": "1", "gone": "1", "same": "1"}
+        new = {"r-a": "2", "pypi:b": "2", "c": "2", "same": "1", "new": "1"}
+
+        def package(name):
+            return dict(section="conda", name=name, version="2")
+        result = dict(changed=[dict(environment="default", **{"from": package("r-a"), "to": package("r-a")}), dict(environment="default", **{"from": package("B"), "to": package("B")})],
+                      left=[dict(environment="default", **package("gone"))])
+        moved = large.moves(old, new, result)
+        self.assertEqual({m["name"]: (m["before"], m["after"], m["silent"]) for m in moved},
+                         {"r-a": ("1", "2", False), "pypi:b": ("1", "2", False), "c": ("1", "2", True), "gone": ("1", None, False)})
+
+    def test_the_install_that_breaks_a_package_is_found_in_half_steps(self):
+        asked = []
+
+        def bad(step):
+            asked.append(step)
+            return step >= 38
+        self.assertEqual(large.first_bad(3, 50, bad), 38)
+        self.assertLessEqual(len(asked), 6)
+
+    def test_a_check_of_all_comes_after_each_fifty_and_at_the_end(self):
+        self.assertEqual([n for n in range(1, 121) if large.is_check(n, 120)], [50, 100, 120])
+
+
+class State(unittest.TestCase):
+    def test_a_write_that_stops_leaves_the_old_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = f"{folder}/state.json"
+            large.save(path, dict(done=["a"]))
+            with self.assertRaises(TypeError):
+                large.save(path, dict(done=["a", object()]))
+            with open(path) as handle:
+                self.assertEqual(json.load(handle), dict(done=["a"]))
+
+
+class Loop(unittest.TestCase):
+    """The loop with a false Docker: `step` answers at once and writes what it was asked."""
+
+    def run_it(self, names, count=None, workers=2, free=lambda: 40, done=(), alone=(), fails=(), alone_only=False):
+        calls, lock, now, most = [], threading.Lock(), [0], [0]
+
+        class False_(large.Run):
+            def step(self, slot, command, *arguments):
+                if command == "done":
+                    return dict(packages=[dict(id=n) for n in done], alone=list(alone), checked=0), None
+                name = json.loads(arguments[0])[0] if command in ("step", "install", "uses") else ""
+                with lock:
+                    calls.append((command, name))
+                    now[0] += slot.startswith("alone")
+                    most[0] = max(most[0], now[0])
+                time.sleep(0.01)
+                with lock:
+                    now[0] -= slot.startswith("alone")
+                if (command, name) in fails:
+                    return None, fails[command, name]
+                return dict(outcome="works", seconds=1, next=None, broke=[]), None
+        with tempfile.TemporaryDirectory() as folder:
+            run = False_(f"{folder}/status", folder, free)
+            run.main([[n, "--cran", n, ""] for n in names], count or len(names), workers, alone_only)
+            text = ""
+            if os.path.exists(f"{folder}/status"):
+                with open(f"{folder}/status") as handle:
+                    text = handle.read()
+        return calls, most[0], text
+
+    def test_the_large_project_takes_a_package_after_its_result_alone_and_in_the_order(self):
+        names = [f"p{i}" for i in range(8)]
+        calls, most, _ = self.run_it(names)
+        self.assertEqual([n for c, n in calls if c == "step"], names)
+        for name in names:
+            self.assertLess(calls.index(("install", name)), calls.index(("uses", name)))
+            self.assertLess(calls.index(("uses", name)), calls.index(("step", name)))
+        self.assertEqual(most, 2)
+
+    def test_a_second_start_does_only_what_is_open(self):
+        calls, _, _ = self.run_it(["a", "b", "c"], done=["a"], alone=["a", "b"])
+        self.assertEqual(sorted(c for c in calls if c[1]), [("install", "c"), ("step", "b"), ("step", "c"), ("uses", "c")])
+
+    def test_the_tests_by_hand_can_run_with_no_large_project(self):
+        calls, _, _ = self.run_it(["a", "b"], alone_only=True)
+        self.assertEqual({c for c, _ in calls}, {"install", "uses"})
+
+    def test_a_full_disk_stops_both_parts_and_says_so(self):
+        space = iter([40, 40, 14])
+        calls, _, text = self.run_it([f"p{i}" for i in range(9)], workers=1, free=lambda: next(space, 14))
+        self.assertLess(len(calls), 6)
+        self.assertTrue(text.startswith("needs-decision: disk"), text)
+
+    def test_a_package_that_the_disk_stopped_has_no_result(self):
+        calls, _, text = self.run_it(["a", "b"], workers=1, fails={("install", "a"): "disk"})
+        self.assertEqual((calls, text[:20]), ([("install", "a")], "needs-decision: disk"))
+
+
+class Time(unittest.TestCase):
+    def test_the_uses_of_a_package_end_at_the_deadline(self):
+        import use
+        old, use.DEADLINE = use.DEADLINE, time.time() - 1
+        try:
+            self.assertEqual(use.run_all(None, [dict(name="a")], "", 300, 60), [None])
+            self.assertEqual(use.left(600), 0)
+        finally:
+            use.DEADLINE = old
+        self.assertEqual(use.left(600), 600)
+
+
+class Containers(unittest.TestCase):
+    """With a false `docker` that writes its arguments."""
+
+    def test_only_containers_with_our_label_stop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(f"{folder}/docker", "w") as handle:
+                handle.write(f'#!/bin/bash\necho "$*" >>{folder}/calls\n[ "$1" != ps ] || [[ "$*" != *"label=survey=large"* ]] || echo ours\n')
+            os.chmod(f"{folder}/docker", 0o755)
+            code = "import use; use.stop_ours()"
+            sp.run([sys.executable, "-c", code], check=True, cwd=HERE, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}", SURVEY_LABEL="survey=large"))
+            with open(f"{folder}/calls") as handle:
+                self.assertEqual(handle.read().splitlines(), ["ps -q --filter label=survey=large", "kill ours"])
+
+    def test_each_container_that_the_harness_starts_has_the_label(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(f"{folder}/docker", "w") as handle:
+                handle.write('#!/bin/bash\necho "$*"\n')
+            os.chmod(f"{folder}/docker", 0o755)
+            out = sp.run(["bash", f"{HERE}/bin/docker", "run", "--rm", "image", "install", "plan"], check=True, capture_output=True, text=True,
+                         env=os.environ | dict(SURVEY_DOCKER=f"{folder}/docker", SURVEY_LABEL="survey=large", SURVEY_MEMORY="6g", SURVEY_CGROUP="/ours")).stdout
+        self.assertTrue(out.startswith("run --label survey=large --cgroup-parent /ours --memory 6g "), out)
+        for name in ("one.py", "use.py", "large.py", "large_step.py"):
+            with open(f"{HERE}/{name}") as handle:
+                text = handle.read()
+            self.assertNotRegex(text, r"prune|docker ps -q *\|")
+            self.assertEqual(text.count('"docker", "run"'), text.count('"docker", "run", *ours(), ') + text.count('"docker", "run", "--label", label, "--cgroup-parent", CGROUP, '), name)
+
+
+if __name__ == "__main__":
+    unittest.main()

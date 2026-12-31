@@ -24,7 +24,8 @@ import verdict  # noqa: E402
 
 REPO = os.path.dirname(HERE)
 WHO = f"{os.getuid()}:{os.getgid()}"
-SOLVE_LIMIT, LIMIT, MAX_WAYS = 900, 3600, 3
+SOLVE_LIMIT, LIMIT, MAX_WAYS = 900, int(os.environ.get("SURVEY_INSTALL_LIMIT", 3600)), 3
+OURS = f"label={uses.LABEL}"
 KIND = {"--cran": "R", "--bioc": "R", "--github": "R", "--pypi": "python", "--tool": "program", "--conda": "python"}
 SAFE = r"[A-Za-z0-9][A-Za-z0-9._+-]*"
 
@@ -51,7 +52,7 @@ class Meter:
     def __init__(self):
         self.stage, self.alive, self.of = "start", {}, {}
         self.free = self.least = shutil.disk_usage("/").free
-        self.events = sp.Popen(["docker", "events", "--filter", "type=container", "--filter", "event=start", "--filter", "event=die", "--filter", "event=oom",
+        self.events = sp.Popen(["docker", "events", "--filter", OURS, "--filter", "type=container", "--filter", "event=start", "--filter", "event=die", "--filter", "event=oom",
                                 "--format", "{{.Action}} {{.ID}}"], stdout=sp.PIPE, text=True)
         threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.sample, daemon=True).start()
@@ -76,7 +77,7 @@ class Meter:
         while True:
             total = {}
             for name, stage in list(self.alive.items()):
-                for folder in (f"/sys/fs/cgroup/system.slice/docker-{name}.scope", f"/sys/fs/cgroup/docker/{name}"):
+                for folder in (f"/sys/fs/cgroup/system.slice/docker-{name}.scope", f"/sys/fs/cgroup{os.environ.get('SURVEY_CGROUP', '/docker')}/{name}"):
                     try:
                         with open(f"{folder}/memory.stat") as handle:
                             stat = dict(line.split() for line in handle)
@@ -94,21 +95,24 @@ class Meter:
 
     @staticmethod
     def downloaded():
+        """None on a machine where containers of others use the bridge too."""
+        if not os.path.exists("/sys/class/net/docker0"):
+            return None
         # To the containers, thus the bytes that the bridge sends.
         with open("/sys/class/net/docker0/statistics/tx_bytes") as handle:
             return int(handle.read())
 
 
 class Package:
-    def __init__(self, base, results, name, flag, request, extra="", options=""):
+    def __init__(self, base, results, name, flag, request, extra="", options="", again=False):
         self.base, self.name, self.flag, self.request, self.extra = base, name, flag, request, extra.split()
         self.options = dict(part.split("=", 1) for part in options.split(";") if part)
         self.out = f"{results}/{name}"
         self.sequence = self.options.get("seq")
         self.work = f"{os.environ['WORK']}/{name}"
         self.fault, _, self.fault_value = self.options.get("fault", "").partition(":")
-        os.makedirs(self.work)
-        os.makedirs(self.out)
+        os.makedirs(self.work, exist_ok=again)
+        os.makedirs(self.out, exist_ok=again)
         self.plain_name = name.split("+")[0]
         data = f"{HERE}/data/{name}.R"
         if os.path.exists(data):
@@ -130,7 +134,7 @@ class Package:
             with open(f"{self.work}/claims.json", "w") as handle:
                 json.dump(dict(schema=1, attestations=self.claims), handle)
             command += ["--attestations", f"{self.work}/claims.json"]
-        environment = os.environ | {"PATH": f"{HERE}/bin:{os.environ['PATH']}", "SURVEY_MEMORY": "14g"}
+        environment = os.environ | {"PATH": f"{HERE}/bin:{os.environ['PATH']}", "SURVEY_MEMORY": os.environ.get("SURVEY_MEMORY", "14g"), "SURVEY_LABEL": uses.LABEL}
         limit = LIMIT
         if self.fault == "no-network":
             environment |= {name: "http://127.0.0.1:9" for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")}
@@ -158,7 +162,7 @@ class Package:
                 now = time.time() - start
                 if stopped:
                     if now - stopped["at"] > 60:
-                        sp.run("docker ps -q | xargs -r docker kill", shell=True)
+                        uses.stop_ours()
                 elif now > limit:
                     stopped = dict(reason=f"more than {limit} seconds", at=now)
                 elif steps and steps[-1][0] in ("plan", "lock") and now - steps[-1][1] > SOLVE_LIMIT:
@@ -179,7 +183,7 @@ class Package:
         # The script checks on the ready base first, and that check does not end an install.
         return dict(folder=folder, flag=flag, request=request, extra=extra, rc=process.returncode, seconds=round(total, 1), stopped=stopped,
                     step=steps[-1][0] if steps else "start", steps=[(name, round(end - at, 1)) for (name, at), end in zip(steps, ends)],
-                    downloaded=self.meter.downloaded() - before, oom_kills={s: n for s, n in kills.items() if n}, result=result)
+                    downloaded=None if before is None else self.meter.downloaded() - before, oom_kills={s: n for s, n in kills.items() if n}, result=result)
 
     def attempt(self, project, flag, request, extra):
         """An install, with the answers of a test person. Nobody uses the packages: the machine ends after the test."""
@@ -296,6 +300,10 @@ class Package:
     # ---- one package alone, and one step of a sequence
 
     def alone(self):
+        return self.alone_uses(*self.alone_install())
+
+    def alone_install(self):
+        """(the record, the runs, the number of the good run or None, its project)."""
         self.earlier = []
         project = self.new_project()
         first = self.attempt(project, self.flag, self.request, self.extra)
@@ -322,8 +330,12 @@ class Package:
                 record["way_out"] = dict(ways=ways, installs=ways[-1]["rc"] == 0)
         if record["cause"] and record["cause"]["kind"] == "machine":
             record["state"] = "not measured"
-        kept = []
-        if good:
+        return record, runs, next((i for i, r in enumerate(runs) if r is good), None), good_project
+
+    def alone_uses(self, record, runs, good, good_project):
+        self.earlier, kept = [], []
+        if good is not None:
+            good = runs[good]
             found, kept, _, place, _, _ = self.try_uses(good, good_project)
             place.remove()
             record["installed"] = found
@@ -398,15 +410,20 @@ class Package:
             import traceback
             record = dict(result="not measured", state="not measured", with_test_by_hand=None, cause=causes.cause("harness", type(error).__name__, str(error)) | dict(stage="harness", package=self.name),
                           trace=traceback.format_exc()[-4000:], uses=[], runs=[])
+        self.write(record, time.time() - start)
+
+    def write(self, record, seconds):
         with open("/proc/cpuinfo") as handle:
             cpu = next((line.split(":", 1)[1].strip() for line in handle if line.startswith("model name")), None)
         record = dict(id=self.name, flag=self.flag, request=self.request, extra=self.extra, options=self.options) | record | dict(
-            asked=self.asked, seconds=round(time.time() - start, 1), resources=self.meter.of, disk_peak=self.meter.free - self.meter.least,
+            asked=self.asked, seconds=round(seconds, 1), resources=self.meter.of, disk_peak=self.meter.free - self.meter.least,
             identity=dict(json.loads(os.environ["IDENTITY"]), date=time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), cpu=cpu, cores=os.cpu_count()))
         self.meter.events.kill()
         self.print_logs(record)
-        with open(f"{self.out}/record.json", "w") as handle:
+        with open(f"{self.out}/record.json.new", "w") as handle:
             json.dump(record, handle, indent=1)
+        # The record says that the package is done, thus it is there complete or not at all.
+        os.replace(f"{self.out}/record.json.new", f"{self.out}/record.json")
         print("SURVEY", json.dumps({k: record.get(k) for k in ("id", "result", "with_test_by_hand", "state", "seconds", "cause", "way_out", "trace")}))
 
 

@@ -1,0 +1,258 @@
+"""large.py <list.tsv> <count> <status file> <folder> [--workers <n>] [--alone-only]
+
+Installs each of the first <count> packages of the list into an empty project, <n> at the same time, and after that into
+one large project, one after the other. Runs on macOS, and `large_step.py` does each part in Docker.
+
+The volume has the only record of what is done: `alone/<id>/record.json` and `state.json`. A file `stop` in <folder>
+ends the run after the packages that run now. `curve.jsonl` there is a copy of the numbers for the page.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+VOLUME = "inflexa-packages-1000-large"
+ROOT = f"/var/lib/docker/volumes/{VOLUME}/_data"
+DRIVER = "inflexa-packages-1000-large-driver"
+# One limit of memory for all containers of the survey, thus the kernel never stops a container of another lane for us.
+CGROUP = "/inflexa-packages-1000"
+TELL, STOP, STOP_IN_STEP = 25, 15, 12
+EVERY = 50
+MAX_USES = 6
+LIMIT_OF_THE_MAC = ("memory", "time", "machine", "harness", "disk")
+REAL = ("example", "docstring")
+
+
+def decide(free_gb, in_step=False):
+    """go, tell, or stop."""
+    if free_gb < (STOP_IN_STEP if in_step else STOP):
+        return "stop"
+    return "tell" if free_gb < TELL and not in_step else "go"
+
+
+def wanted(alone):
+    """The names of the uses that passed alone: the test by hand, then examples, then imports and programs."""
+    good = [u for u in (alone or {}).get("uses", []) if u["state"] == "ok" and not u.get("met")]
+    good.sort(key=lambda u: 0 if u["what"] == "by hand" else 1 if u["what"] in REAL else 2)
+    return [u["name"] for u in good[:MAX_USES]]
+
+
+def outcome(alone, here):
+    if here["state"] != "installs":
+        if (here["cause"] or {}).get("kind") in LIMIT_OF_THE_MAC:
+            return "not measured"
+        if not alone or alone["state"] == "not measured":
+            return "no result alone"
+        return "cannot join" if alone["state"] == "installs" else "does not install alone too"
+    if not alone or alone["state"] == "not measured":
+        return "no result alone"
+    if alone["state"] != "installs":
+        return "installs only here"
+    same = alone["installed"]["version"] == here["version"]
+    if here["failed"]:
+        return "fails only here" if same else "another version, and it fails"
+    if not here["ran"]:
+        return "installs, and no use passed alone"
+    return "works" if same else "works, in another version"
+
+
+def plain(name):
+    return re.sub(r"[-_.]+", "-", name.removeprefix("pypi:")).lower()
+
+
+def moves(old, new, result):
+    """Each package with another version or with none, and if the result of the install names it."""
+    named = {plain(p["to"]["name"]) for p in result.get("changed") or []} | {plain(p["name"]) for p in result.get("left") or []}
+    return [dict(name=n, before=v, after=new.get(n), silent=plain(n) not in named) for n, v in sorted(old.items()) if new.get(n) != v]
+
+
+def first_bad(good, bad, is_bad):
+    """The first bad step after `good`, when `bad` is a bad one."""
+    while bad - good > 1:
+        middle = (good + bad) // 2
+        if is_bad(middle):
+            bad = middle
+        else:
+            good = middle
+    return bad
+
+
+def is_check(done, count):
+    return done % EVERY == 0 or done == count
+
+
+def save(path, state):
+    text = json.dumps(state)
+    with open(f"{path}.new", "w") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(f"{path}.new", path)
+
+
+# ---- the loop on macOS
+
+def free_gb():
+    state = os.statvfs("/System/Volumes/Data")
+    return state.f_bavail * state.f_frsize / 2**30
+
+
+class Run:
+    """The slot `large` has the large project, and each slot `alone-<n>` has one empty project at a time."""
+
+    def __init__(self, status, folder, free=free_gb):
+        self.status, self.folder, self.free = status, folder, free
+        self.lock, self.told, self.ended = threading.Lock(), None, threading.Event()
+
+    def tell(self, text):
+        """One line for Linus, and only when its kind changes. The first reason of a stop stays."""
+        with self.lock:
+            kind = text.split(":", 1)[0]
+            if self.told != kind and not (self.told or "").startswith("needs-decision"):
+                self.told = kind
+                with open(self.status, "w") as handle:
+                    handle.write(text + "\n")
+
+    def end(self, text):
+        self.tell(text)
+        self.ended.set()
+
+    def may_start(self, what):
+        if self.ended.is_set():
+            return False
+        free = self.free()
+        if os.path.exists(f"{self.folder}/stop"):
+            self.end(f"working: the run waits before {what}, because the file `stop` is there")
+        elif decide(free) == "stop":
+            self.end(f"needs-decision: disk: {free:.0f} GB are free, thus the run stopped before {what}")
+        elif decide(free) == "tell":
+            self.tell(f"working: low disk: {free:.0f} GB are free at {what}. The run goes on, and it stops below {STOP} GB")
+        return not self.ended.is_set()
+
+    def step(self, slot, *arguments):
+        """(the answer of `large_step.py`, why it has none)."""
+        label, log_path = f"survey=large-{slot}", f"{self.folder}/{slot}.log"
+        command = ["bell-labs", "permit", "--key", f"survey-{slot.split('-')[0]}", "--", "docker", "run", "--label", label, "--cgroup-parent", CGROUP, "--rm", "--name", f"{DRIVER}-{slot}",
+                   "--user", "1000:1000", "--group-add", "0", "--cgroupns", "host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock",
+                   "-v", f"{ROOT}:{ROOT}", "-e", f"SURVEY_ROOT={ROOT}", "-e", f"SURVEY_LABEL={label}", "-e", f"SURVEY_CGROUP={CGROUP}", f"{DRIVER}:1",
+                   "python3", "-I", f"{ROOT}/code/survey/large_step.py", *arguments]
+        reason = None
+        with open(log_path, "w") as log:
+            process = sp.Popen(command, stdout=log, stderr=sp.STDOUT)
+            while process.poll() is None:
+                time.sleep(5)
+                if not reason and decide(self.free(), True) == "stop":
+                    reason = "disk"
+                    stop_containers(label)
+        if process.returncode != 0:
+            stop_containers(label)
+        with open(log_path, errors="replace") as log:
+            lines = log.read().splitlines()
+        answer = next((json.loads(line[6:]) for line in reversed(lines) if line.startswith("LARGE ")), None)
+        return (None, reason) if reason else (answer, None if answer else f"exit code {process.returncode}: {' '.join(lines[-3:])[-400:]}")
+
+    def ask(self, slot, *arguments, what):
+        """The answer, or None after the end of the run."""
+        answer, why = self.step(slot, *arguments)
+        if why == "disk":
+            self.end(f"needs-decision: disk: less than {STOP_IN_STEP} GB were free in {what}, thus the run stopped. This package has no result")
+        elif why:
+            self.end(f"needs-decision: the harness failed in {what}: {why}")
+        return None if why else answer
+
+    def write(self, **numbers):
+        with self.lock, open(f"{self.folder}/curve.jsonl", "a") as curve:
+            curve.write(json.dumps(numbers) + "\n")
+            print(json.dumps({k: numbers.get(k) for k in ("part", "id", "outcome", "result", "seconds", "mac_after")}), flush=True)
+
+    def main(self, lines, count, workers=2, alone_only=False):
+        lines = lines[:count]
+        done = self.ask("large", "done", what="the start")
+        if done is None:
+            return
+        ready = {line[0]: threading.Event() for line in lines}
+        for name in set(done["alone"]) & set(ready):
+            ready[name].set()
+        slots = [f"alone-{i}" for i in range(workers)]
+
+        def alone(line):
+            name = line[0]
+            if not self.may_start(f"{name} alone"):
+                return
+            with self.lock:
+                slot = slots.pop()
+            before = self.free()
+            answer = self.ask(slot, "install", json.dumps(line), what=f"{name} alone") and self.ask(slot, "uses", json.dumps(line), what=f"{name} alone")
+            with self.lock:
+                slots.append(slot)
+            if answer:
+                self.write(part="alone", id=name, mac_before=round(before, 2), mac_after=round(self.free(), 2), **{k: v for k, v in answer.items() if k != "id"})
+                ready[name].set()
+
+        with ThreadPoolExecutor(workers) as pool:
+            waiting = [pool.submit(alone, line) for line in lines if not ready[line[0]].is_set()]
+            if not alone_only:
+                self.large(lines, done, ready, count)
+            for one in waiting:
+                one.result()
+
+    def large(self, lines, done, ready, count):
+        finished = {p["id"] for p in done["packages"]}
+        for number, line in enumerate(lines, 1):
+            name = line[0]
+            if name not in finished:
+                while not ready[name].wait(1):
+                    if self.ended.is_set():
+                        return
+                if not self.may_start(f"package {number} of the large project"):
+                    return
+                before = self.free()
+                answer = self.ask("large", "step", json.dumps(line), what=f"package {number} ({name}) of the large project")
+                if not answer:
+                    return
+                self.write(part="large", number=number, mac_before=round(before, 2), mac_after=round(self.free(), 2), **answer)
+            if is_check(number, count) and number > done["checked"] and not self.check(number):
+                return
+
+    def check(self, number):
+        at, broke = 0, []
+        while at is not None:
+            answer = self.ask("large", "check", str(number), str(at), what=f"the check after {number} packages")
+            if not answer:
+                return False
+            at, broke = answer["next"], broke + answer["broke"]
+        for name in broke:
+            if not (by := self.ask("large", "culprit", name, what=f"the search for what broke {name}")):
+                return False
+            self.write(part="broke", number=number, id=name, **by)
+        return self.ask("large", "checked", str(number), what="the end of a check") is not None
+
+
+def stop_containers(label):
+    names = sp.run(["docker", "ps", "-q", "--filter", f"label={label}"], capture_output=True, text=True).stdout.split()
+    if names:
+        sp.run(["docker", "kill", *names], capture_output=True)
+
+
+def read_list(path):
+    with open(path) as handle:
+        lines = [(line.rstrip("\n").split("\t") + [""] * 4)[:4] for line in handle if line.strip()]
+    assert len({line[0] for line in lines}) == len(lines)
+    return lines
+
+
+if __name__ == "__main__":
+    arguments = argparse.ArgumentParser()
+    arguments.add_argument("list")
+    arguments.add_argument("count", type=int)
+    arguments.add_argument("status")
+    arguments.add_argument("folder")
+    arguments.add_argument("--workers", type=int, default=2)
+    arguments.add_argument("--alone-only", action="store_true")
+    given = arguments.parse_args()
+    Run(given.status, given.folder).main(read_list(given.list), given.count, given.workers, given.alone_only)

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # In front of `docker` for the product script. An install has no limit of memory, thus a large build could stop
 # the machine, and its result would be lost. ${SURVEY_BUILD_MEMORY} is the made fault of the calibration.
-real=/usr/bin/docker
+real="${SURVEY_DOCKER:-/usr/bin/docker}"
 if [ "${1:-}" != run ]; then exec "${real}" "$@"; fi
 shift
 memory="${SURVEY_MEMORY:?}"
 case " $* " in *" install build "*) memory="${SURVEY_BUILD_MEMORY:-${memory}}" ;; esac
-exec "${real}" run --memory "${memory}" --memory-swap "${memory}" "$@"
+exec "${real}" run --label "${SURVEY_LABEL:?}" ${SURVEY_CGROUP:+--cgroup-parent "${SURVEY_CGROUP}"} --memory "${memory}" --memory-swap "${memory}" "$@"

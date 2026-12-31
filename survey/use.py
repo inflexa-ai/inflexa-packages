@@ -25,7 +25,11 @@ LIMIT, LIMIT_AGAIN, LIMIT_BY_HAND = 60, 180, 900
 SAME = 3
 PARTS = ["plain", "donttest", "dontrun"]
 MAX_LOG = 100_000
-WORKERS = os.cpu_count() or 2
+WORKERS = int(os.environ.get("SURVEY_WORKERS", os.cpu_count() or 2))
+# Seconds since 1970, or None. The uses of a package end then, and the page counts the ones that did not run.
+DEADLINE = float(os.environ["SURVEY_DEADLINE"]) if os.environ.get("SURVEY_DEADLINE") else None
+# A machine can have containers of others, thus each command about running containers asks for this label.
+LABEL = os.environ.get("SURVEY_LABEL", "survey=one")
 LANGUAGE = {"R": "R", "py": "python", "sh": "program"}
 
 
@@ -50,6 +54,22 @@ def facts_of(folder, language):
         return facts if "message" in facts else None
 
 
+def left(seconds):
+    return seconds if DEADLINE is None else max(0, min(seconds, DEADLINE - time.time()))
+
+
+def ours():
+    """The arguments of `docker run` that make a container ours: its label, and one limit of memory for all of ours."""
+    parent = os.environ.get("SURVEY_CGROUP")
+    return ["--label", LABEL, *(["--cgroup-parent", parent] if parent else [])]
+
+
+def stop_ours():
+    names = sp.run(["docker", "ps", "-q", "--filter", f"label={LABEL}"], capture_output=True, text=True, check=True).stdout.split()
+    if names:
+        sp.run(["docker", "kill", *names], capture_output=True)
+
+
 class Place:
     """A generation of a project, with its prefixes. `run` starts one container on it."""
 
@@ -67,7 +87,7 @@ class Place:
         self.repair = ["-v", f"{folder}:/usr/local/python:ro", "-e", "RETICULATE_PYTHON=/usr/local/python/bin/python"]
 
     def locked(self, network, memory):
-        return ["docker", "run", "--init", "--user", self.who, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+        return ["docker", "run", *ours(), "--init", "--user", self.who, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
                 "--pids-limit", "4096", "--memory", memory, "--memory-swap", memory, *([] if network else ["--network", "none"]),
                 "-e", "HOME=/work", "-v", "/tmp",
                 "-v", f"{self.base}:/base:ro", "-v", f"{self.generation}:/gen:ro", "-v", f"{HERE}:/survey:ro"]
@@ -191,7 +211,7 @@ def run_use(place, use, folder, limit, network=False, memory="3500m"):
 
 def run_all(place, uses, folder, budget, limit, workers=WORKERS, **more):
     """Each result, or None for a use that did not start before the end of the budget."""
-    end = time.time() + budget
+    end = time.time() + left(budget)
 
     def one(use):
         return run_use(place, use, folder, limit, **more) if time.time() < end else None
@@ -262,9 +282,11 @@ def heaviest(done):
 def in_public_order(place, folder):
     """{page: (ok, message)} of the plain examples under the conditions of the public check: in its order, in
     one process, and with the network."""
+    if left(1) == 0:
+        return dict(pages={}, state=None)
     facts = f"{place.work}/facts-{uuid.uuid4().hex}"
     os.mkdir(facts)
-    state, _ = place.run("Rscript --vanilla /survey/in-order.R /uses", 2 * AGAIN_BUDGET, True, "12g",
+    state, _ = place.run("Rscript --vanilla /survey/in-order.R /uses", left(2 * AGAIN_BUDGET), True, "12g",
                          ["-v", f"{facts}:/facts", "-e", "SURVEY_FACTS=/facts/facts", "-v", f"{folder}:/uses:ro"])
     pages = {}
     if os.path.exists(f"{facts}/facts"):
@@ -296,7 +318,7 @@ def use_package(place, kind, name, tests, seed, folder):
         about["in_order"] = order["state"]
         for d in waiting:
             d["in_order"] = order["pages"].get(d["use"]["page"])
-    if heavy := heaviest(done):
+    if left(LIMIT_BY_HAND) == LIMIT_BY_HAND and (heavy := heaviest(done)):
         heavy["again"] = run_use(place, heavy["use"], folder, LIMIT_BY_HAND, memory="12g")
     calls = f"{folder}/calls.tsv"
     if os.path.exists(calls):
