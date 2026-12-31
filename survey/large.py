@@ -28,6 +28,8 @@ MAX_USES = 6
 MAX_FAULTS = 3
 # GiB. A known peak gets a part more, because it is of another run. 8 of 10 packages of the calibration stay below 2.6.
 MORE, LEAST, UNKNOWN = 1.15, 0.5, 2.6
+# GiB for a check, which has three uses at the same time.
+CHECK = 5
 SWAP = 1
 LIMIT_OF_THE_MAC = ("memory", "time", "machine", "harness", "disk")
 REAL = ("example", "docstring")
@@ -263,7 +265,7 @@ class Run:
 
     def write(self, **numbers):
         with self.lock, open(f"{self.folder}/curve.jsonl", "a") as curve:
-            curve.write(json.dumps(numbers) + "\n")
+            curve.write(json.dumps(numbers | dict(at=round(time.time()))) + "\n")
             print(json.dumps({k: numbers.get(k) for k in ("part", "id", "outcome", "result", "seconds", "mac_after")}), flush=True)
 
     def main(self, lines, count, workers=2, alone_only=False):
@@ -323,12 +325,17 @@ class Run:
     def check(self, number):
         at, broke = 0, []
         while at is not None:
-            answer = self.ask("large", "check", str(number), str(at), what=f"the check after {number} packages")
+            start = time.time()
+            with self.budget.of(CHECK):
+                answer = self.ask("large", "check", str(number), str(at), what=f"the check after {number} packages")
             if not answer:
                 return False
+            self.write(part="check", number=number, id=f"from {at}", seconds=round(time.time() - start), ran=answer.get("ran"), next=answer["next"])
             at, broke = answer["next"], broke + answer["broke"]
         for name in broke:
-            if not (by := self.ask("large", "culprit", name, what=f"the search for what broke {name}")):
+            with self.budget.of(CHECK):
+                by = self.ask("large", "culprit", name, what=f"the search for what broke {name}")
+            if not by:
                 return False
             self.write(part="broke", number=number, id=name, **by)
         return self.ask("large", "checked", str(number), what="the end of a check") is not None

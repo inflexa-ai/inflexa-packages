@@ -9,6 +9,7 @@ import shutil
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.environ["SURVEY_ROOT"]
 HERE = f"{ROOT}/code/survey"
@@ -26,7 +27,7 @@ import use as uses  # noqa: E402
 
 BASE, PROJECT, STATE, ALONE = f"{ROOT}/base", f"{ROOT}/project", f"{ROOT}/state.json", f"{ROOT}/alone"
 WORK = os.environ["WORK"]
-USES_LIMIT, CHECK_LIMIT = 500, 1200
+USES_LIMIT, CHECK_LIMIT, CHECK_WORKERS = 500, 1200, 3
 
 
 def load():
@@ -177,7 +178,7 @@ def failed(line, part, why):
 def check(number, at):
     """The uses that passed after their own install, again in the newest generation. It stops after a time, and says where."""
     state = load()
-    joined = [p for p in state["packages"] if p["state"] == "installs"]
+    joined, ran = [p for p in state["packages"] if p["state"] == "installs"], 0
     work = f"{WORK}/check-{number}-{at}"
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
@@ -190,14 +191,17 @@ def check(number, at):
             after = i
             break
         bad_before = {f["use"] for f in package["failed"]}
-        bad = [b for u in package["uses"] if u["name"] in package["ran"] and u["name"] not in bad_before and (b := try_use(place, u, package["folder"], state["versions"], package["name"]))]
+        again = [u for u in package["uses"] if u["name"] in package["ran"] and u["name"] not in bad_before]
+        with ThreadPoolExecutor(CHECK_WORKERS) as pool:
+            bad = [b for b in pool.map(lambda u: try_use(place, u, package["folder"], state["versions"], package["name"]), again) if b]
+        ran += len(again)
         if bad:
             broke.append(package["id"])
             package["broke"] = dict(at=number, failed=bad)
     place.remove()
     shutil.rmtree(work, ignore_errors=True)
     large.save(STATE, state)
-    return dict(next=after, broke=broke)
+    return dict(next=after, broke=broke, ran=ran)
 
 
 def culprit(name):
