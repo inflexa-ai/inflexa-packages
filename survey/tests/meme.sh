@@ -1,0 +1,2 @@
+for i in $(seq 1 20); do awk -v s=$i 'BEGIN{srand(s); printf ">s%d\n",s; for(i=0;i<30;i++) printf "%s",substr("ACGT",int(rand()*4)+1,1); printf "TGACGTCATT"; for(i=0;i<30;i++) printf "%s",substr("ACGT",int(rand()*4)+1,1); print ""}'; done > s.fa; meme s.fa -dna -oc o -nmotifs 1 -w 10 >/dev/null 2>&1; grep -m1 "^MOTIF" o/meme.txt; grep -A2 "regular expression" o/meme.txt | tee m; grep -q "GACGTCA" m
+echo OK

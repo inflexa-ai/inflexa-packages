@@ -1,0 +1,4 @@
+suppressPackageStartupMessages(library(hdWGCNA)); set.seed(1)
+library(Seurat); m <- matrix(rpois(300*200,1),300,dimnames=list(c("MT-CO1","MT-ND1",paste0("G",3:300)),paste0("c",1:200))); m[3:40,1:100] <- rpois(38*100,8); m[41:80,101:200] <- rpois(40*100,8); s <- CreateSeuratObject(as(m,"dgCMatrix")); s$grp <- rep(c("A","B"),each=100); Idents(s) <- "grp"; s <- NormalizeData(s,verbose=FALSE)|>FindVariableFeatures(nfeatures=100,verbose=FALSE)|>ScaleData(features=rownames(m),verbose=FALSE)|>RunPCA(npcs=10,verbose=FALSE)
+s <- SetupForWGCNA(s,gene_select="fraction",fraction=.05,wgcna_name="t"); s <- MetacellsByGroups(s,group.by="grp",k=10,max_shared=8,min_cells=50,reduction="pca",ident.group="grp",target_metacells=20); s <- NormalizeMetacells(s); stopifnot(ncol(GetMetacellObject(s))>5)
+cat("OK\n")

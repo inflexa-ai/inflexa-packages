@@ -1,0 +1,3 @@
+suppressPackageStartupMessages(library(gprofiler2)); set.seed(1)
+stopifnot(nchar(get_base_url())>5); r <- tryCatch(gost("TP53"),error=function(e) conditionMessage(e)); stopifnot(is.null(r)||is.character(r)||is.list(r)); g <- list(result=data.frame(query="q",significant=TRUE,p_value=c(.01,1e-5),term_size=c(10,20),query_size=5,intersection_size=3,precision=.5,recall=.2,term_id=c("GO:1","GO:2"),source="GO:BP",term_name=c("a","b"),effective_domain_size=1000,source_order=1:2),meta=list(query_metadata=list(queries=list(q="TP53"),sources="GO:BP"),result_metadata=list(`GO:BP`=list(domain_size=100,effective_domain_size=100,number_of_terms=100)))); p <- gostplot(g,interactive=FALSE); ggplot2::ggsave("a.png",p,width=4,height=3); stopifnot(file.size("a.png")>1000)
+cat("OK\n")

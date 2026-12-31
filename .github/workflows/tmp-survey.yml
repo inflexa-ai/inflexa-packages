@@ -1,0 +1,98 @@
+name: Temporary survey of installs
+# Deleted after the measurement. `survey/run.tsv` has the packages of a run.
+on:
+  push:
+    branches: [tmp/survey-108]
+    paths: [".github/workflows/tmp-survey.yml"]
+permissions:
+  contents: read
+env:
+  BASE_RUN: "52982254549"
+  SHARDS: "30"
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: shards
+        run: |
+          n="$(grep -c . survey/run.tsv)"
+          [ "${n}" -lt "${SHARDS}" ] || n="${SHARDS}"
+          echo "shards=$(jq -nc --argjson n "${n}" '[range($n)]')" | tee -a "${GITHUB_OUTPUT}"
+  measure:
+    needs: plan
+    name: Install (${{ matrix.arch }}, ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      max-parallel: 15
+      matrix:
+        arch: [amd64, arm64]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 350
+    env:
+      SHARD: ${{ matrix.shard }}
+      ARCH: ${{ matrix.arch }}
+      ROOT: /srv/survey
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mount the base image and get the two images
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for name in "base-catalog-${ARCH}" "trial-images-${ARCH}"; do
+            for try in 1 2 3; do
+              timeout 360 gh run download "${BASE_RUN}" --repo "${GITHUB_REPOSITORY}" --name "${name}" --dir "${RUNNER_TEMP}/${name}-${try}" && break
+              [ "${try}" -lt 3 ] || exit 1
+            done
+            mkdir -p "${RUNNER_TEMP}/base"
+            mv "${RUNNER_TEMP}/${name}-${try}"/* "${RUNNER_TEMP}/base/"
+          done
+          sudo mkdir -p /mnt/base "${ROOT}/tmp" "${ROOT}/home" "${ROOT}/work" "${ROOT}/results"
+          sudo mount -t squashfs -o loop,ro "${RUNNER_TEMP}"/base/*.sqfs /mnt/base
+          zstd -d -q -c "${RUNNER_TEMP}/base/images.tar.zst" | docker load
+          rm "${RUNNER_TEMP}/base/images.tar.zst"
+          echo "PROVISIONER_IMAGE=trial:provisioner" >>"${GITHUB_ENV}"
+          echo "RUNTIME_IMAGE=trial:runtime" >>"${GITHUB_ENV}"
+          docker run --rm trial:provisioner inflexa-pkg --version
+          # The images and the test of a function use uid 1000, and the user of the runner is 1001.
+          sudo cp -R scripts survey "${ROOT}/"
+          sudo chown -R 1000:1000 "${ROOT}"
+          nproc; free -g; df -h /; lscpu | grep 'Model name'
+      - name: Install each package of this shard
+        env:
+          # Only the step of an install that writes the recipes gets it, for the rate limit of the API.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          awk -v n="${SHARDS}" -v i="${SHARD}" '(NR - 1) % n == i' survey/run.tsv >"${RUNNER_TEMP}/mine.tsv"
+          while IFS=$'\t' read -r id flag request extra <&3; do
+            echo "::group::${id}"
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+            sudo --preserve-env=GITHUB_TOKEN,PROVISIONER_IMAGE,RUNTIME_IMAGE \
+              env HOME="${ROOT}/home" WORK="${ROOT}/work" RUNNER_TEMP="${ROOT}/tmp" \
+              setpriv --reuid 1000 --regid 1000 --groups "$(getent group docker | cut -d: -f3)" \
+              python3 -I "${ROOT}/survey/one.py" /mnt/base "${ROOT}/results" "${id}" "${flag}" "${request}" "${extra}"
+            echo "::endgroup::"
+            docker ps -q | xargs -r docker kill >/dev/null
+            sudo rm -rf "${ROOT}/work/${id}"
+            sudo find "${ROOT}/tmp" -mindepth 1 -delete
+            docker volume prune --all --force >/dev/null
+            df -h / | tail -1
+          done 3<"${RUNNER_TEMP}/mine.tsv"
+          sudo chmod -R a+rX "${ROOT}/results"
+          GH_TOKEN="${GITHUB_TOKEN}" gh api rate_limit --jq '.resources.core'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: survey-${{ matrix.arch }}-${{ matrix.shard }}
+          path: /srv/survey/results
+          retention-days: 14
