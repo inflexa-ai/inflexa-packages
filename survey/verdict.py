@@ -109,7 +109,11 @@ def of_uses(done, about, public, tested, version, version_of):
             then = cause_of(d, network)
             # The first fault hides the next one, and only the next one stays when a project has the data.
             if then["kind"] != "network":
-                d["then"] = then
+                # The text of a program can name the network with no harm, and the run with the network shows that.
+                if d["use"]["language"] == "program":
+                    d["cause"] = then
+                else:
+                    d["then"] = then
         d["fault"], d["fact"] = fault_of(d, d["cause"], about, public, version)
         if d["cause"]["kind"] == "network" and d["fault"] == "unknown":
             d["fault"], d["fact"] = "needs the network", "the text of the error, because it fails with the network too"

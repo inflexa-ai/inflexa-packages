@@ -33,6 +33,7 @@ duckdb	--pypi	duckdb
 biotite	--pypi	biotite			
 hmmlearn	--pypi	hmmlearn			amd64
 mdanalysis	--pypi	mdanalysis			amd64
+picard	--tool	picard			amd64
 bowtie2	--tool	bowtie2			
 meme	--tool	meme			amd64
 star	--tool	star			amd64

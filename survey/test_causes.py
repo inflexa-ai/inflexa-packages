@@ -7,7 +7,9 @@ import gzip
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -81,6 +83,10 @@ class Rules(unittest.TestCase):
         found = self.use(facts=dict(message="'aes_' is not an exported object from 'namespace:ggplot2'", frames=[]))
         self.assertEqual(found["key"], "removed: ggplot2::aes_")
 
+    def test_an_object_that_nothing_defines_is_no_refusal(self):
+        frames = [dict(package="Seurat", function="FindVariableFeatures"), dict(package="base", function=".handleSimpleError")]
+        self.assertEqual(self.use(facts=dict(message="object 'pbmc_small' not found", frames=frames))["key"], "absent-object: pbmc_small")
+
     def test_python(self):
         def key(**facts):
             return self.use("python", facts=dict(frames=[]) | facts)["key"]
@@ -100,6 +106,17 @@ class Rules(unittest.TestCase):
         self.assertEqual(key("x: error while loading shared libraries: libbz2.so.1.0: cannot open shared object file"), "absent-library: libbz2.so.1.0")
         self.assertEqual(key("Can't locate Bio/SeqIO.pm in @INC (you may"), "absent-perl-module: Bio::SeqIO")
         self.assertEqual(key("/opt/tools/bin/x: line 3: java: command not found"), "absent-program: java")
+
+    def test_a_warning_about_the_locale_is_no_broken_program(self):
+        def rc(text):
+            with tempfile.TemporaryDirectory() as folder:
+                with open(f"{folder}/tool", "w") as handle:
+                    handle.write(f"#!/bin/sh\necho '{text}' >&2\necho 'USAGE: tool'\nexit 1\n")
+                os.chmod(f"{folder}/tool", 0o755)
+                script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "program.sh")
+                return subprocess.run(["bash", script, f"{folder}/tool"], capture_output=True).returncode
+        self.assertEqual(rc("tool: line 5: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8): No such file or directory"), 0)
+        self.assertEqual(rc("tool: line 5: /opt/x/java: No such file or directory"), 1)
 
     def test_a_kill_of_the_kernel_is_memory_also_when_the_product_does_not_know_it(self):
         result = dict(outcome="not-built", message="m", failures=[dict(package="r-x", version="1", cause=dict(kind="unknown", name=None), builds=2)])

@@ -132,6 +132,8 @@ def r_cause(facts, tested, version_of):
     if "namespaceImportFrom" in (facts.get("calls") or "") or any(f["function"] == "namespaceImportFrom" for f in facts.get("frames", [])):
         if found := re.search(rf"object {Q}([^'’]+){Q} not found", message):
             return cause("removed", f"?::{found[1]}", f"it imports `{found[1]}`, and the package that had it does not have it now: {message}", **of_function(None, found[1]))
+    if found := re.search(rf"object {Q}([^'’]+){Q} not found", message):
+        return cause("absent-object", found[1], message)
     if found := re.search(rf"could not find function {Q}([^'\"’”]+){Q}", message):
         return cause("absent-function", found[1], message, **of_function(None, found[1]))
     if NO_PYTHON_IN_R.search(message):

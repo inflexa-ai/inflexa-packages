@@ -51,6 +51,13 @@ class Verdict(unittest.TestCase):
         found = self.one(use(bad, bad, failed("cannot open URL 'https://x.org/a': HTTP status was '503 Service Unavailable'")))
         self.assertEqual((found["fault"], found.get("then")), ("needs the network", None))
 
+    def test_a_program_that_only_mentions_the_network_does_not_need_it(self):
+        def ended(out):
+            return dict(rc=1, ok=False, runnable=True, out=out)
+        bad = ended("UnknownHostException: Temporary failure in name resolution\nodd")
+        found = self.one(use(bad, bad, ended("odd"), what="program", language="program", part=None))
+        self.assertEqual((found["cause"]["key"], found["cause"]["sentence"], found["fault"]), ("unknown", "odd", "unknown"))
+
     def test_a_python_that_r_does_not_find_is_visible_behind_the_last_error(self):
         bad = failed("setting scipen=1e+11 is out of range", "base") | dict(out="cannot open URL 'https://astral.sh/uv/install.sh'\n")
         found = self.one(use(bad, bad, bad))

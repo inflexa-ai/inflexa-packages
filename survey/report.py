@@ -25,6 +25,7 @@ WORDS = {
     "limit": "It is larger than a limit of ours", "tool-needs-r": "The tool needs R", "conflict": "Its versions do not fit with our base",
     "absent-in-index": "The index does not have it", "memory": "It needs more memory", "time": "It did not end in the time",
     "compile": "Its source does not compile", "crash": "It crashes", "unknown": "**No rule knows this error**",
+    "absent-object": "It uses an object that nothing defines", "absent-function": "It uses a function that nothing defines",
     "no-python-in-r": "R does not find the Python of our base", "machine": "The machine failed", "harness": "The harness failed"}
 
 
