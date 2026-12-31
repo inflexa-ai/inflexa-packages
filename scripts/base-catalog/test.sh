@@ -2270,6 +2270,14 @@ expect "a runtime image without touch fails the read-only check" 1 \
   "${here}/check.sh" --image "$(image a)" --builder "${builder}" --runtime "${runtime}-notouch" \
   --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
 
+# The fixture has no R. The comment only starts the two checks, and the other checks see another lockfile.
+sed '$a # /r-reticulate- /rpy2-rinterface-' "${fixture}/pixi.lock" >"${work}/reticulate.lock"
+run_once "${here}/check.sh" --image "$(image a)" --builder "${builder}" --runtime "${runtime}" \
+  --arch "${arch}" --version "${version}" --lock "${work}/reticulate.lock"
+expect_out "an image without R fails the check of the Python of R" 1 \
+  "FAIL: an R package uses the Python of /opt/env offline: R exited 127"
+expect_out "an image without rpy2 fails the check of its end, with the message of Python" 1 "No module named 'rpy2'"
+
 # A row without its failure fails `load-check`. Thus this case shows that the check reads the file.
 docker build --quiet --tag "${runtime}-row" - >/dev/null <<EOF
 FROM ${runtime}

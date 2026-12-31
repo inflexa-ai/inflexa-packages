@@ -1,0 +1,3 @@
+# `rpy2` starts R in the process of Python. When `reticulate` uses this Python too, it takes the lock of Python
+# at the end of R and keeps it, and the process does not end. Without the variable, it does not use this Python.
+if (identical(commandArgs()[1], "rpy2")) Sys.unsetenv("RETICULATE_PYTHON_FALLBACK")

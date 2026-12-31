@@ -9,5 +9,6 @@
 !r-lock.json
 !check-exceptions.toml
 !images/SOURCES.txt
+!images/Rprofile.site
 !images/conda-info.sh
 !images/isl-LICENSE

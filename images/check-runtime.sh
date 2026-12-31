@@ -121,6 +121,16 @@ check_exceptions() {
   fi
 }
 
+check_profile() {
+  local name="runtime holds the site profile of R of the commit"
+  if docker run --rm --network none "${image}" cat /usr/local/share/inflexa/Rprofile.site |
+    cmp - "${root}/images/Rprofile.site"; then
+    pass "${name}"
+  else
+    fail "${name}" "the file of the image is different or not readable"
+  fi
+}
+
 check_licenses() {
   local name="runtime has each license text and no license label" label missing
   label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "${image}")"
@@ -170,13 +180,21 @@ check_apt_source() {
 
 check_environment() {
   local name="runtime environment equals the contract" actual expected
-  actual="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${image}" | sed '/^$/d' | sort)"
+  actual="$(
+    {
+      docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${image}" | sed '/^$/d'
+      docker run --rm --network none "${image}" readlink /usr/local/python/bin/python || true
+    } | sort
+  )"
   expected="$(
     {
       echo "PATH=${contract_path}"
       echo "R_LIBS_SITE=/opt/env/lib/R/library"
       echo "HOME=/home/sandbox"
       echo "RGL_USE_NULL=TRUE"
+      echo "RETICULATE_PYTHON_FALLBACK=/usr/local/python/bin/python"
+      echo "/opt/env/bin/python"
+      echo "R_PROFILE=/usr/local/share/inflexa/Rprofile.site"
       echo "NUMBA_CPU_NAME=generic"
       echo "NUMBA_THREADING_LAYER_PRIORITY=omp tbb workqueue"
     } | sort
@@ -311,6 +329,7 @@ check_size
 check_inflexa_pkg_size
 check_compilers
 check_exceptions
+check_profile
 check_licenses
 check_user
 check_apt_source

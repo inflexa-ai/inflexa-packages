@@ -25,6 +25,7 @@ on:
       - "scripts/base-catalog/**"
       - "images/Dockerfile"
       - "images/Dockerfile.dockerignore"
+      - "images/Rprofile.site"
   push:
     branches: [main]
     paths:
@@ -32,6 +33,7 @@ on:
       - "scripts/base-catalog/**"
       - "images/Dockerfile"
       - "images/Dockerfile.dockerignore"
+      - "images/Rprofile.site"
   schedule:
     - cron: "23 6 * * 1"
   workflow_dispatch:
