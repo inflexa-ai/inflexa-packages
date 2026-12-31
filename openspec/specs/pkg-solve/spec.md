@@ -111,7 +111,7 @@ When the `tools` environment resolves an R package, the conflict SHALL name the 
 - **THEN** `solve --json` exits `3`, and `hint` is null
 
 #### Scenario: A package that does not work from `tools` gets no hint
-- **WHEN** `[dependencies]` requests a package that only the channels of `tools` have, and the package depends on Python or on an R package
+- **WHEN** `[dependencies]` requests a package that only the channels of `tools` have, and the package depends on Python or on an R package other than `r-base`
 - **THEN** `solve --json` exits `3`, and `hint` is null
 
 #### Scenario: A request that has no part in the conflict is not in the chain
@@ -684,3 +684,141 @@ When the solution has a package of a conda request without a version, in `defaul
 #### Scenario: A newer version drops a package of the base
 - **WHEN** the base has `core`, which needs `lib >=2`, and `old` 2.0 needs `lib <2`
 - **THEN** the entry has the newest version `2.0`, and `request` is null
+
+### Requirement: A tool uses the R of `default`
+`inflexa-pkg solve` SHALL solve `tools` as if `r-base` is there, with the version and the build that the solved `default` of the same platform has, and as if no channel has an R package. The solution of `tools` SHALL contain no R package, and `default` SHALL be the same as without the request for the tool. When the solved `default` has no `r-base`, `tools` SHALL solve without this rule.
+
+A tool SHALL stop only when the version that it has without this rule cannot use the R of `default`, and no solution of all requests with this R and without an R package has the tool in a version that is not lower, or when there is no solution at all. When a version or a build of a requested tool that is newer than the one of the solution is a candidate, from a channel or from an archive of the project, `solve` SHALL solve `tools` one time more without this rule. This solve SHALL permit the drop of base packages also in a trial. When that solution has a newer requested tool:
+- `solve` SHALL stop with its conflict when it has an R package, and a requested tool obeys the two conditions: exactly its version and build number in that solution, as the only request, has no solution with the R of `default` and without an R package, and all requests together have no such solution in which this tool has no lower version or build.
+- When it has no R package and no older requested tool, `solve` SHALL give a solution without this rule, with no R package and no older requested tool. It SHALL drop a package of the base only when the solution with the R of `default` drops one. When there is no such solution, the last rule applies.
+- Else `solve` SHALL give the solution with the R of `default`, and `older` SHALL name the newer version.
+
+When `tools` has no solution with this rule, and one without this rule that has no R package, `solve` SHALL give that one. Else `solve` SHALL stop.
+
+A trial for a hint or for the request of a newer version SHALL give `tools` the R of the `default` of that trial. `tools` SHALL have a solution with it, else there is no such hint or request.
+
+When `tools` resolves an R package, the conflict SHALL name an R package that is not a part of R itself (`r-base`, `r`, `r-recommended`, `_r-mutex`), when the solution has one, and first one that a requested tool needs. When the reason of a conflict of `tools` names `r-base` and `default` has R, a last line SHALL name the version of R in `default`.
+
+#### Scenario: A tool that needs R installs with no R in `tools`
+- **WHEN** `default` of the base has `r-base` 4.6.2, the channels of `tools` have `r-base` 4.3.3, `picard` 3.5.0, which needs `r-base`, and `picard` 2.20.4, which does not, and `[tools.dependencies]` requests `picard`
+- **THEN** `solve` exits `0` on each platform, `tools` of `project.lock` has `picard` 3.5.0 and no R package, and `default` is the one of the base
+
+#### Scenario: The channel has a newer R than the project
+- **WHEN** the channels of `tools` also have `r-base` 4.6.3 and 4.7.0, and `[tools.dependencies]` requests a tool that needs `r-base`, or a tool that needs no R
+- **THEN** `solve` exits `0`, and `tools` has no R package
+
+#### Scenario: A tool needs another version of R
+- **WHEN** `default` has `r-base` 4.6.2, and each version of the requested tool needs `r-base >=4.4,<4.5` or `r-base >=4.7`, which the channels of `tools` have
+- **THEN** `solve --json` exits `3`, `reason` names `r-base`, says that `tools` must contain zero R packages, and names R 4.6.2 of `default`, and no lock exists
+
+#### Scenario: A tool needs a version of R that `tools` cannot get
+- **WHEN** each version of the requested tool needs `r-base >=4.4,<4.5` or `r-base >=4.7`, and no channel of `tools` has it
+- **THEN** `solve --json` exits `3`, `chain` holds the request, `reason` is the derivation of the solver and names `r-base`, its last line names R 4.6.2 of `default`, and no lock exists
+
+#### Scenario: The newest version of a tool cannot use the R of `default`
+- **WHEN** `demo` 2.0 needs `r-base >=4.4,<4.5`, or `r-base >=4.7`, or an R package, `demo` 1.0 needs nothing, the channels of `tools` have these packages, and `[tools.dependencies]` requests `demo` with no version or with `>=1.0`
+- **THEN** `solve --json` exits `3`, `reason` names `r-base` or the R package, and no lock exists
+- **WHEN** the request is `demo ==1.0`
+- **THEN** `solve` exits `0` with `demo` 1.0
+
+#### Scenario: A tool that installs without the R of `default` also installs with it
+- **WHEN** `demo` 2.0 needs `r-abc`, `r-abc` needs R 4.6, no channel of `tools` has an `r-base`, `demo` 1.0 needs nothing, and `[tools.dependencies]` requests `demo`
+- **THEN** `solve` exits `0` with `demo` 1.0, and `older` names 2.0 with no request
+
+#### Scenario: A newer tool that can use the R of `default` stops nothing
+- **WHEN** `tools` of the base has `lib` 2.0, `r-base` 4.3.3 of the channels needs `lib <2`, `picard` needs `r-base`, `atool` 2.0 needs `lib <2`, `atool` 1.0 does not, and `[tools.dependencies]` requests `atool` and `picard`
+- **THEN** `solve` exits `0` with the two tools, `atool` 1.0, and `lib` 2.0, and `older` has the request `atool >=2.0`
+- **WHEN** `atool` needs `r-base` too, and it is the only request
+- **THEN** `solve` exits `0` with `atool` 1.0, and `older` has the request `atool >=2.0`
+
+#### Scenario: Two tools that exclude each other in their newest versions
+- **WHEN** `tools` of the base has `lib` 2.0, `r-base` 4.3.3 of the channels needs `lib <2`, `picard` 3.0 needs `r-base` and `lib >=2`, `picard` 2.0 needs `r-base <4.4` and `lib <2`, `atool` 2.0 needs `lib <2`, `atool` 1.0 needs nothing, and `[tools.dependencies]` requests `picard` and `atool`
+- **THEN** `solve` exits `0` with `picard` 3.0, `atool` 1.0, and `lib` 2.0
+- **WHEN** `tools` of the base has no package, `old` 2.0 needs `lib >=2`, `old` 1.0 needs an R package, `atool` 2.0 needs `lib <2`, `atool` 1.0 needs `lib >=2`, and the requests are `old` and `atool`
+- **THEN** `solve` exits `0` with `old` 2.0 and `atool` 1.0
+- **WHEN** `tree` 2.0 needs `atool <2`, `tree` 1.0 needs an R package, and the requests are `tree` and `atool`
+- **THEN** `solve` exits `0` with `tree` 2.0 and `atool` 1.0
+
+#### Scenario: The version of another request leaves only an old version of a tool
+- **WHEN** `tree` 2.0 needs `atool <2`, `tree` 1.0 needs an R package, `tree` 0.5 needs nothing, and `[tools.dependencies]` requests `tree` and `atool >=2.0`
+- **THEN** `solve --json` exits `3`, `reason` names the R package, and no lock exists
+
+#### Scenario: The need of another request leaves only an old version of a tool
+- **WHEN** `sage` 5.0 needs `openjdk <=21`, `sage` 4.0 needs an R package, `sage` 2.2 needs `openjdk`, `trimmomatic` 0.42 needs `openjdk >=25`, `trimmomatic` 0.40 needs `openjdk`, and `[tools.dependencies]` requests `sage` and `trimmomatic >=0.42`
+- **THEN** `solve --json` exits `3`, `reason` names the R package, and no lock exists
+- **WHEN** the requests are `sage` and `trimmomatic` with no version
+- **THEN** `solve` exits `0` with `sage` 5.0 and `trimmomatic` 0.40
+
+#### Scenario: The version of another request selects the channel of a dependency
+- **WHEN** the first channel of `tools` has only `zzz` 1.0, the second one has `zzz` 2.0, `bold` 2.0 needs `lib >=2` and `zzz >=2`, `bold` 1.0 needs an R package, `atool` 2.0 needs `lib <2`, `atool` 1.0 needs `lib >=2`, and `[tools.dependencies]` requests `zzz >=2.0`, `bold`, and `atool`
+- **THEN** `solve` exits `0` with `zzz` 2.0, `bold` 2.0, and `atool` 1.0
+
+#### Scenario: A newer version that cannot use the R needs a drop
+- **WHEN** `tools` of the base has `lib2` 2.0 and a package that needs `lib >=2`, `demo` 1.0 needs nothing, `demo` 2.0 needs `r-base` and `lib2 <2`, `demo` 3.0 needs an R package and `lib <2`, and `[tools.dependencies]` requests `demo`
+- **THEN** `solve` exits `0` with `demo` 1.0, and `older` has the newest version 3.0 and no request, because `demo >=2.0` stops
+
+#### Scenario: A newer tool that needs no R does not drop the base
+- **WHEN** `tools` of the base has a package that needs `lib >=2`, `picard` 3.5.0 needs `r-base`, `picard` 3.6.0 needs `lib <2`, and `[tools.dependencies]` requests `picard`
+- **THEN** `solve` exits `0` with `picard` 3.5.0, no package of the base is dropped, and `older` has the newest version 3.6.0
+
+#### Scenario: A newer tool does not take a tool that needs R back
+- **WHEN** `tools` of the base has `openjdk` 25, `picard` 3.5.0 needs `r-base` and `openjdk >=17`, `picard` 2.20.4 needs only `openjdk <17`, `atool` 2.0 needs `openjdk <17`, `atool` 1.0 needs only `openjdk`, and `[tools.dependencies]` requests `picard` and `atool`
+- **THEN** `solve` exits `0` with `picard` 3.5.0 and `atool` 1.0, and `older` names `atool`
+
+#### Scenario: A dependency with an R package gives way to an older one
+- **WHEN** `demo` needs `r-base` and `helper`, `helper` 2.0 needs an R package, `helper` 1.0 needs nothing, and `[tools.dependencies]` requests `demo`
+- **THEN** `solve` exits `0` with `demo` and `helper` 1.0
+
+#### Scenario: A tool that only excludes the R of `default` installs
+- **WHEN** `demo` 2.0 has `r-base <4.5` in `constrains` and needs no R, alone or beside `demo` 1.0, which needs nothing, and `[tools.dependencies]` requests `demo`
+- **THEN** `solve` exits `0` with `demo` 2.0, and `older` is empty
+
+#### Scenario: A withdrawn tool cannot use the moved R
+- **WHEN** `tools` of the base has `demo` 2.0, which needs R 4.6 and which no channel has any more, the channels have `demo` 1.0, which needs nothing, `[dependencies]` requests R 4.7, and `[tools.dependencies]` requests `demo`
+- **THEN** `solve --json` exits `3`, and `reason` names `r-base`
+
+#### Scenario: The newest build of a tool needs an R package
+- **WHEN** build 1 of `demo` 1.0 needs an R package, build 0 of `demo` 1.0 or 1.0.0 needs nothing, and `[tools.dependencies]` requests `demo ==1.0`, alone or beside another tool
+- **THEN** `solve --json` exits `3`, and `reason` names the R package
+
+#### Scenario: A tool needs an R package
+- **WHEN** the requested tool needs `r-base` and `r-ggplot2`, and `default` has the same `r-ggplot2`
+- **THEN** `solve --json` exits `3`, `reason` names `r-ggplot2` and not `r-base`, and no lock exists
+
+#### Scenario: A tool needs R packages through another package
+- **WHEN** the requested tool needs `r-recommended`, `helper`, and `r-direct`, and `helper` needs `r-abc`
+- **THEN** `reason` names `r-direct`
+
+#### Scenario: The two platforms have another R
+- **WHEN** `default` has R 4.6.2 on `linux-64` and 4.6.3 on `linux-aarch64`, and the versions of the requested tool each need one of them
+- **THEN** each platform gets the version of the tool for its R
+
+#### Scenario: A request moves R in `default`
+- **WHEN** the base has no package that needs `r-base`, `[dependencies]` requests a newer `r-base`, and `[tools.dependencies]` requests a tool that needs this newer version
+- **THEN** `solve` exits `0`, and `tools` has the tool and no R package
+
+#### Scenario: A tool that needs R is in the wrong section
+- **WHEN** `[dependencies]` requests a tool that needs `r-base` and that only the channels of `tools` have
+- **THEN** `solve --json` exits `3`, and `hint` names the tool and `[tools.dependencies]`. When the base has no `r-base`, or the tool also needs an R package, `hint` is null
+
+#### Scenario: Another request moves R, and a tool is in the wrong section
+- **WHEN** the base has R 4.6.2, `[dependencies]` requests R 4.7 and a tool of the channels of `tools`, and the tool needs R 4.6
+- **THEN** `hint` is null
+- **WHEN** the tool needs R 4.7
+- **THEN** `hint` names the tool and `[tools.dependencies]`
+
+#### Scenario: A newer version in `default` moves R away from a tool
+- **WHEN** a newer version of a package of `[dependencies]` needs R 4.7, and a tool of the project needs R 4.6
+- **THEN** `older` has the package, and its request is null. Without the tool, `older` has the request
+
+#### Scenario: A conda package in place of a PyPI one moves R away from a tool
+- **WHEN** a PyPI request has no solution, the conda package of the same name needs R 4.7, and a tool of the project needs R 4.6
+- **THEN** `hint` is null. Without the tool, `hint` names the conda package
+
+#### Scenario: A tool of the project cannot use the R of the base
+- **WHEN** a PyPI request has no solution, the conda package of the same name needs no R, the base has R 4.6, and a tool of the project needs R 4.5
+- **THEN** `hint` is null. With a tool that needs R 4.6, `hint` names the conda package
+
+#### Scenario: The newer version of an old tool needs R
+- **WHEN** `tools` of the base has `lib` 2.0, `[tools.dependencies]` requests `atool`, `atool` 1.0 needs nothing, and `atool` 2.0 needs `r-base` and `lib <2`
+- **THEN** `older` has `atool` with the version 1.0, the newest version 2.0, and the request `atool >=2.0`, and a solve with this request gives `atool` 2.0 and no R package
