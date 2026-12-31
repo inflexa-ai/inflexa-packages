@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   BASE_RUN: "52982254549"
-  SHARDS: "8"
+  SHARDS: "6"
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - id: shards
         run: |
-          n="$(grep -c . survey/run.tsv)"
+          n="$(grep -c . survey/run-arm64.tsv)"
           [ "${n}" -lt "${SHARDS}" ] || n="${SHARDS}"
           echo "shards=$(jq -nc --argjson n "${n}" '[range($n)]')" | tee -a "${GITHUB_OUTPUT}"
   measure:
@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       max-parallel: 15
       matrix:
-        arch: [amd64]
+        arch: [amd64, arm64]
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 350
@@ -73,14 +73,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          awk -v n="${SHARDS}" -v i="${SHARD}" '(NR - 1) % n == i' survey/run.tsv >"${RUNNER_TEMP}/mine.tsv"
+          bad=0
+          awk -v n="${SHARDS}" -v i="${SHARD}" '(NR - 1) % n == i' "survey/run-${ARCH}.tsv" >"${RUNNER_TEMP}/mine.tsv"
           while IFS=$'\t' read -r id flag request extra <&3; do
             echo "::group::${id}"
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
             sudo --preserve-env=GITHUB_TOKEN,PROVISIONER_IMAGE,RUNTIME_IMAGE \
               env HOME="${ROOT}/home" WORK="${ROOT}/work" RUNNER_TEMP="${ROOT}/tmp" \
               setpriv --reuid 1000 --regid 1000 --groups "$(getent group docker | cut -d: -f3)" \
-              python3 -I "${ROOT}/survey/one.py" /mnt/base "${ROOT}/results" "${id}" "${flag}" "${request}" "${extra}"
+              python3 -I "${ROOT}/survey/one.py" /mnt/base "${ROOT}/results" "${id}" "${flag}" "${request}" "${extra}" || bad=1
             echo "::endgroup::"
             docker ps -q | xargs -r docker kill >/dev/null
             sudo rm -rf "${ROOT}/work/${id}"
@@ -90,6 +91,7 @@ jobs:
           done 3<"${RUNNER_TEMP}/mine.tsv"
           sudo chmod -R a+rX "${ROOT}/results"
           GH_TOKEN="${GITHUB_TOKEN}" gh api rate_limit --jq '.resources.core'
+          exit "${bad}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

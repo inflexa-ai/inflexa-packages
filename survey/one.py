@@ -90,6 +90,8 @@ def licenses_of(generation, archives):
     found = {}
     for env, names in archives.items():
         for name in names:
+            if not name.endswith(".conda"):
+                continue
             into = f"{WORK}/archives/{name}"
             os.makedirs(into)
             sp.run(["unzip", "-q", f"{generation}/custom-pkgs/{env}/{name}", "-d", into], check=True)

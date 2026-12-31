@@ -1,0 +1,10 @@
+bowtie2	--tool	bowtie2
+meme	--tool	meme
+diamond	--tool	diamond
+blast	--tool	blast
+hmmer	--tool	hmmer
+picard	--tool	picard
+bwa	--tool	bwa
+snakemake	--tool	snakemake
+star	--tool	star
+fastqc	--tool	fastqc

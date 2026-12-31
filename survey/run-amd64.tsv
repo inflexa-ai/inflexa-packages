@@ -1,0 +1,12 @@
+factoextra	--cran	factoextra
+geneplotter	--bioc	geneplotter
+sceasy	--github	cellgeni/sceasy
+scrublet	--pypi	scrublet
+meme	--tool	meme
+diamond	--tool	diamond
+blast	--tool	blast
+hmmer	--tool	hmmer
+picard	--tool	picard
+bwa	--tool	bwa
+snakemake	--tool	snakemake
+star	--tool	star
