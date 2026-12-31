@@ -7,6 +7,7 @@ import json
 import os
 import subprocess as sp
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -26,13 +27,21 @@ def main(run, name, path):
     with open(path, "wb") as out:
         out.truncate(size)
 
+    lock, last = threading.Lock(), dict(address=None, at=0.0, calls=0)
+
+    def address():
+        """The address lives one minute, and it needs no token. All parts share it, because the jobs of a repository
+        share 1000 calls of the API in an hour."""
+        with lock:
+            if time.time() - last["at"] > 40:
+                last.update(at=time.time(), calls=last["calls"] + 1, address=curl("-o", os.devnull, "-w", "%{redirect_url}", f"{API}/artifacts/{artifact['id']}/zip"))
+            return last["address"]
+
     def get(start):
         end = min(start + PART, size) - 1
         part = f"{path}.{start}"
         for _ in range(TRIES):
-            # The address lives one minute, and it needs no token.
-            address = curl("-o", os.devnull, "-w", "%{redirect_url}", f"{API}/artifacts/{artifact['id']}/zip")
-            done = sp.run(["curl", "-sS", "--fail", "-r", f"{start}-{end}", "--speed-limit", "1000000", "--speed-time", "15", "-o", part, address])
+            done = sp.run(["curl", "-sS", "--fail", "-r", f"{start}-{end}", "--speed-limit", "1000000", "--speed-time", "15", "-o", part, address()])
             if done.returncode == 0 and os.path.getsize(part) == end - start + 1:
                 with open(part, "rb") as source, open(path, "r+b") as out:
                     out.seek(start)
@@ -49,7 +58,7 @@ def main(run, name, path):
         digest = "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
     if digest != artifact["digest"]:
         raise SystemExit(f"{name}: {digest} is not {artifact['digest']}")
-    print(f"{name}: {size} bytes in {time.time() - began:.0f} s, {digest}")
+    print(f"{name}: {size} bytes in {time.time() - began:.0f} s, {last['calls']} addresses, {digest}")
 
 
 if __name__ == "__main__":
