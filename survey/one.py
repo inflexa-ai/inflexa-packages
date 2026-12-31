@@ -53,7 +53,7 @@ class Meter:
         self.stage, self.alive, self.of = "start", {}, {}
         self.free = self.least = shutil.disk_usage("/").free
         self.events = sp.Popen(["docker", "events", "--filter", OURS, "--filter", "type=container", "--filter", "event=start", "--filter", "event=die", "--filter", "event=oom",
-                                "--format", "{{.Action}} {{.ID}}"], stdout=sp.PIPE, text=True)
+                                "--format", "{{.Action}} {{.Actor.ID}}"], stdout=sp.PIPE, text=True)
         threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.sample, daemon=True).start()
 

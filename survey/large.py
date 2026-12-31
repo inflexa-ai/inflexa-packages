@@ -211,7 +211,7 @@ class Run:
     def step(self, slot, *arguments):
         """(the answer of `large_step.py`, why it has none)."""
         log_path = f"{self.folder}/{slot}.log"
-        command = ["bell-labs", "permit", "--key", f"survey-{slot.split('-')[0]}", "--", "docker", "run", "--label", f"survey-driver=large-{slot}", "--cgroup-parent", CGROUP, "--rm", "--name", f"{DRIVER}-{slot}",
+        command = ["bell-labs", "permit", "--key", f"survey-{slot.split('-')[0]}", "--", "docker", "run", "--label", f"survey-driver=large-{slot}", "--cgroup-parent", CGROUP, "--rm",
                    "--user", "1000:1000", "--group-add", "0", "--cgroupns", "host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock",
                    "-v", f"{ROOT}:{ROOT}", "-e", f"SURVEY_ROOT={ROOT}", "-e", f"SURVEY_LABEL=survey=large-{slot}", "-e", f"SURVEY_CGROUP={CGROUP}", f"{DRIVER}:1",
                    "python3", "-I", f"{ROOT}/code/survey/large_step.py", *arguments]
@@ -268,6 +268,7 @@ class Run:
 
     def main(self, lines, count, workers=2, alone_only=False):
         lines = lines[:count]
+        stop_leftovers()
         done = self.ask("large", "done", what="the start")
         if done is None:
             return
@@ -339,6 +340,14 @@ def stop_containers(slot):
         names = sp.run(["docker", "ps", "-q", "--filter", f"label={label}=large-{slot}"], capture_output=True, text=True).stdout.split()
         if names:
             sp.run(["docker", "kill", *names], capture_output=True)
+
+
+def stop_leftovers():
+    """The containers of a run that died, for example with the Mac. They would write beside the new run."""
+    labels = sp.run(["docker", "ps", "--format", '{{.Label "survey-driver"}} {{.Label "survey"}}'], capture_output=True, text=True).stdout.split()
+    for label in sorted(set(labels)):
+        if re.fullmatch(r"large-(large|alone-\d+)", label):
+            stop_containers(label.removeprefix("large-"))
 
 
 def read_list(path):
