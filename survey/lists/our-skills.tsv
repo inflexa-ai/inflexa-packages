@@ -1,0 +1,5 @@
+CATALYST	--bioc	CATALYST			amd64
+ChAMP	--bioc	ChAMP			amd64
+diffcyt	--bioc	diffcyt			amd64
+flowCore	--bioc	flowCore			amd64
+SomaDataIO	--cran	SomaDataIO			amd64

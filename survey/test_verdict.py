@@ -74,6 +74,10 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.result(use(OK), use(gone, gone, gone)), "works in part")
         self.assertEqual(self.result(use(gone, gone, gone)), "does not work")
 
+    def test_an_example_that_finds_no_python_or_no_network_and_does_nothing_is_no_proof(self):
+        self.assertEqual(self.result(use(OK | dict(out="Downloading uv... cannot open URL 'https://astral.sh/uv/install.sh'"))), "does not work")
+        self.assertEqual(self.result(use(OK | dict(out="Could not resolve host: x.org"))), "not measured")
+
     def test_the_test_by_hand_counts_only_when_it_is_asked(self):
         hand = use(failed("odd"), failed("odd"), failed("odd"), what="by hand")
         self.assertEqual(self.result(use(OK), hand), "works")

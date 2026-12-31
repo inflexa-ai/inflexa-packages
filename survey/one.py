@@ -18,6 +18,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import causes  # noqa: E402
+import grade  # noqa: E402
 import use as uses  # noqa: E402
 import verdict  # noqa: E402
 
@@ -196,11 +197,7 @@ class Package:
             run["seconds_with_questions"] = round(seconds + run["seconds"], 1)
         run["cause"] = None
         if run["rc"] != 0:
-            with gzip.open(f"{run['folder']}/log.gz", "rt") as handle:
-                lines = [re.sub(r"^ *\d+\.\d ", "", line) for line in handle]
-            # Only the last build, because the rounds before it have a repair.
-            last = max((i for i, line in enumerate(lines) if line.startswith("project-install: ")), default=0)
-            run["cause"] = causes.of_install(run | dict(log="".join(lines[last:])[-400_000:]), self.tested())
+            run["cause"] = grade.of_install(run, f"{run['folder']}/log.gz", self.tested())
         run["project_after"] = tree(project)[:20] if run["rc"] else None
         run["log"] = os.path.relpath(f"{run.pop('folder')}/log.gz", self.out)
         return run
@@ -282,37 +279,19 @@ class Package:
         tests = sorted(n for n in os.listdir(f"{HERE}/tests") if n.rsplit(".", 1)[0] == self.name) \
             or sorted(n for n in os.listdir(f"{HERE}/tests") if n.rsplit(".", 1)[0] == self.plain_name)
         if not name and KIND[run["flag"]] != "program":
-            return found | dict(error="the environment does not have the requested package"), [], place, versions, folder
+            return found | dict(error="the environment does not have the requested package"), [], [], place, versions, folder
         done, about = uses.use_package(place, KIND[run["flag"]], name, tests, self.name, folder)
         with open(os.environ["PUBLIC"]) as handle:
             public = json.load(handle).get(found["name"]) if KIND[run["flag"]] == "R" and run["flag"] != "--github" else None
-
-        def version_of(package):
-            return versions.get(f"r-{str(package).lower()}") or versions.get(f"pypi:{causes.normal(package)}") or (versions.get("r-base") if package in causes.OF_R else None)
-        verdict.of_uses(done, about, public, found["name"], found["version"], version_of)
-        for name in ("calls.tsv.gz",):
-            if os.path.exists(f"{folder}/{name}"):
-                shutil.copy(f"{folder}/{name}", self.out)
-        return found | dict(about={k: v for k, v in about.items() if k != "modules"}, public=public, automatic=verdict.of_package(done, False),
-                            with_test_by_hand=verdict.of_package(done, True) if tests else None), done, place, versions, folder
-
-    def kept(self, done):
-        """The uses for the record. The logs of the failures become files."""
-        kept = []
-        for i, d in enumerate(done):
-            entry = dict(name=d["use"]["name"], what=d["use"]["what"], part=d["use"].get("part"), state=d["state"], seconds=d["first"]["seconds"],
-                         asked_the_network=bool(causes.NETWORK.search(d["first"]["out"])))
-            if d["state"] != "ok":
-                entry.update({k: d[k] for k in ("cause", "fault", "fact", "then", "also", "in_order") if d.get(k) is not None})
-                entry["log"] = f"uses/{i:04d}.log"
-                os.makedirs(f"{self.out}/uses", exist_ok=True)
-                with open(f"{self.out}/{entry['log']}", "w") as log:
-                    for key in ("first", "again", "with_network"):
-                        if d.get(key):
-                            state = {k: v for k, v in d[key].items() if k not in ("out", "facts")}
-                            log.write(f"==== {d['use']['name']}, {key}: {json.dumps(state)}\n{json.dumps(d[key].get('facts'))}\n{d[key]['out'][-20000:]}\n")
-            kept.append(entry)
-        return kept
+        if os.path.exists(f"{folder}/calls.tsv.gz"):
+            shutil.copy(f"{folder}/calls.tsv.gz", self.out)
+        raw = f"{self.out}/raw.json.gz"
+        grade.save(raw, done, about, public, found, versions, bool(tests))
+        with gzip.open(raw, "rt") as handle:
+            found, kept = grade.of_raw(json.load(handle), self.out)
+        for d, entry in zip(done, kept):
+            d["state"] = entry["state"]
+        return found, kept, done, place, versions, folder
 
     # ---- one package alone, and one step of a sequence
 
@@ -343,20 +322,14 @@ class Package:
                 record["way_out"] = dict(ways=ways, installs=ways[-1]["rc"] == 0)
         if record["cause"] and record["cause"]["kind"] == "machine":
             record["state"] = "not measured"
-        done = []
+        kept = []
         if good:
-            found, done, place, _, _ = self.try_uses(good, good_project)
+            found, kept, _, place, _, _ = self.try_uses(good, good_project)
             place.remove()
             record["installed"] = found
             summary = (good["result"] or {})
             record["told"] = {k: summary.get(k) for k in ("older", "warnings", "gets_data", "from_conda", "lost_names", "repairs", "changed", "left_out") if summary.get(k)}
-        if record["state"] == "installs":
-            record.update(result=record["installed"].get("automatic", "not measured"), with_test_by_hand=record["installed"].get("with_test_by_hand"))
-        else:
-            record.update(result=record["state"], with_test_by_hand=None)
-            if record["way_out"] and record["way_out"]["installs"]:
-                record["way_out"].update(result=record["installed"].get("automatic"), with_test_by_hand=record["installed"].get("with_test_by_hand"))
-        return record | dict(runs=runs, uses=self.kept(done))
+        return grade.result_of(record | dict(runs=runs, uses=kept))
 
     def step_of_sequence(self):
         """The project and the uses of the earlier packages stay on the disk of the machine from step to step."""
@@ -376,9 +349,9 @@ class Package:
         if runs[0]["rc"] != 0:
             runs.append(self.attempt(f"{home}/project", self.flag, self.request, self.extra))
             record.update(state="does not install" if runs[1]["rc"] else "not stable", cause=runs[0]["cause"])
-        done, broke = [], []
+        kept, broke = [], []
         if runs[-1]["rc"] == 0:
-            found, done, place, versions, folder = self.try_uses(runs[-1], f"{home}/project")
+            found, kept, done, place, versions, folder = self.try_uses(runs[-1], f"{home}/project")
             record["installed"] = found
             old = state["versions"] or versions
             record["moved"] = [dict(name=n, before=v, after=versions.get(n)) for n, v in sorted(old.items()) if versions.get(n) != v]
@@ -399,9 +372,7 @@ class Package:
         state["claims"] = self.claims
         with open(path, "w") as handle:
             json.dump(state, handle)
-        record["result"] = record["installed"].get("automatic", "not measured") if record["state"] == "installs" else record["state"]
-        record["with_test_by_hand"] = (record.get("installed") or {}).get("with_test_by_hand")
-        return record | dict(broke=broke, runs=runs, uses=self.kept(done))
+        return grade.result_of(record | dict(broke=broke, runs=runs, uses=kept))
 
     def print_logs(self, record):
         """The end of each log of a failure, in the log of the job, because the page links there. The text of a package

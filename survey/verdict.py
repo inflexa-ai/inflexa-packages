@@ -84,8 +84,12 @@ def of_uses(done, about, public, tested, version, version_of):
     for d in done:
         first, again = d["first"], d.get("again")
         d.update(cause=None, fault=None, fact=None)
+        # An example can look for Python or for the network, find none, and end with no work and no error.
+        d["met"] = None
         if first["ok"]:
             d["state"] = "ok"
+            d["also"] = causes.behind(d["use"] | first, dict(kind=None))
+            d["met"] = "no Python" if d["also"] else "no network" if causes.NETWORK.search(first["out"]) else None
             continue
         if not first["runnable"]:
             d["state"] = "not runnable"
@@ -120,10 +124,14 @@ def of_package(done, by_hand):
     done = [d for d in done if by_hand or d["use"]["what"] != "by hand"]
     ran = [d for d in done if d["state"] != "not runnable"]
     real = [d for d in ran if d["use"]["what"] in REAL]
-    good = [d for d in real if d["state"] == "ok"]
+    # A pass with a resource that is not there is no proof that the function works.
+    good = [d for d in real if d["state"] == "ok" and not d.get("met")]
     hand = [d for d in real if d["use"]["what"] == "by hand"]
     # A failure of the code that an author marks as not for a check counts only when its cause is sure.
-    bad = [d for d in ran if d["state"] == "failed" and d["fault"] in COUNTS]
+    bad = [d for d in ran if d["state"] == "failed" and d["fault"] in COUNTS or d.get("met") == "no Python"]
+    if hand and all(d["state"] == "ok" for d in hand):
+        # A person looked at this test and at what it proves.
+        good = good + hand
     if any(d["state"] == "failed" for d in hand):
         return "does not work"
     if any(d["state"] == "not stable" for d in hand):
