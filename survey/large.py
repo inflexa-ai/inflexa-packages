@@ -15,8 +15,12 @@ import subprocess as sp
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import causes  # noqa: E402
 
 VOLUME = "inflexa-packages-1000-large"
 ROOT = f"/var/lib/docker/volumes/{VOLUME}/_data"
@@ -35,6 +39,8 @@ CHECK = 5
 WARNING, CRITICAL = 2, 4
 # Seconds until a stop shows in the level, and how often the pressure can stop one package before it has no result.
 REST, MAX_STOPS = 30, 2
+# Requests to GitHub that one install can need.
+GITHUB_LEAST = 20
 PRESSED = "stopped by the pressure"
 LIMIT_OF_THE_MAC = ("memory", "time", "machine", "harness", "disk")
 REAL = ("example", "docstring")
@@ -160,6 +166,13 @@ def swapouts_gb():
     return int(re.search(r"Swapouts: +(\d+)", text)[1]) * int(re.search(r"page size of (\d+)", text)[1]) / 2**30
 
 
+def github():
+    """(the requests that this address still has, the time when it gets new ones). This question costs none."""
+    with urllib.request.urlopen("https://api.github.com/rate_limit", timeout=30) as answer:
+        core = json.load(answer)["resources"]["core"]
+    return core["remaining"], core["reset"]
+
+
 class Workers:
     """How many empty projects run at the same time."""
 
@@ -235,7 +248,8 @@ class Run:
 
     def package(self, slot, part, line, commands, what, turn):
         """The answer of `measure`, and one more try when the pressure stopped it. None when the run ends."""
-        for _ in range(MAX_STOPS):
+        stops = 0
+        while stops < MAX_STOPS:
             with turn():
                 while self.level >= CRITICAL and not self.ended.is_set():
                     self.ended.wait(1)
@@ -243,14 +257,29 @@ class Run:
                     return None
                 with self.lock:
                     self.running[slot] = (time.time(), line[0])
-                before, workers = self.free(), self.turns.count
+                before, workers, start = self.free(), self.turns.count, time.time()
                 answer = self.measure(slot, part, line, commands, what)
                 with self.lock:
                     self.running.pop(slot)
                     self.marked.discard(slot)
-            if answer != PRESSED:
-                return answer and answer | dict(workers=workers, mac_before=round(before, 2), mac_after=round(self.free(), 2))
+            if answer == PRESSED:
+                stops += 1
+            elif answer and causes.GITHUB_LIMIT in (answer.get("cause"), (answer.get("cause") if isinstance(answer.get("cause"), dict) else {}).get("key")):
+                self.write(part="github", id=line[0])
+                self.wait_for_github()
+            else:
+                return answer and answer | dict(workers=workers, wall=round(time.time() - start), mac_before=round(before, 2), mac_after=round(self.free(), 2))
         return self.ask(slot, "failed", json.dumps(line), part, f"the memory of the Mac was critical {MAX_STOPS} times", what=what)
+
+    def wait_for_github(self):
+        while not self.ended.is_set():
+            try:
+                remaining, reset = github()
+            except OSError:
+                remaining, reset = 0, time.time() + 60
+            if remaining >= GITHUB_LEAST:
+                return
+            self.ended.wait(max(5, reset - time.time() + 5))
 
     def step(self, slot, *arguments):
         """(the answer of `large_step.py`, why it has none)."""
@@ -314,7 +343,7 @@ class Run:
 
     def write(self, **numbers):
         with self.lock, open(f"{self.folder}/curve.jsonl", "a") as curve:
-            curve.write(json.dumps(numbers | dict(at=round(time.time()), swapouts=round(swapouts_gb(), 3))) + "\n")
+            curve.write(json.dumps(numbers | dict(at=round(time.time()), swapouts=round(swapouts_gb(), 3), load=round(os.getloadavg()[0], 1))) + "\n")
             print(json.dumps({k: numbers.get(k) for k in ("part", "id", "outcome", "result", "seconds", "mac_after")}), flush=True)
 
     def main(self, lines, count, workers=2, alone_only=False):

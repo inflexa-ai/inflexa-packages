@@ -428,7 +428,12 @@ def of_conflict(conflict):
     return cause("conflict", others[-1] if others else None, text)
 
 
+GITHUB_LIMIT = "machine: the limit of the GitHub API"
+
+
 def of_message(message, tested):
+    if "from the GitHub API: its rate limit" in message:
+        return cause(*GITHUB_LIMIT.split(": "), message)
     if found := re.search(r"no source gives these R packages: (.+)", message):
         names = re.findall(rf"({NAME})(?: \(needed by [^)]*\))?(?:, |$)", found[1])
         return cause("no-source", ", ".join(names), message, package=names[0] if names else None)

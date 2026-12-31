@@ -316,7 +316,7 @@ class Package:
             record.update(state="does not install", cause=first["cause"])
             if again["rc"] == 0:
                 record["state"], good, good_project = "not stable", again, project
-            elif again["cause"]["key"] != first["cause"]["key"]:
+            elif again["cause"]["kind"] != "machine" and again["cause"]["key"] != first["cause"]["key"]:
                 record.update(state="not stable", cause_again=again["cause"])
             last, ways = again, []
             while not good and len(ways) < MAX_WAYS and (way := self.way_out(last)):

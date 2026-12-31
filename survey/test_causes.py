@@ -76,6 +76,11 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         found = self.use("python", facts=dict(type="AttributeError", message="'Tensor' object has no attribute 'x'", name="x", object_type="torch.Tensor", object_top="torch", frames=[]))
         self.assertEqual(found["kind"], "refused")
 
+    def test_the_limit_of_the_github_api_is_no_fault_of_a_package(self):
+        text = "network error for inflexa-r-recipes: network error for linxihui/NNLM: unexpected HTTP status 403 Forbidden from the GitHub API: its rate limit is a possible cause, and a token in `GITHUB_TOKEN` gives a higher one"
+        found = causes.of_install(dict(rc=4, step="plan", result=dict(outcome="error", error={"class": "network", "message": text})), "swne")
+        self.assertEqual((found["kind"], found["key"]), ("machine", causes.GITHUB_LIMIT))
+
     def test_the_check_of_the_product_puts_a_bar_before_each_line(self):
         detail = "in the environment `default`: exited with status 1: Traceback (most recent call last):\n      |   File \"<string>\", line 5" + "\n      |   File \"/opt/env/lib/python3.12/site-packages/keras/a.py\", line 1, in <module>" * 40 + "\n      | ModuleNotFoundError: No module named 'tensorflow'"
         result = dict(outcome="failed", failures=[dict(category="python", target="keras", detail=detail)])

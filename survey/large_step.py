@@ -153,7 +153,7 @@ def step(line):
     found.update(seconds=round(time.time() - start, 1), memory={k: v["memory"] for k, v in package.meter.of.items()}, volume_peak=package.meter.free - package.meter.least,
                  project=one.size_of(PROJECT), project_without_links=without_links(PROJECT), asked=package.asked)
     shutil.rmtree(package.work, ignore_errors=True)
-    state["packages"].append(found)
+    state["packages"] = [p for p in state["packages"] if p["id"] != name] + [found]
     state["claims"] = package.claims
     large.save(STATE, state)
     return {k: v for k, v in found.items() if k not in ("uses", "folder")}
@@ -170,6 +170,7 @@ def failed(line, part, why):
                                                        asked=[], seconds=0, resources={}, way_out=None, identity=identity))
         return dict(id=name, result="not measured", seconds=0, cause=why[:300])
     state = load()
+    state["packages"] = [p for p in state["packages"] if p["id"] != name]
     state["packages"].append(dict(id=name, state="does not install", cause=cause, version=None, ran=[], failed=[], moved=[], uses=[], outcome="not measured"))
     large.save(STATE, state)
     return dict(id=name, outcome="not measured", seconds=0, cause=cause)
@@ -238,7 +239,10 @@ if __name__ == "__main__":
     command, *arguments = sys.argv[1:]
     if command == "done":
         answer = load()
-        answer = dict(packages=[dict(id=p["id"]) for p in answer["packages"]], checked=answer["checked"], alone=[n for n in sorted(os.listdir(ALONE)) if os.path.exists(f"{ALONE}/{n}/record.json")])
+        # What a limit of the machine stopped has no result, thus the next start does it again.
+        def is_done(p):
+            return (p.get("cause") or {}).get("kind") != "machine"
+        answer = dict(packages=[dict(id=p["id"]) for p in answer["packages"] if is_done(p)], checked=answer["checked"], alone=[n for n in sorted(os.listdir(ALONE)) if (r := record_alone(n)) and is_done(r)])
     elif command in ("install", "uses", "step"):
         answer = {"install": install, "uses": run_uses, "step": step}[command](json.loads(arguments[0]))
     elif command == "failed":

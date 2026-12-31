@@ -272,6 +272,23 @@ class Pressure(unittest.TestCase):
                 self.assertTrue(run.package("alone-0", "alone", ["a", "--cran", "a", ""], ("install", "uses"), "a alone", run.turns.turn))
             self.assertEqual((calls[-1], calls.count("install"), run.faults), (last, 2, 0))
 
+    def test_the_limit_of_github_waits_with_no_worker_and_runs_the_package_again(self):
+        import causes
+        for part, first in (("alone", causes.GITHUB_LIMIT), ("large", dict(key=causes.GITHUB_LIMIT))):
+            answers, waited = [dict(id="a", cause=first), dict(id="a", cause=None)], []
+
+            class False_(large.Run):
+                def step(self, slot, command, *arguments):
+                    return answers.pop(0), None
+
+                def wait_for_github(self):
+                    waited.append(self.turns.active)
+            with tempfile.TemporaryDirectory() as folder:
+                run = False_(f"{folder}/status", folder, lambda: 40)
+                run.turns = large.Workers(1)
+                self.assertIsNone(run.package("alone-0", part, ["a", "--github", "a/a", ""], ("step",), "a", run.turns.turn)["cause"])
+            self.assertEqual(waited, [0])
+
     def test_a_marked_step_ends_its_process_and_has_no_answer(self):
         with tempfile.TemporaryDirectory() as folder:
             for name, text in (("docker", f'echo "$*" >>{folder}/calls'), ("bell-labs", "echo 'LARGE {}'; exec sleep 60")):
