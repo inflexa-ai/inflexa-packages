@@ -7,7 +7,7 @@ use rattler_conda_types::{MatchSpec, PackageName, RepoDataRecord};
 use crate::config::is_forbidden_tools_r_package;
 use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
-use crate::project::{RequestPlace, Section, parse_conda_specs};
+use crate::project::{RequestPlace, Section, conda_limits, parse_conda_specs};
 use crate::solve::ProjectSolver;
 use crate::solve::gives_way::in_pep440;
 use crate::solve::pypi::{depends_on_python, pypi_names};
@@ -38,14 +38,19 @@ fn with_request(section: &[MatchSpec], request: &Requirement) -> Option<Vec<Matc
         .then_some(requests)
 }
 
-fn gives_package(record: &RepoDataRecord, req: &pep508_rs::Requirement) -> bool {
-    pypi_names(record)
-        .iter()
-        .any(|name| name.as_ref() == req.name.as_ref())
+pub(crate) fn conda_request_hint(gives: &str, request: &str, environment: &str) -> String {
+    format!(
+        "{gives}: request `{request}` in `{}`, not from PyPI",
+        section(environment, Ecosystem::Conda)
+    )
 }
 
-/// A hint is never false, because `solve` ran it: each hint names a request and a section, and
-/// comes only from a solve with that request in that section. A trial that fails for any reason
+pub(crate) fn gives_package(record: &RepoDataRecord, pypi: &str) -> bool {
+    pypi_names(record).iter().any(|name| name.as_ref() == pypi)
+}
+
+/// `solve` ran each hint: it names a request and a section, and comes only from a solve with that request in
+/// that section. An install has more rules than a solve, and one of them can still stop it. A trial that fails for any reason
 /// gives no hint, and the conflict stays. A trial explains no move, no drop, and no conflict, because
 /// only its packages and its outcome count.
 impl ProjectSolver<'_> {
@@ -97,7 +102,8 @@ impl ProjectSolver<'_> {
                 }
             }
             (Ecosystem::Pypi, [request]) => {
-                self.conda_section_hint(env_name, pypi_req(request)?, conda, pypi)
+                let is_for_conda = conflict.absent_with_python.is_some();
+                self.conda_section_hint(env_name, pypi_req(request)?, conda, pypi, is_for_conda)
                     .await
             }
             (ecosystem, _) => {
@@ -213,18 +219,21 @@ impl ProjectSolver<'_> {
     }
 
     /// The hint for a PyPI request that conda can satisfy: with the package of the base that gives
-    /// it, else with the conda package of the same name.
+    /// it, else with the conda package of the same name. The caller tries the same name itself when the
+    /// request `is_for_conda`.
     async fn conda_section_hint(
         &self,
         env_name: &str,
         req: &pep508_rs::Requirement,
         conda: &[MatchSpec],
         pypi: &[pep508_rs::Requirement],
+        is_for_conda: bool,
     ) -> Option<String> {
         let provider = self.targets.iter().find_map(|target| {
             let (base, _) =
                 extract_env_records(self.base_lock, "default", target.data.subdir).ok()?;
-            base.into_iter().find(|record| gives_package(record, req))
+            base.into_iter()
+                .find(|record| gives_package(record, req.name.as_ref()))
         });
         let is_in_base = provider.is_some();
         let name = match provider {
@@ -232,12 +241,14 @@ impl ProjectSolver<'_> {
             None => PackageName::from_str(req.name.as_ref()).ok()?,
         };
         // Conda has no extras.
-        if !req.extras.is_empty() {
+        if !req.extras.is_empty() || is_for_conda && name.as_normalized() == req.name.as_ref() {
             return None;
         }
+        let of_pypi = Requirement::pypi(req);
         let request = Requirement {
             name: name.as_normalized().to_string(),
-            ..Requirement::pypi(req)
+            specifier: conda_limits(&of_pypi.specifier),
+            ..of_pypi
         };
         let with_spec = with_request(conda, &request)?;
         let without_req: Vec<_> = pypi.iter().filter(|other| *other != req).cloned().collect();
@@ -248,10 +259,9 @@ impl ProjectSolver<'_> {
             .await
             .ok()?;
         let is_given = solved.values().all(|packages| {
-            packages
-                .conda
-                .iter()
-                .any(|record| record.package_record.name == name && gives_package(record, req))
+            packages.conda.iter().any(|record| {
+                record.package_record.name == name && gives_package(record, req.name.as_ref())
+            })
         });
         // An equal name does not prove an equal project, thus the text does not say that it gives `req`.
         let gives = if is_in_base {
@@ -263,12 +273,6 @@ impl ProjectSolver<'_> {
         } else {
             format!("conda has a Python package `{}`", name.as_source())
         };
-        is_given.then(|| {
-            format!(
-                "{gives}: request `{}` in `{}`, not from PyPI",
-                request.text(),
-                section(env_name, Ecosystem::Conda)
-            )
-        })
+        is_given.then(|| conda_request_hint(&gives, &request.text(), env_name))
     }
 }

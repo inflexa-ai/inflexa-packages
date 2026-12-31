@@ -36,8 +36,9 @@ pub(crate) use crate::lockfile::strip_url_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::{ProjectManifest, RequestPlace};
-use crate::solve::conda::{CondaSolveInput, conda_root, holders, solve_conda};
-pub(crate) use crate::solve::conda::{build_gateway, map_gateway_error};
+use crate::solve::conda::{CondaSolveInput, holders, solve_conda};
+pub(crate) use crate::solve::conda::{build_gateway, conda_root, map_gateway_error};
+pub(crate) use crate::solve::hint::{conda_request_hint, gives_package};
 pub(crate) use crate::solve::host::{HostSolveInput, HostSolver, with_libraries};
 use crate::solve::openblas::check_openblas;
 use crate::solve::pypi::{
@@ -45,11 +46,11 @@ use crate::solve::pypi::{
 };
 pub(crate) use crate::solve::pypi::{build_target_environment, pypi_names, python_providers};
 use crate::solve::replaced::CondaChanges;
-pub(crate) use crate::solve::result::nullable;
 pub use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, Moved, Older, Requirement, RequirementSource, SolveConflict,
     SolveResult, SolveSummary, Solver, Suggestion,
 };
+pub(crate) use crate::solve::result::{nullable, section};
 /// Each search has at most three solves of its environment, which take 2 s each on the catalog, and a
 /// `project.toml` has no limit for its requests.
 pub const MAX_SEARCHES_FOR_NEWER: usize = 10;
@@ -76,6 +77,9 @@ pub struct SolveRequest {
     /// The most requests that get a search for a newer version. `0` when the caller does more than this
     /// solve, because a search proves its result only for one solve.
     pub searches_for_newer: usize,
+    /// The PyPI requests that the caller gives to conda when PyPI cannot give them. The conflict of one
+    /// of them says so, and it has no hint for the conda package of the same name.
+    pub for_conda: BTreeSet<RequestPlace>,
 }
 
 /// What earlier installs put into the project. Empty for a solve from the base alone.
@@ -175,6 +179,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         cache_dir,
         installed: &request.installed,
         solves_for_holders: Cell::new(request.solves_for_holders),
+        for_conda: &request.for_conda,
     };
     let default_solved = solver
         .env_or_hint(
@@ -262,6 +267,7 @@ struct ProjectSolver<'a> {
     installed: &'a InstalledProject,
     /// The solves that `holders` can still do.
     solves_for_holders: Cell<usize>,
+    for_conda: &'a BTreeSet<RequestPlace>,
 }
 
 impl ProjectSolver<'_> {
@@ -395,6 +401,7 @@ impl ProjectSolver<'_> {
                     cache_dir: self.cache_dir,
                     conda_changes: conda_changes.as_ref(),
                     may_drop,
+                    for_conda: self.for_conda,
                 })
                 .await?
             };
@@ -634,7 +641,7 @@ fn find_python_version(records: &[RepoDataRecord]) -> Option<String> {
         .map(|record| record.package_record.version.to_string())
 }
 
-fn python_minor(records: &[RepoDataRecord]) -> Option<(u64, u64)> {
+pub(crate) fn python_minor(records: &[RepoDataRecord]) -> Option<(u64, u64)> {
     let python = records
         .iter()
         .find(|record| record.package_record.name.as_normalized() == "python")?;

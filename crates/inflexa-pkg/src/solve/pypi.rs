@@ -57,6 +57,7 @@ use crate::lockfile::{
     DEFAULT_GLIBC_VERSION, DEFAULT_OSX_VERSION, build_uv_platform_tags, parse_major_minor_version,
     strip_url_credentials,
 };
+use crate::project::RequestPlace;
 use crate::retry::RetryRequests;
 use crate::solve::explain::{
     Explanation, Facts, MoveExplanation, Relaxed, RootItem, RootSolver, Settled, explain_conflict,
@@ -66,7 +67,7 @@ use crate::solve::gives_way::GivesWay;
 use crate::solve::replaced::CondaChanges;
 use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion,
-    Requirement as SolveRequirement,
+    Requirement as SolveRequirement, SolveConflict,
 };
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
@@ -98,6 +99,8 @@ pub struct PypiSolveInput<'a> {
     /// Whether the solve can drop a base package. When it cannot, a request that needs a drop is a
     /// conflict.
     pub may_drop: bool,
+    /// As in `SolveRequest`.
+    pub for_conda: &'a BTreeSet<RequestPlace>,
 }
 
 pub struct PypiSolveOutput {
@@ -272,7 +275,8 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         let conflict = explain_conflict(pypi_root(input), &facts, &[], items, &[], |item| {
             requirement(item, input.requested, &base_versions)
         });
-        gives_way.explain(conflict.await, input)
+        let err = gives_way.explain(conflict.await, input);
+        with_absence(err, input).await
     };
 
     // Tier 1: pin each base version, else prefer the base versions and report each move.
@@ -290,7 +294,10 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     };
 
     if !input.may_drop {
-        return Err(unexplained_conflict(pypi_root(input)));
+        let mut conflict = SolveConflict::new(pypi_root(input), Vec::new(), String::new());
+        let named = PypiRoot::named_in(&tier1_conflict);
+        conflict.named = named.iter().map(ToString::to_string).collect();
+        return Err(PkgError::Conflict(Box::new(conflict)));
     }
 
     // Check whether the requested packages alone are satisfiable. If not, report Tier 4 conflict.
@@ -352,6 +359,62 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         }),
         Err(_) => Err(conflict(&root_reqs).await),
     }
+}
+
+/// Each turn of `with_absence` is a complete solve, and it can take away only one package of the base.
+const MAX_TURNS_OF_ABSENCE: usize = 16;
+
+/// Say in a conflict of one request of `for_conda` that PyPI has no solution for it. The packages of the
+/// environment that exclude the request leave first, and the other ones stay: one of them can give a
+/// dependency that has no wheel.
+async fn with_absence(err: PkgError, input: &PypiSolveInput<'_>) -> PkgError {
+    let PkgError::Conflict(mut conflict) = err else {
+        return err;
+    };
+    let is_for_conda = |request: &SolveRequirement| {
+        input
+            .for_conda
+            .contains(&RequestPlace::pypi(input.environment, request.name.clone()))
+    };
+    let request = match &conflict.chain[..] {
+        [one] if is_for_conda(one) => {
+            let mut requested = input.requested.iter();
+            requested.find(|req| SolveRequirement::pypi(req) == *one)
+        }
+        _ => None,
+    };
+    let Some(request) = request else {
+        return PkgError::Conflict(conflict);
+    };
+    let mut conda = input.conda_records.to_vec();
+    let mut packages = input.base_packages.to_vec();
+    for _ in 0..MAX_TURNS_OF_ABSENCE {
+        let alone = PypiSolveInput {
+            conda_records: &conda,
+            base_packages: &packages,
+            previous_packages: &[],
+            requested: std::slice::from_ref(request),
+            conda_changes: None,
+            may_drop: false,
+            ..*input
+        };
+        let named = match Box::pin(solve_pypi(&alone)).await {
+            Ok(_) => return PkgError::Conflict(conflict),
+            Err(PkgError::Conflict(of_alone)) => of_alone.named,
+            Err(err) => return err,
+        };
+        let before = conda.len() + packages.len();
+        conda.retain(|record| {
+            let names = pypi_names(record);
+            !names.iter().any(|name| named.contains(name.as_ref()))
+        });
+        packages.retain(|package| !named.contains(package.name().as_ref()));
+        if conda.len() + packages.len() == before {
+            conflict.absent_with_python = Some(input.python_version.to_string());
+            break;
+        }
+    }
+    PkgError::Conflict(conflict)
 }
 
 /// The version of each package of a resolution.
@@ -1821,6 +1884,7 @@ mod tests {
             cache_dir: cache.path(),
             conda_changes: explains.then_some(&changes),
             may_drop: true,
+            for_conda: &BTreeSet::new(),
         })
         .await;
         server.abort();

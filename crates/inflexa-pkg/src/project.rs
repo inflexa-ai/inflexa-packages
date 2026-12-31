@@ -11,6 +11,7 @@ use crate::config::{is_forbidden_tools_r_package, parse_supported_platform};
 use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
 use crate::output::variant_name;
 use crate::repair::Repair;
+use crate::solve::{Ecosystem, section};
 
 pub const MAX_PROJECT_BYTES: usize = 1024 * 1024;
 
@@ -162,10 +163,41 @@ impl RequestPlace {
         }
     }
 
-    fn named_environment(&self) -> Option<&str> {
+    pub(crate) fn pypi(environment: &str, name: String) -> Self {
+        Self::new(environment, Section::Pypi, name)
+    }
+
+    /// The place of a conda request for the same name.
+    pub(crate) fn in_conda(self) -> Self {
+        Self {
+            section: Section::Conda,
+            ..self
+        }
+    }
+
+    pub(crate) fn named_environment(&self) -> Option<&str> {
         // `validate_env_name` permits no named environment with one of these names.
         Some(self.environment.as_str()).filter(|name| !["default", "tools"].contains(name))
     }
+}
+
+type Sections<'a> = (
+    &'a mut BTreeMap<String, String>,
+    &'a mut BTreeMap<String, RawPypiSpec>,
+    &'a mut BTreeMap<String, String>,
+);
+
+/// The version limits of a PyPI request in the form of conda, which has no `==1.0.*` and no `===`.
+pub(crate) fn conda_limits(limits: &str) -> String {
+    let limits = limits.split(',').map(|limit| {
+        let limit = limit.trim();
+        match limit.strip_prefix("===") {
+            Some(version) => format!("=={}", version.trim()),
+            None if limit.ends_with(".*") => limit.trim_start_matches("==").trim().to_string(),
+            None => limit.to_string(),
+        }
+    });
+    limits.collect::<Vec<_>>().join(",")
 }
 
 /// The text of a `project.toml` that an install changes.
@@ -192,10 +224,14 @@ impl ProjectFile {
         spec: &str,
     ) -> Result<RequestPlace> {
         let (name, version) = split_conda_request("--conda", spec)?;
-        let section = match environment {
-            Some(name) => &mut self.environment(name).dependencies,
-            None => &mut self.0.dependencies,
+        let (section, from_pypi) = match environment {
+            Some(name) => {
+                let of = self.environment(name);
+                (&mut of.dependencies, &mut of.from_pypi)
+            }
+            None => (&mut self.0.dependencies, &mut self.0.from_pypi),
         };
+        from_pypi.remove(&name);
         section.insert(name.clone(), version);
         let environment = environment.unwrap_or("default");
         Ok(RequestPlace::new(environment, Section::Conda, name))
@@ -208,17 +244,21 @@ impl ProjectFile {
     }
 
     pub(crate) fn request_r(&mut self, conda_name: &str, version: &str) -> RequestPlace {
-        self.0
+        let project = &mut self.0;
+        project.from_pypi.remove(conda_name);
+        project
             .dependencies
             .insert(conda_name.to_string(), version.to_string());
         RequestPlace::new("default", Section::Conda, conda_name.to_string())
     }
 
+    /// The place of the request, and whether it replaces the conda request that an earlier install made for
+    /// a request from PyPI.
     pub(crate) fn request_pypi(
         &mut self,
         environment: Option<&str>,
         spec: &str,
-    ) -> Result<RequestPlace> {
+    ) -> Result<(RequestPlace, bool)> {
         let refused = |detail: &str| PkgError::Usage(format!("`--pypi` {spec:?}: {detail}"));
         let requirement = pep508_rs::Requirement::<url::Url>::from_str(spec)
             .map_err(|err| refused(&err.to_string()))?;
@@ -239,14 +279,80 @@ impl ProjectFile {
                 extras,
             })
         };
-        let section = match environment {
-            Some(name) => &mut self.environment(name).pypi_dependencies,
-            None => &mut self.0.pypi_dependencies,
-        };
+        if let Some(name) = environment {
+            self.environment(name);
+        }
         let name = requirement.name.to_string();
-        section.insert(name.clone(), value);
-        let environment = environment.unwrap_or("default");
-        Ok(RequestPlace::new(environment, Section::Pypi, name))
+        // The environment is there now.
+        let (conda, pypi, from_pypi) = self.sections(environment).expect("the environment");
+        let is_from_conda = from_pypi.remove(&name).is_some();
+        if is_from_conda {
+            conda.remove(&name);
+        }
+        pypi.insert(name.clone(), value);
+        let place = RequestPlace::pypi(environment.unwrap_or("default"), name);
+        Ok((place, is_from_conda))
+    }
+
+    /// Replace a PyPI request of this project by a conda request with the same limit, or say why the two
+    /// cannot be the same.
+    pub(crate) fn request_from_conda(
+        &mut self,
+        place: &RequestPlace,
+    ) -> std::result::Result<RequestPlace, String> {
+        let sections = self.sections(place.named_environment());
+        // The caller has the place from the requests of this project.
+        let (conda, pypi, from_pypi) = sections.expect("the environment");
+        let name = &place.name;
+        let RawPypiSpec::Version(version) = &pypi[name] else {
+            return Err("a request with extras is not possible there".to_string());
+        };
+        if conda.contains_key(name) {
+            let section = section(&place.environment, Ecosystem::Conda);
+            return Err(format!("`{section}` has a request for `{name}`"));
+        }
+        let request = BTreeMap::from([(name.clone(), conda_limits(version))]);
+        parse_conda_specs(&request, "dependencies", false)
+            .map_err(|_| format!("conda has no form for the limit `{version}`"))?;
+        from_pypi.insert(name.clone(), version.clone());
+        conda.extend(request);
+        pypi.remove(name);
+        Ok(place.clone().in_conda())
+    }
+
+    /// The place of each conda request that an install made for a PyPI request, and the version limit of
+    /// that request.
+    pub(crate) fn requests_from_pypi(&self) -> impl Iterator<Item = (RequestPlace, &str)> {
+        let project = &self.0;
+        let named = project.envs.iter();
+        let named = named.map(|(name, env)| (name.as_str(), &env.from_pypi));
+        let environments = std::iter::once(("default", &project.from_pypi)).chain(named);
+        environments.flat_map(|(environment, of)| {
+            of.iter().map(move |(name, limit)| {
+                let place = RequestPlace::new(environment, Section::Conda, name.clone());
+                (place, limit.as_str())
+            })
+        })
+    }
+
+    /// The conda requests, the PyPI requests, and `from_pypi` of an environment.
+    fn sections(&mut self, environment: Option<&str>) -> Option<Sections<'_>> {
+        let project = &mut self.0;
+        Some(match environment {
+            Some(name) => {
+                let of = project.envs.get_mut(name)?;
+                (
+                    &mut of.dependencies,
+                    &mut of.pypi_dependencies,
+                    &mut of.from_pypi,
+                )
+            }
+            None => (
+                &mut project.dependencies,
+                &mut project.pypi_dependencies,
+                &mut project.from_pypi,
+            ),
+        })
     }
 
     pub(crate) fn repairs(&self) -> &BTreeSet<Repair> {
@@ -327,24 +433,17 @@ impl ProjectFile {
         let places = names.iter().map(|name| find(&requests, environment, name));
         let places = places.collect::<Result<BTreeSet<_>>>()?;
         for place in &places {
-            let RequestPlace {
-                environment,
-                section,
-                name,
-            } = place;
-            let project = &mut self.0;
-            let (conda, pypi) = match place.named_environment() {
-                Some(_) => {
-                    // `requests` found the place in this project.
-                    let env = project.envs.get_mut(environment).expect("the environment");
-                    (&mut env.dependencies, &mut env.pypi_dependencies)
-                }
-                None => (&mut project.dependencies, &mut project.pypi_dependencies),
-            };
+            let RequestPlace { section, name, .. } = place;
+            let sections = self.sections(place.named_environment());
+            // `requests` found the place in this project.
+            let (conda, pypi, from_pypi) = sections.expect("the environment");
             match section {
-                Section::Conda => drop(conda.remove(name)),
+                Section::Conda => {
+                    conda.remove(name);
+                    from_pypi.remove(name);
+                }
                 Section::Pypi => drop(pypi.remove(name)),
-                Section::Tool => drop(project.tools.dependencies.remove(name)),
+                Section::Tool => drop(self.0.tools.dependencies.remove(name)),
             }
         }
         Ok(places)
@@ -591,6 +690,14 @@ struct RawProjectManifest {
     /// Only an install uses them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     repairs: BTreeSet<Repair>,
+    /// The names in `dependencies` that an install put there for a PyPI request, with the version limit of
+    /// that request. Only an install uses them.
+    #[serde(
+        default,
+        rename = "from-pypi",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    from_pypi: BTreeMap<String, String>,
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
     #[serde(default, rename = "pypi-dependencies")]
@@ -611,6 +718,13 @@ struct RawToolsSection {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNamedEnv {
+    /// As in the project.
+    #[serde(
+        default,
+        rename = "from-pypi",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    from_pypi: BTreeMap<String, String>,
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
     #[serde(default, rename = "pypi-dependencies")]
@@ -631,4 +745,44 @@ struct RawDetailedPypiSpec {
     version: Option<String>,
     #[serde(default)]
     extras: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_for_an_r_package_ends_the_one_from_pypi() {
+        let mut project = ProjectFile::default();
+        let (place, _) = project.request_pypi(None, "r-demo").expect("the request");
+        project
+            .request_from_conda(&place)
+            .expect("the conda request");
+        project.request_r("r-demo", "==1.0");
+        assert_eq!(project.requests_from_pypi().count(), 0);
+    }
+
+    #[test]
+    fn a_pypi_request_has_a_form_of_conda() {
+        for (limits, conda) in [
+            ("", "demo"),
+            ("==1.0.*", "demo 1.0.*"),
+            ("===1.0", "demo ==1.0"),
+            ("!=1.0.*, <3", "demo !=1.0.*,<3"),
+            ("~=1.2", "demo ~=1.2"),
+        ] {
+            let mut project = ProjectFile::default();
+            let (place, _) = project
+                .request_pypi(None, &format!("demo{limits}"))
+                .expect("the request");
+            let place = project.request_from_conda(&place).expect(limits);
+            let limit = project
+                .requests_from_pypi()
+                .map(|(_, limit)| limit.to_string());
+            let limit: Vec<String> = limit.collect();
+            assert_eq!(limit, [if limits.is_empty() { "*" } else { limits }]);
+            assert_eq!(project.requests(), [(place, conda.to_string())]);
+            project.manifest().expect("a valid project");
+        }
+    }
 }

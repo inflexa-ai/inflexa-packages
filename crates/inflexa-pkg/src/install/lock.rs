@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::channels::{Installed, built_packages, is_own, read_environments, versions_of};
 use super::data;
+use super::from_conda::{archives_from_pypi, has_python};
 use super::licenses::{
     Checked, LeftOut, LicenseCheck, NamedPackage, checked_dir, named, warnings_of,
 };
@@ -29,7 +30,7 @@ use crate::output::Report;
 use crate::project::ProjectFile;
 use crate::rendered::{RENDERED_RECIPE, ResolvedRecord, parse_rendered};
 use crate::repair::Repair;
-use crate::solve::{Dropped, Ecosystem, InstalledEnv, Moved, solve_project};
+use crate::solve::{Dropped, Ecosystem, InstalledEnv, Moved, python_minor, solve_project};
 
 #[derive(Debug, Clone)]
 pub struct LockRequest {
@@ -143,6 +144,12 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         None => BTreeSet::new(),
     };
     refuse_absent_data(project.repairs().difference(&stored), &archives, &records)?;
+    refuse_other_project(
+        &plan,
+        &project,
+        &read_environments(&generation, plan.platform)?,
+        &solved.dropped,
+    )?;
     let names: BTreeSet<&str> = records
         .iter()
         .map(|record| record.package_record.name.as_normalized())
@@ -235,6 +242,48 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         open_not_stated: plan.open_not_stated,
         left_out: plan.left_out,
     })
+}
+
+/// `plan` proved one archive of each package of `from-pypi`, and it found that a new one moves no Python and
+/// drops no package. A channel can change before this step.
+fn refuse_other_project(
+    plan: &Plan,
+    project: &ProjectFile,
+    environments: &[InstalledEnv],
+    dropped: &[Dropped],
+) -> Result<()> {
+    for of in &plan.from_conda {
+        let mut environments = environments.iter();
+        let environment = environments.find(|env| env.environment == of.environment);
+        if !environment.is_some_and(|env| has_python(env, &of.python)) {
+            return Err(PkgError::Install(format!(
+                "`{}` of conda gives `--pypi {}`, because PyPI has no solution for Python {}, and the new lock has {}",
+                of.name,
+                of.request,
+                of.python,
+                match environment.and_then(|env| python_minor(&env.conda)) {
+                    Some((major, minor)) => format!("Python {major}.{minor}"),
+                    None => "no Python".to_string(),
+                }
+            )));
+        }
+        let mut new = dropped.iter().map(Dropped::key);
+        let new = new.find(|key| key.0 == of.environment && !plan.dropped.contains(key));
+        if let Some((_, _, name)) = new {
+            return Err(PkgError::Install(format!(
+                "`{}` of conda gives `--pypi {}`, and the new lock drops a package of the base, `{name}`, which `plan` kept. If a channel changed, a new run of the install decides again",
+                of.name, of.request
+            )));
+        }
+    }
+    let archives = archives_from_pypi(project, environments);
+    if let Some(of) = plan.archives.difference(&archives).next() {
+        return Err(PkgError::Install(format!(
+            "`plan` proved that `{}` of conda with the SHA-256 {} is the project of its PyPI request, and the new lock has another archive or another Python in `{}`. If a channel changed, a new run of the install takes the new archive",
+            of.name, of.sha256, of.environment
+        )));
+    }
+    Ok(())
 }
 
 /// The solver knows a name and a version, and not the source of a request. Thus this step, and not
@@ -547,6 +596,9 @@ mod tests {
                 }],
                 removed: BTreeSet::new(),
                 older: Vec::new(),
+                from_conda: Vec::new(),
+                archives: BTreeSet::new(),
+                dropped: BTreeSet::new(),
                 open_not_stated: Vec::new(),
                 left_out: Vec::new(),
             };

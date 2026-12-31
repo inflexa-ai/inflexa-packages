@@ -22,6 +22,8 @@ const MAX_PEP658_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LICENSE_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LICENSE_FILES: usize = 64;
 const MAX_PYPI_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// The answer has each file of each version.
+const MAX_PYPI_PROJECT_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const DEFAULT_PYPI_ORIGIN: &str = "https://pypi.org";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -655,26 +657,92 @@ async fn fetch_bounded_opt_404(
     url: &Url,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
-    let network = |detail| PkgError::Network {
+    let answer = fetch_bounded(client, url, max_bytes).await?;
+    answer.map_err(|detail| PkgError::Network {
         target: redact_url_for_error(url),
         detail,
-    };
+    })
+}
+
+/// The body of the answer, `None` for 404, or why the answer is of no use. No answer is an error.
+async fn fetch_bounded(
+    client: &reqwest::Client,
+    url: &Url,
+    max_bytes: usize,
+) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
     let mut retry = Retry::default();
     loop {
         match try_fetch_bounded(client, url, max_bytes).await {
-            Ok(body) => return Ok(body),
-            Err(Failure::Final(detail)) => return Err(network(detail)),
+            Ok(body) => return Ok(Ok(body)),
+            Err(Failure::Final(detail)) => return Ok(Err(detail)),
+            Err(Failure::NoAnswer(detail)) => {
+                return Err(PkgError::Network {
+                    target: redact_url_for_error(url),
+                    detail,
+                });
+            }
             Err(Failure::Transient(transient)) => {
                 let waited = retry.wait(*transient).await;
-                waited.map_err(|gave_up| network(gave_up.to_string()))?;
+                waited.map_err(|gave_up| PkgError::Network {
+                    target: redact_url_for_error(url),
+                    detail: gave_up.to_string(),
+                })?;
             }
         }
     }
 }
 
+/// What an index says about a project (`/pypi/<name>/json`).
+#[derive(Deserialize)]
+pub(crate) struct PypiProject {
+    pub(crate) info: PypiProjectInfo,
+    /// The files of each version.
+    pub(crate) releases: BTreeMap<String, Vec<PypiProjectFile>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PypiProjectInfo {
+    pub(crate) name: String,
+    /// The newest version.
+    pub(crate) version: String,
+    pub(crate) home_page: Option<String>,
+    pub(crate) project_urls: Option<BTreeMap<String, Option<String>>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PypiProjectFile {
+    pub(crate) digests: PypiDigests,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PypiDigests {
+    pub(crate) sha256: String,
+}
+
+/// The facts, or why the index gives none. Only an index that does not answer is an error.
+pub(crate) async fn fetch_pypi_project(
+    client: &reqwest::Client,
+    index: &Url,
+    name: &str,
+) -> Result<std::result::Result<PypiProject, String>> {
+    let url = index_origin_from_url(index)
+        .and_then(|origin| Url::parse(&format!("{origin}/pypi/{name}/json")).ok());
+    let Some(url) = url else {
+        return Ok(Err("its address has no origin".to_string()));
+    };
+    let answer = fetch_bounded(client, &url, MAX_PYPI_PROJECT_BYTES).await?;
+    Ok(answer.and_then(|body| {
+        let body = body.ok_or_else(|| "HTTP status 404".to_string())?;
+        // The text of the error can quote the answer.
+        serde_json::from_slice(&body).map_err(|_| "its answer has another form".to_string())
+    }))
+}
+
 enum Failure {
     Transient(Box<Transient>),
+    /// The answer is of no use.
     Final(String),
+    NoAnswer(String),
 }
 
 async fn try_fetch_bounded(
@@ -684,7 +752,7 @@ async fn try_fetch_bounded(
 ) -> std::result::Result<Option<Vec<u8>>, Failure> {
     let failed = |err: reqwest::Error| match Transient::of_error(&err) {
         Some(transient) => Failure::Transient(Box::new(transient)),
-        None => Failure::Final(format_error_chain(&err.without_url())),
+        None => Failure::NoAnswer(format_error_chain(&err.without_url())),
     };
     let too_large = || {
         Failure::Final(format!(
@@ -699,6 +767,9 @@ async fn try_fetch_bounded(
     if !status.is_success() {
         return Err(match Transient::of_response(&response) {
             Some(transient) => Failure::Transient(Box::new(transient)),
+            None if status.is_server_error() => {
+                Failure::NoAnswer(format!("unexpected HTTP status {status}"))
+            }
             None => Failure::Final(format!("unexpected HTTP status {status}")),
         });
     }

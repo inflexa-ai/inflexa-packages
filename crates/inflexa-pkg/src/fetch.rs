@@ -295,7 +295,8 @@ pub(crate) async fn fetch_archive(
     local_dirs: &[PathBuf],
     dir: &Path,
 ) -> Result<u64> {
-    for local in local_dirs {
+    // An earlier step of an install can have it at its place.
+    for local in std::iter::once(dir).chain(local_dirs.iter().map(PathBuf::as_path)) {
         let path = local.join(&archive.file_name);
         if let Some(size) = link_verified(&path, &archive.sha256, &dir.join(&archive.file_name))? {
             return Ok(size);
@@ -357,7 +358,6 @@ fn link_verified(from: &Path, expected: &Sha256Hash, dest: &Path) -> Result<Opti
     if compute_file_digest::<Sha256>(from).map_err(io_error)? != *expected {
         return Ok(None);
     }
-    // An earlier step of an install can have it at its place, and a copy of a file to itself empties it.
     if from != dest {
         link_or_copy(from, dest)?;
     }
@@ -368,15 +368,16 @@ fn link_verified(from: &Path, expected: &Sha256Hash, dest: &Path) -> Result<Opti
 /// project can then have one file, thus no step may change the content, the mode, or the time of a
 /// file in `custom-pkgs/`.
 pub(crate) fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
-    if fs::hard_link(from, to).is_ok() {
-        return Ok(());
-    }
-    fs::copy(from, to)
-        .map(|_| ())
-        .map_err(|source| PkgError::Io {
-            path: to.display().to_string(),
-            source,
-        })
+    let linked = match fs::hard_link(from, to) {
+        // `to` can be a link to `from`, and a copy of a file to itself empties it.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => fs::copy(from, to).map(|_| ()),
+        linked => linked,
+    };
+    linked.map_err(|source| PkgError::Io {
+        path: to.display().to_string(),
+        source,
+    })
 }
 
 /// The file name of the archive of a PyPI package, as `fetch` writes it.
@@ -525,5 +526,25 @@ fn archive_file_name(package: &str, url: &Url) -> Result<String> {
         Ok(name.into_owned())
     } else {
         Err(refused())
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test code")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_to_a_place_that_exists_keeps_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::write(&from, "archive").expect("write file");
+        link_or_copy(&from, &to).expect("the first link");
+        let err = link_or_copy(&from, &to).expect_err("the place exists");
+        let PkgError::Io { source, .. } = err else {
+            panic!("{err}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&from).expect("read file"), "archive");
     }
 }
