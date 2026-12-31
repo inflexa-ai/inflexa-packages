@@ -1,0 +1,44 @@
+name: Temporary base of the survey for OrbStack
+# Deleted after the measurement. The kernel of OrbStack does not mount a SquashFS with zstd.
+on:
+  push:
+    branches: [tmp/survey-1000]
+    paths: [".github/workflows/tmp-survey-gzip-base.yml"]
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q squashfs-tools >/dev/null
+          python3 -I survey/get_artifact.py 53000436291 base-catalog-arm64 "${RUNNER_TEMP}/base.zip"
+          mkdir "${RUNNER_TEMP}/base" "${RUNNER_TEMP}/out"
+          unzip -q "${RUNNER_TEMP}/base.zip" -d "${RUNNER_TEMP}/base"
+          rm "${RUNNER_TEMP}/base.zip"
+          cd "${RUNNER_TEMP}/base"
+          ls -la; sha256sum *.sqfs
+          name="$(echo *.sqfs)"
+          time unsquashfs -pf - "${name}" | mksquashfs - "${RUNNER_TEMP}/out/${name%.sqfs}.gzip.sqfs" -pf - -comp gzip -mkfs-time 0 -no-progress | tail -20
+          ls -la "${RUNNER_TEMP}/out"; sha256sum "${RUNNER_TEMP}/out/"*
+          # The files of the two images must be the same.
+          sudo mkdir /mnt/a /mnt/b
+          sudo mount -t squashfs -o loop,ro "${name}" /mnt/a
+          sudo mount -t squashfs -o loop,ro "${RUNNER_TEMP}/out/"*.sqfs /mnt/b
+          list() { (cd "$1" && sudo find . -printf '%P\t%y\t%m\t%U:%G\t%s\t%T@\t%n\t%l\n' | awk -F'\t' -v OFS='\t' '$2=="d"{$5="";$7=""}1' | LC_ALL=C sort); }
+          diff <(list /mnt/a) <(list /mnt/b) | head -20
+          cmp <(list /mnt/a) <(list /mnt/b)
+          cmp <(cd /mnt/a && sudo cat base.lock manifest.json) <(cd /mnt/b && sudo cat base.lock manifest.json)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-gzip-arm64
+          path: ${{ runner.temp }}/out
+          compression-level: 0
+          retention-days: 14

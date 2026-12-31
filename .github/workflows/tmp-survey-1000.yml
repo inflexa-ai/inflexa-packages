@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  SURVEY_SLOTS: "1"
+  SURVEY_SLOTS: "4"
   BASE_RUN: "53000436291"
   PRODUCT: a8f74c3525f7624ea1817aef94f07d5fa21da8b3
 jobs:
@@ -26,7 +26,7 @@ jobs:
     name: ${{ matrix.job.arch }} ${{ matrix.job.shard }}
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 13
       matrix:
         job: ${{ fromJSON(needs.plan.outputs.jobs) }}
     runs-on: ${{ matrix.job.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
