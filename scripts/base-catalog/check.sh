@@ -14,9 +14,10 @@
 # programs. Thus `check.sh` stops at its start when one of its tools resolves
 # inside /opt/env on the host, and each container of the check has the PATH of
 # the stage. `load-check` runs in the `runtime` image on purpose: that image is
-# the trust root. Two checks are exceptions, and the program must print its
-# result: only the Python of the prefix can load an entry of the warm caches,
-# and only it knows if a source compiles for it.
+# the trust root. A check that runs a program of the prefix is an exception, and
+# the program must print its result: only the Python of the prefix can load an
+# entry of the warm caches, only it knows if a source compiles for it, only the
+# R of the prefix knows which Python it finds, and only they show that `rpy2` ends.
 #
 # The host touches no path of the image: no read, no write, no bind mount of
 # a path of the image without the lstat of its source before it, no blocking
@@ -564,6 +565,48 @@ check_warm_cache() {
   fi
 }
 
+# The small image of the tests has no R, thus the lockfile decides if this check runs.
+check_python_of_r() {
+  local name="an R package uses the Python of /opt/env offline" out rc=0
+  if ! grep -q '/r-reticulate-' "${lock_dir}/${lock_name}"; then
+    echo "skipped: ${name}: the lockfile has no r-reticulate"
+    return
+  fi
+  out="$(docker run --rm --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
+    --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
+    "${runtime}" /opt/env/bin/Rscript --vanilla -e '
+      numpy <- reticulate::import("numpy")
+      stopifnot(numpy$sum(c(1, 2)) == 3)
+      cat("python of R:", reticulate::import("sys")$prefix, reticulate::py_config()$python, "\n")
+    ' 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -q '^python of R: /opt/env /usr/local/python/bin/python *$' <<<"${out}"; then
+    pass "${name}"
+  else
+    fail "${name}" "R exited ${rc}: $(tail -n 5 <<<"${out}" | tr '\n' ' ')"
+  fi
+}
+
+# `rpy2` finds the home of R through the PATH, and the PATH of the stage has no R.
+check_end_of_rpy2() {
+  local name="a Python process that runs R through rpy2 ends" out rc=0
+  if ! grep -q '/r-reticulate-' "${lock_dir}/${lock_name}" || ! grep -q '/rpy2-rinterface-' "${lock_dir}/${lock_name}"; then
+    echo "skipped: ${name}: the lockfile has no r-reticulate or no rpy2-rinterface"
+    return
+  fi
+  out="$(docker run --rm --env "PATH=${stage_path}" --env R_HOME=/opt/env/lib/R --network none --cap-drop ALL \
+    --security-opt no-new-privileges --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
+    "${runtime}" timeout -k 5 120 /opt/env/bin/python -c '
+import rpy2.robjects
+rpy2.robjects.r("reticulate::py_module_available(\"numpy\")")
+print("rpy2 has its result", flush=True)
+    ' 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -q '^rpy2 has its result$' <<<"${out}"; then
+    pass "${name}"
+  else
+    fail "${name}" "Python exited ${rc}: $(tail -n 5 <<<"${out}" | tr '\n' ' ')"
+  fi
+}
+
 check_checksum
 [[ "${#failures[@]}" -eq 0 ]] || stop
 
@@ -599,6 +642,8 @@ check_pyc_times
 check_pyc_files
 check_load_check
 check_warm_cache
+check_python_of_r
+check_end_of_rpy2
 
 [[ "${#failures[@]}" -eq 0 ]] || stop
 echo "all base catalog checks passed (${image_name})"

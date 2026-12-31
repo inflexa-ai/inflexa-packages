@@ -48,13 +48,18 @@ RUN set -eux; \
     groupadd --gid 1000 sandbox; \
     useradd --uid 1000 --gid 1000 --home-dir /home/sandbox --no-create-home --shell /bin/bash sandbox; \
     install -d -m 1777 -o 1000 -g 1000 /home/sandbox; \
-    install -d -m 0755 /opt/env /opt/tools /usr/local/share/inflexa /usr/local/share/licenses
+    install -d -m 0755 /opt/env /opt/tools /usr/local/share/inflexa /usr/local/share/licenses /usr/local/python/bin; \
+    ln -s /opt/env/bin/python /usr/local/python/bin/python
 COPY --from=fetch --chmod=0755 /fetch/inflexa-pkg /usr/local/bin/inflexa-pkg
-COPY --chmod=0644 check-exceptions.toml images/SOURCES.txt /usr/local/share/inflexa/
+COPY --chmod=0644 check-exceptions.toml images/SOURCES.txt images/Rprofile.site /usr/local/share/inflexa/
+# `reticulate` needs a `conda` program for a Python with `conda-meta/` in the folder above its `bin/`. The
+# link is outside of /opt/env, thus R takes our Python as a plain one.
 ENV PATH=/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/bin \
     R_LIBS_SITE=/opt/env/lib/R/library \
     HOME=/home/sandbox \
     RGL_USE_NULL=TRUE \
+    RETICULATE_PYTHON_FALLBACK=/usr/local/python/bin/python \
+    R_PROFILE=/usr/local/share/inflexa/Rprofile.site \
     NUMBA_CPU_NAME=generic \
     NUMBA_THREADING_LAYER_PRIORITY="omp tbb workqueue"
 WORKDIR /home/sandbox
