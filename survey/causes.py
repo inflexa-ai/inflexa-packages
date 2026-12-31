@@ -292,6 +292,9 @@ def program_cause(out, tested, version_of):
     out = ANSI.sub("", out)
     if found := re.search(r"error while loading shared libraries: ([\w.+-]+)", out):
         return cause("absent-library", found[1], found[0])
+    # A script of a conda package names its files as `$CONDA_PREFIX/...`, and the variable is empty.
+    if found := re.search(r"(?:can't open file|cannot open|cannot access) '?/(?:bin|share|libexec)/\S+", out):
+        return cause("no-conda-prefix", None, found[0])
     if found := re.search(r"Can't locate (\S+?)\.pm in @INC", out):
         return cause("absent-perl-module", found[1].replace("/", "::"), found[0])
     if found := re.search(r"failed to run command .+?: No such file or directory\ninterpreter: #! ?(.+)", out):
@@ -301,7 +304,11 @@ def program_cause(out, tested, version_of):
     if found := re.search(r"UnsupportedClassVersionError.*|Unable to locate a Java Runtime.*|UnsatisfiedLinkError.*", out):
         return cause("java", None, found[0])
     if "Traceback (most recent call last)" in out and (facts := py_facts_of_text(out)):
-        return py_cause(facts, tested, version_of)
+        found = py_cause(facts, tested, version_of)
+        # Without a library of the tools environment in the traceback, `/usr/bin/env python3` found the Python of `default`.
+        if found and found["kind"] == "absent-package" and '"/opt/tools/bin/' in out and "/opt/tools/lib/python" not in out:
+            return cause("other-python", None, f"a script of the tools environment runs with the Python of `default`: {found['sentence']}")
+        return found
     if "Execution halted" in out and (facts := r_facts_of_text(out)):
         return r_cause(facts, tested, version_of)
     if NETWORK.search(out):
@@ -487,7 +494,7 @@ def of_install(run, tested, version_of=lambda name: None):
             facts = r_facts_of_text(detail) or dict(message=detail)
             found = r_cause(facts, package, version_of)
         elif first["category"] == "python":
-            facts = py_facts_of_text(detail) or dict(type="Error", message=detail, frames=[])
+            facts = py_facts_of_text(detail) or dict(type="Error", message="\n".join(detail.strip().splitlines()[-3:]), frames=[])
             found = py_cause(facts, package.split(".")[0], version_of)
         else:
             found = program_cause(detail, package, version_of)

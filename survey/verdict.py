@@ -51,6 +51,8 @@ def fault_of(done, cause, about, public, version, version_of):
         return "needs one more package", f"no metadata of the package names `{cause['object']}`"
     if cause["kind"] == "no-python-in-r":
         return "ours", "the base has Python, and the image does not show it to R"
+    if cause["kind"] in ("no-conda-prefix", "other-python"):
+        return "ours", "the session does not give a tool its own environment"
     if cause["kind"] == "own-example":
         return "theirs", "the example does not fit the function of its own package"
     if network and network["ok"]:

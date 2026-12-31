@@ -76,6 +76,20 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         found = self.use("python", facts=dict(type="AttributeError", message="'Tensor' object has no attribute 'x'", name="x", object_type="torch.Tensor", object_top="torch", frames=[]))
         self.assertEqual(found["kind"], "refused")
 
+    def test_a_script_of_a_tool_that_misses_the_environment_of_the_tool(self):
+        def program(out):
+            return causes.of_use(dict(language="program", rc=1, out=out), "orthofinder")["key"]
+        self.assertEqual(program("python: can't open file '/bin/tools/primary_transcript.py': [Errno 2] No such file or directory"), "no-conda-prefix")
+        trace = "Traceback (most recent call last):\n  File \"{}\", line 9, in <module>\n    from ete4 import Tree\nModuleNotFoundError: No module named 'ete4'"
+        self.assertEqual(program(trace.format("/opt/tools/bin/orthofinder")), "other-python")
+        self.assertEqual(program(trace.format("/opt/env/bin/x")), "absent-package: ete4")
+        self.assertEqual(program(trace.format("/opt/tools/bin/orthofinder") + "\nran /opt/tools/lib/python3.13/x.py"), "absent-package: ete4")
+
+    def test_a_long_detail_of_the_check_has_its_error_at_the_end(self):
+        detail = "in the environment `default`: exited with status 1: " + "\n      | /opt/env/a.py:1: SyntaxWarning: invalid escape sequence" * 60 + "\n      | cptac error: Unable to initialize cptac without index file. Please run the package at least once with an internet connection. (<string>, line 5)"
+        result = dict(outcome="failed", failures=[dict(category="python", target="cptac", detail=detail)])
+        self.assertEqual(causes.of_install(dict(rc=1, step="check", result=result), "cptac")["key"], "network")
+
     def test_the_limit_of_the_github_api_is_no_fault_of_a_package(self):
         text = "network error for inflexa-r-recipes: network error for linxihui/NNLM: unexpected HTTP status 403 Forbidden from the GitHub API: its rate limit is a possible cause, and a token in `GITHUB_TOKEN` gives a higher one"
         found = causes.of_install(dict(rc=4, step="plan", result=dict(outcome="error", error={"class": "network", "message": text})), "swne")
