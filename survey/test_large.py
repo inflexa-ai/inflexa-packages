@@ -75,6 +75,19 @@ class Rules(unittest.TestCase):
         self.assertEqual([n for n in range(1, 121) if large.is_check(n, 120)], [50, 100, 120])
 
 
+class Order(unittest.TestCase):
+    def test_the_github_packages_are_spread_and_the_pilot_stays_first(self):
+        import spread
+        rows = [[f"g{i}" if i % 3 == 0 and i < 60 else f"p{i}", "--github" if i % 3 == 0 and i < 60 else "--cran"] for i in range(200)]
+        new = spread.spread(rows, 10)
+        self.assertEqual(new[:10], rows[:10])
+        self.assertEqual(sorted(new), sorted(rows))
+        for flag in (True, False):
+            self.assertEqual([r for r in new if (r[1] == "--github") == flag], [r for r in rows if (r[1] == "--github") == flag])
+        at = [i for i, row in enumerate(new) if row[1] == "--github" and i >= 10]
+        self.assertLessEqual({b - a for a, b in zip(at, at[1:])}, {11, 12, 13})
+
+
 class State(unittest.TestCase):
     def test_a_write_that_stops_leaves_the_old_state(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -288,6 +301,20 @@ class Pressure(unittest.TestCase):
                 run.turns = large.Workers(1)
                 self.assertIsNone(run.package("alone-0", part, ["a", "--github", "a/a", ""], ("step",), "a", run.turns.turn)["cause"])
             self.assertEqual(waited, [0])
+
+    def test_the_token_goes_by_its_name_and_only_a_fine_grained_one_is_good(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(f"{folder}/bell-labs", "w") as handle:
+                handle.write('#!/bin/bash\necho "ARGUMENTS $*"\necho "LARGE {}"\n')
+            os.chmod(f"{folder}/bell-labs", 0o755)
+            env = os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}", PYTHONPATH=HERE, GITHUB_TOKEN="github_pat_secret")
+            sp.run([sys.executable, "-c", "import large; large.Run('status', '.', lambda: 40).step('large', 'done')"], check=True, cwd=folder, env=env)
+            with open(f"{folder}/large.log") as handle:
+                text = handle.read()
+        self.assertIn(" -e GITHUB_TOKEN ", text)
+        self.assertNotIn("secret", text)
+        for token, good in ((None, True), ("", True), ("github_pat_x", True), ("gho_x", False), ("ghp_x", False)):
+            self.assertEqual(large.is_good_token(token), good)
 
     def test_a_marked_step_ends_its_process_and_has_no_answer(self):
         with tempfile.TemporaryDirectory() as folder:

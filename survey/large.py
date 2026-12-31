@@ -166,9 +166,16 @@ def swapouts_gb():
     return int(re.search(r"Swapouts: +(\d+)", text)[1]) * int(re.search(r"page size of (\d+)", text)[1]) / 2**30
 
 
+def is_good_token(token):
+    """Only a fine-grained one. The token of `gh` can write to each repository of its user."""
+    return not token or token.startswith("github_pat_")
+
+
 def github():
     """(the requests that this address still has, the time when it gets new ones). This question costs none."""
-    with urllib.request.urlopen("https://api.github.com/rate_limit", timeout=30) as answer:
+    token = os.environ.get("GITHUB_TOKEN")
+    question = urllib.request.Request("https://api.github.com/rate_limit", headers={"Authorization": f"Bearer {token}"} if token else {})
+    with urllib.request.urlopen(question, timeout=30) as answer:
         core = json.load(answer)["resources"]["core"]
     return core["remaining"], core["reset"]
 
@@ -286,7 +293,9 @@ class Run:
         log_path = f"{self.folder}/{slot}.log"
         command = ["bell-labs", "permit", "--key", f"survey-{slot.split('-')[0]}", "--", "docker", "run", "--label", f"survey-driver=large-{slot}", "--cgroup-parent", CGROUP, "--rm",
                    "--user", "1000:1000", "--group-add", "0", "--cgroupns", "host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock",
-                   "-v", f"{ROOT}:{ROOT}", "-e", f"SURVEY_ROOT={ROOT}", "-e", f"SURVEY_LABEL=survey=large-{slot}", "-e", f"SURVEY_CGROUP={CGROUP}", f"{DRIVER}:1",
+                   "-v", f"{ROOT}:{ROOT}", "-e", f"SURVEY_ROOT={ROOT}", "-e", f"SURVEY_LABEL=survey=large-{slot}", "-e", f"SURVEY_CGROUP={CGROUP}",
+                   # Its name only, thus the value is in no log. The product gives it to `plan` and to no other step.
+                   "-e", "GITHUB_TOKEN", f"{DRIVER}:1",
                    "python3", "-I", f"{ROOT}/code/survey/large_step.py", *arguments]
         reason = None
         with open(log_path, "w") as log:
@@ -457,6 +466,8 @@ if __name__ == "__main__":
     if given.peaks:
         with open(given.peaks) as of_peaks:
             known = json.load(of_peaks)
+    if not is_good_token(os.environ.get("GITHUB_TOKEN")):
+        sys.exit("GITHUB_TOKEN is no fine-grained token, thus the run does not start")
     # A start stops the containers of a dead run, thus a second run beside a live one would stop it.
     only_one = open(f"{given.folder}/lock", "w")  # noqa: SIM115 - the lock lives as long as the process
     fcntl.flock(only_one, fcntl.LOCK_EX | fcntl.LOCK_NB)
