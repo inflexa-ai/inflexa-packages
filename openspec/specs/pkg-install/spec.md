@@ -1055,24 +1055,26 @@ Before a build gets data, `plan` SHALL exit `6` with one entry for each code tha
 - **THEN** the install succeeds with a warning, and `gets_data` is empty
 
 ### Requirement: A package with no wheel comes from conda
-When a `--pypi` request of this install has no solution on PyPI, `install plan` SHALL take the conda package of the same project, and SHALL solve the project with a conda request in the place of the PyPI request. The conda request SHALL have the name and the version limits of the PyPI request. A request has no solution on PyPI only when a solve of this request alone, with the platform and the Python of the environment, fails also after each package of the environment that the failure names left. A package of the environment that gives a dependency of the request SHALL stay in this solve. After 16 such solves, the request SHALL count as one that has a solution.
+When a `--pypi` request of this install has no solution on PyPI, `install plan` SHALL take the conda package of the same project, and SHALL solve the project with a conda request in the place of the PyPI request. The conda request SHALL have the version limits of the PyPI request, and its name, except for a package that `bioconda` has under another name. A request has no solution on PyPI only when a solve of this request alone, with the platform and the Python of the environment, fails also after each package of the environment that the failure names left. A package of the environment that gives a dependency of the request SHALL stay in this solve. After 16 such solves, the request SHALL count as one that has a solution.
 
 `plan` SHALL take the conda package only when all of these are true:
 - The request has no extras, and the environment has no conda request for this name that a person made.
 - The archive in the solved lock has the metadata of a Python package with the requested name, directly in `site-packages` for a noarch Python package, and else directly in the `site-packages` of the Python of the environment.
-- The recipe in this archive has the SHA-256 of a file of the PyPI project, or the metadata of the archive and of the PyPI project have one address in common. Only the home page and the labels `homepage`, `source`, `repository`, `sourcecode`, and `github` SHALL count, without capital letters, spaces, and punctuation. On a code host, the address SHALL be the path of the repository, and `github.com/pypa/sampleproject` and a page of an owner (`github.com/sponsors/<name>`, `github.com/orgs/<name>`, `gitlab.com/groups/<name>`) SHALL not count. On another host, the address SHALL be the host, and it SHALL count only when one of its labels before the last one is the name of the project.
-- The version of the record of the conda package satisfies the PyPI request in PEP 440.
+- The recipe in this archive has the SHA-256 of a file of the PyPI project, or the conda package has the name of the PyPI project, and the metadata of the archive and of the PyPI project have one address in common. Only the home page and the labels `homepage`, `source`, `repository`, `sourcecode`, and `github` SHALL count, without capital letters, spaces, and punctuation. On a code host, the address SHALL be the path of the repository, and `github.com/pypa/sampleproject` and a page of an owner (`github.com/sponsors/<name>`, `github.com/orgs/<name>`, `gitlab.com/groups/<name>`) SHALL not count. On another host, the address SHALL be the host, and it SHALL count only when one of its labels before the last one is the name of the project.
+- The version of the record of the conda package satisfies the PyPI request in PEP 440, and the version of its Python package does too. The version of the Python package SHALL be the one of the release of PyPI whose file has the SHA-256 in the recipe, else the one of the metadata. When PyPI has the version of the record and not the one of the metadata, the one of the metadata is a placeholder, and the version of the record SHALL count. When one of these candidates is equal to the version of the record in PEP 440, the version of the record SHALL count. When two or more other versions that are not equal are candidates, `plan` SHALL refuse the package. When only the version of the Python package does not satisfy the request, the last line of `reason` SHALL name the two versions.
 - The install drops no package of the base that the project has after its removals and before its new requests.
 - The environment keeps the minor version of the Python for which PyPI has no solution.
-- The install has at most 10 such packages.
+- The install has at most 10 such packages, without the packages of earlier installs that `plan` decides again.
+
+The rules about a drop and about Python SHALL hold for each environment that has such a package, and each environment SHALL count alone.
 
 Else `plan` SHALL exit `3` with the conflict of this PyPI request. The last line of `reason` SHALL say why the package of conda does not take the place. When no conda package of the name solves, this line SHALL have the reason. When the index gives an answer of no use, for example one over the limit or the facts of another project, this line SHALL have the cause. `hint` SHALL name another request only when a solve proves it: the request for the package that the base gives under another conda name, or, after a complete solve, the conda request of the package when the base has it under this conda name, and when the package of the base and the one of the solve give the PyPI name. `hint` SHALL be null when another package of the install comes from conda, when the project has an earlier request for the package, or when an earlier package gets an archive that is not the one of the project and not one of the base for this Python package. With two or more such requests, the conflict SHALL be the one of a request that cannot come from conda. `lock` SHALL exit `1` and name the package when its lock has another archive of a package of `from-pypi` than the one of `plan`. For each package that this install takes from conda, it SHALL also exit `1` when the environment has another minor version of Python, or drops a package of the base that `plan` kept. When the index or the channel gives no answer or a server error, `plan` SHALL exit with the code of a network error. When the configuration has two or more indexes, or its index gives no `/pypi/<name>/json`, there SHALL be no proof of the address and of the SHA-256.
 
-`project.toml` of the new generation SHALL have the conda request and not the PyPI request, and the table `from-pypi` of the environment SHALL have its name and its PyPI limit. A new `--pypi` request for a name of this table SHALL replace the conda request, and `plan` SHALL decide again. A `--conda` request and a `--remove` for the name SHALL delete it from the table.
+`project.toml` of the new generation SHALL have the conda request and not the PyPI request, and the table `from-pypi` of the environment SHALL have the PyPI request with its name and its limit, under the conda name. A new `--pypi` request for a name of this table SHALL replace the conda request, and `plan` SHALL decide again. A `--conda` request and a `--remove` for the name SHALL delete it from the table.
 
 In each later install, the version of each package of `from-pypi` SHALL satisfy its PyPI limit in PEP 440, and an archive that is not the one of `from-pypi` in the active generation for the same `site-packages` folder, and not one of the base that gives the Python package, SHALL have the proof of the same project. Else `plan` SHALL exit `3` with a conflict whose chain is this conda request, `reason` SHALL name the package, the PyPI request, and the cause, and `hint` SHALL name the removal of the package when the install solves with it, and be null when such packages are in two environments, or when one of them breaks its limit and another one needs a proof. A later install can change the minor version of Python and drop a package of the base, and its result SHALL name each one.
 
-A requested package that another conda package brings as its dependency SHALL need no proof, and `from_conda` SHALL not have it. `replaces` SHALL give the earlier request, from PyPI or from conda. The results of `plan` and `activate` SHALL have `from_conda`, with one entry for each such package: the request, the environment, the platform, the conda package and its version, the newest version of the PyPI project, the Python for which PyPI has no solution, and the SHA-256 of the archive. The text of the two steps SHALL have one line for each entry.
+A requested package that another conda package brings as its dependency SHALL need no proof, and `from_conda` SHALL not have it. `replaces` SHALL give the earlier request, from PyPI or from conda. The results of `plan` and `activate` SHALL have `from_conda`, with one entry for each such package: the request, the environment, the platform, the conda package, its version, the version of its Python package, the newest version of the PyPI project, the Python for which PyPI has no solution, and the SHA-256 of the archive. The text of the two steps SHALL have one line for each entry.
 
 #### Scenario: A package with no wheel
 - **WHEN** PyPI has only source archives of `demo` 1.0 and 2.0, conda has `demo` 1.0 whose recipe has the SHA-256 of the first one, and an install gets `--pypi demo`
@@ -1085,6 +1087,18 @@ A requested package that another conda package brings as its dependency SHALL ne
 #### Scenario: Two packages with no wheel in one install
 - **WHEN** an install gets `--pypi one --pypi two`, and the two have no wheel and the same project in conda
 - **THEN** the install succeeds, and `from_conda` has the two
+
+#### Scenario: The Python package has another version than the conda package
+- **WHEN** PyPI has only source archives of `demo` 1.0 and 2.0, the conda package `demo` 2.4 is the same project, its Python package has the version 1.0 by the SHA-256 or by its metadata, and an install gets `--pypi 'demo>=2'`
+- **THEN** `plan` exits `3`, the last line of `reason` names 2.4 and 1.0, and the project does not change
+
+#### Scenario: The Python package has another version, and the request permits it
+- **WHEN** the conda package `demo` 1.0.post0 has the SHA-256 of the source archive of 1.0, and an install gets `--pypi demo`
+- **THEN** the install succeeds, and `from_conda` and the text name the version 1.0 and the conda version 1.0.post0
+
+#### Scenario: PyPI has no one of the two versions
+- **WHEN** PyPI has only `demo` 1.0, the conda package `demo` 2.4 is the same project by its address, its metadata has the version 1.5, and an install gets `--pypi 'demo>=2'`
+- **THEN** `plan` exits `3`, and the last line of `reason` names 2.4 and 1.5
 
 #### Scenario: One of two packages has no proof
 - **WHEN** an install gets `--pypi one --pypi two`, the two have no wheel, `one` of conda is the same project, and `two` of conda is another project
@@ -1244,4 +1258,107 @@ A requested package that another conda package brings as its dependency SHALL ne
 
 #### Scenario: The index does not answer
 - **WHEN** `demo` has no wheel, and the project address of the index gives a server error
+- **THEN** `plan` exits with the code of a network error, and the project does not change
+
+### Requirement: One requested package comes from bioconda
+When a `--pypi` request of this install has no solution on PyPI, and the conda request in its place has no solution alone with the channels of `default`, `install plan` SHALL solve the project again with the archives of this one package from the bioconda channel of `[tools].conda_channels` as candidates. With no such channel in the configuration, `plan` SHALL not do this. No channel of an environment SHALL change, thus each other package SHALL come from the channels of `default`, from PyPI, or from the project. A package that solves alone and that another request excludes, or that a rule of the requirement for a package with no wheel stops, SHALL stay a stop, and `plan` SHALL not ask bioconda for it.
+
+The names to ask for SHALL be the requested name, except when the list of names says that this conda package gives another project, and then each conda name whose row in the list has only the requested name. The requested name SHALL come first, and then the others in alphabetical order. The first name with a candidate SHALL count, and `plan` SHALL try no other one after it. When a person made a conda request for this name in the environment, `plan` SHALL exit `3`, and the last line of `reason` SHALL name that request. An archive SHALL be no candidate when its name is one of an R package (`r`, `r-*`, `_r-*`, `bioconductor-*`), when it depends on such a package, or when it does not depend on Python.
+
+Each rule for a package with no wheel that comes from conda SHALL hold for this package. When the conda package has another name than the PyPI project, only the SHA-256 of a file of the PyPI project in its recipe SHALL be a proof, and not an address in common. When the package does not solve, the last line of `reason` SHALL name bioconda and have the reason of the solver, which names the dependencies that no channel of `default` has. When this package needs a drop or another Python, `hint` SHALL not name a `--conda` request for it, because such a request cannot give it. `older` SHALL not have this package while `from-pypi` has its request.
+
+`[dependencies]` SHALL have the conda name. The value in `from-pypi` for this name SHALL be the PyPI request, with its name and its limit. A new `--pypi` request for the PyPI name SHALL replace the conda request.
+
+When a `--pypi` request has no solution because it needs another `--pypi` request that PyPI cannot give, the other one SHALL ask conda, and the order of the two names SHALL have no effect. For a wheel of an earlier install, this SHALL also hold when it needs a dependency that the package of conda for the other request brings.
+
+`lock` and each later install SHALL keep the archive while it solves. When a conda request of `from-pypi` has no solution alone any more, `plan` SHALL put its PyPI request back in its place, and SHALL decide as for a new `--pypi` request, with a new proof. But the package can drop a package of the base, as in each later install, and `dropped` SHALL name it. The solve of the project before the new requests SHALL decide in the same way, and it SHALL not have the package when nothing gives it. `from_conda` SHALL have the package when it comes from conda again, also beside a removal. When the PyPI request has no solution then, `plan` SHALL exit `3` with the conflict of this PyPI request, also when this install does not have it, and `hint` SHALL be null, except when the base has the conda package under another name and the solver proves a request for it. A `--conda` request SHALL take no new archive of bioconda, also when the solve of the removals took one for the PyPI request that it replaces.
+
+Each entry of `from_conda` SHALL have `channel`, the URL of the channel of the archive, without credentials. The text of `plan` and `activate` SHALL have it. When bioconda does not answer, `plan` SHALL exit with the code of a network error.
+
+#### Scenario: Only bioconda has the package
+- **WHEN** PyPI has only a source archive of `demo`, conda-forge has no `demo`, bioconda has `demo` 1.0 of the same project, and an install gets `--pypi demo`
+- **THEN** the install succeeds, `project.toml` has `demo` in `[dependencies]` and `demo = "demo"` in `from-pypi`, and the results of `plan` and `activate` name the bioconda channel
+
+#### Scenario: The package has another name in bioconda
+- **WHEN** PyPI has only a source archive of `demo`, bioconda has the C library `demo` and the Python package `python-demo` whose recipe has the SHA-256 of this source archive, and the list of names has the row `python-demo demo`
+- **THEN** `[dependencies]` has `python-demo`, and `from-pypi` has `python-demo = "demo"`
+
+#### Scenario: Another name with only an address in common
+- **WHEN** `python-demo` of bioconda and `demo` of PyPI have one repository in common, and the recipe has no SHA-256 of PyPI
+- **THEN** `plan` exits `3`, and the last line of `reason` says that nothing proves that the two are one project
+
+#### Scenario: conda-forge has the package
+- **WHEN** conda-forge and bioconda have `demo`, and the one of conda-forge solves
+- **THEN** `demo` comes from conda-forge when it is the same project, and else `plan` exits `3`
+
+#### Scenario: The package of conda-forge does not solve
+- **WHEN** each `demo` of conda-forge needs an older Python than the one of the base can be, and `demo` of bioconda solves
+- **THEN** `demo` comes from bioconda
+
+#### Scenario: Another request excludes the package of conda-forge
+- **WHEN** conda-forge has `demo`, which needs `lib <2`, bioconda has `demo` with no such limit, and an install gets `--pypi demo --pypi 'lib>=2'`
+- **THEN** `plan` exits `3`, and the last line of `reason` names `lib`
+
+#### Scenario: A person has a request for the other name
+- **WHEN** the project has `python-demo` from conda because of `--conda python-demo`, and an install gets `--pypi demo`, whose package in bioconda is `python-demo`
+- **THEN** the conda request of the person stays
+
+#### Scenario: A dependency that only bioconda has
+- **WHEN** `demo` of bioconda needs `helper`, which only bioconda has
+- **THEN** `plan` exits `3`, the last line of `reason` names bioconda and `helper`, and the project does not change
+
+#### Scenario: A dependency that the two channels have
+- **WHEN** `demo` of bioconda needs `lib`, conda-forge has `lib` 1.0, and bioconda has `lib` 2.0
+- **THEN** the new generation has `lib` 1.0 of conda-forge
+
+#### Scenario: A package that needs R
+- **WHEN** `demo` of bioconda depends on `r-base` or on `bioconductor-x`
+- **THEN** `plan` exits `3`, and the project does not change
+
+#### Scenario: A later install without bioconda
+- **WHEN** the project has `demo` from bioconda, in `default` or in a named environment, and an install with no bioconda channel requests another package
+- **THEN** the new generation has the same archive of `demo`
+
+#### Scenario: A base with another Python
+- **WHEN** the project has `demo` from bioconda for Python 3.12, the new base has Python 3.13, bioconda has a build of `demo` for it, and an install requests another package
+- **THEN** the install succeeds with the new build of `demo`, and `from_conda` has it
+
+#### Scenario: A base with another Python, a removal, and a wheel that needs the package
+- **WHEN** the project has `demo` from bioconda, `other`, and the wheel `user`, which needs `demo`, a new base has another Python, bioconda has a build of `demo` for it, and an install gets `--remove other`
+- **THEN** the install succeeds, and the project has the new build of `demo` and `user`
+
+#### Scenario: The name of the wheel is before the name of the package
+- **WHEN** the project has `demo` from bioconda, a new base has another Python, bioconda has a build of `demo` for it, and an install requests the wheel `a-user`, which needs `demo`
+- **THEN** the install succeeds with the new build of `demo`, as for a wheel with the name `user`
+
+#### Scenario: A base with another Python, and two environments
+- **WHEN** `default` and a named environment each have a package from bioconda, the new base has another Python, and the new build of only one of the two needs a drop of a package of the base
+- **THEN** the install succeeds, and `dropped` names the package
+
+#### Scenario: A base with another Python, and another project
+- **WHEN** the project has `demo` from bioconda for Python 3.12, the new base has Python 3.13, and the only `demo` for it in bioconda is another project
+- **THEN** `plan` exits `3`, and the last line of `reason` says that nothing proves that the two are one project
+
+#### Scenario: The same request again with another name
+- **WHEN** the project has `python-demo` from bioconda because of `--pypi demo`, and an install gets `--pypi 'demo>=2'`
+- **THEN** only one of `[dependencies]` and `[pypi-dependencies]` has the package, and `replaces` is `python-demo`
+
+#### Scenario: The limit of the person in a later install
+- **WHEN** the project has `python-demo` 1.1 from bioconda because of `--pypi 'demo>1.0'`, and a later request permits only a version that `>1.0` excludes in PEP 440
+- **THEN** `plan` exits `3`, `reason` has `--pypi demo>1.0`, and `hint` names `--remove conda:python-demo`
+
+#### Scenario: The package of bioconda needs a drop
+- **WHEN** the base has `demo` 2.0 of conda-forge, an install gets `--pypi 'demo<2'`, and only bioconda has `demo` 1.0, which solves only when a package of the base leaves
+- **THEN** `plan` exits `3`, `hint` is null, and the project does not change
+
+#### Scenario: A conda request
+- **WHEN** only bioconda has `demo`, and an install gets `--conda demo`
+- **THEN** `plan` exits `3`
+
+#### Scenario: A conda request beside a removal, and a base with another Python
+- **WHEN** the project has `demo` from bioconda for Python 3.12, the new base has Python 3.13, only bioconda has a build of `demo` for it, and an install gets `--remove other --conda demo`
+- **THEN** `plan` exits `3`, as it does with no removal
+
+#### Scenario: bioconda does not answer
+- **WHEN** PyPI and conda-forge have no solution for `demo`, and the bioconda channel gives a server error
 - **THEN** `plan` exits with the code of a network error, and the project does not change
