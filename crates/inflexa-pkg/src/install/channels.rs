@@ -22,7 +22,7 @@ use crate::lockfile::{
 use crate::materialize::conda::index_custom_conda_archives;
 use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::repodata::{RepodataRecords, write_repodata};
-use crate::solve::{InstalledEnv, InstalledProject};
+use crate::solve::{InstalledEnv, InstalledProject, conda_names};
 
 /// A package that the project built, with its place in the new generation as its URL. `plan` also
 /// makes one for each package that it will build, whose archive does not exist yet.
@@ -59,6 +59,7 @@ impl Installed {
         }
         let mut environments = read_environments(&dir.removals(), plan.platform)?;
         let names = names_of_default(&environments);
+        forget_unproven(&mut environments, dir, plan)?;
         forget_archives_of_base(&mut environments, base, plan.platform)?;
         Self::new(dir, plan, environments, names)
     }
@@ -142,18 +143,28 @@ impl Installed {
             .collect();
         // The solver prefers these records to the ones of the base, also with an equal version.
         let records = new.values().map(|package| package.record.clone());
-        if let Some(env) = self.default_env() {
-            env.conda.extend(records);
-        } else {
+        self.env("default", plan.platform).conda.extend(records);
+        self.private.extend(new);
+        for of in &plan.offered {
+            let env = self.env(&of.environment, plan.platform);
+            env.released.push(of.record.clone());
+        }
+    }
+
+    fn env(&mut self, name: &str, platform: Subdir) -> &mut InstalledEnv {
+        let mut environments = self.environments.iter();
+        let index = environments.position(|env| env.environment == name);
+        let index = index.unwrap_or_else(|| {
             self.environments.push(InstalledEnv {
-                environment: "default".to_string(),
-                platform: plan.platform,
-                conda: records.collect(),
+                environment: name.to_string(),
+                platform,
+                conda: Vec::new(),
                 pypi: Vec::new(),
                 released: Vec::new(),
             });
-        }
-        self.private.extend(new);
+            self.environments.len() - 1
+        });
+        &mut self.environments[index]
     }
 
     fn default_env(&mut self) -> Option<&mut InstalledEnv> {
@@ -277,6 +288,36 @@ pub(super) fn is_own(url: &Url, generation: u64, environment: &str) -> bool {
     );
     let path = url.path();
     url.scheme() == "file" && path[..=path.rfind('/').unwrap_or(0)].ends_with(&place)
+}
+
+/// Remove each new archive that the solve of the removals took for a PyPI request of an earlier install, under
+/// each conda name that the package can get. The solve with the new requests finds the package again and
+/// proves it, except when `--conda` replaces the request: that one takes no archive of bioconda.
+fn forget_unproven(environments: &mut [InstalledEnv], dir: &InstallDir, plan: &Plan) -> Result<()> {
+    let Some(active) = plan.active(dir) else {
+        return Ok(());
+    };
+    let before = ProjectFile::read(&active.join(PROJECT_FILE))?;
+    let of_active = read_environments(&active, plan.platform)?;
+    for env in environments {
+        let name_of = |of: &InstalledEnv| of.environment == env.environment;
+        let of_active = of_active.iter().filter(|of| name_of(of));
+        let archives = of_active.flat_map(|of| &of.conda);
+        let archives: BTreeSet<_> = archives.map(|of| of.package_record.sha256).collect();
+        let requests = before.requests_from_pypi();
+        let requests = requests.filter(|(place, _)| place.environment == env.environment);
+        let names = requests.flat_map(|(place, request)| {
+            let mut names = conda_names(request.name.as_ref());
+            names.push(place.name);
+            names
+        });
+        let names: BTreeSet<String> = names.collect();
+        env.conda.retain(|record| {
+            let package = &record.package_record;
+            !names.contains(package.name.as_normalized()) || archives.contains(&package.sha256)
+        });
+    }
+    Ok(())
 }
 
 /// Give each package of `env` that the project built its place in the new generation.

@@ -1,5 +1,7 @@
 //! A `--pypi` request that PyPI cannot give comes from conda, when conda has the same project.
 
+mod bioconda;
+
 use super::*;
 
 const REPOSITORY: &str = "https://github.com/demo/demo";
@@ -165,6 +167,8 @@ fn scenario_a_package_with_no_wheel() {
         "platform": PLATFORM,
         "name": "demo",
         "version": "1.0",
+        "conda_version": "1.0",
+        "channel": world.url("forge"),
         "newest": "2.0",
         "python": "3.12.16",
         "sha256": sha256,
@@ -181,7 +185,8 @@ fn scenario_a_package_with_no_wheel() {
     let active = passed(world.activate("one"));
     assert_eq!(active.doc["from_conda"], expected);
     let line = format!(
-        "`--pypi demo`: no permitted version solves with the wheels of PyPI on {PLATFORM}, thus `default` has `demo` 1.0 of conda; the newest version of PyPI is 2.0\n"
+        "`--pypi demo`: no permitted version solves with the wheels of PyPI on {PLATFORM}, thus `default` has `demo` 1.0 of {}; the newest version of PyPI is 2.0\n",
+        world.url("forge")
     );
     for run in [&plan, &active] {
         assert!(run.stderr.contains(&line), "{}", run.stderr);
@@ -1035,17 +1040,16 @@ fn a_wheel_and_a_conda_package_with_one_name_are_two_drops() {
     says(&conflict, why);
 }
 
-/// The new base refuses the old request, and the new `--pypi` request replaces it.
+/// The new base refuses the old request, and the new `--pypi` request replaces it. The request of a person
+/// stays until a removal names it.
 #[test]
-fn a_removal_names_the_conda_request_that_a_pypi_request_replaces() {
-    for (flag, is_replaced) in [("--pypi", true), ("--conda", false)] {
+fn a_pypi_request_replaces_a_conda_request_that_the_new_base_refuses() {
+    for (flag, first, code) in [("--pypi", "demo<2", 0), ("--conda", "demo <2", 3)] {
         let index = Index::new();
         index.sources("demo", &["1.0", "2.0"], REPOSITORY);
-        let mut demo = same("demo", "1.0");
-        demo.depends.push("lib <2".to_string());
+        let demo = same("demo", "1.0").depends(&["python", "lib <2"]);
         let old = pkg("old", "1.0").depends(&["lib <2"]);
         let world = world(&index, &[pkg("lib", "1.0")], &[demo, old]);
-        let first = if is_replaced { "demo<2" } else { "demo <2" };
         world.install("one", &[flag, first, "--conda", "old"]);
         let core = pkg("core", "1.0").depends(&["lib >=2"]);
         world.set_base(&[python(), pkg("lib", "2.0"), core], &[]);
@@ -1053,13 +1057,48 @@ fn a_removal_names_the_conda_request_that_a_pypi_request_replaces() {
         world.publish("forge", &same("demo", "2.0"));
         let requests = ["--remove", "old", "--pypi", "demo>=2"];
         let run = world.plan("no", &requests);
-        assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
-        let hint = run.doc["conflict"]["hint"].as_str().unwrap_or_default();
-        let has_hint = hint.contains("add `--remove conda:demo` to the install");
-        assert_eq!(has_hint, is_replaced, "{}", run.doc);
-        let with_hint = [&requests[..], &["--remove", "conda:demo"]].concat();
-        passed(world.plan("two", &with_hint));
+        assert_eq!(run.code, code, "{}\n{}", run.doc, run.stderr);
+        assert_eq!(run.doc["conflict"]["hint"], Value::Null, "{}", run.doc);
+        let with_removal = [&requests[..], &["--remove", "conda:demo"]].concat();
+        passed(world.plan("two", &with_removal));
     }
+}
+
+/// With the new base, two old requests exclude each other.
+#[test]
+fn a_removal_names_the_conda_request_that_a_pypi_request_replaces() {
+    let index = Index::new();
+    index.sources("demo", &["1.0", "2.0"], REPOSITORY);
+    let demo = same("demo", "1.0").depends(&["python", "one"]);
+    let keep = pkg("keep", "1.0").depends(&["two"]);
+    let of_base = [pkg("one", "1.0"), pkg("two", "1.0")];
+    let world = world(&index, &of_base, &[demo, keep, pkg("old", "1.0")]);
+    let first = ["--pypi", "demo<2", "--conda", "keep", "--conda", "old"];
+    world.install("one", &first);
+    world.set_base(&[python()], &[]);
+    for package in of_base {
+        world.withdraw("forge", &package);
+        let of_lib = if package.name == "one" {
+            "lib 1.*"
+        } else {
+            "lib 2.*"
+        };
+        world.publish("forge", &package.build("1").depends(&[of_lib]));
+    }
+    for package in [pkg("lib", "1.0"), pkg("lib", "2.0"), same("demo", "2.0")] {
+        world.publish("forge", &package);
+    }
+    let requests = ["--remove", "old", "--pypi", "demo>=2"];
+    let run = world.plan("no", &requests);
+    assert_eq!(run.code, 3, "{}\n{}", run.doc, run.stderr);
+    let hint = run.doc["conflict"]["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("add `--remove conda:demo` to the install"),
+        "{}",
+        run.doc
+    );
+    let with_hint = [&requests[..], &["--remove", "conda:demo"]].concat();
+    passed(world.plan("two", &with_hint));
 }
 
 /// The new base refuses `app` 1.0 beside `demo`, and the wheel does not replace the request of the person.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 
-use rattler_conda_types::{Channel, RepoDataRecord, Subdir, Version};
+use rattler_conda_types::{Channel, PackageName, RepoDataRecord, Subdir, Version};
 use rattler_lock::LockFile;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -19,19 +19,19 @@ use super::channels::{
 use super::data;
 use super::failure::{After, Knowledge, OfRecipe};
 use super::from_conda::{
-    FromConda, Misplaced, archive_of, archives_from_pypi, has_python, minor_of, misplaced,
-    record_of, same_project, site_packages,
+    FromConda, Misplaced, Proof, archive_of, archives_from_pypi, has_python, minor_of, misplaced,
+    permits, record_of, same_project, site_packages,
 };
 use super::licenses::{
     Checked, LeftOut, LicenseCheck, NamedPackage, checked_dir, named, warnings_of,
 };
 use super::sources::{self, Recipe, Requirements, Sources};
 use super::{
-    CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MovedForBuild, PROJECT_FILE, PROJECT_LOCK, Plan,
-    PlannedBuild, ProvenArchive, Root, Source, active_generation, create_dir, generation_name,
-    solve_request, write_json,
+    CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MovedForBuild, Offered, PROJECT_FILE, PROJECT_LOCK,
+    Plan, PlannedBuild, ProvenArchive, Root, Source, active_generation, create_dir,
+    generation_name, solve_request, write_json,
 };
-use crate::config::ChannelConfig;
+use crate::config::{ChannelConfig, is_forbidden_tools_r_package};
 use crate::error::{
     EXIT_NETWORK, EXIT_USAGE, PkgError, Result, sanitize_single_line, write_atomic,
 };
@@ -40,17 +40,18 @@ use crate::fetch::{LockedArchive, archives_to_fetch, base_digests};
 use crate::licenses::{Attestations, RLicense, Stated, decide};
 use crate::lockfile::{
     extract_env_records, read_lockfile, require_env_records, strip_url_credentials,
+    without_credentials,
 };
 use crate::lost_names::LostNames;
 use crate::output::{Report, variant_name};
 use crate::project::{ProjectFile, RequestPlace, Section};
 use crate::repair::{LibraryNames, Repair};
+use crate::repodata::records_of;
 use crate::retry::relay_waits;
-use crate::sbom::pypi::PypiProject;
 use crate::solve::{
     Dropped, Ecosystem, HostSolveInput, HostSolver, InstalledEnv, MAX_SEARCHES_FOR_NEWER, Older,
-    SolveConflict, SolveRequest, SolveSummary, conda_request_hint, conda_root, gives_package,
-    nullable, solve_project, with_libraries,
+    SolveConflict, SolveRequest, SolveSummary, conda_names, conda_request_hint, conda_root,
+    depends_on_python, gives_package, nullable, solve_project, with_libraries,
 };
 
 const RECIPE_GENERATOR: &str = "inflexa-r-recipes";
@@ -168,7 +169,8 @@ pub struct PlanSummary {
     pub lost_names: Vec<LostNames>,
     /// The new requests whose package is older than the newest one of its channel.
     pub older: Vec<Older>,
-    /// The new `--pypi` requests that PyPI cannot give, with their package of conda.
+    /// The `--pypi` requests that PyPI cannot give, with their package of conda: the new ones, and each earlier
+    /// one that needs a new archive.
     pub from_conda: Vec<FromConda>,
     /// The new packages whose license files or one of whose fields say that they are open, and another field
     /// does not. The check does not understand each word of a file.
@@ -260,6 +262,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         removed: project.remove(environment, &requests.remove)?,
         older: Vec::new(),
         from_conda: Vec::new(),
+        offered: Vec::new(),
         archives: BTreeSet::new(),
         dropped: BTreeSet::new(),
         open_not_stated: Vec::new(),
@@ -286,8 +289,8 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         asked.add(RequestFlag::Conda, spec, place)?;
     }
     for requirement in &requests.pypi {
-        let (place, is_from_conda) = project.request_pypi(environment, requirement)?;
-        if is_from_conda && let Some(old) = of_active.remove(&place.clone().in_conda()) {
+        let (place, replaced) = project.request_pypi(environment, requirement)?;
+        if let Some(old) = replaced.and_then(|of| of_active.remove(&of)) {
             of_active.insert(place.clone(), old);
         }
         asked.add(RequestFlag::Pypi, requirement, place)?;
@@ -324,7 +327,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
     } = asked;
     let conda = places.iter().filter(|of| of.section == Section::Conda);
     let conda = conda.map(|place| place.name.clone()).collect();
-    let refused = solve_removals(request, &base_lock, removals.clone(), &places).await?;
+    let refused = solve_removals(request, &base_lock, &removals, &places).await?;
     let installed = Installed::read(dir, &plan, &base_lock)?;
 
     let default = &request.config.default;
@@ -357,6 +360,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
     let for_conda = places.iter().filter(|of| of.section == Section::Pypi);
     let as_asked = Requested {
         for_conda: for_conda.cloned().collect(),
+        again: BTreeSet::new(),
         before: removals,
         plan,
         project,
@@ -394,13 +398,12 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
     write_atomic(&dir.generation().join(PROJECT_FILE), &project.to_toml()?)?;
     let mut of_new: BTreeMap<RequestPlace, String> = project.requests().into_iter().collect();
     let planned_requests = asked.into_iter().map(|(flag, request, place)| {
-        let in_conda = place.clone().in_conda();
-        let is_from_conda = !of_new.contains_key(&place);
         let mut replaces = of_active.remove(&place);
-        if replaces.is_none() && is_from_conda {
-            replaces = of_active.remove(&in_conda);
-        }
-        let place = if is_from_conda { in_conda } else { place };
+        let in_conda = (flag == RequestFlag::Pypi)
+            .then(|| project.place_in_conda(&place))
+            .flatten();
+        let place = in_conda.unwrap_or(place);
+        replaces = replaces.or_else(|| of_active.remove(&place));
         PlannedRequest {
             flag,
             request,
@@ -424,6 +427,20 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
     } = attempt;
     plan.for_hosts = for_hosts;
     plan.older = older;
+    // The newest version is the one of the channels of `default`, and a package of bioconda has no part in it.
+    let of_default = channels.clone().map(|of| {
+        let url = strip_url_credentials(of.base_url.url());
+        url.as_str().trim_end_matches('/').to_string()
+    });
+    let of_default: BTreeSet<String> = of_default.collect();
+    let from_conda = &plan.from_conda;
+    plan.older.retain(|older| {
+        !from_conda.iter().any(|of| {
+            of.environment == older.environment
+                && of.name == older.name
+                && !of_default.contains(&of.channel)
+        })
+    });
     let planned = dir.root().join("planned");
     fs::rename(&folder, &planned).map_err(|source| PkgError::Io {
         path: folder.display().to_string(),
@@ -604,35 +621,33 @@ struct Refused {
 async fn solve_removals(
     request: &PlanRequest,
     base_lock: &LockFile,
-    (plan, project): (Plan, ProjectFile),
+    removals: &(Plan, ProjectFile),
     requested: &BTreeSet<RequestPlace>,
 ) -> Result<Option<Refused>> {
+    let (plan, project) = removals;
     if plan.removed.is_empty() {
         return Ok(None);
     }
     let folder = request.dir.removals();
-    let err = match solve_what_stays(request, base_lock, &plan, &project, &folder).await {
+    let solved = solve_before(request, base_lock, removals, &folder).await;
+    let err = match solved {
         // A new release can refuse an old request before the solve.
         Err(err @ (PkgError::Conflict(_) | PkgError::Project(_))) => err,
         solved => return solved.map(|_| None),
     };
     let old = project.requests().into_iter().map(|(place, _)| place);
-    let from_pypi: BTreeSet<_> = project
-        .requests_from_pypi()
-        .map(|(place, _)| place)
-        .collect();
     // A `--pypi` request replaces the conda request that an install made for an earlier one.
     let is_replaced = |of: &RequestPlace| {
-        let of_pypi = RequestPlace::pypi(&of.environment, of.name.clone());
-        requested.contains(of) || from_pypi.contains(of) && requested.contains(&of_pypi)
+        let mut requested = requested.iter();
+        requested.any(|new| new == of || project.place_in_conda(new).as_ref() == Some(of))
     };
     let replaced = old.filter(is_replaced);
     let mut names: Vec<String> = replaced.map(|of| of.to_string()).collect();
     let environment = request.requests.environment.as_deref();
     let solves_without = async |names: &[String]| {
-        let (mut plan, mut project) = (plan.clone(), project.clone());
+        let (mut plan, mut project) = removals.clone();
         plan.removed.extend(project.remove(environment, names)?);
-        solve_what_stays(request, base_lock, &plan, &project, &folder).await
+        solve_before(request, base_lock, &(plan, project), &folder).await
     };
     if names.is_empty() || solves_without(&names).await.is_err() {
         return Err(err);
@@ -664,30 +679,59 @@ async fn solve_removals(
     }))
 }
 
-async fn solve_what_stays(
+/// Solve the project without the new requests of this install. An earlier package of conda with no solution
+/// asks again, as in the solve with them, because a wheel can need its new build. When nothing gives it, it
+/// leaves: a new request can replace it.
+async fn solve_before(
     request: &PlanRequest,
     base_lock: &LockFile,
-    plan: &Plan,
-    project: &ProjectFile,
+    (plan, project): &(Plan, ProjectFile),
     folder: &Path,
 ) -> Result<SolveSummary> {
+    let mut requests = Requested {
+        plan: plan.clone(),
+        project: project.clone(),
+        conda: BTreeSet::new(),
+        places: BTreeSet::new(),
+        for_conda: BTreeSet::new(),
+        again: BTreeSet::new(),
+        before: (plan.clone(), project.clone()),
+    };
+    let mut taken = Vec::new();
     let dir = &request.dir;
-    let mut installed = Installed::of_active(dir, plan, base_lock)?;
-    installed.select(plan, BTreeMap::new());
-    let solve = solve_request(
-        folder,
-        &request.base_lock,
-        project.manifest()?,
-        request.config.clone(),
-        &request.cache_dir,
-        plan.platform,
-        installed.for_solver(&dir.root().join("private"), plan.platform)?,
-    );
-    solve_project(SolveRequest {
-        solves_for_holders: 0,
-        ..solve
-    })
-    .await
+    loop {
+        let solved = with_conda(request, &mut requests, &mut taken, async |of| {
+            let mut installed = Installed::of_active(dir, &of.plan, base_lock)?;
+            installed.select(&of.plan, BTreeMap::new());
+            let private = dir.root().join("private");
+            let solve = solve_request(
+                folder,
+                &request.base_lock,
+                of.project.manifest()?,
+                request.config.clone(),
+                &request.cache_dir,
+                of.plan.platform,
+                installed.for_solver(&private, of.plan.platform)?,
+            );
+            solve_project(SolveRequest {
+                solves_for_holders: 0,
+                for_conda: of.for_conda.clone(),
+                ..solve
+            })
+            .await
+        });
+        let conflict = match solved.await {
+            Err(PkgError::Conflict(conflict)) => conflict,
+            solved => return solved,
+        };
+        let Some(place) = named_in(&taken, &conflict).map(|of| of.place.clone()) else {
+            return Err(PkgError::Conflict(conflict));
+        };
+        taken.retain(|of| of.place != place);
+        let environment = place.named_environment();
+        let removed = requests.project.remove(environment, &[place.to_string()])?;
+        requests.plan.removed.extend(removed);
+    }
 }
 
 /// What an install asks for.
@@ -700,8 +744,10 @@ struct Requested {
     conda: BTreeSet<String>,
     /// The requests whose older version the solve reports.
     places: BTreeSet<RequestPlace>,
-    /// The new PyPI requests that did not ask conda.
+    /// The PyPI requests that can ask conda and did not: the new ones, and the ones of `again`.
     for_conda: BTreeSet<RequestPlace>,
+    /// The PyPI requests of earlier installs that decide again.
+    again: BTreeSet<RequestPlace>,
     /// The plan and the project after the removals, before the new requests.
     before: (Plan, ProjectFile),
 }
@@ -743,6 +789,17 @@ struct Taken {
     conflict: Box<SolveConflict>,
     /// The Python for which PyPI cannot give the package.
     python: String,
+    bioconda: Bioconda,
+    /// An earlier install requested it.
+    is_earlier: bool,
+}
+
+/// What bioconda says about a request that no channel of its environment can give.
+#[derive(Clone)]
+enum Bioconda {
+    NotAsked,
+    Offered,
+    Absent,
 }
 
 /// Why a solution with packages of conda is no result.
@@ -751,6 +808,30 @@ enum Unproven {
     New(PkgError),
     /// The packages of earlier installs that cannot stay.
     Earlier(Vec<Misplaced>),
+}
+
+/// The conda request of `conflict`, when an install made it for a PyPI request, and it has no solution
+/// alone.
+fn alone_from_pypi(project: &ProjectFile, conflict: &SolveConflict) -> Option<RequestPlace> {
+    let [request] = &conflict.chain[..] else {
+        return None;
+    };
+    let is_conda = conflict.root.ecosystem == Ecosystem::Conda;
+    let mut places = project.requests_from_pypi().map(|(place, _)| place);
+    places.find(|of| {
+        is_conda && of.environment == conflict.root.environment && of.name == request.name
+    })
+}
+
+/// Whether an archive of bioconda can take the place of a PyPI request: never one of an R package.
+fn is_python_only(record: &RepoDataRecord) -> bool {
+    let package = &record.package_record;
+    let depends = package.depends.iter();
+    let depends = depends.map(|spec| PackageName::from_matchspec_str_unchecked(spec.trim()));
+    depends_on_python(record)
+        && !std::iter::once(package.name.clone())
+            .chain(depends)
+            .any(|name| is_forbidden_tools_r_package(name.as_normalized()))
 }
 
 /// The conflict with PyPI, and why the package `name` of conda does not take the place.
@@ -790,14 +871,30 @@ impl Taken {
             let RequestPlace {
                 environment, name, ..
             } = &self.place;
+            let channels = match self.bioconda {
+                Bioconda::NotAsked | Bioconda::Absent => "conda",
+                Bioconda::Offered => "conda and bioconda",
+            };
+            let of_bioconda = match self.bioconda {
+                Bioconda::Absent => {
+                    format!(", and bioconda has no `{name}` for Python that needs no R")
+                }
+                Bioconda::NotAsked | Bioconda::Offered => String::new(),
+            };
             let reason: Vec<&str> = conflict.reason.split_whitespace().collect();
             return self.stopped(&format!(
-                "no `{name}` of conda solves in `{environment}` ({})",
+                "no `{name}` of {channels} solves in `{environment}`{of_bioconda} ({})",
                 reason.join(" ").trim_end_matches('.')
             ));
         }
         self.stopped(&format!("it excludes {}", others.join(", ")))
     }
+}
+
+/// The one of `taken` that came last in `environment`.
+fn last_in<'t>(taken: &'t [Taken], environment: &str) -> Option<&'t Taken> {
+    let mut last = taken.iter().rev();
+    last.find(|of| of.place.environment == environment)
 }
 
 /// The one of `taken` that the chain of `conflict` names.
@@ -828,12 +925,27 @@ impl Requested {
         };
         let python = python.clone();
         let asked = RequestPlace::pypi(&conflict.root.environment, request.name.clone());
-        let place = match self.project.request_from_conda(&asked) {
+        let place = match self.request_from_conda(&asked, &asked.name) {
             Ok(place) => place,
             Err(why) => return Err(stopped(conflict, &asked.name, &why)),
         };
-        self.for_conda.remove(&asked);
-        self.places.remove(&asked);
+        Ok(Taken {
+            place,
+            conflict,
+            python,
+            bioconda: Bioconda::NotAsked,
+            is_earlier: self.again.contains(&asked),
+        })
+    }
+
+    fn request_from_conda(
+        &mut self,
+        asked: &RequestPlace,
+        name: &str,
+    ) -> std::result::Result<RequestPlace, String> {
+        let place = self.project.request_from_conda(asked, name)?;
+        self.for_conda.remove(asked);
+        self.places.remove(asked);
         self.places.insert(place.clone());
         if place.environment == "default" {
             self.conda.insert(place.name.clone());
@@ -842,37 +954,22 @@ impl Requested {
                 source: Source::Conda,
             });
         }
-        Ok(Taken {
-            place,
-            conflict,
-            python,
-        })
+        Ok(place)
     }
 
-    /// `solve`, with the package of conda for each new `--pypi` request that PyPI cannot give.
-    async fn with_conda<T>(
-        &mut self,
-        taken: &mut Vec<Taken>,
-        solve: impl AsyncFn(&Self) -> Result<T>,
-    ) -> Result<T> {
-        loop {
-            let conflict = match solve(self).await {
-                Err(PkgError::Conflict(conflict)) => conflict,
-                solved => return solved,
-            };
-            // The solve before had each request of a person too.
-            if let (Some(python), Some(last)) = (&conflict.absent_with_python, taken.last())
-                && minor_of(python) != minor_of(&last.python)
-            {
-                return Err(last.stopped(&last.needs_another_python()));
-            }
-            if taken.len() == MAX_FROM_CONDA && conflict.absent_with_python.is_some() {
-                let name = conflict.chain[0].name.clone();
-                let why = format!("one install takes at most {MAX_FROM_CONDA} packages from conda");
-                return Err(stopped(conflict, &name, &why));
-            }
-            taken.push(self.take_from_conda(conflict)?);
-        }
+    /// Put the PyPI request back for which an install made the conda request at `place`.
+    fn ask_pypi_again(&mut self, place: &RequestPlace) -> Result<RequestPlace> {
+        let mut requests = self.project.requests_from_pypi();
+        let request =
+            requests.find_map(|(of, request)| (of == *place).then(|| request.to_string()));
+        drop(requests);
+        // The caller has the place from the requests of this project.
+        let request = request.expect("the request");
+        self.leave_out(place)?;
+        let environment = place.named_environment();
+        let (asked, _) = self.project.request_pypi(environment, &request)?;
+        self.for_conda.insert(asked.clone());
+        Ok(asked)
     }
 }
 
@@ -887,14 +984,109 @@ enum Turn<'a> {
     CannotHelp,
 }
 
+/// `solve`, with the package of conda for each new `--pypi` request that PyPI cannot give, and for each
+/// earlier one whose package of conda has no solution any more.
+async fn with_conda<T>(
+    request: &PlanRequest,
+    requests: &mut Requested,
+    taken: &mut Vec<Taken>,
+    solve: impl AsyncFn(&Requested) -> Result<T>,
+) -> Result<T> {
+    loop {
+        let conflict = match solve(requests).await {
+            Err(PkgError::Conflict(conflict)) => conflict,
+            solved => return solved,
+        };
+        let Some(place) = alone_from_pypi(&requests.project, &conflict) else {
+            // The solve before had each request of a person too.
+            let last = last_in(taken, &conflict.root.environment);
+            if let (Some(python), Some(last)) = (&conflict.absent_with_python, last)
+                && minor_of(python) != minor_of(&last.python)
+            {
+                return Err(last.stopped(&last.needs_another_python()));
+            }
+            taken.push(requests.take_from_conda(conflict)?);
+            let last = taken.last().filter(|of| !of.is_earlier);
+            let new = taken.iter().filter(|of| !of.is_earlier);
+            if let Some(last) = last
+                && new.count() > MAX_FROM_CONDA
+            {
+                let why = format!("one install takes at most {MAX_FROM_CONDA} packages from conda");
+                return Err(last.stopped(&why));
+            }
+            continue;
+        };
+        let Some(index) = taken.iter().position(|of| of.place == place) else {
+            let asked = requests.ask_pypi_again(&place)?;
+            requests.again.insert(asked);
+            continue;
+        };
+        let is_new = matches!(taken[index].bioconda, Bioconda::NotAsked);
+        if is_new {
+            let of = ask_bioconda(request, requests, taken.remove(index)).await?;
+            taken.insert(index, of);
+        }
+        if !is_new || !matches!(taken[index].bioconda, Bioconda::Offered) {
+            return Err(PkgError::Conflict(conflict));
+        }
+    }
+}
+
+/// Offer the archives of bioconda for `of`, when it has some.
+async fn ask_bioconda(
+    request: &PlanRequest,
+    requests: &mut Requested,
+    mut of: Taken,
+) -> Result<Taken> {
+    let Some(bioconda) = request.config.tools.bioconda() else {
+        return Ok(of);
+    };
+    let subdirs = [request.platform, Subdir::NoArch];
+    let cache_dir = request.cache_dir.join("solve");
+    let names = conda_names(&of.conflict.chain[0].name);
+    let wanted = names.iter().cloned().collect();
+    let found = records_of(
+        std::slice::from_ref(bioconda),
+        &subdirs,
+        &wanted,
+        &cache_dir,
+    );
+    let mut found: Vec<RepoDataRecord> = found.await?.into_iter().flatten().collect();
+    found.retain(is_python_only);
+    let has_name =
+        |record: &RepoDataRecord, name: &str| record.package_record.name.as_normalized() == name;
+    let name = names
+        .iter()
+        .find(|name| found.iter().any(|record| has_name(record, name)));
+    let Some(name) = name else {
+        of.bioconda = Bioconda::Absent;
+        return Ok(of);
+    };
+    if *name != of.place.name {
+        let asked = requests.ask_pypi_again(&of.place)?;
+        of.place = requests
+            .request_from_conda(&asked, name)
+            .map_err(|why| stopped(of.conflict.clone(), name, &why))?;
+    }
+    found.retain(|record| has_name(record, name));
+    let offered = found.into_iter().map(|record| Offered {
+        environment: of.place.environment.clone(),
+        record: without_credentials(record),
+    });
+    requests.plan.offered.extend(offered);
+    of.bioconda = Bioconda::Offered;
+    Ok(of)
+}
+
 impl<'a> Inputs<'a> {
     /// `decide` with the packages of conda. The conflict of a request that conda cannot give either is the
     /// one with PyPI.
     async fn decide_with_conda(&self, requests: &mut Requested) -> Result<(Attempt<'a>, Hosts)> {
         let mut taken = Vec::new();
-        let decided = requests
-            .with_conda(&mut taken, async |of| self.decide(of).await)
-            .await;
+        let decided = with_conda(self.request, requests, &mut taken, async |of| {
+            self.decide(of).await
+        })
+        .await;
         let (attempt, hosts) = match decided {
             Err(PkgError::Conflict(conflict)) => {
                 // PyPI has no solution without the packages of the environment either, thus no one of `taken`
@@ -915,6 +1107,13 @@ impl<'a> Inputs<'a> {
                 plan.from_conda = proven;
                 plan.archives = archives_from_pypi(&requests.project, &environments);
                 plan.dropped = attempt.dropped.iter().map(Dropped::key).collect();
+                plan.offered.retain(|of| {
+                    let mut environments = environments.iter();
+                    let env = environments.find(|env| env.environment == of.environment);
+                    env.is_some_and(|env| {
+                        env.conda.iter().any(|record| record.url == of.record.url)
+                    })
+                });
             }
             Err(Unproven::New(err)) => {
                 return Err(self.with_hint(err, &taken, requests, &environments));
@@ -946,51 +1145,67 @@ impl<'a> Inputs<'a> {
         if !misplaced.is_empty() {
             return Ok(Err(Unproven::Earlier(misplaced)));
         }
-        if let Some(last) = taken.last() {
-            let mut envs = environments.iter();
-            let env = envs.find(|env| env.environment == last.place.environment);
-            let why = if env.is_some_and(|env| has_python(env, &last.python)) {
-                let name = self.new_drop(&last.place, requests, attempt).await?;
-                name.map(|name| {
-                    let names = taken.iter().map(|of| format!("`{}`", of.place.name));
-                    let names: Vec<String> = names.collect();
-                    format!(
-                        "the install takes {} from conda and drops a package of the base, `{name}`; if another request needs this, install that request first",
-                        names.join(", ")
-                    )
-                })
-            } else {
-                Some(last.needs_another_python())
+        for env in environments {
+            let Some(last) = last_in(taken, &env.environment) else {
+                continue;
             };
-            if let Some(why) = why {
-                return Ok(Err(Unproven::New(last.stopped(&why))));
+            if !has_python(env, &last.python) {
+                return Ok(Err(Unproven::New(
+                    last.stopped(&last.needs_another_python()),
+                )));
+            }
+            // An earlier package can drop a package of the base, as in each later install.
+            let new = taken.iter();
+            let new = new.filter(|of| of.place.environment == env.environment && !of.is_earlier);
+            let new: Vec<&Taken> = new.collect();
+            let Some(last) = new.last() else {
+                continue;
+            };
+            if let Some(name) = self.new_drop(&last.place, requests, attempt).await? {
+                let names = new.iter().map(|of| format!("`{}`", of.place.name));
+                let names: Vec<String> = names.collect();
+                return Ok(Err(Unproven::New(last.stopped(&format!(
+                    "the install takes {} from conda and drops a package of the base, `{name}`; if another request needs this, install that request first",
+                    names.join(", ")
+                )))));
             }
         }
         let mut proven = Vec::new();
         for of in taken {
-            let proof = self.prove(&of.place, requests, attempt, environments);
-            let (archive, project) = match proof.await? {
+            let mut from_pypi = requests.project.requests_from_pypi();
+            let request =
+                from_pypi.find_map(|(place, request)| (place == of.place).then_some(request));
+            // `request_from_conda` made the entry with the place.
+            let request = request.expect("the PyPI request");
+            let proof = self.prove(&of.place, request, requests, attempt, environments);
+            let (archive, Proof { project, version }) = match proof.await? {
                 Ok(proof) => proof,
                 Err(why) => return Ok(Err(Unproven::New(of.stopped(&why)))),
             };
+            let channel = strip_url_credentials(&archive.url).join("..");
+            let channel = channel.map_err(|err| PkgError::Install(err.to_string()))?;
             proven.push(FromConda {
                 request: of.conflict.chain[0].text(),
                 environment: of.place.environment.clone(),
                 platform: self.request.platform.to_string(),
                 name: of.place.name.clone(),
-                version: archive.version,
+                version,
+                conda_version: archive.version,
+                channel: channel.as_str().trim_end_matches('/').to_string(),
                 newest: project.info.version,
                 python: of.python.clone(),
                 sha256: sha256_hex(&archive.sha256),
             });
         }
-        for (place, limit) in requests.project.requests_from_pypi() {
+        for (place, request) in requests.project.requests_from_pypi() {
+            let name = request.name.as_ref();
             let is_new = taken.iter().any(|of| of.place == place);
-            if is_new || self.is_proven(&place, environments) {
+            if is_new || self.is_proven(&place, name, environments) {
                 continue;
             }
-            if let Err(why) = self.prove(&place, requests, attempt, environments).await? {
-                misplaced.push(Misplaced::new(place, limit, why));
+            let proof = self.prove(&place, request, requests, attempt, environments);
+            if let Err(why) = proof.await? {
+                misplaced.push(Misplaced::new(place, request, why));
             }
         }
         Ok(if misplaced.is_empty() {
@@ -1021,7 +1236,7 @@ impl<'a> Inputs<'a> {
     /// The hint of the solver, else the conda request of a person for the package that the base has under
     /// this name. That request permits each drop and each move. The solver knows no rule of `from-pypi`, thus
     /// there is no hint when the install with it keeps another request for the package, or can stop because
-    /// of another package of conda.
+    /// of another package of conda. `--conda` takes no package of bioconda.
     fn hint_of(
         &self,
         conflict: &SolveConflict,
@@ -1031,13 +1246,20 @@ impl<'a> Inputs<'a> {
     ) -> Option<String> {
         let name = &conflict.chain[0].name;
         let environment = &conflict.root.environment;
-        let is_it = |of: &RequestPlace| of.environment == *environment && of.name == *name;
+        let is_it = |of: &RequestPlace, pypi: &str| of.environment == *environment && pypi == *name;
         let (_, before) = &requests.before;
         let mut from_pypi = requests.project.requests_from_pypi();
-        if taken.iter().any(|of| !is_it(&of.place))
-            || before.requests().iter().any(|(of, _)| is_it(of))
+        let mut before_from_pypi = before.requests_from_pypi();
+        if taken
+            .iter()
+            .any(|of| !is_it(&of.place, &of.conflict.chain[0].name))
+            || before.requests().iter().any(|(of, _)| is_it(of, &of.name))
+            || before_from_pypi.any(|(of, request)| is_it(&of, request.name.as_ref()))
             || !environments.is_empty()
-                && from_pypi.any(|(of, _)| !is_it(&of) && !self.is_proven(&of, environments))
+                && from_pypi.any(|(of, request)| {
+                    let pypi = request.name.as_ref();
+                    !is_it(&of, pypi) && !self.is_proven(&of, pypi, environments)
+                })
         {
             return None;
         }
@@ -1047,6 +1269,9 @@ impl<'a> Inputs<'a> {
         let [of] = taken else {
             return None;
         };
+        if matches!(of.bioconda, Bioconda::Offered) {
+            return None;
+        }
         let (base, _) =
             extract_env_records(self.base_lock, "default", self.request.platform).ok()?;
         let is_given = |record: &RepoDataRecord| {
@@ -1066,17 +1291,16 @@ impl<'a> Inputs<'a> {
         ))
     }
 
-    /// Whether the project already has the archive of the package at `place`, or the base gives it. A library
-    /// of the base can have the name of the Python package.
-    fn is_proven(&self, place: &RequestPlace, environments: &[InstalledEnv]) -> bool {
+    /// Whether the project already has the archive of the package at `place`, or the base gives it as the Python
+    /// package `name`. A library of the base can have its name.
+    fn is_proven(&self, place: &RequestPlace, name: &str, environments: &[InstalledEnv]) -> bool {
         let is_of_base = |sha256| {
             base_digests(self.base_lock, &place.environment, self.request.platform)
                 .is_ok_and(|of_base| of_base.contains(&sha256))
         };
         archive_of(place, environments).is_some_and(|of| self.proven.contains(&of))
             || record_of(environments, place).is_some_and(|record| {
-                gives_package(record, &place.name)
-                    && record.package_record.sha256.is_some_and(is_of_base)
+                gives_package(record, name) && record.package_record.sha256.is_some_and(is_of_base)
             })
     }
 
@@ -1096,10 +1320,9 @@ impl<'a> Inputs<'a> {
         if dropped.is_empty() {
             return Ok(None);
         }
-        let (plan, project) = &requests.before;
         let folder = self.request.dir.root().join("before");
-        let before = solve_what_stays(self.request, self.base_lock, plan, project, &folder).await;
-        let before = match before {
+        let before = solve_before(self.request, self.base_lock, &requests.before, &folder);
+        let before = match before.await {
             Ok(before) => drops(&before.dropped),
             // A new base can refuse an old request that this install replaces.
             Err(PkgError::Conflict(_) | PkgError::Project(_)) => BTreeSet::new(),
@@ -1149,14 +1372,15 @@ impl<'a> Inputs<'a> {
         plan.removed
             .extend(project.remove(environment, &names).ok()?);
         let mut taken = taken.to_vec();
-        let decided = without
-            .with_conda(&mut taken, async |of| self.decide(of).await)
-            .await;
+        let decided = with_conda(self.request, &mut without, &mut taken, async |of| {
+            self.decide(of).await
+        })
+        .await;
         let (attempt, _) = decided.ok()?;
         self.proven(&taken, &without, &attempt).await.ok()?.ok()?;
         let arguments: Vec<String> = names.iter().map(|of| format!("--remove {of}")).collect();
         if environment == request.requests.environment.as_deref() {
-            let removals = without.before.clone();
+            let removals = &without.before;
             let refused = solve_removals(request, self.base_lock, removals, &requests.places);
             if refused.await.ok()?.is_some() {
                 return None;
@@ -1217,20 +1441,22 @@ impl<'a> Inputs<'a> {
         for of in left {
             others.leave_out(&of.place)?;
         }
-        others
-            .with_conda(more, async |of| self.decide(of).await)
-            .await
+        with_conda(self.request, &mut others, more, async |of| {
+            self.decide(of).await
+        })
+        .await
     }
 
-    /// The archive of the conda package at `place` and its PyPI project, or why nothing proves that the two are
-    /// one project.
+    /// The archive of the conda package at `place` and the proof that it can take the place of `of_pypi`, or why
+    /// it cannot.
     async fn prove(
         &self,
         place: &RequestPlace,
+        of_pypi: &pep508_rs::Requirement,
         requests: &Requested,
         attempt: &Attempt<'_>,
         environments: &[InstalledEnv],
-    ) -> Result<std::result::Result<(LockedArchive, PypiProject), String>> {
+    ) -> Result<std::result::Result<(LockedArchive, Proof), String>> {
         let environment = &place.environment;
         let request = self.request;
         let lock = if environment == "default" {
@@ -1265,8 +1491,18 @@ impl<'a> Inputs<'a> {
         let Some(folder) = site_packages(place, environments) else {
             return Ok(Err("the environment has no Python".to_string()));
         };
-        let project = same_project(&archive, &place.name, folder, index, &places, &dir).await?;
-        Ok(project.map(|project| (archive, project)))
+        let name = of_pypi.name.as_ref();
+        let proof = same_project(&archive, name, folder, index, &places, &dir).await?;
+        Ok(proof.and_then(|proof| {
+            if permits(of_pypi, &proof.version) {
+                return Ok((archive, proof));
+            }
+            Err(format!(
+                "its version {} has the version {} of the Python package, which does not satisfy the request",
+                sanitize_single_line(&archive.version),
+                sanitize_single_line(&proof.version)
+            ))
+        }))
     }
 
     /// The project never has a package that only a `host` needs, thus one solve of the project is
@@ -1478,10 +1714,11 @@ impl<'a> Inputs<'a> {
         // A hint reads only the packages.
         requests.places.clear();
         let mut taken = Vec::new();
-        let free = requests
-            .with_conda(&mut taken, async |of| self.select(of, false).await)
-            .await
-            .ok()?;
+        let free = with_conda(self.request, &mut requests, &mut taken, async |of| {
+            self.select(of, false).await
+        })
+        .await
+        .ok()?;
         let generation = requests.plan.generation;
         let is_own = |record: &&RepoDataRecord| is_own(&record.url, generation, "default");
         let is_replaced = |old: &&RepoDataRecord| {
@@ -1511,9 +1748,10 @@ impl<'a> Inputs<'a> {
                 source: Source::Conda,
             });
         }
-        let decided = requests
-            .with_conda(&mut taken, async |of| self.decide(of).await)
-            .await;
+        let decided = with_conda(self.request, &mut requests, &mut taken, async |of| {
+            self.decide(of).await
+        })
+        .await;
         let (attempt, _) = decided.ok()?;
         self.proven(&taken, &requests, &attempt).await.ok()?.ok()?;
         let arguments: Vec<String> = names.iter().map(|of| format!("--conda {of}")).collect();

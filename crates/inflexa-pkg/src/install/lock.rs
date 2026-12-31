@@ -597,6 +597,7 @@ mod tests {
                 removed: BTreeSet::new(),
                 older: Vec::new(),
                 from_conda: Vec::new(),
+                offered: Vec::new(),
                 archives: BTreeSet::new(),
                 dropped: BTreeSet::new(),
                 open_not_stated: Vec::new(),

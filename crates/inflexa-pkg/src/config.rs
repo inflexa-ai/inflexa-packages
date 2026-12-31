@@ -220,6 +220,13 @@ fn toml_error(content: &str, err: &toml::de::Error) -> PkgError {
     PkgError::Config(format!("invalid TOML at line {line}, column {column}"))
 }
 
+impl ToolsChannels {
+    pub(crate) fn bioconda(&self) -> Option<&Channel> {
+        let mut channels = self.conda_channels.iter();
+        channels.find(|channel| is_bioconda_channel(channel, ""))
+    }
+}
+
 fn is_bioconda_channel(channel: &Channel, raw: &str) -> bool {
     if raw.trim().eq_ignore_ascii_case("bioconda") {
         return true;

@@ -366,7 +366,8 @@ const MAX_TURNS_OF_ABSENCE: usize = 16;
 
 /// Say in a conflict of one request of `for_conda` that PyPI has no solution for it. The packages of the
 /// environment that exclude the request leave first, and the other ones stay: one of them can give a
-/// dependency that has no wheel.
+/// dependency that has no wheel. When the request can fail because of another one of `for_conda` that PyPI
+/// does not have, the result is the conflict of that one.
 async fn with_absence(err: PkgError, input: &PypiSolveInput<'_>) -> PkgError {
     let PkgError::Conflict(mut conflict) = err else {
         return err;
@@ -376,6 +377,30 @@ async fn with_absence(err: PkgError, input: &PypiSolveInput<'_>) -> PkgError {
             .for_conda
             .contains(&RequestPlace::pypi(input.environment, request.name.clone()))
     };
+    if let [one] = &conflict.chain[..] {
+        // `one` can fail only because it needs another request, and the chain has the first of the two by name.
+        // When `one` cannot ask conda, it can also need a dependency that the package of conda brings.
+        let is_named = |name: &String| !is_for_conda(one) || conflict.named.contains(name);
+        let others = input.requested.iter().filter(|req| {
+            let other = SolveRequirement::pypi(req);
+            other != *one && is_for_conda(&other) && is_named(&other.name)
+        });
+        let others: Vec<_> = others.cloned().collect();
+        if !others.is_empty() {
+            let of_others = PypiSolveInput {
+                requested: &others,
+                ..*input
+            };
+            match Box::pin(solve_pypi(&of_others)).await {
+                Err(PkgError::Conflict(mut of)) if of.absent_with_python.is_some() => {
+                    of.root = conflict.root;
+                    return PkgError::Conflict(of);
+                }
+                Ok(_) | Err(PkgError::Conflict(_)) => {}
+                Err(err) => return err,
+            }
+        }
+    }
     let request = match &conflict.chain[..] {
         [one] if is_for_conda(one) => {
             let mut requested = input.requested.iter();
@@ -631,7 +656,7 @@ pub(crate) fn depends_on_python(record: &RepoDataRecord) -> bool {
         .any(|dep| matches!(dep.split_whitespace().next(), Some("python" | "python_abi")))
 }
 
-/// The PyPI packages of the conda packages of conda-forge that give another one than their own name.
+/// The PyPI packages of the conda packages of conda-forge and bioconda that give another one than their own name.
 static PYPI_NAMES: LazyLock<HashMap<&str, Vec<PackageName>>> = LazyLock::new(|| {
     include_str!("conda_names/names.txt")
         .lines()
@@ -659,6 +684,20 @@ fn metadata_names(record: &RepoDataRecord) -> Vec<PackageName> {
             .cloned()
             .unwrap_or_default(),
     }
+}
+
+/// The conda packages that can give the PyPI package `name`: the one of the same name, and then the ones
+/// of the list that give no other project.
+pub(crate) fn conda_names(name: &str) -> Vec<String> {
+    let gives = |names: &Vec<PackageName>| names.iter().any(|of| of.as_ref() == name);
+    let is_own = PYPI_NAMES.get(name).is_none_or(gives);
+    let rows = PYPI_NAMES
+        .iter()
+        .filter(|(conda, names)| **conda != name && names.len() == 1 && gives(names));
+    let mut names: Vec<String> = rows.map(|(conda, _)| conda.to_string()).collect();
+    names.sort();
+    names.splice(0..0, is_own.then(|| name.to_string()));
+    names
 }
 
 /// The PyPI packages that a conda package gives, the ones of the list before its own name.
@@ -1964,6 +2003,28 @@ mod tests {
         let other = record("pytorch", &["python"], Some(&["pkg:pypi/other"]));
         assert_eq!(names(&other), ["other"]);
         assert!(names(&record("pytorch", &["python"], Some(&[]))).is_empty());
+    }
+
+    #[test]
+    fn a_conda_package_that_gives_another_project_is_no_source() {
+        for (project, conda) in [
+            ("edlib", &["edlib", "python-edlib"][..]),
+            ("torch", &["torch", "pytorch"]),
+            ("pytorch", &[]),
+            ("mappy", &["mappy"]),
+            // The conda package `firecloud` has copies of its dependencies.
+            ("cffi", &["cffi"]),
+        ] {
+            assert_eq!(conda_names(project), conda, "{project}");
+        }
+    }
+
+    #[test]
+    fn the_own_name_comes_first_when_it_gives_the_project() {
+        assert_eq!(conda_names("docker"), ["docker", "docker-py"]);
+        // The conda package `tango` gives `ai2-tango`.
+        assert_eq!(conda_names("ai2-tango"), ["ai2-tango", "tango"]);
+        assert!(conda_names("tango").is_empty());
     }
 
     #[test]

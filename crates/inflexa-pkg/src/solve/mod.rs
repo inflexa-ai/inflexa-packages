@@ -36,6 +36,7 @@ use crate::config::{
 };
 use crate::error::{PkgError, Result, write_atomic};
 pub(crate) use crate::lockfile::strip_url_credentials;
+use crate::lockfile::without_credentials;
 pub use crate::lockfile::{MAX_LOCK_BYTES, read_lockfile};
 use crate::lockfile::{extract_env_records, normalize_lexical_path};
 use crate::project::{ProjectManifest, RequestPlace};
@@ -49,7 +50,9 @@ use crate::solve::openblas::check_openblas;
 use crate::solve::pypi::{
     PypiSolveInput, PypiSolveOutput, conda_changes_require_pypi_resolve, solve_pypi,
 };
-pub(crate) use crate::solve::pypi::{build_target_environment, pypi_names, python_providers};
+pub(crate) use crate::solve::pypi::{
+    build_target_environment, conda_names, depends_on_python, pypi_names, python_providers,
+};
 use crate::solve::replaced::CondaChanges;
 pub use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, Moved, Older, Requirement, RequirementSource, SolveConflict,
@@ -112,8 +115,8 @@ pub struct InstalledEnv {
     pub platform: Subdir,
     pub conda: Vec<RepoDataRecord>,
     pub pypi: Vec<PypiPackageData>,
-    /// Archives of the project that a removal lets go of, in the version of the base. They are
-    /// candidates without a preference.
+    /// Candidates without a preference: archives of the project that a removal lets go of, in the version
+    /// of the base, and the ones of bioconda for a requested package.
     pub released: Vec<RepoDataRecord>,
 }
 
@@ -1055,18 +1058,11 @@ fn render_lockfile(
 
             if let Some(solved) = per_platform.get(platform_name) {
                 for record in &solved.conda {
-                    let mut clean_record = record.clone();
-                    clean_record.url = strip_url_credentials(&clean_record.url);
-                    if let Some(ch) = &clean_record.channel
-                        && let Ok(parsed) = Url::parse(ch)
-                    {
-                        clean_record.channel = Some(strip_url_credentials(&parsed).to_string());
-                    }
                     builder
                         .add_conda_package(
                             env_name,
                             platform_name,
-                            CondaPackageData::from(clean_record),
+                            CondaPackageData::from(without_credentials(record.clone())),
                         )
                         .map_err(|err| PkgError::Lock(err.to_string()))?;
                 }

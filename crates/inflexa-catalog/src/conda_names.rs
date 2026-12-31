@@ -31,11 +31,18 @@ pub struct CondaNamesSource<'a> {
     pub channel_url: &'a str,
 }
 
-pub const PARSELMOUTH: CondaNamesSource<'static> = CondaNamesSource {
-    map_url: "https://raw.githubusercontent.com/prefix-dev/parselmouth/main/files/v0/conda-forge/compressed_mapping.json",
-    archives_url: "https://conda-mapping.prefix.dev/hash-v0",
-    channel_url: "https://conda.anaconda.org/conda-forge",
-};
+pub const PARSELMOUTH: [CondaNamesSource<'static>; 2] = [
+    CondaNamesSource {
+        map_url: "https://raw.githubusercontent.com/prefix-dev/parselmouth/main/files/v0/conda-forge/compressed_mapping.json",
+        archives_url: "https://conda-mapping.prefix.dev/hash-v0",
+        channel_url: "https://conda.anaconda.org/conda-forge",
+    },
+    CondaNamesSource {
+        map_url: "https://raw.githubusercontent.com/prefix-dev/parselmouth/main/files/v0/bioconda/compressed_mapping.json",
+        archives_url: "https://conda-mapping.prefix.dev/hash-v0",
+        channel_url: "https://conda.anaconda.org/bioconda",
+    },
+];
 
 #[derive(Deserialize)]
 struct Repodata {
@@ -142,10 +149,21 @@ async fn read_archives(
         .collect())
 }
 
-/// Write the list to `out`, and give the packages with no row because the source knows none of their
-/// newest archives.
-pub async fn write_conda_names(source: &CondaNamesSource<'_>, out: &Path) -> Result<Vec<String>> {
-    let client = &build_http_client(TIMEOUT_SECS)?;
+/// What one source says about its channel.
+struct OfChannel {
+    /// Each package that the source knows, also one with no Python package.
+    packages: BTreeSet<String>,
+    /// The Python packages of each package that gives another one than its own name.
+    rows: BTreeMap<String, BTreeSet<PackageName>>,
+    /// The packages with no row because the source knows none of their newest archives.
+    unknown: Vec<String>,
+    date: String,
+}
+
+async fn read_channel(
+    client: &reqwest::Client,
+    source: &CondaNamesSource<'_>,
+) -> Result<OfChannel> {
     let map: Answer<BTreeMap<String, Option<Vec<String>>>> =
         get_required(client, source.map_url).await?;
     let Some(date) = map.date else {
@@ -154,6 +172,7 @@ pub async fn write_conda_names(source: &CondaNamesSource<'_>, out: &Path) -> Res
             source.map_url
         )));
     };
+    let packages = map.body.keys().cloned().collect();
     let of_all_versions: BTreeMap<String, BTreeSet<PackageName>> = map
         .body
         .into_iter()
@@ -190,11 +209,7 @@ pub async fn write_conda_names(source: &CondaNamesSource<'_>, out: &Path) -> Res
         .try_collect()
         .await?;
 
-    let mut text = format!(
-        "# The Python packages of each conda package of conda-forge that gives another one than its own name.\n\
-         # `inflexa-catalog conda-names` writes this file from the data of https://github.com/prefix-dev/parselmouth\n\
-         # (BSD-3-Clause, see LICENSE), read on {date}.\n"
-    );
+    let mut rows = BTreeMap::new();
     let mut unknown = Vec::new();
     for (conda, names) in answers {
         let Some(mut names) = names else {
@@ -207,13 +222,50 @@ pub async fn write_conda_names(source: &CondaNamesSource<'_>, out: &Path) -> Res
             names.retain(|name| Some(name) == own.as_ref() || !given_by_own_name.contains(name));
         }
         if has_other_name(conda, &names) {
-            text.push_str(conda);
-            for name in &names {
-                text.push(' ');
-                text.push_str(name.as_ref());
-            }
-            text.push('\n');
+            rows.insert(conda.clone(), names);
         }
+    }
+    Ok(OfChannel {
+        packages,
+        rows,
+        unknown,
+        date,
+    })
+}
+
+/// Write the list to `out`, and give the packages with no row because the source knows none of their
+/// newest archives. A package has the row of the first source that knows its name.
+pub async fn write_conda_names(
+    sources: &[CondaNamesSource<'_>],
+    out: &Path,
+) -> Result<Vec<String>> {
+    let client = &build_http_client(TIMEOUT_SECS)?;
+    let mut packages = BTreeSet::new();
+    let mut rows = BTreeMap::new();
+    let mut unknown = Vec::new();
+    let mut dates = Vec::new();
+    for source in sources {
+        let of_channel = read_channel(client, source).await?;
+        let is_new = |name: &String| !packages.contains(name);
+        let new = of_channel.rows.into_iter().filter(|(name, _)| is_new(name));
+        rows.extend(new);
+        unknown.extend(of_channel.unknown.into_iter().filter(is_new));
+        packages.extend(of_channel.packages);
+        dates.push(of_channel.date);
+    }
+    let mut text = format!(
+        "# The Python packages of each conda package of conda-forge and bioconda that gives another one than its own name.\n\
+         # `inflexa-catalog conda-names` writes this file from the data of https://github.com/prefix-dev/parselmouth\n\
+         # (BSD-3-Clause, see LICENSE), read on {}.\n",
+        dates.join(" and ")
+    );
+    for (conda, names) in rows {
+        text.push_str(&conda);
+        for name in &names {
+            text.push(' ');
+            text.push_str(name.as_ref());
+        }
+        text.push('\n');
     }
     fs::write(out, text).map_err(|source| CatalogError::Io {
         path: out.display().to_string(),

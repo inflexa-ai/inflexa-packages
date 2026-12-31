@@ -959,11 +959,28 @@ fn replaced_by(active: &toml::Value, entry: &Value) -> Option<String> {
         name => active.get("envs").and_then(|envs| envs.get(name)),
     };
     let from_pypi = table.and_then(|table| table.get("from-pypi"));
-    let is_from_pypi = from_pypi.is_some_and(|of| of.get(text_of(entry, "name")).is_some());
-    in_section("pypi").or_else(|| {
-        let is_replaced = is_from_pypi || entry["section"] == "conda";
-        in_section("conda").filter(|_| is_replaced)
-    })
+    let from_pypi = from_pypi.and_then(toml::Value::as_table);
+    let of_request = |text: &str| {
+        let end = text.find(|ch: char| "<>=!~[".contains(ch));
+        let name = &text[..end.unwrap_or(text.len())];
+        name.to_lowercase().replace('_', "-")
+    };
+    let name = of_request(text_of(entry, "request"));
+    let mut of_table = from_pypi.into_iter().flatten();
+    let of_table = of_table.find(|(_, of)| of.as_str().map(of_request).as_ref() == Some(&name));
+    if let Some((conda_name, _)) = of_table {
+        let place = json!({
+            "environment": entry["environment"],
+            "section": "conda",
+            "name": conda_name,
+        });
+        return request_at(active, &place);
+    }
+    let mut of_pypi = entry.clone();
+    of_pypi["name"] = json!(name);
+    of_pypi["section"] = json!("pypi");
+    request_at(active, &of_pypi)
+        .or_else(|| in_section("conda").filter(|_| entry["section"] == "conda"))
 }
 
 /// The request of `project.toml` at the place of an entry, as the text of a command line.

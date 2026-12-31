@@ -54,10 +54,10 @@ pub(crate) fn gives_package(record: &RepoDataRecord, pypi: &str) -> bool {
     pypi_names(record).iter().any(|name| name.as_ref() == pypi)
 }
 
-/// `solve` ran each hint: it names a request and a section, and comes only from a solve with that request in
-/// that section. An install has more rules than a solve, and one of them can still stop it. A trial that fails for any reason
-/// gives no hint, and the conflict stays. A trial explains no move, no drop, and no conflict, because
-/// only its packages and its outcome count.
+/// `solve` ran each hint: it names a request and a section, and comes only from a solve with that
+/// request in that section. An install has more rules than a solve, and one of them can still stop it.
+/// A trial that fails for any reason gives no hint, and the conflict stays. A trial explains no move, no
+/// drop, and no conflict, because only its packages and its outcome count.
 impl ProjectSolver<'_> {
     /// Adds the hint to a conflict of the environment `env_name`, which is not `tools`.
     pub(super) async fn with_hint(
