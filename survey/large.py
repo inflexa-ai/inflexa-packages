@@ -24,6 +24,7 @@ CGROUP = "/inflexa-packages-1000"
 TELL, STOP, STOP_IN_STEP = 25, 15, 12
 EVERY = 50
 MAX_USES = 6
+MAX_FAULTS = 3
 LIMIT_OF_THE_MAC = ("memory", "time", "machine", "harness", "disk")
 REAL = ("example", "docstring")
 
@@ -107,7 +108,7 @@ class Run:
 
     def __init__(self, status, folder, free=free_gb):
         self.status, self.folder, self.free = status, folder, free
-        self.lock, self.told, self.ended = threading.Lock(), None, threading.Event()
+        self.lock, self.told, self.ended, self.faults = threading.Lock(), None, threading.Event(), 0
 
     def tell(self, text):
         """One line for Linus, and only when its kind changes. The first reason of a stop stays."""
@@ -136,10 +137,10 @@ class Run:
 
     def step(self, slot, *arguments):
         """(the answer of `large_step.py`, why it has none)."""
-        label, log_path = f"survey=large-{slot}", f"{self.folder}/{slot}.log"
-        command = ["bell-labs", "permit", "--key", f"survey-{slot.split('-')[0]}", "--", "docker", "run", "--label", label, "--cgroup-parent", CGROUP, "--rm", "--name", f"{DRIVER}-{slot}",
+        log_path = f"{self.folder}/{slot}.log"
+        command = ["bell-labs", "permit", "--key", f"survey-{slot.split('-')[0]}", "--", "docker", "run", "--label", f"survey-driver=large-{slot}", "--cgroup-parent", CGROUP, "--rm", "--name", f"{DRIVER}-{slot}",
                    "--user", "1000:1000", "--group-add", "0", "--cgroupns", "host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock",
-                   "-v", f"{ROOT}:{ROOT}", "-e", f"SURVEY_ROOT={ROOT}", "-e", f"SURVEY_LABEL={label}", "-e", f"SURVEY_CGROUP={CGROUP}", f"{DRIVER}:1",
+                   "-v", f"{ROOT}:{ROOT}", "-e", f"SURVEY_ROOT={ROOT}", "-e", f"SURVEY_LABEL=survey=large-{slot}", "-e", f"SURVEY_CGROUP={CGROUP}", f"{DRIVER}:1",
                    "python3", "-I", f"{ROOT}/code/survey/large_step.py", *arguments]
         reason = None
         with open(log_path, "w") as log:
@@ -148,9 +149,9 @@ class Run:
                 time.sleep(5)
                 if not reason and decide(self.free(), True) == "stop":
                     reason = "disk"
-                    stop_containers(label)
+                    stop_containers(slot)
         if process.returncode != 0:
-            stop_containers(label)
+            stop_containers(slot)
         with open(log_path, errors="replace") as log:
             lines = log.read().splitlines()
         answer = next((json.loads(line[6:]) for line in reversed(lines) if line.startswith("LARGE ")), None)
@@ -164,6 +165,25 @@ class Run:
         elif why:
             self.end(f"needs-decision: the harness failed in {what}: {why}")
         return None if why else answer
+
+    def measure(self, slot, part, line, commands, what):
+        """The answer of the last command. A fault of the harness is a record too, and three in a row end the run."""
+        answer = None
+        for command in commands:
+            answer, why = self.step(slot, command, json.dumps(line))
+            if why == "disk":
+                self.end(f"needs-decision: disk: less than {STOP_IN_STEP} GB were free in {what}, thus the run stopped. This package has no result")
+                return None
+            if why:
+                with self.lock:
+                    self.faults += 1
+                if self.faults >= MAX_FAULTS:
+                    self.end(f"needs-decision: the harness failed {MAX_FAULTS} times in a row, the last time in {what}: {why}")
+                    return None
+                return self.ask(slot, "failed", json.dumps(line), part, why, what=what)
+        with self.lock:
+            self.faults = 0
+        return answer
 
     def write(self, **numbers):
         with self.lock, open(f"{self.folder}/curve.jsonl", "a") as curve:
@@ -187,7 +207,7 @@ class Run:
             with self.lock:
                 slot = slots.pop()
             before = self.free()
-            answer = self.ask(slot, "install", json.dumps(line), what=f"{name} alone") and self.ask(slot, "uses", json.dumps(line), what=f"{name} alone")
+            answer = self.measure(slot, "alone", line, ("install", "uses"), f"{name} alone")
             with self.lock:
                 slots.append(slot)
             if answer:
@@ -212,7 +232,7 @@ class Run:
                 if not self.may_start(f"package {number} of the large project"):
                     return
                 before = self.free()
-                answer = self.ask("large", "step", json.dumps(line), what=f"package {number} ({name}) of the large project")
+                answer = self.measure("large", "large", line, ("step",), f"package {number} ({name}) of the large project")
                 if not answer:
                     return
                 self.write(part="large", number=number, mac_before=round(before, 2), mac_after=round(self.free(), 2), **answer)
@@ -233,10 +253,12 @@ class Run:
         return self.ask("large", "checked", str(number), what="the end of a check") is not None
 
 
-def stop_containers(label):
-    names = sp.run(["docker", "ps", "-q", "--filter", f"label={label}"], capture_output=True, text=True).stdout.split()
-    if names:
-        sp.run(["docker", "kill", *names], capture_output=True)
+def stop_containers(slot):
+    """The driver has a label of its own, because a step stops its containers at a time limit and goes on."""
+    for label in ("survey-driver", "survey"):
+        names = sp.run(["docker", "ps", "-q", "--filter", f"label={label}=large-{slot}"], capture_output=True, text=True).stdout.split()
+        if names:
+            sp.run(["docker", "kill", *names], capture_output=True)
 
 
 def read_list(path):

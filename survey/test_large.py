@@ -96,7 +96,7 @@ class Loop(unittest.TestCase):
             def step(self, slot, command, *arguments):
                 if command == "done":
                     return dict(packages=[dict(id=n) for n in done], alone=list(alone), checked=0), None
-                name = json.loads(arguments[0])[0] if command in ("step", "install", "uses") else ""
+                name = json.loads(arguments[0])[0] if command in ("step", "install", "uses", "failed") else ""
                 with lock:
                     calls.append((command, name))
                     now[0] += slot.startswith("alone")
@@ -139,6 +139,17 @@ class Loop(unittest.TestCase):
         self.assertLess(len(calls), 6)
         self.assertTrue(text.startswith("needs-decision: disk"), text)
 
+    def test_a_part_that_fails_is_a_record_and_the_run_goes_on(self):
+        calls, _, text = self.run_it(["a", "b", "c"], workers=1, fails={("install", "a"): "exit code 124", ("step", "b"): "exit code 1"})
+        self.assertEqual([c for c, _ in calls if c.startswith("failed")], ["failed", "failed"])
+        self.assertEqual([n for c, n in calls if c == "step"], ["a", "b", "c"])
+        self.assertEqual(text, "")
+
+    def test_three_parts_that_fail_one_after_the_other_end_the_run(self):
+        calls, _, text = self.run_it([f"p{i}" for i in range(9)], workers=1, alone_only=True, fails={("install", f"p{i}"): "exit code 1" for i in range(9)})
+        self.assertEqual(sum(c == "install" for c, _ in calls), 3)
+        self.assertTrue(text.startswith("needs-decision: the harness"), text)
+
     def test_a_package_that_the_disk_stopped_has_no_result(self):
         calls, _, text = self.run_it(["a", "b"], workers=1, fails={("install", "a"): "disk"})
         self.assertEqual((calls, text[:20]), ([("install", "a")], "needs-decision: disk"))
@@ -169,6 +180,18 @@ class Containers(unittest.TestCase):
             with open(f"{folder}/calls") as handle:
                 self.assertEqual(handle.read().splitlines(), ["ps -q --filter label=survey=large", "kill ours"])
 
+    def test_a_step_does_not_stop_its_own_driver_and_the_loop_does(self):
+        with open(f"{HERE}/large.py") as handle:
+            text = handle.read()
+        self.assertIn('"--label", f"survey-driver=large-{slot}"', text)
+        with tempfile.TemporaryDirectory() as folder:
+            with open(f"{folder}/docker", "w") as handle:
+                handle.write(f'#!/bin/bash\necho "$*" >>{folder}/calls\n')
+            os.chmod(f"{folder}/docker", 0o755)
+            sp.run([sys.executable, "-c", "import large; large.stop_containers('alone-1')"], check=True, cwd=HERE, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
+            with open(f"{folder}/calls") as handle:
+                self.assertEqual(handle.read().splitlines(), ["ps -q --filter label=survey-driver=large-alone-1", "ps -q --filter label=survey=large-alone-1"])
+
     def test_each_container_that_the_harness_starts_has_the_label(self):
         with tempfile.TemporaryDirectory() as folder:
             with open(f"{folder}/docker", "w") as handle:
@@ -181,7 +204,7 @@ class Containers(unittest.TestCase):
             with open(f"{HERE}/{name}") as handle:
                 text = handle.read()
             self.assertNotRegex(text, r"prune|docker ps -q *\|")
-            self.assertEqual(text.count('"docker", "run"'), text.count('"docker", "run", *ours(), ') + text.count('"docker", "run", "--label", label, "--cgroup-parent", CGROUP, '), name)
+            self.assertEqual(text.count('"docker", "run"'), text.count('"docker", "run", *ours(), ') + text.count('"docker", "run", "--label", f"survey-driver=large-{slot}", "--cgroup-parent", CGROUP, '), name)
 
 
 if __name__ == "__main__":

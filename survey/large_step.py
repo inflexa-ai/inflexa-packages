@@ -1,7 +1,7 @@
-"""large_step.py done | install <line> | uses <line> | step <line> | check <number> <from> | culprit <id> | checked <number>
+"""large_step.py done | install <line> | uses <line> | step <line> | failed <line> <part> <why> | check <number> <from> | culprit <id> | checked <number>
 
-`install` and `uses` measure a package in an empty project. The others are parts of the large project. In a container with the socket of Docker. The last line of its output is the answer for
-`large.py`. Each path is below ${SURVEY_ROOT}, which is one Docker volume, thus the generations share their archives.
+`install` and `uses` measure a package in an empty project, and `step` puts it into the large one. Runs in a container
+with the socket of Docker. The last line of its output is the answer for `large.py`. Each path is below ${SURVEY_ROOT}, which is one Docker volume, thus the generations share their archives.
 """
 import json
 import os
@@ -156,6 +156,22 @@ def step(line):
     return {k: v for k, v in found.items() if k not in ("uses", "folder")}
 
 
+def failed(line, part, why):
+    """The record of a package whose measurement failed. It is never a fault of the package."""
+    name, cause = line[0], causes.cause("harness", None, why)
+    with open(f"{ROOT}/identity.json") as handle:
+        identity = json.load(handle) | dict(date=time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()))
+    if part == "alone":
+        os.makedirs(f"{ALONE}/{name}", exist_ok=True)
+        large.save(f"{ALONE}/{name}/record.json", dict(id=name, flag=line[1], request=line[2], state="not measured", result="not measured", with_test_by_hand=None, cause=cause, uses=[], runs=[], options={},
+                                                       asked=[], seconds=0, resources={}, way_out=None, identity=identity))
+        return dict(id=name, result="not measured", seconds=0, cause=why[:300])
+    state = load()
+    state["packages"].append(dict(id=name, state="does not install", cause=cause, version=None, ran=[], failed=[], moved=[], uses=[], outcome="not measured"))
+    large.save(STATE, state)
+    return dict(id=name, outcome="not measured", seconds=0, cause=cause)
+
+
 def check(number, at):
     """The uses that passed after their own install, again in the newest generation. It stops after a time, and says where."""
     state = load()
@@ -219,6 +235,8 @@ if __name__ == "__main__":
         answer = dict(packages=[dict(id=p["id"]) for p in answer["packages"]], checked=answer["checked"], alone=[n for n in sorted(os.listdir(ALONE)) if os.path.exists(f"{ALONE}/{n}/record.json")])
     elif command in ("install", "uses", "step"):
         answer = {"install": install, "uses": run_uses, "step": step}[command](json.loads(arguments[0]))
+    elif command == "failed":
+        answer = failed(json.loads(arguments[0]), *arguments[1:])
     elif command == "check":
         answer = check(int(arguments[0]), int(arguments[1]))
     elif command == "culprit":
