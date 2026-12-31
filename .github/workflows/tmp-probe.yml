@@ -43,6 +43,16 @@ jobs:
               -v /tmp/probe.R:/probe.R:ro "$@" trial:runtime timeout 300 Rscript --vanilla /probe.R 2>&1
             echo "exit $?"
           }
-          run "no network, the image as it is" --network none
-          run "no network, RETICULATE_PYTHON=/opt/env/bin/python" --network none -e RETICULATE_PYTHON=/opt/env/bin/python
-          run "with the network, the image as it is"
+          docker_env() { run "$@"; }
+          mkdir -p /tmp/py/bin && ln -s /opt/env/bin/python /tmp/py/bin/python
+          docker_env "no network, a link to python outside of the prefix" --network none -v /tmp/py:/usr/local/python:ro -e RETICULATE_PYTHON=/usr/local/python/bin/python
+          docker_env "no network, RETICULATE_USE_MANAGED_VENV=no" --network none -e RETICULATE_USE_MANAGED_VENV=no
+          # The smallest correction in the package itself: without a conda program, only the path changes.
+          cat >/tmp/patched.R <<'R'
+          ns <- asNamespace("reticulate")
+          old <- get("is_conda_python", ns)
+          unlockBinding("is_conda_python", ns)
+          assign("is_conda_python", function(python) old(python) && !is.null(get("find_conda", ns)()), ns)
+          R
+          cat /tmp/patched.R /tmp/probe.R >/tmp/both.R && cp /tmp/both.R /tmp/probe.R
+          docker_env "no network, the variable and a corrected is_conda_python" --network none -e RETICULATE_PYTHON=/opt/env/bin/python
