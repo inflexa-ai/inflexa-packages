@@ -1,0 +1,38 @@
+name: Temporary copy of the base for the survey
+# Deleted after the measurement. The artifacts of the trial live 3 days, and the survey needs them longer.
+on:
+  push:
+    branches: [tmp/survey-1000]
+    paths: [".github/workflows/tmp-survey-keep-base.yml"]
+permissions:
+  contents: read
+env:
+  BASE_RUN: "52982254549"
+jobs:
+  copy:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        name: [base-catalog-amd64, trial-images-amd64, base-catalog-arm64, trial-images-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          for try in 1 2 3; do
+            timeout 1000 gh run download "${BASE_RUN}" --repo "${GITHUB_REPOSITORY}" --name "${NAME}" --dir "${RUNNER_TEMP}/copy-${try}" && break
+            [ "${try}" -lt 3 ] || exit 1
+          done
+          mv "${RUNNER_TEMP}/copy-${try}" "${RUNNER_TEMP}/copy"
+          (cd "${RUNNER_TEMP}/copy" && find . -type f -exec sha256sum {} +)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/copy
+          compression-level: 0
+          retention-days: 21
