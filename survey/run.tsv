@@ -1,0 +1,8 @@
+SCP	--github	zhanghao-njmu/SCP			arm64
+graphite	--bioc	graphite			arm64
+polars	--pypi	polars			arm64
+bowtie2	--tool	bowtie2			arm64
+edlib	--pypi	edlib			arm64
+janitor+no-network	--cran	janitor		fault=no-network	arm64
+janitor+first	--cran	janitor		seq=smoke	arm64
+dbscan+second	--cran	dbscan		seq=smoke	arm64

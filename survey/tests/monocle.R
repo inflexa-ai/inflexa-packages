@@ -1,0 +1,3 @@
+suppressPackageStartupMessages(library(monocle)); set.seed(1)
+m <- matrix(rnbinom(100*80,2,.3),100,dimnames=list(paste0("g",1:100),paste0("c",1:80))); c <- newCellDataSet(as(m,"sparseMatrix"),phenoData=new("AnnotatedDataFrame",data.frame(t=1:80,row.names=colnames(m))),featureData=new("AnnotatedDataFrame",data.frame(gene_short_name=rownames(m),row.names=rownames(m))),expressionFamily=VGAM::negbinomial.size()); c <- estimateSizeFactors(c); c <- estimateDispersions(c); c <- setOrderingFilter(c,rownames(m)[1:50]); c <- reduceDimension(c,method="DDRTree"); c <- orderCells(c); stopifnot(!anyNA(pData(c)$Pseudotime))
+cat("OK\n")

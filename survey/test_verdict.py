@@ -1,0 +1,76 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import verdict
+
+OK = dict(rc=0, ok=True, runnable=True, out="")
+PUBLIC = dict(examples="ok", version="1.0", date="2026-12-31")
+
+
+def failed(message, package="mypkg"):
+    return dict(rc=1, ok=False, runnable=True, out="", facts=dict(message=message, frames=[dict(package=package, function="f"), dict(package="base", function="stop")]))
+
+
+def use(first, again=None, network=None, order=None, **more):
+    return dict(use=dict(name="example p", what="example", language="R", page="p", part="plain") | more, first=first, again=again, with_network=network, in_order=order)
+
+
+class Verdict(unittest.TestCase):
+    def one(self, done, public=PUBLIC, about=None, version="1.0"):
+        return verdict.of_uses([done], about or {}, public, "mypkg", version, lambda name: None)[0]
+
+    def test_ours_needs_a_failure_under_the_conditions_of_the_public_check(self):
+        bad = failed("odd")
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")))["fault"], "ours")
+        self.assertEqual(self.one(use(bad, bad, bad, None))["fault"], "unknown")
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=None)["fault"], "unknown")
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), version="0.9")["fault"], "unknown")
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd"), part="donttest"))["fault"], "unknown")
+        self.assertEqual(self.one(use(bad, bad, bad, (True, "")))["fault"], "not alone")
+
+    def test_an_example_that_fails_at_the_public_check_too_is_theirs(self):
+        bad, public = failed("odd"), PUBLIC | dict(examples="error", failed_page="p")
+        self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=public)["fault"], "theirs")
+        self.assertEqual(verdict.of_public(public, "a"), "passes")
+        self.assertEqual(verdict.of_public(public, "z"), "not known")
+
+    def test_the_network_and_an_optional_package(self):
+        bad = failed("Could not resolve host: x.org")
+        self.assertEqual(self.one(use(bad, bad, OK))["fault"], "needs the network")
+        absent = failed("there is no package called ‘pbapply’")
+        self.assertEqual(self.one(use(absent, absent, absent), about=dict(Suggests="knitr, pbapply (>= 1.0)"))["fault"], "optional package")
+        self.assertEqual(self.one(use(absent, absent, absent), about=dict(Imports="pbapply"))["fault"], "ours")
+
+    def test_the_failure_behind_the_one_of_the_network_is_visible(self):
+        bad = failed("Could not resolve host: x.org")
+        found = self.one(use(bad, bad, failed("setting scipen=1e+11 is out of range", "base")))
+        self.assertEqual((found["cause"]["key"], found["then"]["kind"]), ("network", "refused"))
+        found = self.one(use(bad, bad, failed("cannot open URL 'https://x.org/a': HTTP status was '503 Service Unavailable'")))
+        self.assertEqual((found["fault"], found.get("then")), ("needs the network", None))
+
+    def test_two_results_are_not_stable_but_a_limit_is_not_a_result(self):
+        self.assertEqual(self.one(use(failed("odd"), OK))["state"], "not stable")
+        self.assertEqual(self.one(use(dict(rc=137, ok=False, runnable=True, out="", timeout=60), OK))["state"], "ok")
+
+    def result(self, *done, by_hand=False):
+        return verdict.of_package(verdict.of_uses(list(done), {}, PUBLIC, "mypkg", "1.0", lambda name: None), by_hand)
+
+    def test_works_needs_a_real_use(self):
+        self.assertEqual(self.result(), "not measured")
+        self.assertEqual(self.result(use(OK, what="import", language="python")), "loads")
+        self.assertEqual(self.result(use(OK)), "works")
+        self.assertEqual(self.result(use(OK), use(failed("no more"), failed("no more"), failed("no more"))), "works")
+        gone = failed("'f' is not an exported object from 'namespace:x'")
+        self.assertEqual(self.result(use(OK), use(gone, gone, gone)), "works in part")
+        self.assertEqual(self.result(use(gone, gone, gone)), "does not work")
+
+    def test_the_test_by_hand_counts_only_when_it_is_asked(self):
+        hand = use(failed("odd"), failed("odd"), failed("odd"), what="by hand")
+        self.assertEqual(self.result(use(OK), hand), "works")
+        self.assertEqual(self.result(use(OK), hand, by_hand=True), "does not work")
+
+
+if __name__ == "__main__":
+    unittest.main()

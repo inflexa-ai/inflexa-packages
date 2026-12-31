@@ -1,0 +1,235 @@
+"""report.py <run.tsv> <folder of the records> <page.md> [<packages.tsv with the downloads>]
+
+It counts what the records say. It names no cause and changes no result.
+"""
+import gzip
+import json
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plan  # noqa: E402
+
+GROUPS = {"--cran": "CRAN", "--bioc": "Bioconductor", "--github": "GitHub", "--pypi": "PyPI", "--tool": "Tools", "--conda": "conda"}
+RESULTS = ["works", "works in part", "loads", "does not work", "does not install", "not stable", "not measured"]
+PLATFORM = {"amd64": "linux-64", "arm64": "linux-aarch64"}
+OPEN = ("ours", "too old for the base", "needs the network", "unknown")
+WORDS = {
+    "removed": "The package uses a function or an argument that a newer version in our base does not have",
+    "refused": "A function of another package refuses the call",
+    "network": "It needs the network, and a session has none", "no-wheel": "PyPI has no ready file for this machine",
+    "undeclared-package": "It needs a package that its own metadata does not name", "optional-package": "It needs a package that its metadata names as optional",
+    "absent-package": "It needs a package that the environment does not have", "no-source": "It needs an R package that no source gives",
+    "limit": "It is larger than a limit of ours", "tool-needs-r": "The tool needs R", "conflict": "Its versions do not fit with our base",
+    "absent-in-index": "The index does not have it", "memory": "It needs more memory", "time": "It did not end in the time",
+    "compile": "Its source does not compile", "crash": "It crashes", "unknown": "**No rule knows this error**",
+    "no-python-in-r": "R does not find the Python of our base", "machine": "The machine failed", "harness": "The harness failed"}
+
+
+def cell(text, limit=220):
+    """The text of a stranger in a cell of a table."""
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    text = text if len(text) <= limit else text[:limit - 1] + "…"
+    text = text.replace("`", "'").replace("|", "¦").replace("<", "&lt;").replace("@", "@\u200b")
+    return re.sub(r"https?://", "", text)
+
+
+def read(folder):
+    records = {}
+    for name in sorted(os.listdir(folder)):
+        path = f"{folder}/{name}/record.json"
+        if os.path.exists(path):
+            with open(path) as handle:
+                record = json.load(handle)
+            record["folder"] = f"{folder}/{name}"
+            records[record["identity"]["arch"], record["id"]] = record
+    return records
+
+
+def causes_of(record):
+    """{key: (cause, fault, log)} of one package: what stopped its install, and what its uses showed."""
+    found = {}
+    if record.get("cause"):
+        found[record["cause"]["key"]] = (record["cause"], "ours" if record["cause"]["kind"] not in ("machine", "harness") else "unknown", None)
+    for use in record["uses"]:
+        if use["state"] == "failed" and use.get("cause") and use["fault"] in OPEN and use["what"] != "by hand":
+            if use["fault"] == "unknown" and use.get("part") in ("dontrun", "donttest") or use["fault"] == "unknown" and use["what"] == "docstring":
+                continue
+            for cause in (use["cause"], use.get("then")):
+                if cause:
+                    found.setdefault(cause["key"], (cause, use["fault"], use["log"]))
+    return found
+
+
+def callers(records, function, package):
+    """The packages whose code has the call, from `calls.tsv.gz`."""
+    names = set()
+    what = re.fullmatch(r"removed: ([\w.]+)::([^()]+?)(?:\((.+)\))?", function)
+    if not what:
+        return names
+    for (_, name), record in records.items():
+        path = f"{record['folder']}/calls.tsv.gz"
+        if os.path.exists(path):
+            with gzip.open(path, "rt", errors="replace") as handle:
+                for line in handle:
+                    called, _, arguments = line.rstrip("\n").partition("\t")
+                    if called in (f"{what[1]}::{what[2]}", f"{what[1]}::{what[2]} (absent)") and (not what[3] or what[3] in arguments.split(",")):
+                        names.add(name)
+    return names - package
+
+
+def link(record, log=None):
+    where = f", `{log}`" if log else ""
+    return f"[{cell(record['id'], 60)}]({record['identity']['job']}) ({PLATFORM[record['identity']['arch']]}{where})"
+
+
+def page(run, folder, downloads_path=None):
+    expected = [(arch, line[0]) for (arch, _), lines in plan.jobs(run).items() for line in lines]
+    records = read(folder)
+    downloads = {}
+    if downloads_path:
+        with open(downloads_path) as handle:
+            for line in handle:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) > 4 and parts[4].isdigit():
+                    downloads[parts[0]] = int(parts[4])
+    lost = [name for name in expected if name not in records]
+    identities = {(r["identity"]["product"], r["identity"]["harness"]) for r in records.values()}
+    if len({i[0] for i in identities}) > 1:
+        raise SystemExit(f"records of more than one product: {identities}")
+    count = {name: r for name, r in records.items() if "+" not in name[1] and not r.get("sequence") and "fault" not in r["options"]}
+    out = ["# Do packages install and work?", ""]
+    if records:
+        some = next(iter(records.values()))["identity"]
+        dates = sorted(r["identity"]["date"] for r in records.values())
+        out += [f"Measured {dates[0]} to {dates[-1]}. Program and base: commit `{some['product'][:7]}` ({cell(some['program'], 40)}). "
+                f"{len(expected)} measurements in the list, {len(records)} have a result, {len(lost)} have none.", ""]
+    out += ["- **works**: it installs, and a real function of it ran with no network (an example of its author).",
+            "- **works in part**: some examples run, and others fail for a reason that we know.",
+            "- **loads**: it installs and starts. Nobody knows if it works. Never add this number to **works**.", ""]
+    out += ["## The numbers", "", "| Platform | Group | Packages | " + " | ".join(RESULTS) + " |", "| --- | --- | --- |" + " --- |" * len(RESULTS)]
+    for arch in ("amd64", "arm64"):
+        mine = [r for (a, _), r in count.items() if a == arch]
+        for flag, group in [*GROUPS.items(), (None, "**All**")]:
+            some = [r for r in mine if flag in (None, r["flag"])]
+            if some:
+                of = Counter(r["result"] for r in some)
+                out.append(f"| {PLATFORM[arch]} | {group} | {len(some)} | " + " | ".join(str(of[name]) for name in RESULTS) + " |")
+    groups = defaultdict(list)
+    for name, record in count.items():
+        for key, (cause, fault, log) in causes_of(record).items():
+            groups[key].append((record, cause, fault, log))
+    ways = [r for r in count.values() if r.get("way_out")]
+    out += ["", "## The causes, the largest first", "", "One package can have more than one cause. The way out is what the message of the install names, and we did it.", "",
+            "| Cause | Packages | Downloads a month | In words | Whose fault | Examples, with the log | Way out |", "| --- | --- | --- | --- | --- | --- | --- |"]
+
+    def weight(item):
+        names = {r["id"] for r, *_ in item[1]}
+        return -len(names), -sum(downloads.get(n, 0) for n in names), item[0]
+    for key, items in sorted(groups.items(), key=weight):
+        if key == "unknown":
+            continue
+        names = {r["id"] for r, *_ in items}
+        more = callers(records, key, names)
+        words = WORDS.get(items[0][1]["kind"], items[0][1]["kind"])
+        if version := items[0][1].get("version"):
+            words += f" ({items[0][1]['function_package']} {version})"
+        words += f". \"{cell(items[0][1]['sentence'])}\""
+        if more:
+            words += f" **The same call is in the code of {len(more)} more, with no example that shows it:** {', '.join(sorted(more)[:8])}"
+        done = [r["way_out"] for r, *_ in items if r.get("way_out")]
+        good = sum(w["installs"] and w.get("result") in ("works", "works in part", "loads") for w in done)
+        total = sum(downloads.get(n, 0) for n in names)
+        seen, some = set(), []
+        for record, _, _, log in items:
+            if record["id"] not in seen and len(some) < 3:
+                seen.add(record["id"])
+                some.append(link(record, log))
+        out.append(f"| `{cell(key, 120)}` | {len(names)} | {total or '-'} | {words} | {', '.join(sorted({f for _, _, f, _ in items}))} | {', '.join(some)} | {f'{good} of {len(done)}' if done else 'none named'} |")
+    unknown = groups.get("unknown", [])
+    names = {r["id"] for r, *_ in unknown}
+    everything = {r["id"] for items in groups.values() for r, *_ in items}
+    out += ["", f"## What we do not know: {len(names)} of {len(everything)} packages with a failure", "", "| Package | Log | The text |", "| --- | --- | --- |"]
+    out += [f"| {link(r)} | {log or 'the install'} | {cell(cause['sentence'], 300)} |" for r, cause, _, log in unknown]
+    out += truth(records) + ways_out(ways) + sequences(records) + faults(records)
+    slow = sorted(count.values(), key=lambda r: -r["seconds"])[:5]
+    hungry = sorted(count.values(), key=lambda r: -max((s["memory"] for s in r["resources"].values()), default=0))[:5]
+    large = sorted((r for r in count.values() if r.get("installed")), key=lambda r: -r["installed"].get("disk", 0))[:5]
+    if count:
+        out += ["", "## Time, memory, and disk", "",
+                "- Slowest: " + ", ".join(f"{r['id']} {r['seconds'] / 60:.0f} min" for r in slow),
+                "- Most memory: " + ", ".join(f"{r['id']} {max((s['memory'] for s in r['resources'].values()), default=0) / 2**30:.1f} GiB" for r in hungry),
+                "- Largest project: " + ", ".join(f"{r['id']} {r['installed'].get('disk', 0) / 2**20:.0f} MiB" for r in large),
+                f"- Packages with a license question: {', '.join(sorted({r['id'] for r in count.values() if r['asked']})) or 'none'}",
+                f"- Examples that did not run in the time: {sum(max(0, (r.get('installed') or {}).get('about', {}).get('uses', 0) - (r.get('installed') or {}).get('about', {}).get('ran', 0)) for r in count.values())}"]
+    if lost:
+        out += ["", "## No result", "", ", ".join(f"`{name}` ({PLATFORM[arch]})" for arch, name in lost)]
+    return "\n".join(out) + "\n"
+
+
+def truth(records):
+    """The automatic tests against the tests by hand, which are the truth and count in no number above."""
+    rows = [r for (_, name), r in records.items() if r.get("with_test_by_hand") and r["state"] == "installs" and not r.get("sequence")]
+    if not rows:
+        return []
+    out = ["", "## Can we trust the automatic tests?", "", "Each of these packages has a test that a person wrote. The numbers above do not use it.", "",
+           "| | The test by hand passes | The test by hand fails |", "| --- | --- | --- |"]
+    table = defaultdict(list)
+    for r in rows:
+        hand = next(u for u in r["uses"] if u["what"] == "by hand")
+        table[r["result"], hand["state"] == "ok"].append(f"{r['id']}{'' if r['identity']['arch'] == 'amd64' else ' (ARM)'}")
+    for result in RESULTS:
+        if table[result, True] or table[result, False]:
+            out.append(f"| automatic: **{result}** | {len(table[result, True])}: {', '.join(table[result, True]) or '-'} | {len(table[result, False])}: {', '.join(table[result, False]) or '-'} |")
+    out += ["", "| Failed test by hand | Cause | Do the automatic tests find this cause? |", "| --- | --- | --- |"]
+    for r in rows:
+        for use in r["uses"]:
+            if use["what"] == "by hand" and use["state"] != "ok" and use.get("cause"):
+                keys = causes_of(r)
+                then = (use.get("then") or use["cause"])["key"]
+                found = "yes" if use["cause"]["key"] in keys or then in keys else ("only another one: " + cell(", ".join(keys), 100) if keys else "**no**")
+                out.append(f"| {link(r, use['log'])} | `{cell(then, 100)}` | {found} |")
+    return out
+
+
+def ways_out(records):
+    if not records:
+        return []
+    out = ["", "## If the person does what the message says", "", "| Package | What we did | Result |", "| --- | --- | --- |"]
+    for r in records:
+        steps = "; ".join("`" + cell(" ".join(w["arguments"]), 160) + "`" for w in r["way_out"]["ways"])
+        last = r["way_out"]["ways"][-1]
+        out.append(f"| {link(r)} | {steps} | {r['way_out'].get('result') or 'stops: `' + cell((last['cause'] or {}).get('key'), 100) + '`'} |")
+    return out
+
+
+def sequences(records):
+    steps = defaultdict(list)
+    for (arch, _), r in records.items():
+        if r.get("sequence"):
+            steps[arch, r["sequence"]].append(r)
+    if not steps:
+        return []
+    out = ["", "## Many packages in one project", "", "| Sequence | Package | Result | Versions that moved | Earlier packages that broke |", "| --- | --- | --- | --- | --- |"]
+    for (arch, name), some in sorted(steps.items()):
+        for r in sorted(some, key=lambda r: r["step"]):
+            moved = ", ".join(f"{m['name']} {m['before']} → {m['after']}" for m in r.get("moved", [])[:6]) or "none"
+            broke = ", ".join(f"{b['id']}: `{cell(b['cause']['key'], 80)}`" for b in r.get("broke", [])) or "none"
+            out.append(f"| {name} ({PLATFORM[arch]}) | {r['step']}. {link(r)} | {r['result']} | {len(r.get('moved', []))}: {cell(moved, 300)} | {broke} |")
+    return out
+
+
+def faults(records):
+    rows = [r for r in records.values() if "fault" in r["options"]]
+    if not rows:
+        return []
+    out = ["", "## The faults that we made", "", "| Fault | Package | What the harness says |", "| --- | --- | --- |"]
+    return out + [f"| {cell(r['options']['fault'])} | {link(r)} | `{cell((r.get('cause') or {}).get('key') or r['result'], 120)}` {cell((r.get('cause') or {}).get('sentence'))} |" for r in rows]
+
+
+if __name__ == "__main__":
+    text = page(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) > 4 else None)
+    with open(sys.argv[3], "w") as handle:
+        handle.write(text)

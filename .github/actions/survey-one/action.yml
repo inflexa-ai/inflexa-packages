@@ -1,0 +1,55 @@
+name: One package of the survey
+description: Measures the package of one line of ${RUNNER_TEMP}/mine.tsv, and uploads its result at once
+inputs:
+  slot:
+    description: The number of the line, from 1
+    required: true
+  token:
+    description: Only the step of an install that writes the recipes gets it, for the rate limit of the API
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: one
+      shell: bash
+      env:
+        SLOT: ${{ inputs.slot }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: |
+        set -uo pipefail
+        line="$(sed -n "${SLOT}p" "${RUNNER_TEMP}/mine.tsv")"
+        [ -n "${line}" ] || exit 0
+        IFS=$'\x1f' read -r id flag request extra options _ <<<"${line//$'\t'/$'\x1f'}"
+        name="rec-${ARCH}-${id}"
+        # A second attempt of a job goes on after the last result. A sequence starts again, because its project is lost.
+        if [ "${GITHUB_RUN_ATTEMPT}" -gt 1 ] && [[ "${options}" != *seq=* ]]; then
+          count="$(GH_TOKEN="${GITHUB_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=${name//+/%2B}" --jq .total_count)" || count=0
+          if [ "${count}" -gt 0 ]; then echo "${id}: has its result"; exit 0; fi
+        fi
+        if [[ "${options}" == *fault=machine* && "${GITHUB_RUN_ATTEMPT}" -eq 1 ]]; then
+          echo "The made fault: this machine stops now"; sleep 5
+          echo b | sudo tee /proc/sysrq-trigger
+        fi
+        sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+        sudo --preserve-env=GITHUB_TOKEN,PROVISIONER_IMAGE,RUNTIME_IMAGE,IDENTITY,SURVEY_USE_BUDGET \
+          env HOME="${ROOT}/home" WORK="${ROOT}/work" RUNNER_TEMP="${ROOT}/tmp" PUBLIC="${ROOT}/survey/public.json" \
+          setpriv --reuid 1000 --regid 1000 --groups "$(getent group docker | cut -d: -f3)" \
+          python3 -I "${ROOT}/survey/one.py" /mnt/base "${ROOT}/results" "${id}" "${flag}" "${request}" "${extra}" "${options}"
+        docker ps -aq | xargs -r docker rm -fv >/dev/null
+        if [[ "${options}" != *seq=* ]]; then sudo rm -rf "${ROOT}/work/${id}"; fi
+        sudo find "${ROOT}/tmp" -mindepth 1 -delete
+        docker volume prune --all --force >/dev/null
+        df -h / | tail -1
+        sudo chmod -R a+rX "${ROOT}/results"
+        # The logs are public.
+        if sudo find "${ROOT}/results/${id}" -type f -print0 | xargs -0 zgrep -lF -- "${GITHUB_TOKEN}"; then
+          echo "::error::a file of ${id} has the token of the job"; sudo rm -rf "${ROOT}/results/${id}"; exit 1
+        fi
+        echo "id=${id}" >>"${GITHUB_OUTPUT}"
+    - if: ${{ steps.one.outputs.id != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: rec-${{ env.ARCH }}-${{ steps.one.outputs.id }}
+        path: /srv/survey/results/${{ steps.one.outputs.id }}
+        retention-days: 30
+        overwrite: true

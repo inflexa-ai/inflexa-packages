@@ -1,0 +1,135 @@
+"""From the uses of a package to its result, and whose fault a failed use is. Pure functions.
+
+`ours` needs a positive fact: a step of an install failed, or the same example fails here under the conditions of
+the public check and passes there. Without such a fact, the fault is `unknown`.
+"""
+import re
+
+import causes
+
+REAL = ("by hand", "example", "docstring")
+OPTIONAL_PARTS = ("donttest", "dontrun")
+
+
+def names_of(about, *fields):
+    text = ",".join(about.get(field) or "" for field in fields)
+    return {re.split(r"[\s(]", part.strip())[0] for part in text.split(",") if part.strip()}
+
+
+def python_needs(about):
+    hard, optional = set(), set()
+    for line in about.get("requires") or []:
+        name = causes.normal(re.split(r"[\s;<>=!~\[(]", line, maxsplit=1)[0])
+        (optional if re.search(r";.*\bextra\s*==", line) else hard).add(name)
+    return hard, optional - hard
+
+
+def of_public(public, page):
+    """What the public check says about one example: `passes`, `fails`, or `not known`. The check stops at the
+    first example that fails, thus it says nothing about the pages after that one."""
+    if not public:
+        return "not known"
+    if public["examples"] == "ok":
+        return "passes"
+    failed = public.get("failed_page")
+    if public["examples"] == "error" and failed:
+        if page == failed:
+            return "fails"
+        return "passes" if page.lower() < failed.lower() else "not known"
+    return "not known"
+
+
+def fault_of(done, cause, about, public, version):
+    """(fault, the fact that shows it) of a use that failed two times."""
+    use, network = done["use"], done.get("with_network")
+    if cause["kind"] == "absent-package":
+        return "ours", f"the package needs `{cause['object']}`, and the environment does not have it"
+    if cause["kind"] == "optional-package":
+        return "optional package", f"the package names `{cause['object']}` as optional"
+    if cause["kind"] == "undeclared-package":
+        return "optional package", f"no metadata of the package names `{cause['object']}`"
+    if network and network["ok"]:
+        return "needs the network", "it fails two times without the network, and passes with it"
+    if cause["kind"] == "removed":
+        return "too old for the base", f"the version of the base does not have it: {cause['object']}"
+    # An install put these files there, thus an absent one is a fault of the install.
+    if cause["kind"] in ("absent-library", "other-abi") and use["what"] in ("program", "import"):
+        return "ours", "a library that it needs is absent"
+    if use.get("part") == "plain":
+        check = of_public(public, use["page"])
+        order = done.get("in_order")
+        if check == "fails":
+            return "theirs", f"the public check fails at the same example ({public['date']})"
+        if check == "passes" and order and not order[0]:
+            if public["version"] != version:
+                return "unknown", f"the public check passes with version {public['version']}, and this one is {version}"
+            return "ours", f"it also fails here in the order of the public check and with the network, and the public check passes ({public['date']})"
+        if order and order[0]:
+            return "not alone", "it passes in the order of the public check"
+    return "unknown", "no positive fact"
+
+
+def of_uses(done, about, public, tested, version, version_of):
+    """Adds `cause`, `fault`, `fact`, and `state` to each use. The state is ok, failed, not stable, or not runnable."""
+    def cause_of(d, run):
+        found = causes.of_use(d["use"] | run, tested, version_of)
+        if d["use"]["language"] == "python":
+            return causes.declared(found, *python_needs(about), causes.normal)
+        if d["use"]["language"] == "R":
+            return causes.declared(found, names_of(about, "Depends", "Imports", "LinkingTo"), names_of(about, "Suggests", "Enhances"))
+        return found
+
+    for d in done:
+        first, again = d["first"], d.get("again")
+        d.update(cause=None, fault=None, fact=None)
+        if first["ok"]:
+            d["state"] = "ok"
+            continue
+        if not first["runnable"]:
+            d["state"] = "not runnable"
+            continue
+        d["cause"] = cause_of(d, again or first)
+        d["state"] = "failed"
+        if again and again["ok"]:
+            # The second try has more time and memory, thus only the limit was the reason.
+            limit = first.get("timeout") or first.get("oom_kills")
+            d["state"], d["cause"] = ("ok", None) if limit else ("not stable", cause_of(d, first))
+            continue
+        network = d.get("with_network")
+        if d["cause"]["kind"] == "network" and network and not network["ok"]:
+            then = cause_of(d, network)
+            # The first fault hides the next one, and only the next one stays when a project has the data.
+            if then["kind"] != "network":
+                d["then"] = then
+        d["fault"], d["fact"] = fault_of(d, d["cause"], about, public, version)
+        if d["cause"]["kind"] == "network" and d["fault"] == "unknown":
+            d["fault"], d["fact"] = "needs the network", "the text of the error, because it fails with the network too"
+    return done
+
+
+COUNTS = ("ours", "too old for the base", "needs the network")
+
+
+def of_package(done, by_hand):
+    """The result of an installed package from the uses, with the tests by hand (`by_hand`) or without them."""
+    done = [d for d in done if by_hand or d["use"]["what"] != "by hand"]
+    ran = [d for d in done if d["state"] != "not runnable"]
+    real = [d for d in ran if d["use"]["what"] in REAL]
+    good = [d for d in real if d["state"] == "ok"]
+    hand = [d for d in real if d["use"]["what"] == "by hand"]
+    # A failure of the code that an author marks as not for a check counts only when its cause is sure.
+    bad = [d for d in ran if d["state"] == "failed" and d["fault"] in COUNTS]
+    if any(d["state"] == "failed" for d in hand):
+        return "does not work"
+    if any(d["state"] == "not stable" for d in hand):
+        return "not stable"
+    if good:
+        return "works in part" if bad else "works"
+    if any(d["use"]["what"] in REAL for d in bad):
+        return "does not work"
+    loads = [d for d in ran if d["use"]["what"] in ("import", "program") and d["state"] == "ok"]
+    if bad and not loads:
+        return "does not work"
+    if loads:
+        return "loads"
+    return "not measured"

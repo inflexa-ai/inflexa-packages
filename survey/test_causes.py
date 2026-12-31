@@ -1,0 +1,114 @@
+"""The rules of causes.py against the recorded failures of 2026-12-30, whose causes a person wrote.
+
+RUNS=<the folder proof/2026-12-30> python3 -m unittest survey/test_causes.py
+"""
+import glob
+import gzip
+import json
+import os
+import re
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import causes
+
+PROOF = os.environ.get("RUNS", "/Users/stf/repos/github/.inflexa/.bell-labs/lanes/inflexa-packages-survey-108/proof/2026-12-30")
+SLOT = "removed: SeuratObject::GetAssayData(slot)"
+EXPECTED = {
+    "leiden": "refused: base::options: setting scipen=# is out of range", "SCP": SLOT, "sceasy": SLOT, "liana": SLOT,
+    "monocle": "removed: dplyr::group_by_", "msigdbr": "network", "STRINGdb": "network", "monocle3": "no-source: bpcells",
+    "ReactomePA": "limit: size of an archive", "TCGAbiolinks": "removed: ?::%>%", "SnapATAC": "undeclared-package: doSNOW",
+    "SnapATAC+repair": "undeclared-package: plot3D", "hnswlib": "no-wheel", "mappy": "no-wheel", "picard": "tool-needs-r",
+    "seurat-wrappers": "undeclared-package: reticulate", "biotite": "no-wheel", "hdbscan": "no-wheel", "edlib": "no-wheel", "openmm": "no-wheel"}
+LANGUAGE = {"R": "R", "py": "python", "sh": "program"}
+
+
+def cause_of_old_row(folder):
+    with open(f"{folder}/row.json") as handle:
+        row = json.load(handle)
+    name = row["id"].split("+")[0]
+    if row["rc"] == 0:
+        test = next(f for f in os.listdir(f"{PROOF}/survey/tests") if f.rsplit(".", 1)[0] == name)
+        with open(f"{folder}/test.log") as handle:
+            return causes.of_use(dict(language=LANGUAGE[test.rsplit(".", 1)[1]], rc=row["test_rc"], out=handle.read()), name)
+    with open(f"{folder}/result.json") as handle, gzip.open(f"{folder}/log.gz", "rt") as log:
+        text = handle.read()
+        lines = re.sub(r"^ *\d+\.\d ", "", log.read(), flags=re.M)
+        return causes.of_install(dict(rc=row["rc"], step=row["step"], stopped=row["stopped"], result=json.loads(text) if text else None, log=lines), name)
+
+
+class RecordedFailures(unittest.TestCase):
+    def test_each_failure_gets_the_cause_that_a_person_gave(self):
+        seen = set()
+        for path in glob.glob(f"{PROOF}/runs/*/*/*/row.json"):
+            folder = os.path.dirname(path)
+            name = os.path.basename(folder)
+            with open(path) as handle:
+                row = json.load(handle)
+            if name in EXPECTED and not row.get("ok"):
+                seen.add(name)
+                with self.subTest(folder.split("/runs/")[1]):
+                    self.assertEqual(cause_of_old_row(folder)["key"], EXPECTED[name])
+        self.assertEqual(seen, set(EXPECTED))
+
+
+class Rules(unittest.TestCase):
+    def use(self, language="R", tested="mypkg", facts=None, **more):
+        return causes.of_use(dict(language=language, rc=1, out="", facts=facts) | more, tested)
+
+    def test_an_error_that_no_rule_knows_is_unknown_with_its_text(self):
+        found = self.use(facts=dict(message="the moon is full", frames=[dict(package="mypkg", function="f"), dict(package="base", function="stop")]))
+        self.assertEqual((found["key"], found["sentence"]), ("unknown", "the moon is full"))
+        found = causes.of_install(dict(rc=2, step="plan", result=dict(outcome="error", error={"class": "usage", "message": "the moon is full"})), "x")
+        self.assertEqual((found["key"], found["sentence"], found["by"]), ("unknown", "the moon is full", "nobody"))
+
+    def test_the_function_that_refuses_is_the_first_of_its_package(self):
+        frames = [dict(package="mypkg", function="run"), dict(package="Matrix", function="solve", version="1.8"), dict(package="Matrix", function="inner"),
+                  dict(package="base", function="stop"), dict(package="base", function=".handleSimpleError"), dict(package="rlang", function="h")]
+        found = self.use(facts=dict(message="bad 12 rows", frames=frames))
+        self.assertEqual((found["key"], found["version"]), ("refused: Matrix::solve: bad # rows", "1.8"))
+
+    def test_the_packages_of_r_are_one(self):
+        frames = [dict(package="mypkg", function="run"), dict(package="stats", function="lm"), dict(package="base", function="as.data.frame"), dict(package="base", function="stop")]
+        self.assertEqual(self.use(facts=dict(message="odd", frames=frames))["key"], "refused: stats::lm: odd")
+
+    def test_an_unused_argument_names_the_function_that_lost_it(self):
+        found = self.use(facts=dict(message='unused argument (slot = "data")', call='FetchData(x, slot = "data")', call_package="SeuratObject", frames=[]))
+        self.assertEqual(found["key"], "removed: SeuratObject::FetchData(slot)")
+
+    def test_a_lost_import(self):
+        found = self.use(facts=dict(message="'aes_' is not an exported object from 'namespace:ggplot2'", frames=[]))
+        self.assertEqual(found["key"], "removed: ggplot2::aes_")
+
+    def test_python(self):
+        def key(**facts):
+            return self.use("python", facts=dict(frames=[]) | facts)["key"]
+        self.assertEqual(key(type="ModuleNotFoundError", message="No module named 'torch.nn'"), "absent-package: torch")
+        self.assertEqual(key(type="AttributeError", message="module 'numpy' has no attribute 'float_'"), "removed: numpy.float_")
+        self.assertEqual(key(type="AttributeError", message="'DataFrame' object has no attribute 'append'", object_type="pandas.DataFrame", object_top="pandas", name="append"),
+                         "removed: pandas.DataFrame.append")
+        self.assertEqual(key(type="ImportError", message="cannot import name 'x' from partially initialized module 'mypkg.a' (circular)"), "unknown")
+        self.assertEqual(key(type="ValueError", message="odd", frames=[dict(module="mypkg.a", function="f")]), "unknown")
+        # The module `sklearn` is of the distribution `scikit-learn`.
+        frames = [dict(module="mypkg.a", function="f"), dict(module="sklearn.base", function="fit"), dict(module="sklearn.utils", function="check")]
+        self.assertEqual(key(type="ValueError", message="odd", frames=frames, dists={"sklearn": "scikit-learn"}), "refused: sklearn.fit: ValueError: odd")
+
+    def test_a_program(self):
+        def key(out):
+            return self.use("program", out=out)["key"]
+        self.assertEqual(key("x: error while loading shared libraries: libbz2.so.1.0: cannot open shared object file"), "absent-library: libbz2.so.1.0")
+        self.assertEqual(key("Can't locate Bio/SeqIO.pm in @INC (you may"), "absent-perl-module: Bio::SeqIO")
+        self.assertEqual(key("/opt/tools/bin/x: line 3: java: command not found"), "absent-program: java")
+
+    def test_a_kill_of_the_kernel_is_memory_also_when_the_product_does_not_know_it(self):
+        result = dict(outcome="not-built", message="m", failures=[dict(package="r-x", version="1", cause=dict(kind="unknown", name=None), builds=2)])
+        found = causes.of_install(dict(rc=1, step="build", result=result, oom_kills={"build": 2}), "x")
+        self.assertEqual((found["key"], found["by"]), ("memory: build", "harness"))
+
+    def test_a_stop_of_docker_is_the_machine(self):
+        self.assertEqual(causes.of_install(dict(rc=125, step="build", result=None, log="docker: no space"), "x")["kind"], "machine")
+
+
+if __name__ == "__main__":
+    unittest.main()

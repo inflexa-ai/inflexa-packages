@@ -1,0 +1,7 @@
+suppressPackageStartupMessages(library(STRINGdb)); set.seed(1)
+s <- STRINGdb$new(version="12.0", species=9606, score_threshold=400, input_directory=path.expand("~/stringdb"))
+genes <- s$map(data.frame(gene=c("TP53", "MDM2", "CDKN1A")), "gene", removeUnmappedRows=TRUE)
+stopifnot(nrow(genes) >= 3, all(grepl("^9606[.]ENSP", genes$STRING_id)))
+links <- s$get_interactions(genes$STRING_id)
+stopifnot(nrow(links) >= 3, all(links$combined_score >= 400))
+cat("\nOK\n")

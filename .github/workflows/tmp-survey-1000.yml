@@ -1,0 +1,117 @@
+name: Temporary survey of 1000 packages
+# Deleted after the measurement. `survey/run.tsv` has the packages of a run.
+on:
+  push:
+    branches: [tmp/survey-1000]
+    paths: ["survey/run.tsv"]
+permissions:
+  contents: read
+env:
+  BASE_RUN: "52982254549"
+  PRODUCT: a8f74c3525f7624ea1817aef94f07d5fa21da8b3
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      jobs: ${{ steps.jobs.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: jobs
+        run: echo "jobs=$(python3 -I survey/plan.py survey/run.tsv jobs)" | tee -a "${GITHUB_OUTPUT}"
+  measure:
+    needs: plan
+    name: ${{ matrix.job.arch }} ${{ matrix.job.shard }}
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    runs-on: ${{ matrix.job.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 350
+    env:
+      ARCH: ${{ matrix.job.arch }}
+      SHARD: ${{ matrix.job.shard }}
+      ROOT: /srv/survey
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mount the base image and get the two images
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/job/${{ job.check_run_id }}
+        run: |
+          set -euo pipefail
+          for name in "base-catalog-${ARCH}" "trial-images-${ARCH}"; do
+            for try in 1 2 3; do
+              timeout 360 gh run download "${BASE_RUN}" --repo "${GITHUB_REPOSITORY}" --name "${name}" --dir "${RUNNER_TEMP}/${name}-${try}" && break
+              [ "${try}" -lt 3 ] || exit 1
+            done
+            mkdir -p "${RUNNER_TEMP}/base"
+            mv "${RUNNER_TEMP}/${name}-${try}"/* "${RUNNER_TEMP}/base/"
+          done
+          base="$(cd "${RUNNER_TEMP}/base" && echo *.sqfs)"
+          digest="$(sha256sum "${RUNNER_TEMP}/base/${base}" | cut -d' ' -f1)"
+          sudo mkdir -p /mnt/base "${ROOT}/tmp" "${ROOT}/home" "${ROOT}/work" "${ROOT}/results"
+          sudo mount -t squashfs -o loop,ro "${RUNNER_TEMP}/base/${base}" /mnt/base
+          zstd -d -q -c "${RUNNER_TEMP}/base/images.tar.zst" | docker load
+          rm "${RUNNER_TEMP}/base/images.tar.zst"
+          program="$(docker run --rm trial:provisioner inflexa-pkg --version)"
+          {
+            echo "PROVISIONER_IMAGE=trial:provisioner"
+            echo "RUNTIME_IMAGE=trial:runtime"
+            echo "IDENTITY=$(jq -nc --arg arch "${ARCH}" --arg base "${base}" --arg digest "${digest}" --arg program "${program}" \
+              --arg product "${PRODUCT}" --arg harness "${GITHUB_SHA}" --arg run "${GITHUB_RUN_ID}" --arg job "${JOB_URL}" '$ARGS.named')"
+          } | tee -a "${GITHUB_ENV}"
+          python3 -I survey/plan.py survey/run.tsv "${ARCH}" "${SHARD}" | tee "${RUNNER_TEMP}/mine.tsv"
+          # The images use uid 1000, and the user of the runner is 1001.
+          sudo cp -R scripts survey "${ROOT}/"
+          sudo chown -R 1000:1000 "${ROOT}"
+          nproc; free -g; df -h /; lscpu | grep 'Model name'
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "1", token: "${{ github.token }}"}
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "2", token: "${{ github.token }}"}
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "3", token: "${{ github.token }}"}
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "4", token: "${{ github.token }}"}
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "5", token: "${{ github.token }}"}
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "6", token: "${{ github.token }}"}
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "7", token: "${{ github.token }}"}
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/survey-one
+        with: {slot: "8", token: "${{ github.token }}"}
+  report:
+    needs: [plan, measure]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rec-*
+          path: records
+      - run: |
+          python3 -I survey/report.py survey/run.tsv records page.md
+          head -c 900000 page.md >>"${GITHUB_STEP_SUMMARY}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report-${{ github.run_attempt }}
+          path: page.md
+          retention-days: 30

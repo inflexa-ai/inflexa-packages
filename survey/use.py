@@ -1,0 +1,242 @@
+"""The uses of an installed package, as a session has it: each one in a container of its own, with no network,
+a read-only environment, a new home, and a time limit. Runs on the host, thus no code of a package can stop
+it, and it needs no Python of the project."""
+import csv
+import gzip
+import json
+import os
+import random
+import shutil
+import subprocess as sp
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NOT_RUNNABLE = 90
+BUDGET = int(os.environ.get("SURVEY_USE_BUDGET", 300))
+AGAIN_BUDGET = BUDGET
+LIMIT, LIMIT_AGAIN, LIMIT_BY_HAND = 60, 180, 900
+MAX_LOG = 100_000
+WORKERS = os.cpu_count() or 2
+LANGUAGE = {"R": "R", "py": "python", "sh": "program"}
+
+
+def facts_of(folder, language):
+    path = f"{folder}/facts"
+    if not os.path.exists(path) or os.path.getsize(path) == 0 or os.path.getsize(path) > 4 * 1024 * 1024:
+        return None
+    with open(path, errors="replace") as handle:
+        if language == "python":
+            try:
+                return json.load(handle)
+            except ValueError:
+                return None
+        facts = dict(frames=[])
+        for line in handle:
+            key, *values = (part[1:-1].replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\") if part.startswith('"') else part
+                            for part in line.rstrip("\n").split("\t"))
+            if key == "frame" and len(values) == 3:
+                facts["frames"].append(dict(package=values[0], version=values[1], function=values[2]))
+            elif values:
+                facts[key] = values[0]
+        return facts if "message" in facts else None
+
+
+class Place:
+    """A generation of a project, with its prefixes. `run` starts one container on it."""
+
+    def __init__(self, work, base, generation, runtime, who):
+        self.work, self.base, self.generation, self.runtime, self.who = work, base, generation, runtime, who
+        self.prefix = {}
+
+    def locked(self, network, memory):
+        return ["docker", "run", "--init", "--user", self.who, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+                "--pids-limit", "4096", "--memory", memory, "--memory-swap", memory, *([] if network else ["--network", "none"]),
+                "-e", "HOME=/work", "-v", "/tmp",
+                "-v", f"{self.base}:/base:ro", "-v", f"{self.generation}:/gen:ro", "-v", f"{HERE}:/survey:ro"]
+
+    def materialize(self):
+        at = {"default": "/opt/env", "tools": "/opt/tools"}
+        script, mounts = "", []
+        for name in at:
+            self.prefix[name] = f"{self.work}/prefix-{name}-{uuid.uuid4().hex[:8]}"
+            os.mkdir(self.prefix[name])
+            mounts += ["-v", f"{self.prefix[name]}:{at[name]}"]
+            custom = f" --custom-pkgs /gen/custom-pkgs/{name}" if os.path.isdir(f"{self.generation}/custom-pkgs/{name}") else ""
+            script += f"/usr/local/bin/inflexa-pkg materialize --lock /gen/project.lock --env {name} --prefix {at[name]} --pkg-cache /base/pkg-cache{custom}; "
+        done = sp.run(self.locked(False, "8g") + ["--rm", "--tmpfs", "/work:mode=1777", *mounts, self.runtime, "bash", "-euo", "pipefail", "-c", script], stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace")
+        if done.returncode != 0:
+            raise RuntimeError(f"materialize ends with {done.returncode}: {done.stdout[-2000:]}")
+        self.mounts = [part for name in at for part in ("-v", f"{self.prefix[name]}:{at[name]}:ro")]
+
+    def remove(self):
+        for prefix in self.prefix.values():
+            sp.run(["chmod", "-R", "u+w", prefix])
+            shutil.rmtree(prefix, ignore_errors=True)
+
+    def run(self, command, limit, network=False, memory="3500m", mounts=()):
+        """(rc, signal, timeout, oom, seconds, output). The host has the clock."""
+        name = f"survey-{uuid.uuid4().hex}"
+        # On the disk, because the files of a tmpfs count as memory.
+        home = f"{self.work}/{name}"
+        os.mkdir(home)
+        full = self.locked(network, memory) + ["--name", name, "-v", f"{home}:/work", *self.mounts, *mounts, self.runtime, "bash", "-euo", "pipefail", "-c",
+                                               '[ ! -d /opt/env/share/inflexa/home ] || cp -Rn /opt/env/share/inflexa/home/. "$HOME/"; cd /work; ' + command]
+        start, timeout, log = time.time(), None, f"{self.work}/{name}.log"
+        with open(log, "wb") as out:
+            process = sp.Popen(full, stdout=out, stderr=sp.STDOUT, stdin=sp.DEVNULL)
+            try:
+                process.wait(limit)
+            except sp.TimeoutExpired:
+                timeout = limit
+                sp.run(["docker", "kill", name], capture_output=True)
+                process.wait(120)
+        seconds = round(time.time() - start, 1)
+        state = sp.run(["docker", "inspect", "--format", "{{.State.OOMKilled}}", name], capture_output=True, text=True).stdout.strip()
+        sp.run(["docker", "rm", "-fv", name], capture_output=True)
+        with open(log, "rb") as handle:
+            size = os.path.getsize(log)
+            head = handle.read(MAX_LOG // 5) if size > MAX_LOG else b""
+            handle.seek(max(0, size - (MAX_LOG if not head else MAX_LOG * 4 // 5)))
+            output = (head + b"\n[...]\n" if head else b"") + handle.read()
+        os.remove(log)
+        sp.run(["chmod", "-R", "u+rwX", home], capture_output=True)
+        shutil.rmtree(home, ignore_errors=True)
+        rc = process.returncode
+        if rc in (125, 126, 127) and output.lstrip().startswith(b"docker:"):
+            raise RuntimeError(f"docker ends with {rc}: {output[:500]!r}")
+        # bash gives a signal of its child as 128 + n.
+        signal = rc - 128 if not timeout and 128 < rc < 160 else None
+        return dict(rc=rc, signal=signal, timeout=timeout, oom_kills=int(state == "true"), seconds=seconds), output.decode(errors="replace")
+
+
+def list_uses(place, kind, name, folder):
+    """(uses, about). `name` is the namespace of R, the distribution of Python, or the programs of a tool."""
+    os.makedirs(folder, exist_ok=True)
+    if kind == "program":
+        return [dict(name=f"program {p}", what="program", language="program", program=p) for p in name], {}
+    script = f"Rscript --vanilla /survey/examples.R {name} /uses" if kind == "R" else f"python /survey/modules.py {name} /uses"
+    state, output = place.run(script, 300, mounts=["-v", f"{folder}:/uses"])
+    if state["rc"] != 0:
+        return [], dict(list_error=output[-2000:])
+    if kind == "R":
+        with open(f"{folder}/index.tsv") as handle:
+            uses = [dict(name=f"example {page}" + ("" if part == "plain" else f" ({part})"), what="example", language="R", file=file, page=page, part=part) for file, page, part in csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)]
+        with open(f"{folder}/description.tsv") as handle:
+            about = dict(line.rstrip("\n").split("\t", 1) for line in handle)
+        about["pages"] = int(about["pages"])
+        return uses, about
+    with open(f"{folder}/index.json") as handle:
+        about = json.load(handle)
+    uses = [dict(name=f"example {what}", what="docstring", language="python", file=file) for file, what in about.pop("examples")]
+    uses += [dict(name=f"import {m}", what="import", language="python", module=m) for m in about["modules"]]
+    uses += [dict(name=f"program {p}", what="program", language="program", program=p) for p in about["programs"]]
+    return uses, about
+
+
+def command_of(use):
+    if use["what"] == "by hand":
+        run = {"R": "Rscript --vanilla /facts/script.R", "python": "python /survey/recorder.py /by-hand/{file}", "program": "bash -euo pipefail /by-hand/{file}"}
+        return run[use["language"]].format(file=use["file"])
+    if use["what"] == "import":
+        return f"python /survey/recorder.py --import {use['module']}"
+    if use["what"] == "program":
+        return f"bash /survey/program.sh {use['program']}"
+    return "Rscript --vanilla /facts/script.R" if use["language"] == "R" else f"python /survey/recorder.py /uses/{use['file']}"
+
+
+def run_use(place, use, folder, limit, network=False, memory="3500m"):
+    facts = f"{place.work}/facts-{uuid.uuid4().hex}"
+    os.mkdir(facts)
+    mounts = ["-v", f"{facts}:/facts", "-e", "SURVEY_FACTS=/facts/facts", "-v", f"{folder}:/uses:ro"]
+    if use["what"] == "by hand":
+        mounts += ["-v", f"{HERE}/tests:/by-hand:ro"]
+    if use["language"] == "R":
+        source = f"{HERE}/tests/{use['file']}" if use["what"] == "by hand" else f"{folder}/{use['file']}"
+        with open(f"{facts}/script.R", "wb") as out:
+            for path in (f"{HERE}/recorder.R", source):
+                with open(path, "rb") as part:
+                    out.write(part.read() + b"\n")
+    state, output = place.run(command_of(use), limit, network, memory, mounts)
+    ok = state["rc"] == 0 and not state["timeout"]
+    if use["what"] == "by hand":
+        ok = ok and any(line.startswith("OK") for line in output.splitlines())
+    result = state | dict(ok=ok, runnable=state["rc"] != NOT_RUNNABLE, out=output, facts=None if ok else facts_of(facts, use["language"]))
+    shutil.rmtree(facts, ignore_errors=True)
+    return result
+
+
+def run_all(place, uses, folder, budget, limit, workers=WORKERS, **more):
+    """Each result, or None for a use that did not start before the end of the budget."""
+    end = time.time() + budget
+
+    def one(use):
+        return run_use(place, use, folder, limit, **more) if time.time() < end else None
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(one, uses))
+
+
+def is_real(use):
+    return use["what"] in ("by hand", "example", "docstring")
+
+
+def ordered(uses, seed):
+    """The import of each top module and the programs first, then all others in a random order. The code that the
+    author marks as not for a check comes last."""
+    uses = sorted(uses, key=lambda use: use["name"])
+    random.Random(seed).shuffle(uses)
+
+    def place(use):
+        if use["what"] == "import" and "." not in use["module"]:
+            return 0
+        return {"program": 1}.get(use["what"], 3 if use.get("part") == "dontrun" else 2)
+    return sorted(uses, key=place)
+
+
+def in_public_order(place, folder):
+    """{page: (ok, message)} of the plain examples under the conditions of the public check: in its order, in
+    one process, and with the network."""
+    facts = f"{place.work}/facts-{uuid.uuid4().hex}"
+    os.mkdir(facts)
+    state, _ = place.run("Rscript --vanilla /survey/in-order.R /uses", 2 * AGAIN_BUDGET, True, "12g",
+                         ["-v", f"{facts}:/facts", "-e", "SURVEY_FACTS=/facts/facts", "-v", f"{folder}:/uses:ro"])
+    pages = {}
+    if os.path.exists(f"{facts}/facts"):
+        with open(f"{facts}/facts", errors="replace") as handle:
+            for line in handle:
+                page, result, message = (line.rstrip("\n").split("\t", 2) + ["", ""])[:3]
+                pages[page] = (result == "ok", message[:2000])
+    shutil.rmtree(facts, ignore_errors=True)
+    return dict(pages=pages, state=state)
+
+
+def use_package(place, kind, name, tests, seed, folder):
+    """Each use one time. Each that fails, one more time. Each that fails again, one time with the network. The
+    plain examples of R that still fail, one time as the public check runs them."""
+    uses, about = list_uses(place, kind, name, folder)
+    by_hand = [dict(name=f"by hand {file}", what="by hand", language=LANGUAGE[file.rsplit(".", 1)[1]], file=file) for file in tests]
+    uses = ordered(uses, seed)
+    results = [run_use(place, use, folder, LIMIT_BY_HAND, memory="12g") for use in by_hand] + run_all(place, uses, folder, BUDGET, LIMIT)
+    done = [dict(use=use, first=first, again=None, with_network=None, in_order=None) for use, first in zip(by_hand + uses, results) if first]
+    failed = [d for d in done if not d["first"]["ok"] and d["first"]["runnable"]]
+    for key, network in (("again", False), ("with_network", True)):
+        waiting = [d for d in failed if key == "again" or d["again"] and not d["again"]["ok"]]
+        # More time and memory, thus a slow machine is no reason of a failure.
+        for d, result in zip(waiting, run_all(place, [d["use"] for d in waiting], folder, AGAIN_BUDGET, LIMIT_AGAIN, 2, network=network, memory="6g")):
+            d[key] = result
+    waiting = [d for d in failed if d["use"].get("part") == "plain" and d["again"] and not d["again"]["ok"]]
+    if waiting:
+        order = in_public_order(place, folder)
+        about["in_order"] = order["state"]
+        for d in waiting:
+            d["in_order"] = order["pages"].get(d["use"]["page"])
+    calls = f"{folder}/calls.tsv"
+    if os.path.exists(calls):
+        with open(calls, "rb") as source, gzip.open(f"{folder}/calls.tsv.gz", "wb") as copy:
+            shutil.copyfileobj(source, copy)
+    parts = {}
+    for use in by_hand + uses:
+        what = use.get("part") or use["what"]
+        parts[what] = parts.get(what, 0) + 1
+    return done, about | dict(uses=len(by_hand) + len(uses), ran=len(done), parts=parts)
