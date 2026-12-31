@@ -153,22 +153,21 @@ def swap_gb():
 
 
 class Workers:
-    """How many empty projects run at the same time. Each time that the swap of macOS grows by `SWAP` more, one less."""
+    """How many empty projects run at the same time: one less for each `SWAP` that the swap of macOS is above `before`,
+    its size before the first run. A new start does not begin again at zero. One stays."""
 
-    def __init__(self, count, swap=swap_gb):
-        self.count, self.swap, self.at, self.active, self.changed = count, swap, swap(), 0, threading.Condition()
+    def __init__(self, most, before, swap=swap_gb):
+        self.most, self.count, self.before, self.swap, self.active, self.changed = most, most, before, swap, 0, threading.Condition()
 
     def look(self):
-        now = self.swap()
-        if now - self.at > SWAP and self.count > 1:
-            self.count, self.at = self.count - 1, now
+        self.count = max(1, self.most - max(0, int((self.swap() - self.before) / SWAP)))
         return self.count
 
     @contextmanager
     def turn(self):
         with self.changed:
-            self.look()
-            self.changed.wait_for(lambda: self.active < self.count)
+            while self.active >= self.look():
+                self.changed.wait(5)
             self.active += 1
         try:
             yield
@@ -181,8 +180,8 @@ class Workers:
 class Run:
     """The slot `large` has the large project, and each slot `alone-<n>` has one empty project at a time."""
 
-    def __init__(self, status, folder, free=free_gb, memory=5.5, peaks=None):
-        self.budget, self.peaks = Budget(memory), peaks or {}
+    def __init__(self, status, folder, free=free_gb, memory=5.5, peaks=None, swap_before=0):
+        self.budget, self.peaks, self.swap_before = Budget(memory), peaks or {}, swap_before
         self.status, self.folder, self.free = status, folder, free
         self.lock, self.told, self.ended, self.faults = threading.Lock(), None, threading.Event(), 0
 
@@ -266,7 +265,7 @@ class Run:
 
     def write(self, **numbers):
         with self.lock, open(f"{self.folder}/curve.jsonl", "a") as curve:
-            curve.write(json.dumps(numbers | dict(at=round(time.time()))) + "\n")
+            curve.write(json.dumps(numbers | dict(at=round(time.time()), swap=round(swap_gb(), 2))) + "\n")
             print(json.dumps({k: numbers.get(k) for k in ("part", "id", "outcome", "result", "seconds", "mac_after")}), flush=True)
 
     def main(self, lines, count, workers=2, alone_only=False):
@@ -278,7 +277,7 @@ class Run:
         ready = {line[0]: threading.Event() for line in lines}
         for name in set(done["alone"]) & set(ready):
             ready[name].set()
-        slots, turns = [f"alone-{i}" for i in range(workers)], Workers(workers)
+        slots, turns = [f"alone-{i}" for i in range(workers)], Workers(workers, self.swap_before)
 
         def alone(line):
             with turns.turn():
@@ -295,7 +294,7 @@ class Run:
             with self.lock:
                 slots.append(slot)
             if answer:
-                self.write(part="alone", id=name, workers=at_the_same_time, swap=round(swap_gb(), 2), mac_before=round(before, 2), mac_after=round(self.free(), 2), **{k: v for k, v in answer.items() if k != "id"})
+                self.write(part="alone", id=name, workers=at_the_same_time, mac_before=round(before, 2), mac_after=round(self.free(), 2), **{k: v for k, v in answer.items() if k != "id"})
                 ready[name].set()
 
         with ThreadPoolExecutor(workers) as pool:
@@ -374,6 +373,7 @@ if __name__ == "__main__":
     arguments.add_argument("--workers", type=int, default=2)
     arguments.add_argument("--alone-only", action="store_true")
     arguments.add_argument("--memory", type=float, default=10, help="GiB for all containers of the survey, as the cgroup has it")
+    arguments.add_argument("--swap-before", type=float, required=True, help="GB of swap that macOS used before the first run")
     arguments.add_argument("--peaks", help="a JSON file {id: [GiB of the install, GiB of the uses]}")
     given = arguments.parse_args()
     known = {}
@@ -383,4 +383,4 @@ if __name__ == "__main__":
     # A start stops the containers of a dead run, thus a second run beside a live one would stop it.
     only_one = open(f"{given.folder}/lock", "w")  # noqa: SIM115 - the lock lives as long as the process
     fcntl.flock(only_one, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    Run(given.status, given.folder, memory=given.memory, peaks=known).main(read_list(given.list), given.count, given.workers, given.alone_only)
+    Run(given.status, given.folder, memory=given.memory, peaks=known, swap_before=given.swap_before).main(read_list(given.list), given.count, given.workers, given.alone_only)

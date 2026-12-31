@@ -110,6 +110,7 @@ class Loop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             run = False_(f"{folder}/status", folder, free)
             large.stop_leftovers = lambda: None
+            run.swap_before = 10**6
             run.main([[n, "--cran", n, ""] for n in names], count or len(names), workers, alone_only)
             text = ""
             if os.path.exists(f"{folder}/status"):
@@ -196,13 +197,15 @@ class Memory(unittest.TestCase):
         self.assertEqual(budget.used, 0)
 
     def test_the_swap_of_the_mac_takes_workers_away(self):
-        swap = iter([1.0, 1.4, 2.1, 2.2, 3.3, 9.0, 9.0])
-        workers = large.Workers(4, lambda: next(swap))
-        self.assertEqual([workers.look() for _ in range(6)], [4, 3, 3, 2, 1, 1])
+        swap = iter([1.4, 2.1, 2.2, 3.3, 9.0, 2.5])
+        workers = large.Workers(4, 1.0, lambda: next(swap))
+        self.assertEqual([workers.look() for _ in range(6)], [4, 3, 3, 2, 1, 3])
+
+    def test_a_new_start_does_not_forget_the_growth_of_the_swap(self):
+        self.assertEqual([large.Workers(n, 2.6, lambda: 5.2).look() for n in (2, 3, 4)], [1, 1, 2])
 
     def test_fewer_workers_run_fewer_packages(self):
-        workers, now, most = large.Workers(3, lambda: 0), [0], [0]
-        workers.count = 1
+        workers, now, most = large.Workers(3, 0, lambda: 2), [0], [0]
 
         def one():
             with workers.turn():
@@ -311,7 +314,7 @@ class Containers(unittest.TestCase):
                 handle.write(f'#!/bin/bash\necho "$*" >>{folder}/calls\n')
             os.chmod(f"{folder}/docker", 0o755)
             fcntl.flock(lock, fcntl.LOCK_EX)
-            done = sp.run([sys.executable, f"{HERE}/large.py", f"{HERE}/lists/pilot.tsv", "1", f"{folder}/status", folder], capture_output=True, text=True, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
+            done = sp.run([sys.executable, f"{HERE}/large.py", f"{HERE}/lists/pilot.tsv", "1", f"{folder}/status", folder, "--swap-before", "0"], capture_output=True, text=True, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
             self.assertIn("BlockingIOError", done.stderr)
             self.assertFalse(os.path.exists(f"{folder}/calls"))
 
