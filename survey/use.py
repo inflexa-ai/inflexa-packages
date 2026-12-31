@@ -25,6 +25,8 @@ LIMIT, LIMIT_AGAIN, LIMIT_BY_HAND = 60, 180, 900
 SAME = 3
 PARTS = ["plain", "donttest", "dontrun"]
 MAX_LOG = 100_000
+# GiB that one use can write. With the network, the examples of `transformers` got models of 60 GB in some minutes.
+DISK = float(os.environ.get("SURVEY_USE_DISK", 6))
 WORKERS = int(os.environ.get("SURVEY_WORKERS", os.cpu_count() or 2))
 # Seconds since 1970, or None. The uses of a package end then, and the page counts the ones that did not run.
 DEADLINE = float(os.environ["SURVEY_DEADLINE"]) if os.environ.get("SURVEY_DEADLINE") else None
@@ -52,6 +54,18 @@ def facts_of(folder, language):
             elif values:
                 facts[key] = values[0]
         return facts if "message" in facts else None
+
+
+def written(root):
+    """GiB. The use writes at the same time, thus a file can go away."""
+    total = 0
+    for folder, _, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_blocks * 512
+            except OSError:
+                continue
+    return total / 2**30
 
 
 def left(seconds):
@@ -112,20 +126,26 @@ class Place:
             shutil.rmtree(prefix, ignore_errors=True)
 
     def run(self, command, limit, network=False, memory="3500m", mounts=()):
-        """(rc, signal, timeout, oom, seconds, output). The host has the clock."""
+        """(rc, signal, timeout, disk, oom, seconds, output). The host has the clock."""
         name = f"survey-{uuid.uuid4().hex}"
         # On the disk, because the files of a tmpfs count as memory.
         home = f"{self.work}/{name}"
         os.mkdir(home)
         full = self.locked(network, memory) + ["--name", name, "-v", f"{home}:/work", *self.mounts, *self.repair, *mounts, self.runtime, "bash", "-euo", "pipefail", "-c",
                                                '[ ! -d /opt/env/share/inflexa/home ] || cp -Rn /opt/env/share/inflexa/home/. "$HOME/"; cd /work; ' + command]
-        start, timeout, log = time.time(), None, f"{self.work}/{name}.log"
+        start, timeout, disk, log = time.time(), None, None, f"{self.work}/{name}.log"
         with open(log, "wb") as out:
             process = sp.Popen(full, stdout=out, stderr=sp.STDOUT, stdin=sp.DEVNULL)
-            try:
-                process.wait(limit)
-            except sp.TimeoutExpired:
-                timeout = limit
+            while not timeout and not disk:
+                try:
+                    process.wait(max(0.01, min(3, start + limit - time.time())))
+                    break
+                except sp.TimeoutExpired:
+                    if time.time() - start >= limit:
+                        timeout = limit
+                    elif written(home) > DISK:
+                        disk = DISK
+            if timeout or disk:
                 sp.run(["docker", "kill", name], capture_output=True)
                 process.wait(120)
         seconds = round(time.time() - start, 1)
@@ -143,8 +163,8 @@ class Place:
         if rc in (125, 126, 127) and output.lstrip().startswith(b"docker:"):
             raise RuntimeError(f"docker ends with {rc}: {output[:500]!r}")
         # bash gives a signal of its child as 128 + n.
-        signal = rc - 128 if not timeout and 128 < rc < 160 else None
-        return dict(rc=rc, signal=signal, timeout=timeout, oom_kills=int(state == "true"), seconds=seconds), output.decode(errors="replace")
+        signal = rc - 128 if not timeout and not disk and 128 < rc < 160 else None
+        return dict(rc=rc, signal=signal, timeout=timeout, disk=disk, oom_kills=int(state == "true"), seconds=seconds), output.decode(errors="replace")
 
 
 def list_uses(place, kind, name, folder):
@@ -274,7 +294,7 @@ def heaviest(done):
     """The one use that gets the whole machine: of a package whose own examples stop at a limit two times, the first
     in the order of the parts. Without it, a package with only heavy examples has no proof."""
     def stopped(run):
-        return run and (run["timeout"] or run["oom_kills"])
+        return run and (run["timeout"] or run.get("disk") or run["oom_kills"])
     some = [d for d in done if d["use"].get("part") in PARTS and stopped(d["first"]) and (not d["again"] or stopped(d["again"]))]
     return min(some, key=lambda d: PARTS.index(d["use"]["part"]), default=None)
 

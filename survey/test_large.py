@@ -248,6 +248,28 @@ class Time(unittest.TestCase):
         self.assertEqual(use.left(600), 600)
 
 
+class Disk(unittest.TestCase):
+    def test_a_use_that_fills_the_disk_stops_and_has_its_own_cause(self):
+        import causes
+        code = "import json, use\nplace = use.Place('.', 'b', 'g', 'image', '1:1'); place.mounts = []\nprint(json.dumps(place.run('x', 60)[0]))"
+        with tempfile.TemporaryDirectory() as folder:
+            with open(f"{folder}/docker", "w") as handle:
+                # `run` writes 3 MB into the folder of the use and goes on until `kill`.
+                handle.write(f'''#!/bin/bash
+case $1 in
+run) home=$(sed -E "s/.* ([^ ]+):\\/work .*/\\1/" <<<"$*"); head -c 3000000 /dev/zero >"$home/model"; for i in $(seq 200); do [ -e {folder}/killed ] && exit 137; sleep 0.1; done ;;
+kill) touch {folder}/killed ;;
+esac
+''')
+            os.chmod(f"{folder}/docker", 0o755)
+            done = sp.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=folder,
+                          env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}", PYTHONPATH=HERE, SURVEY_USE_DISK="0.001"))
+            state = json.loads(done.stdout)
+        self.assertEqual((state["disk"], state["timeout"], state["signal"]), (0.001, None, None))
+        self.assertLess(state["seconds"], 15)
+        self.assertEqual(causes.of_use(dict(language="python", out="") | state, "a")["key"], "disk: a use")
+
+
 class Containers(unittest.TestCase):
     """With a false `docker` that writes its arguments."""
 

@@ -33,7 +33,7 @@ WORDS = {
     "undeclared-package": "It needs a package that its own metadata does not name", "optional-package": "It needs a package that its metadata names as optional",
     "absent-package": "It needs a package that the environment does not have", "no-source": "It needs an R package that no source gives",
     "limit": "It is larger than a limit of ours", "tool-needs-r": "The tool needs R", "conflict": "Its versions do not fit with our base",
-    "absent-in-index": "The index does not have it", "memory": "It needs more memory", "time": "It did not end in the time",
+    "absent-in-index": "The index does not have it", "memory": "It needs more memory", "time": "It did not end in the time", "disk": "It writes more than one use can have",
     "compile": "Its source does not compile", "crash": "It crashes", "unknown": "**No rule knows this error**",
     "absent-object": "It uses an object that nothing defines", "absent-function": "It uses a function that nothing defines",
     "absent-interpreter": "Its script names an interpreter that the environment does not have", "absent-perl-module": "It needs a module of Perl that the environment does not have",

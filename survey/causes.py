@@ -362,6 +362,8 @@ def of_use(use, tested, version_of=lambda name: None):
     out = use.get("out") or ""
     if use.get("timeout"):
         found = cause("time", "a use", f"it did not end in {use['timeout']} seconds")
+    elif use.get("disk"):
+        found = cause("disk", "a use", f"it wrote more than {use['disk']:g} GB")
     elif use.get("signal"):
         signal = SIGNALS.get(use["signal"], str(use["signal"]))
         line = next((line for line in ANSI.sub("", out).splitlines() if re.search(r"caught |terminate called|OMP:|Fatal|what\(\)", line)), "")
