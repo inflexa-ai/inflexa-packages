@@ -7,6 +7,7 @@ The volume has the only record of what is done: `alone/<id>/record.json` and `st
 ends the run after the packages that run now. `curve.jsonl` there is a copy of the numbers for the page.
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -379,4 +380,7 @@ if __name__ == "__main__":
     if given.peaks:
         with open(given.peaks) as of_peaks:
             known = json.load(of_peaks)
+    # A start stops the containers of a dead run, thus a second run beside a live one would stop it.
+    only_one = open(f"{given.folder}/lock", "w")  # noqa: SIM115 - the lock lives as long as the process
+    fcntl.flock(only_one, fcntl.LOCK_EX | fcntl.LOCK_NB)
     Run(given.status, given.folder, memory=given.memory, peaks=known).main(read_list(given.list), given.count, given.workers, given.alone_only)

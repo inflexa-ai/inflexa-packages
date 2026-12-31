@@ -282,6 +282,17 @@ class Containers(unittest.TestCase):
             with open(f"{folder}/calls") as handle:
                 self.assertEqual([c for c in handle.read().splitlines() if c.startswith("rm")], ["rm -fv id-large-alone-1"] * 2)
 
+    def test_a_second_run_beside_a_live_one_does_not_start(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as folder, open(f"{folder}/lock", "w") as lock:
+            with open(f"{folder}/docker", "w") as handle:
+                handle.write(f'#!/bin/bash\necho "$*" >>{folder}/calls\n')
+            os.chmod(f"{folder}/docker", 0o755)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            done = sp.run([sys.executable, f"{HERE}/large.py", f"{HERE}/lists/pilot.tsv", "1", f"{folder}/status", folder], capture_output=True, text=True, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
+            self.assertIn("BlockingIOError", done.stderr)
+            self.assertFalse(os.path.exists(f"{folder}/calls"))
+
     def test_the_events_of_docker_name_each_container(self):
         with open(f"{HERE}/one.py") as handle:
             self.assertIn('"{{.Action}} {{.Actor.ID}}"', handle.read())
