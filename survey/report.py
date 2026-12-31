@@ -54,10 +54,12 @@ def causes_of(record):
     if record.get("cause"):
         found[record["cause"]["key"]] = (record["cause"], "ours" if record["cause"]["kind"] not in ("machine", "harness") else "unknown", None)
     for use in record["uses"]:
+        if use.get("also") and use["what"] != "by hand":
+            found.setdefault(use["also"]["key"], (use["also"], "ours", use["log"]))
         if use["state"] == "failed" and use.get("cause") and use["fault"] in OPEN and use["what"] != "by hand":
             if use["fault"] == "unknown" and use.get("part") in ("dontrun", "donttest") or use["fault"] == "unknown" and use["what"] == "docstring":
                 continue
-            for cause in (use["cause"], use.get("then")):
+            for cause in (use["cause"], use.get("then"), use.get("also")):
                 if cause:
                     found.setdefault(cause["key"], (cause, use["fault"], use["log"]))
     return found
@@ -82,10 +84,10 @@ def callers(records, function, package):
 
 def link(record, log=None):
     where = f", `{log}`" if log else ""
-    return f"[{cell(record['id'], 60)}]({record['identity']['job']}) ({PLATFORM[record['identity']['arch']]}{where})"
+    return f"[{cell(record['id'], 60)}]({record['identity']['job']}{'#step:' + step + ':1' if (step := record['identity'].get('step')) else ''}) ({PLATFORM[record['identity']['arch']]}{where})"
 
 
-def page(run, folder, downloads_path=None):
+def page(run, folder, downloads_path=None, with_tests=False):
     expected = [(arch, line[0]) for (arch, _), lines in plan.jobs(run).items() for line in lines]
     records = read(folder)
     downloads = {}
@@ -99,6 +101,10 @@ def page(run, folder, downloads_path=None):
     identities = {(r["identity"]["product"], r["identity"]["harness"]) for r in records.values()}
     if len({i[0] for i in identities}) > 1:
         raise SystemExit(f"records of more than one product: {identities}")
+    for record in records.values():
+        # In the calibration, the tests by hand are the truth, thus they do not count in the result.
+        if with_tests and record.get("with_test_by_hand") and record["state"] == "installs":
+            record["result"] = record["with_test_by_hand"]
     count = {name: r for name, r in records.items() if "+" not in name[1] and not r.get("sequence") and "fault" not in r["options"]}
     out = ["# Do packages install and work?", ""]
     if records:
@@ -106,6 +112,13 @@ def page(run, folder, downloads_path=None):
         dates = sorted(r["identity"]["date"] for r in records.values())
         out += [f"Measured {dates[0]} to {dates[-1]}. Program and base: commit `{some['product'][:7]}` ({cell(some['program'], 40)}). "
                 f"{len(expected)} measurements in the list, {len(records)} have a result, {len(lost)} have none.", ""]
+    for arch in ("amd64", "arm64"):
+        mine = [r for (a, _), r in count.items() if a == arch]
+        if mine:
+            of = Counter(r["result"] for r in mine)
+            out += [f"**{PLATFORM[arch]}: of {len(mine)} packages, {of['works'] + of['works in part']} do something real ({of['works in part']} of them only in part), "
+                    f"{of['loads']} only start, {of['does not work']} install and then do not work, and {of['does not install']} do not install.** "
+                    f"{of['not stable']} gave two different results, and {of['not measured']} have no test that says something.", ""]
     out += ["- **works**: it installs, and a real function of it ran with no network (an example of its author).",
             "- **works in part**: some examples run, and others fail for a reason that we know.",
             "- **loads**: it installs and starts. Nobody knows if it works. Never add this number to **works**.", ""]
@@ -153,7 +166,7 @@ def page(run, folder, downloads_path=None):
     everything = {r["id"] for items in groups.values() for r, *_ in items}
     out += ["", f"## What we do not know: {len(names)} of {len(everything)} packages with a failure", "", "| Package | Log | The text |", "| --- | --- | --- |"]
     out += [f"| {link(r)} | {log or 'the install'} | {cell(cause['sentence'], 300)} |" for r, cause, _, log in unknown]
-    out += truth(records) + ways_out(ways) + sequences(records) + faults(records)
+    out += truth(records) + two_forms(records) + ways_out(ways) + sequences(records) + faults(records)
     slow = sorted(count.values(), key=lambda r: -r["seconds"])[:5]
     hungry = sorted(count.values(), key=lambda r: -max((s["memory"] for s in r["resources"].values()), default=0))[:5]
     large = sorted((r for r in count.values() if r.get("installed")), key=lambda r: -r["installed"].get("disk", 0))[:5]
@@ -194,6 +207,20 @@ def truth(records):
     return out
 
 
+def two_forms(records):
+    rows = [(r, records.get((arch, name.split("+")[0]))) for (arch, name), r in records.items() if r["options"].get("python-in-r") == "repaired"]
+    if not rows:
+        return []
+
+    def told(r):
+        if not r:
+            return "no result"
+        of = Counter(u["state"] for u in r["uses"] if u["what"] == "example")
+        return f"{r['result']}; by hand: {r['with_test_by_hand'] or 'no test'}; examples: {of['ok']} pass, {of['failed']} fail"
+    out = ["", "## Python from R: the image as it is, and with the repair", "", "| Package | As it is | With the repair |", "| --- | --- | --- |"]
+    return out + [f"| {link(r)} | {told(plain)} | {told(r)} |" for r, plain in rows]
+
+
 def ways_out(records):
     if not records:
         return []
@@ -230,6 +257,8 @@ def faults(records):
 
 
 if __name__ == "__main__":
-    text = page(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) > 4 else None)
-    with open(sys.argv[3], "w") as handle:
+    with_tests = "--with-tests-by-hand" in sys.argv
+    arguments = [a for a in sys.argv[1:] if not a.startswith("--")]
+    text = page(arguments[0], arguments[1], arguments[3] if len(arguments) > 3 else None, with_tests)
+    with open(arguments[2], "w") as handle:
         handle.write(text)

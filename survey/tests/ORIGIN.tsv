@@ -1,0 +1,209 @@
+AUCell.R	Inflexa, survey of 2026-12-30
+ArchR.R	Inflexa, survey of 2026-12-30
+BPCells.R	Inflexa, survey of 2026-12-30
+CellChat.R	Inflexa, survey of 2026-12-30
+ChIPseeker.R	Inflexa, survey of 2026-12-30
+DEXSeq.R	Inflexa, survey of 2026-12-30
+DoubletFinder.R	Inflexa, survey of 2026-12-30
+DropletUtils.R	Inflexa, survey of 2026-12-30
+EBImage.R	Inflexa, survey of 2026-12-30
+FactoMineR.R	Inflexa, survey of 2026-12-30
+GGally.R	Inflexa, survey of 2026-12-30
+Giotto.R	Inflexa, survey of 2026-12-30
+KEGGgraph.R	Inflexa, survey of 2026-12-30
+MAST.R	Inflexa, survey of 2026-12-30
+OmnipathR.R	Inflexa, survey of 2026-12-30
+ROCR.R	Inflexa, survey of 2026-12-30
+ReactomePA.R	Inflexa, survey of 2026-12-30
+Rgraphviz.R	Inflexa, survey of 2026-12-30
+Rsubread.R	Inflexa, survey of 2026-12-30
+SCENIC.R	Inflexa, survey of 2026-12-30
+SCP.R	Inflexa, survey of 2026-12-30
+SNPRelate.R	Inflexa, survey of 2026-12-30
+STRINGdb+seed.R	Inflexa, survey of 2026-12-30
+STRINGdb.R	Inflexa, survey of 2026-12-30
+SeuratExtend.R	Inflexa, survey of 2026-12-30
+ShinyCell.R	Inflexa, survey of 2026-12-30
+SingleR.R	Inflexa, survey of 2026-12-30
+SnapATAC.R	Inflexa, survey of 2026-12-30
+TCGAbiolinks.R	Inflexa, survey of 2026-12-30
+alakazam.R	Inflexa, survey of 2026-12-30
+bidask.R	Inflexa, survey of 2026-12-30
+bio3d.R	Inflexa, survey of 2026-12-30
+biotite.py	Inflexa, survey of 2026-12-30
+blast.sh	Inflexa, survey of 2026-12-30
+bowtie2.sh	Inflexa, survey of 2026-12-30
+brms.R	Inflexa, survey of 2026-12-30
+bwa.sh	Inflexa, survey of 2026-12-30
+caret.R	Inflexa, survey of 2026-12-30
+catboost.py	Inflexa, survey of 2026-12-30
+cellpose.py	Inflexa, survey of 2026-12-30
+cytotrace2.R	Inflexa, survey of 2026-12-30
+dbscan.R	Inflexa, survey of 2026-12-30
+diamond.sh	Inflexa, survey of 2026-12-30
+duckdb.py	Inflexa, survey of 2026-12-30
+edlib.py	Inflexa, survey of 2026-12-30
+emmeans.R	Inflexa, survey of 2026-12-30
+enrichR.R	Inflexa, survey of 2026-12-30
+factoextra.R	Inflexa, survey of 2026-12-30
+faiss-cpu.py	Inflexa, survey of 2026-12-30
+fastqc.sh	Inflexa, survey of 2026-12-30
+flextable.R	Inflexa, survey of 2026-12-30
+flowWorkspace.R	Inflexa, survey of 2026-12-30
+geneplotter.R	Inflexa, survey of 2026-12-30
+ggVennDiagram.R	Inflexa, survey of 2026-12-30
+ggbio.R	Inflexa, survey of 2026-12-30
+gggenes.R	Inflexa, survey of 2026-12-30
+gprofiler2.R	Inflexa, survey of 2026-12-30
+graphite.R	Inflexa, survey of 2026-12-30
+gt.R	Inflexa, survey of 2026-12-30
+gtsummary.R	Inflexa, survey of 2026-12-30
+harmony.R	Inflexa, survey of 2026-12-30
+hdWGCNA.R	Inflexa, survey of 2026-12-30
+hdbscan.py	Inflexa, survey of 2026-12-30
+hmmer.sh	Inflexa, survey of 2026-12-30
+hmmlearn.py	Inflexa, survey of 2026-12-30
+hnswlib.py	Inflexa, survey of 2026-12-30
+i4results.R	Inflexa, survey of 2026-12-30
+immunarch.R	Inflexa, survey of 2026-12-30
+janitor.R	Inflexa, survey of 2026-12-30
+kableExtra.R	Inflexa, survey of 2026-12-30
+lavaan.R	Inflexa, survey of 2026-12-30
+leiden.R	Inflexa, survey of 2026-12-30
+liana.R	Inflexa, survey of 2026-12-30
+lightgbm.py	Inflexa, survey of 2026-12-30
+locuszoomr.R	Inflexa, survey of 2026-12-30
+lubridate.R	Inflexa, survey of 2026-12-30
+maftools.R	Inflexa, survey of 2026-12-30
+mappy.py	Inflexa, survey of 2026-12-30
+mdanalysis.py	Inflexa, survey of 2026-12-30
+mdtraj.py	Inflexa, survey of 2026-12-30
+meme.sh	Inflexa, survey of 2026-12-30
+mice.R	Inflexa, survey of 2026-12-30
+microbiome.R	Inflexa, survey of 2026-12-30
+monocle.R	Inflexa, survey of 2026-12-30
+monocle3.R	Inflexa, survey of 2026-12-30
+msa.R	Inflexa, survey of 2026-12-30
+msigdbr.R	Inflexa, survey of 2026-12-30
+nichenetr.R	Inflexa, survey of 2026-12-30
+oligo.R	Inflexa, survey of 2026-12-30
+openmm.py	Inflexa, survey of 2026-12-30
+openxlsx.R	Inflexa, survey of 2026-12-30
+pathview.R	Inflexa, survey of 2026-12-30
+pdftools.R	Inflexa, survey of 2026-12-30
+picard.sh	Inflexa, survey of 2026-12-30
+polars.py	Inflexa, survey of 2026-12-30
+prophet.py	Inflexa, survey of 2026-12-30
+randomForest.R	Inflexa, survey of 2026-12-30
+rliger.R	Inflexa, survey of 2026-12-30
+ropls.R	Inflexa, survey of 2026-12-30
+rstan.R	Inflexa, survey of 2026-12-30
+scCustomize.R	Inflexa, survey of 2026-12-30
+scDblFinder.R	Inflexa, survey of 2026-12-30
+scRNAtoolVis.R	Inflexa, survey of 2026-12-30
+scTenifoldKnk.R	Inflexa, survey of 2026-12-30
+sceasy.R	Inflexa, survey of 2026-12-30
+schard.R	Inflexa, survey of 2026-12-30
+scop.R	Inflexa, survey of 2026-12-30
+scrublet.py	Inflexa, survey of 2026-12-30
+seqinr.R	Inflexa, survey of 2026-12-30
+seurat-wrappers.R	Inflexa, survey of 2026-12-30
+sf.R	Inflexa, survey of 2026-12-30
+slingshot.R	Inflexa, survey of 2026-12-30
+snakemake.sh	Inflexa, survey of 2026-12-30
+snpStats.R	Inflexa, survey of 2026-12-30
+star.sh	Inflexa, survey of 2026-12-30
+survey.R	Inflexa, survey of 2026-12-30
+tables.py	Inflexa, survey of 2026-12-30
+tensorflow.py	Inflexa, survey of 2026-12-30
+terra.R	Inflexa, survey of 2026-12-30
+tidyverse.R	Inflexa, survey of 2026-12-30
+topGO.R	Inflexa, survey of 2026-12-30
+viennarna.py	Inflexa, survey of 2026-12-30
+writexl.R	Inflexa, survey of 2026-12-30
+ase.py	Inflexa, survey of 1000 (an agent wrote it)
+barrnap.sh	Inflexa, survey of 1000 (an agent wrote it)
+bbmap.sh	Inflexa, survey of 1000 (an agent wrote it)
+bokeh.py	Inflexa, survey of 1000 (an agent wrote it)
+bowtie.sh	Inflexa, survey of 1000 (an agent wrote it)
+bwa-mem2.sh	Inflexa, survey of 1000 (an agent wrote it)
+captum.py	Inflexa, survey of 1000 (an agent wrote it)
+clustalo.sh	Inflexa, survey of 1000 (an agent wrote it)
+clustalw.sh	Inflexa, survey of 1000 (an agent wrote it)
+cutadapt-tool.sh	Inflexa, survey of 1000 (an agent wrote it)
+cvxpy.py	Inflexa, survey of 1000 (an agent wrote it)
+datasets.py	Inflexa, survey of 1000 (an agent wrote it)
+econml.py	Inflexa, survey of 1000 (an agent wrote it)
+einops.py	Inflexa, survey of 1000 (an agent wrote it)
+entrez-direct.sh	Inflexa, survey of 1000 (an agent wrote it)
+fastani.sh	Inflexa, survey of 1000 (an agent wrote it)
+fastp.sh	Inflexa, survey of 1000 (an agent wrote it)
+fasttree.sh	Inflexa, survey of 1000 (an agent wrote it)
+gatk4.sh	Inflexa, survey of 1000 (an agent wrote it)
+gemmi.py	Inflexa, survey of 1000 (an agent wrote it)
+gensim.py	Inflexa, survey of 1000 (an agent wrote it)
+gmap.sh	Inflexa, survey of 1000 (an agent wrote it)
+gradio.py	Inflexa, survey of 1000 (an agent wrote it)
+great-tables.py	Inflexa, survey of 1000 (an agent wrote it)
+hisat2.sh	Inflexa, survey of 1000 (an agent wrote it)
+holoviews.py	Inflexa, survey of 1000 (an agent wrote it)
+hyperopt.py	Inflexa, survey of 1000 (an agent wrote it)
+imbalanced-learn.py	Inflexa, survey of 1000 (an agent wrote it)
+infernal.sh	Inflexa, survey of 1000 (an agent wrote it)
+iqtree.sh	Inflexa, survey of 1000 (an agent wrote it)
+jupyter.py	Inflexa, survey of 1000 (an agent wrote it)
+kallisto.sh	Inflexa, survey of 1000 (an agent wrote it)
+keras.py	Inflexa, survey of 1000 (an agent wrote it)
+kraken2.sh	Inflexa, survey of 1000 (an agent wrote it)
+linearmodels.py	Inflexa, survey of 1000 (an agent wrote it)
+mafft.sh	Inflexa, survey of 1000 (an agent wrote it)
+mash.sh	Inflexa, survey of 1000 (an agent wrote it)
+megahit.sh	Inflexa, survey of 1000 (an agent wrote it)
+minimap2.sh	Inflexa, survey of 1000 (an agent wrote it)
+mlxtend.py	Inflexa, survey of 1000 (an agent wrote it)
+mmseqs2.sh	Inflexa, survey of 1000 (an agent wrote it)
+mne.py	Inflexa, survey of 1000 (an agent wrote it)
+monai.py	Inflexa, survey of 1000 (an agent wrote it)
+mrcfile.py	Inflexa, survey of 1000 (an agent wrote it)
+multiqc-tool.sh	Inflexa, survey of 1000 (an agent wrote it)
+muscle.sh	Inflexa, survey of 1000 (an agent wrote it)
+nextflow-tool.sh	Inflexa, survey of 1000 (an agent wrote it)
+ngboost.py	Inflexa, survey of 1000 (an agent wrote it)
+nibabel.py	Inflexa, survey of 1000 (an agent wrote it)
+nltk.py	Inflexa, survey of 1000 (an agent wrote it)
+numpyro.py	Inflexa, survey of 1000 (an agent wrote it)
+paml.sh	Inflexa, survey of 1000 (an agent wrote it)
+papermill.py	Inflexa, survey of 1000 (an agent wrote it)
+pmdarima.py	Inflexa, survey of 1000 (an agent wrote it)
+primer3-py.py	Inflexa, survey of 1000 (an agent wrote it)
+prodigal.sh	Inflexa, survey of 1000 (an agent wrote it)
+pulp.py	Inflexa, survey of 1000 (an agent wrote it)
+pydicom.py	Inflexa, survey of 1000 (an agent wrote it)
+pymatgen.py	Inflexa, survey of 1000 (an agent wrote it)
+pymc.py	Inflexa, survey of 1000 (an agent wrote it)
+pyopenms.py	Inflexa, survey of 1000 (an agent wrote it)
+pyspark.py	Inflexa, survey of 1000 (an agent wrote it)
+python-igraph.py	Inflexa, survey of 1000 (an agent wrote it)
+raxml.sh	Inflexa, survey of 1000 (an agent wrote it)
+ray.py	Inflexa, survey of 1000 (an agent wrote it)
+salmon.sh	Inflexa, survey of 1000 (an agent wrote it)
+samblaster.sh	Inflexa, survey of 1000 (an agent wrote it)
+segmentation-models-pytorch.py	Inflexa, survey of 1000 (an agent wrote it)
+sentence-transformers.py	Inflexa, survey of 1000 (an agent wrote it)
+seqkit.sh	Inflexa, survey of 1000 (an agent wrote it)
+seqtk.sh	Inflexa, survey of 1000 (an agent wrote it)
+simpleitk.py	Inflexa, survey of 1000 (an agent wrote it)
+sktime.py	Inflexa, survey of 1000 (an agent wrote it)
+spacy.py	Inflexa, survey of 1000 (an agent wrote it)
+spades.sh	Inflexa, survey of 1000 (an agent wrote it)
+streamlit.py	Inflexa, survey of 1000 (an agent wrote it)
+stringtie.sh	Inflexa, survey of 1000 (an agent wrote it)
+subread.sh	Inflexa, survey of 1000 (an agent wrote it)
+t-coffee.sh	Inflexa, survey of 1000 (an agent wrote it)
+torch-geometric.py	Inflexa, survey of 1000 (an agent wrote it)
+transformers.py	Inflexa, survey of 1000 (an agent wrote it)
+trimmomatic.sh	Inflexa, survey of 1000 (an agent wrote it)
+viennarna-tool.sh	Inflexa, survey of 1000 (an agent wrote it)
+vsearch.sh	Inflexa, survey of 1000 (an agent wrote it)
+wfdb.py	Inflexa, survey of 1000 (an agent wrote it)
+wordcloud.py	Inflexa, survey of 1000 (an agent wrote it)

@@ -48,6 +48,8 @@ def fault_of(done, cause, about, public, version):
         return "optional package", f"the package names `{cause['object']}` as optional"
     if cause["kind"] == "undeclared-package":
         return "optional package", f"no metadata of the package names `{cause['object']}`"
+    if cause["kind"] == "no-python-in-r":
+        return "ours", "the base has Python, and the image does not show it to R"
     if network and network["ok"]:
         return "needs the network", "it fails two times without the network, and passes with it"
     if cause["kind"] == "removed":
@@ -96,6 +98,9 @@ def of_uses(done, about, public, tested, version, version_of):
             d["state"], d["cause"] = ("ok", None) if limit else ("not stable", cause_of(d, first))
             continue
         network = d.get("with_network")
+        d["also"] = causes.behind(d["use"] | (again or first), d["cause"])
+        if network and network["ok"] and d["cause"]["kind"] != "no-python-in-r":
+            d["cause"] = causes.shown_by_network(d["cause"], (again or first)["out"])
         if d["cause"]["kind"] == "network" and network and not network["ok"]:
             then = cause_of(d, network)
             # The first fault hides the next one, and only the next one stays when a project has the data.

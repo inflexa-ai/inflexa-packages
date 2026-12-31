@@ -14,6 +14,7 @@ NETWORK = re.compile(
     r"network is unreachable|couldn'?t connect to server|failed to connect to|could not connect to server|connection refused|max retries exceeded|"
     r"nameresolutionerror|gaierror|nodename nor servname|cannot open url|no internet|internet connection|"
     r"timeout was reached|urlopen error|failed to establish a new connection|network error for", re.I)
+NO_PYTHON_IN_R = re.compile(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed|astral\.sh/uv/install")
 HOST = re.compile(r"(?:https?|ftp)://([A-Za-z0-9.-]+)|resolve host(?:name)?:? \[?([A-Za-z0-9.-]+)|host='([^']+)'")
 INTERACTIVE = {"runApp", "shinyApp", "runGadget", "readline", "menu", "browseURL", "open3d"}
 OF_R = {"base", "stats", "utils", "methods", "graphics", "grDevices", "grid", "tools", "parallel", "stats4", "splines", "compiler"}
@@ -133,7 +134,7 @@ def r_cause(facts, tested, version_of):
             return cause("removed", f"?::{found[1]}", f"it imports `{found[1]}`, and the package that had it does not have it now: {message}", **of_function(None, found[1]))
     if found := re.search(rf"could not find function {Q}([^'\"’”]+){Q}", message):
         return cause("absent-function", found[1], message, **of_function(None, found[1]))
-    if re.search(r"Installation of Python not found|Unable to find conda binary|uv bootstrap failed", message):
+    if NO_PYTHON_IN_R.search(message):
         return cause("no-python-in-r", None, message)
     if NETWORK.search(message):
         return cause("network", None, message, host=host_of(message) or host_of(facts.get("out")))
@@ -270,6 +271,17 @@ def declared(found, hard, optional, normalize=str):
             kind = "optional-package" if name in optional else "undeclared-package"
             return found | dict(kind=kind, key=f"{kind}: {found['object']}")
     return found
+
+
+def behind(use, found):
+    """R looked for Python and did not find it, and then another error ended the use. None when there is no such fact."""
+    text = next((line for line in ANSI.sub("", use.get("out") or "").splitlines() if NO_PYTHON_IN_R.search(line)), None)
+    return cause("no-python-in-r", None, text) if text and use["language"] == "R" and found["kind"] != "no-python-in-r" else None
+
+
+def shown_by_network(found, out):
+    """The same use passes with the network, thus the network is the cause, whatever its text says."""
+    return found | dict(kind="network", object=None, key="network", host=found.get("host") or host_of(out))
 
 
 def of_use(use, tested, version_of=lambda name: None):

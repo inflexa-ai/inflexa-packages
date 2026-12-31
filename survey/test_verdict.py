@@ -39,6 +39,7 @@ class Verdict(unittest.TestCase):
     def test_the_network_and_an_optional_package(self):
         bad = failed("Could not resolve host: x.org")
         self.assertEqual(self.one(use(bad, bad, OK))["fault"], "needs the network")
+        self.assertEqual(self.one(use(failed("are you offline?"), failed("are you offline?"), OK))["cause"]["key"], "network")
         absent = failed("there is no package called ‘pbapply’")
         self.assertEqual(self.one(use(absent, absent, absent), about=dict(Suggests="knitr, pbapply (>= 1.0)"))["fault"], "optional package")
         self.assertEqual(self.one(use(absent, absent, absent), about=dict(Imports="pbapply"))["fault"], "ours")
@@ -49,6 +50,13 @@ class Verdict(unittest.TestCase):
         self.assertEqual((found["cause"]["key"], found["then"]["kind"]), ("network", "refused"))
         found = self.one(use(bad, bad, failed("cannot open URL 'https://x.org/a': HTTP status was '503 Service Unavailable'")))
         self.assertEqual((found["fault"], found.get("then")), ("needs the network", None))
+
+    def test_a_python_that_r_does_not_find_is_visible_behind_the_last_error(self):
+        bad = failed("setting scipen=1e+11 is out of range", "base") | dict(out="cannot open URL 'https://astral.sh/uv/install.sh'\n")
+        found = self.one(use(bad, bad, bad))
+        self.assertEqual((found["cause"]["kind"], found["also"]["key"]), ("refused", "no-python-in-r"))
+        bad = failed("Unable to find conda binary. Is Anaconda installed?")
+        self.assertEqual(self.one(use(bad, bad, OK))["fault"], "ours")
 
     def test_two_results_are_not_stable_but_a_limit_is_not_a_result(self):
         self.assertEqual(self.one(use(failed("odd"), OK))["state"], "not stable")

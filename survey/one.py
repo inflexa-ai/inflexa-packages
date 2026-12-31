@@ -1,7 +1,7 @@
 """one.py <base> <out> <id> <flag> <request> [<extra arguments>] [<options>]: one package, from its install to its uses.
 
 Options, separated by `;`: `seq=<name>` puts it into the project of a sequence, and `fault=no-network`,
-`fault=time:<seconds>`, `fault=memory:<limit>` make a fault. Writes `<out>/<id>/record.json` and the logs.
+`fault=time:<seconds>`, `fault=memory:<limit>` make a fault. `python-in-r=repaired` runs the uses with the repair of F1. Writes `<out>/<id>/record.json` and the logs.
 """
 import glob
 import gzip
@@ -272,6 +272,8 @@ class Package:
         self.meter.at("use")
         place = uses.Place(self.work, self.base, generation, os.environ["RUNTIME_IMAGE"], WHO)
         place.materialize()
+        if self.options.get("python-in-r") == "repaired":
+            place.show_python_to_r()
         versions = self.versions(place)
         name, conda = self.name_of(place, run["flag"], run["request"])
         found = dict(name=name if isinstance(name, str) else self.request, conda=conda, version=versions.get(conda) or versions.get(conda.removeprefix("pypi:")),
@@ -301,7 +303,7 @@ class Package:
             entry = dict(name=d["use"]["name"], what=d["use"]["what"], part=d["use"].get("part"), state=d["state"], seconds=d["first"]["seconds"],
                          asked_the_network=bool(causes.NETWORK.search(d["first"]["out"])))
             if d["state"] != "ok":
-                entry.update({k: d[k] for k in ("cause", "fault", "fact", "then", "in_order") if d.get(k) is not None})
+                entry.update({k: d[k] for k in ("cause", "fault", "fact", "then", "also", "in_order") if d.get(k) is not None})
                 entry["log"] = f"uses/{i:04d}.log"
                 os.makedirs(f"{self.out}/uses", exist_ok=True)
                 with open(f"{self.out}/{entry['log']}", "w") as log:
@@ -401,6 +403,22 @@ class Package:
         record["with_test_by_hand"] = (record.get("installed") or {}).get("with_test_by_hand")
         return record | dict(broke=broke, runs=runs, uses=self.kept(done))
 
+    def print_logs(self, record):
+        """The end of each log of a failure, in the log of the job, because the page links there. The text of a package
+        cannot give a command to GitHub."""
+        texts = []
+        for run in record["runs"]:
+            if run["rc"]:
+                with gzip.open(f"{self.out}/{run['log']}", "rt", errors="replace") as handle:
+                    texts.append((f"install {run['flag']} {run['request']}, step {run['step']}, exit code {run['rc']}", handle.read()[-12_000:]))
+        for use in [u for u in record["uses"] if u.get("log")][:25]:
+            with open(f"{self.out}/{use['log']}", errors="replace") as handle:
+                texts.append((f"{use['name']}: {use['state']}, {(use.get('cause') or {}).get('key')}", handle.read()[:6_000]))
+        token = os.urandom(16).hex()
+        for title, text in texts:
+            print("::group::" + causes.one_line(title, 200))
+            print(f"::stop-commands::{token}\n{text}\n::{token}::\n::endgroup::")
+
     def measure(self):
         start = time.time()
         try:
@@ -415,6 +433,7 @@ class Package:
             asked=self.asked, seconds=round(time.time() - start, 1), resources=self.meter.of, disk_peak=self.meter.free - self.meter.least,
             identity=dict(json.loads(os.environ["IDENTITY"]), date=time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), cpu=cpu, cores=os.cpu_count()))
         self.meter.events.kill()
+        self.print_logs(record)
         with open(f"{self.out}/record.json", "w") as handle:
             json.dump(record, handle, indent=1)
         print("SURVEY", json.dumps({k: record.get(k) for k in ("id", "result", "with_test_by_hand", "state", "seconds", "cause", "way_out", "trace")}))

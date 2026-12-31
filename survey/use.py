@@ -48,7 +48,16 @@ class Place:
 
     def __init__(self, work, base, generation, runtime, who):
         self.work, self.base, self.generation, self.runtime, self.who = work, base, generation, runtime, who
-        self.prefix = {}
+        self.prefix, self.repair = {}, []
+
+    def show_python_to_r(self):
+        """The repair of F1: a link to the Python of the base outside of its prefix. In the prefix, `reticulate` sees
+        `conda-meta` and then needs a program `conda`."""
+        folder = f"{self.work}/python-for-r"
+        os.makedirs(f"{folder}/bin", exist_ok=True)
+        if not os.path.islink(f"{folder}/bin/python"):
+            os.symlink("/opt/env/bin/python", f"{folder}/bin/python")
+        self.repair = ["-v", f"{folder}:/usr/local/python:ro", "-e", "RETICULATE_PYTHON=/usr/local/python/bin/python"]
 
     def locked(self, network, memory):
         return ["docker", "run", "--init", "--user", self.who, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
@@ -81,7 +90,7 @@ class Place:
         # On the disk, because the files of a tmpfs count as memory.
         home = f"{self.work}/{name}"
         os.mkdir(home)
-        full = self.locked(network, memory) + ["--name", name, "-v", f"{home}:/work", *self.mounts, *mounts, self.runtime, "bash", "-euo", "pipefail", "-c",
+        full = self.locked(network, memory) + ["--name", name, "-v", f"{home}:/work", *self.mounts, *self.repair, *mounts, self.runtime, "bash", "-euo", "pipefail", "-c",
                                                '[ ! -d /opt/env/share/inflexa/home ] || cp -Rn /opt/env/share/inflexa/home/. "$HOME/"; cd /work; ' + command]
         start, timeout, log = time.time(), None, f"{self.work}/{name}.log"
         with open(log, "wb") as out:
