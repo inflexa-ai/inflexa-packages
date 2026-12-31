@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 VOLUME = "inflexa-packages-1000-large"
 ROOT = f"/var/lib/docker/volumes/{VOLUME}/_data"
@@ -31,7 +31,11 @@ MAX_FAULTS = 3
 MORE, LEAST, UNKNOWN = 1.15, 0.5, 2.6
 # GiB for a check, which has three uses at the same time.
 CHECK = 5
-SWAP = 1
+# The levels of `kern.memorystatus_vm_pressure_level`. The used swap says nothing, because pages stay in it for days.
+WARNING, CRITICAL = 2, 4
+# Seconds until a stop shows in the level, and how often the pressure can stop one package before it has no result.
+REST, MAX_STOPS = 30, 2
+PRESSED = "stopped by the pressure"
 LIMIT_OF_THE_MAC = ("memory", "time", "machine", "harness", "disk")
 REAL = ("example", "docstring")
 
@@ -146,28 +150,30 @@ class Budget:
                 self.changed.notify_all()
 
 
-def swap_gb():
-    text = sp.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout
-    found = re.search(r"used = ([\d.]+)M", text)
-    return float(found[1]) / 1024 if found else 0
+def pressure_level():
+    return int(sp.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True, check=True).stdout)
+
+
+def swapouts_gb():
+    """What macOS wrote into the swap since its start. Only the growth says something."""
+    text = sp.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
+    return int(re.search(r"Swapouts: +(\d+)", text)[1]) * int(re.search(r"page size of (\d+)", text)[1]) / 2**30
 
 
 class Workers:
-    """How many empty projects run at the same time: one less for each `SWAP` that the swap of macOS is above `before`,
-    its size before the first run. A new start does not begin again at zero. One stays."""
+    """How many empty projects run at the same time."""
 
-    def __init__(self, most, before, swap=swap_gb):
-        self.most, self.count, self.before, self.swap, self.active, self.changed = most, most, before, swap, 0, threading.Condition()
+    def __init__(self, count):
+        self.count, self.active, self.changed = count, 0, threading.Condition()
 
-    def look(self):
-        self.count = max(1, self.most - max(0, int((self.swap() - self.before) / SWAP)))
-        return self.count
+    def less(self):
+        with self.changed:
+            self.count = max(1, self.count - 1)
 
     @contextmanager
     def turn(self):
         with self.changed:
-            while self.active >= self.look():
-                self.changed.wait(5)
+            self.changed.wait_for(lambda: self.active < self.count)
             self.active += 1
         try:
             yield
@@ -180,8 +186,10 @@ class Workers:
 class Run:
     """The slot `large` has the large project, and each slot `alone-<n>` has one empty project at a time."""
 
-    def __init__(self, status, folder, free=free_gb, memory=5.5, peaks=None, swap_before=0):
-        self.budget, self.peaks, self.swap_before = Budget(memory), peaks or {}, swap_before
+    def __init__(self, status, folder, free=free_gb, memory=5.5, peaks=None, pressure=pressure_level):
+        self.budget, self.peaks, self.pressure, self.level, self.next_stop = Budget(memory), peaks or {}, pressure, 1, 0
+        # {slot: (start, name)} of the packages, the slots with a live process, and the ones that the pressure stops.
+        self.running, self.live, self.marked = {}, set(), set()
         self.status, self.folder, self.free = status, folder, free
         self.lock, self.told, self.ended, self.faults = threading.Lock(), None, threading.Event(), 0
 
@@ -210,6 +218,40 @@ class Run:
             self.tell(f"working: low disk: {free:.0f} GB are free at {what}. The run goes on, and it stops below {STOP} GB")
         return not self.ended.is_set()
 
+    def look(self, level, now):
+        """Level 2: one worker less. Level 4: the newest package stops too, and it runs again later."""
+        rose, changed, self.level = level >= WARNING > self.level, level != self.level, level
+        newest = None
+        if level >= CRITICAL and now >= self.next_stop:
+            with self.lock:
+                newest = max(self.live & set(self.running) - self.marked, key=lambda slot: self.running[slot][0], default=None)
+                if newest:
+                    self.marked.add(newest)
+                    self.next_stop = now + REST
+        if rose or newest:
+            self.turns.less()
+        if changed or newest:
+            self.write(part="pressure", id=self.running.get(newest, (0, None))[1], level=level, workers=self.turns.count)
+
+    def package(self, slot, part, line, commands, what, turn):
+        """The answer of `measure`, and one more try when the pressure stopped it. None when the run ends."""
+        for _ in range(MAX_STOPS):
+            with turn():
+                while self.level >= CRITICAL and not self.ended.is_set():
+                    self.ended.wait(1)
+                if not self.may_start(what):
+                    return None
+                with self.lock:
+                    self.running[slot] = (time.time(), line[0])
+                before, workers = self.free(), self.turns.count
+                answer = self.measure(slot, part, line, commands, what)
+                with self.lock:
+                    self.running.pop(slot)
+                    self.marked.discard(slot)
+            if answer != PRESSED:
+                return answer and answer | dict(workers=workers, mac_before=round(before, 2), mac_after=round(self.free(), 2))
+        return self.ask(slot, "failed", json.dumps(line), part, f"the memory of the Mac was critical {MAX_STOPS} times", what=what)
+
     def step(self, slot, *arguments):
         """(the answer of `large_step.py`, why it has none)."""
         log_path = f"{self.folder}/{slot}.log"
@@ -220,11 +262,16 @@ class Run:
         reason = None
         with open(log_path, "w") as log:
             process = sp.Popen(command, stdout=log, stderr=sp.STDOUT)
+            with self.lock:
+                self.live.add(slot)
             while process.poll() is None:
                 time.sleep(5)
-                if not reason and decide(self.free(), True) == "stop":
-                    reason = "disk"
+                if not reason and (reason := "disk" if decide(self.free(), True) == "stop" else "pressure" if slot in self.marked else None):
+                    # A command that waits for its permit has no container yet.
+                    process.terminate()
                     stop_containers(slot)
+            with self.lock:
+                self.live.discard(slot)
         if process.returncode != 0:
             stop_containers(slot)
         with open(log_path, errors="replace") as log:
@@ -250,6 +297,8 @@ class Run:
             if why == "disk":
                 self.end(f"needs-decision: disk: less than {STOP_IN_STEP} GB were free in {what}, thus the run stopped. This package has no result")
                 return None
+            if why == "pressure":
+                return PRESSED
             if why:
                 with self.lock:
                     self.faults += 1
@@ -265,7 +314,7 @@ class Run:
 
     def write(self, **numbers):
         with self.lock, open(f"{self.folder}/curve.jsonl", "a") as curve:
-            curve.write(json.dumps(numbers | dict(at=round(time.time()), swap=round(swap_gb(), 2))) + "\n")
+            curve.write(json.dumps(numbers | dict(at=round(time.time()), swapouts=round(swapouts_gb(), 3))) + "\n")
             print(json.dumps({k: numbers.get(k) for k in ("part", "id", "outcome", "result", "seconds", "mac_after")}), flush=True)
 
     def main(self, lines, count, workers=2, alone_only=False):
@@ -277,32 +326,35 @@ class Run:
         ready = {line[0]: threading.Event() for line in lines}
         for name in set(done["alone"]) & set(ready):
             ready[name].set()
-        slots, turns = [f"alone-{i}" for i in range(workers)], Workers(workers, self.swap_before)
+        slots, self.turns, first, finished = [f"alone-{i}" for i in range(workers)], Workers(workers), swapouts_gb(), threading.Event()
 
         def alone(line):
-            with turns.turn():
-                alone_now(line, turns.count)
-
-        def alone_now(line, at_the_same_time):
-            name = line[0]
-            if not self.may_start(f"{name} alone"):
-                return
             with self.lock:
                 slot = slots.pop()
-            before = self.free()
-            answer = self.measure(slot, "alone", line, ("install", "uses"), f"{name} alone")
+            answer = self.package(slot, "alone", line, ("install", "uses"), f"{line[0]} alone", self.turns.turn)
             with self.lock:
                 slots.append(slot)
             if answer:
-                self.write(part="alone", id=name, workers=at_the_same_time, mac_before=round(before, 2), mac_after=round(self.free(), 2), **{k: v for k, v in answer.items() if k != "id"})
-                ready[name].set()
+                self.write(part="alone", **answer)
+                ready[line[0]].set()
 
+        def watch():
+            try:
+                while not finished.wait(5):
+                    self.look(self.pressure(), time.time())
+            except Exception as error:  # noqa: BLE001 - without this thread, nothing protects the Mac
+                self.end(f"needs-decision: the harness cannot read the memory pressure: {error}")
+
+        self.level = 1
+        threading.Thread(target=watch, daemon=True).start()
         with ThreadPoolExecutor(workers) as pool:
             waiting = [pool.submit(alone, line) for line in lines if not ready[line[0]].is_set()]
             if not alone_only:
                 self.large(lines, done, ready, count)
             for one in waiting:
                 one.result()
+        finished.set()
+        self.write(part="batch", id=f"to {count}", workers=workers, workers_at_the_end=self.turns.count, swapped_out_gb=round(swapouts_gb() - first, 3))
 
     def large(self, lines, done, ready, count):
         finished = {p["id"] for p in done["packages"]}
@@ -312,13 +364,10 @@ class Run:
                 while not ready[name].wait(1):
                     if self.ended.is_set():
                         return
-                if not self.may_start(f"package {number} of the large project"):
-                    return
-                before = self.free()
-                answer = self.measure("large", "large", line, ("step",), f"package {number} ({name}) of the large project")
+                answer = self.package("large", "large", line, ("step",), f"package {number} ({name}) of the large project", nullcontext)
                 if not answer:
                     return
-                self.write(part="large", number=number, mac_before=round(before, 2), mac_after=round(self.free(), 2), **answer)
+                self.write(part="large", number=number, **answer)
             if is_check(number, count) and number > done["checked"] and not self.check(number):
                 return
 
@@ -373,7 +422,6 @@ if __name__ == "__main__":
     arguments.add_argument("--workers", type=int, default=2)
     arguments.add_argument("--alone-only", action="store_true")
     arguments.add_argument("--memory", type=float, default=10, help="GiB for all containers of the survey, as the cgroup has it")
-    arguments.add_argument("--swap-before", type=float, required=True, help="GB of swap that macOS used before the first run")
     arguments.add_argument("--peaks", help="a JSON file {id: [GiB of the install, GiB of the uses]}")
     given = arguments.parse_args()
     known = {}
@@ -383,4 +431,4 @@ if __name__ == "__main__":
     # A start stops the containers of a dead run, thus a second run beside a live one would stop it.
     only_one = open(f"{given.folder}/lock", "w")  # noqa: SIM115 - the lock lives as long as the process
     fcntl.flock(only_one, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    Run(given.status, given.folder, memory=given.memory, peaks=known, swap_before=given.swap_before).main(read_list(given.list), given.count, given.workers, given.alone_only)
+    Run(given.status, given.folder, memory=given.memory, peaks=known).main(read_list(given.list), given.count, given.workers, given.alone_only)

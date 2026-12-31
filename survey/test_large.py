@@ -108,9 +108,8 @@ class Loop(unittest.TestCase):
                     return None, fails[command, name]
                 return dict(outcome="works", seconds=1, next=None, broke=[]), None
         with tempfile.TemporaryDirectory() as folder:
-            run = False_(f"{folder}/status", folder, free)
+            run = False_(f"{folder}/status", folder, free, pressure=lambda: 1)
             large.stop_leftovers = lambda: None
-            run.swap_before = 10**6
             run.main([[n, "--cran", n, ""] for n in names], count or len(names), workers, alone_only)
             text = ""
             if os.path.exists(f"{folder}/status"):
@@ -196,16 +195,11 @@ class Memory(unittest.TestCase):
             self.assertEqual(budget.used, 10)
         self.assertEqual(budget.used, 0)
 
-    def test_the_swap_of_the_mac_takes_workers_away(self):
-        swap = iter([1.4, 2.1, 2.2, 3.3, 9.0, 2.5])
-        workers = large.Workers(4, 1.0, lambda: next(swap))
-        self.assertEqual([workers.look() for _ in range(6)], [4, 3, 3, 2, 1, 3])
-
-    def test_a_new_start_does_not_forget_the_growth_of_the_swap(self):
-        self.assertEqual([large.Workers(n, 2.6, lambda: 5.2).look() for n in (2, 3, 4)], [1, 1, 2])
-
     def test_fewer_workers_run_fewer_packages(self):
-        workers, now, most = large.Workers(3, 0, lambda: 2), [0], [0]
+        workers, now, most = large.Workers(3), [0], [0]
+        workers.less()
+        workers.less()
+        workers.less()
 
         def one():
             with workers.turn():
@@ -237,6 +231,58 @@ class Memory(unittest.TestCase):
             run = False_(f"{folder}/status", folder, lambda: 40, memory=10)
             run.measure("alone-0", "alone", ["a", "--cran", "a", ""], ("install", "uses"), "a alone")
         self.assertEqual(needs, [("install", large.UNKNOWN), ("uses", large.UNKNOWN), ("install", 10), ("uses", 10)])
+
+
+class Pressure(unittest.TestCase):
+    def run_with(self, folder, live):
+        run = large.Run(f"{folder}/status", folder, lambda: 40)
+        run.turns, run.running, run.live = large.Workers(4), {f"alone-{i}": (i, f"p{i}") for i in range(3)}, set(live)
+        return run
+
+    def test_a_warning_takes_one_worker_each_time_that_it_comes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run, counts = self.run_with(folder, ()), []
+            for i, level in enumerate((1, 2, 2, 1, 1, 2)):
+                run.look(level, i)
+                counts.append(run.turns.count)
+        self.assertEqual((counts, run.marked), ([4, 3, 3, 3, 3, 2], set()))
+
+    def test_a_critical_level_stops_the_newest_package_that_runs_and_then_waits_for_the_effect(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run, seen = self.run_with(folder, ("alone-0", "alone-1")), []
+            for now in (100, 105, 131):
+                run.look(4, now)
+                seen.append((sorted(run.marked), run.turns.count))
+            with open(f"{folder}/curve.jsonl") as curve:
+                names = [json.loads(line)["id"] for line in curve]
+        self.assertEqual(seen, [(["alone-1"], 3), (["alone-1"], 3), (["alone-0", "alone-1"], 2)])
+        self.assertEqual(names, ["p1", "p0"])
+
+    def test_a_stopped_package_runs_again_and_after_two_stops_it_is_not_measured(self):
+        for stops, last in ((1, "uses"), (2, "failed")):
+            calls = []
+
+            class False_(large.Run):
+                def step(self, slot, command, *arguments):
+                    calls.append(command)
+                    return (None, "pressure") if command == "install" and calls.count("install") <= stops else (dict(id="a", result="x"), None)
+            with tempfile.TemporaryDirectory() as folder:
+                run = False_(f"{folder}/status", folder, lambda: 40)
+                run.turns = large.Workers(1)
+                self.assertTrue(run.package("alone-0", "alone", ["a", "--cran", "a", ""], ("install", "uses"), "a alone", run.turns.turn))
+            self.assertEqual((calls[-1], calls.count("install"), run.faults), (last, 2, 0))
+
+    def test_a_marked_step_ends_its_process_and_has_no_answer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in (("docker", f'echo "$*" >>{folder}/calls'), ("bell-labs", "echo 'LARGE {}'; exec sleep 60")):
+                with open(f"{folder}/{name}", "w") as handle:
+                    handle.write(f"#!/bin/bash\n{text}\n")
+                os.chmod(f"{folder}/{name}", 0o755)
+            code = "import large; r = large.Run('status', '.', lambda: 40); r.marked.add('alone-0'); print(r.step('alone-0', 'install'))"
+            start = time.time()
+            done = sp.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=folder, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}", PYTHONPATH=HERE))
+        self.assertEqual(done.stdout, "(None, 'pressure')\n", done.stderr)
+        self.assertLess(time.time() - start, 20)
 
 
 class Time(unittest.TestCase):
@@ -314,7 +360,7 @@ class Containers(unittest.TestCase):
                 handle.write(f'#!/bin/bash\necho "$*" >>{folder}/calls\n')
             os.chmod(f"{folder}/docker", 0o755)
             fcntl.flock(lock, fcntl.LOCK_EX)
-            done = sp.run([sys.executable, f"{HERE}/large.py", f"{HERE}/lists/pilot.tsv", "1", f"{folder}/status", folder, "--swap-before", "0"], capture_output=True, text=True, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
+            done = sp.run([sys.executable, f"{HERE}/large.py", f"{HERE}/lists/pilot.tsv", "1", f"{folder}/status", folder], capture_output=True, text=True, env=os.environ | dict(PATH=f"{folder}:{os.environ['PATH']}"))
             self.assertIn("BlockingIOError", done.stderr)
             self.assertFalse(os.path.exists(f"{folder}/calls"))
 
