@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   BASE_RUN: "52982254549"
-  SHARDS: "6"
+  SHARDS: "3"
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - id: shards
         run: |
-          n="$(grep -c . survey/run-arm64.tsv)"
+          n="$(grep -c . survey/run-amd64.tsv)"
           [ "${n}" -lt "${SHARDS}" ] || n="${SHARDS}"
           echo "shards=$(jq -nc --argjson n "${n}" '[range($n)]')" | tee -a "${GITHUB_OUTPUT}"
   measure:
@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       max-parallel: 15
       matrix:
-        arch: [amd64, arm64]
+        arch: [amd64]
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 350
