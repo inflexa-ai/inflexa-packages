@@ -5,8 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use pep440_rs::VersionSpecifiers;
-use pep508_rs::PackageName;
+use pep508_rs::{PackageName, VersionOrUrl};
 use rattler_conda_types::{RepoDataRecord, Version};
 use rattler_digest::Sha256Hash;
 use schemars::JsonSchema;
@@ -36,7 +35,12 @@ pub struct FromConda {
     pub platform: String,
     /// The conda package.
     pub name: String,
+    /// The version of the Python package.
     pub version: String,
+    /// The version of the conda package.
+    pub conda_version: String,
+    /// The channel of the conda package.
+    pub channel: String,
     /// The newest version of PyPI.
     pub newest: String,
     /// The Python for which PyPI has no solution.
@@ -47,14 +51,23 @@ pub struct FromConda {
 
 impl fmt::Display for FromConda {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let of_conda = if self.version == self.conda_version {
+            String::new()
+        } else {
+            format!(
+                " (the conda version is {})",
+                sanitize_single_line(&self.conda_version)
+            )
+        };
         write!(
             f,
-            "`--pypi {}`: no permitted version solves with the wheels of PyPI on {}, thus `{}` has `{}` {} of conda; the newest version of PyPI is {}",
+            "`--pypi {}`: no permitted version solves with the wheels of PyPI on {}, thus `{}` has `{}` {}{of_conda} of {}; the newest version of PyPI is {}",
             self.request,
             self.platform,
             self.environment,
             self.name,
             sanitize_single_line(&self.version),
+            self.channel,
             sanitize_single_line(&self.newest),
         )
     }
@@ -63,30 +76,28 @@ impl fmt::Display for FromConda {
 /// A package of `from-pypi` that a solution does not permit to stay in the place of its PyPI request.
 pub(super) struct Misplaced {
     pub(super) place: RequestPlace,
-    /// The version limit of the PyPI request.
-    limit: String,
+    request: pep508_rs::Requirement,
     pub(super) why: String,
 }
 
 impl fmt::Display for Misplaced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `project.toml` of a person can have any text here.
-        let name = sanitize_single_line(&self.place.name);
-        let limit = Some(self.limit.as_str()).filter(|limit| *limit != "*");
         write!(
             f,
-            "`{name}` of conda cannot stay in the place of `--pypi {name}{}`: {}",
-            sanitize_single_line(limit.unwrap_or_default()),
+            "`{}` of conda cannot stay in the place of `--pypi {}`: {}",
+            sanitize_single_line(&self.place.name),
+            sanitize_single_line(&self.request.to_string()),
             self.why
         )
     }
 }
 
 impl Misplaced {
-    pub(super) fn new(place: RequestPlace, limit: &str, why: String) -> Self {
+    pub(super) fn new(place: RequestPlace, request: &pep508_rs::Requirement, why: String) -> Self {
         Self {
             place,
-            limit: limit.to_string(),
+            request: request.clone(),
             why,
         }
     }
@@ -95,9 +106,9 @@ impl Misplaced {
 /// Each package of `from-pypi` that does not obey the limit of its PyPI request in `environments`. A move of
 /// Python and a drop are no such rule: a person can request them, and the result names them.
 pub(super) fn misplaced(project: &ProjectFile, environments: &[InstalledEnv]) -> Vec<Misplaced> {
-    let of_project = project.requests_from_pypi().filter_map(|(place, limit)| {
-        let why = refusal(&place, limit, environments)?;
-        Some(Misplaced::new(place, limit, why))
+    let of_project = project.requests_from_pypi().filter_map(|(place, request)| {
+        let why = refusal(&place, request, environments)?;
+        Some(Misplaced::new(place, request, why))
     });
     of_project.collect()
 }
@@ -125,22 +136,32 @@ pub(super) fn archive_of(
     })
 }
 
-fn refusal(place: &RequestPlace, limit: &str, environments: &[InstalledEnv]) -> Option<String> {
+fn refusal(
+    place: &RequestPlace,
+    request: &pep508_rs::Requirement,
+    environments: &[InstalledEnv],
+) -> Option<String> {
     let Some(record) = record_of(environments, place) else {
         return Some("no package of conda has its name".to_string());
     };
     let version = record.package_record.version.as_str();
-    // conda and PEP 440 do not agree on each version.
-    let is_permitted = limit == "*"
-        || VersionSpecifiers::from_str(limit).is_ok_and(|limit| {
-            pep440_rs::Version::from_str(&version).is_ok_and(|of| limit.contains(&of))
-        });
-    (!is_permitted).then(|| {
+    (!permits(request, &version)).then(|| {
         format!(
             "its version {} does not satisfy the request",
             sanitize_single_line(&version)
         )
     })
+}
+
+/// Whether `request` permits `version`. conda and PEP 440 do not agree on each version.
+pub(super) fn permits(request: &pep508_rs::Requirement, version: &str) -> bool {
+    match &request.version_or_url {
+        None => true,
+        Some(VersionOrUrl::VersionSpecifier(limit)) => {
+            pep440_rs::Version::from_str(version).is_ok_and(|of| limit.contains(&of))
+        }
+        Some(VersionOrUrl::Url(_)) => false,
+    }
 }
 
 pub(super) fn record_of<'e>(
@@ -182,8 +203,17 @@ pub(super) fn site_packages(
     )))
 }
 
+/// The project of the index that an archive of conda proves to be its own one.
+pub(super) struct Proof {
+    pub(super) project: PypiProject,
+    /// The version of the Python package. The one of conda can be the tag of a repository or have a suffix of
+    /// conda, thus only this one says if the request permits the package.
+    pub(super) version: String,
+}
+
 /// The project of the index `index` that `archive` proves to be its own one, or why nothing proves it. An
-/// equal name is no proof.
+/// equal name is no proof. A fork with another name can still have the address of the original, thus the
+/// address is a proof only for a conda package with the name of the project.
 pub(super) async fn same_project(
     archive: &LockedArchive,
     name: &str,
@@ -191,7 +221,7 @@ pub(super) async fn same_project(
     index: &Url,
     local_dirs: &[PathBuf],
     dir: &Path,
-) -> Result<std::result::Result<PypiProject, String>> {
+) -> Result<std::result::Result<Proof, String>> {
     let client = http_client()?;
     let project = match fetch_pypi_project(&client, index, name).await? {
         Ok(project) if is_name(&project.info.name, name) => project,
@@ -209,6 +239,8 @@ pub(super) async fn same_project(
     fetch_archive(&client, archive, local_dirs, dir).await?;
     let path = dir.join(&archive.file_name);
     let sha256 = archive.sha256;
+    let version = &archive.version;
+    let has_own_name = is_name(&archive.name, name);
     // The digest and the unpack of a large archive would stop the other tasks.
     let facts =
         tokio::task::spawn_blocking(move || ArchiveFacts::read(&path, &sha256, &site_packages));
@@ -216,8 +248,10 @@ pub(super) async fn same_project(
         .await
         .map_err(|err| PkgError::Install(err.to_string()))??;
     Ok(match facts {
-        Ok(facts) if facts.prove(name, &project) => Ok(project),
-        Ok(_) => Err("nothing proves that the two are one project".to_string()),
+        Ok(facts) => match facts.prove(name, version, &project, has_own_name) {
+            Ok(version) => Ok(Proof { project, version }),
+            Err(why) => Err(why.to_string()),
+        },
         Err(err) => Err(format!("its archive is of no use as a proof: {err}")),
     })
 }
@@ -225,6 +259,11 @@ pub(super) async fn same_project(
 /// Whether `text` is the normalized name `name` of a Python package.
 fn is_name(text: &str, name: &str) -> bool {
     PackageName::from_str(text).is_ok_and(|of| of.as_ref() == name)
+}
+
+fn is_same_version(one: &str, other: &str) -> bool {
+    let parsed = |text| pep440_rs::Version::from_str(text).ok();
+    parsed(one).is_some_and(|of| parsed(other) == Some(of))
 }
 
 /// What a conda archive says about the Python package that it has.
@@ -273,19 +312,43 @@ impl ArchiveFacts {
         }))
     }
 
-    fn prove(&self, name: &str, project: &PypiProject) -> bool {
+    /// The version of the Python package `name`, when the archive is the one of `project`, else why nothing proves
+    /// it. `of_conda` is the version of the conda package.
+    fn prove(
+        &self,
+        name: &str,
+        of_conda: &str,
+        project: &PypiProject,
+        has_own_name: bool,
+    ) -> std::result::Result<String, &'static str> {
+        const UNPROVEN: &str = "nothing proves that the two are one project";
+        let version_of = |found: &[&str]| match found {
+            _ if found.iter().any(|of| is_same_version(of, of_conda)) => Ok(of_conda.to_string()),
+            [] => Ok(of_conda.to_string()),
+            [one, others @ ..] if others.iter().all(|of| is_same_version(of, one)) => {
+                Ok(one.to_string())
+            }
+            _ => Err("its archive names more than one version of the Python package"),
+        };
         let is_named = |of: &&Metadata23| is_name(&of.name, name);
         let own: Vec<&Metadata23> = self.metadata.iter().filter(is_named).collect();
         if own.is_empty() {
-            return false;
+            return Err(UNPROVEN);
         }
-        let files = project.releases.values().flatten();
-        let digests: HashSet<&str> = files.map(|file| file.digests.sha256.as_str()).collect();
-        let mut words = self.recipe.split(|ch: char| !ch.is_ascii_alphanumeric());
-        if words.any(|word| word.len() == 64 && digests.contains(word)) {
-            return true;
+        let words = self.recipe.split(|ch: char| !ch.is_ascii_alphanumeric());
+        let digests: HashSet<&str> = words.filter(|word| word.len() == 64).collect();
+        let releases = project.releases.iter().filter(|(_, files)| {
+            let mut files = files.iter();
+            files.any(|file| digests.contains(file.digests.sha256.as_str()))
+        });
+        let releases: Vec<&str> = releases.map(|(of, _)| of.as_str()).collect();
+        if !releases.is_empty() {
+            return version_of(&releases);
         }
-        let of_conda = own.iter().flat_map(|of| {
+        if !has_own_name {
+            return Err(UNPROVEN);
+        }
+        let of_archive = own.iter().flat_map(|of| {
             // Each one is `<label>, <URL>`.
             let urls = of.project_urls.to_vec_str().into_iter();
             let urls = urls.filter_map(|of| {
@@ -302,9 +365,19 @@ impl ArchiveFacts {
             .iter()
             .chain(urls.filter_map(|(_, url)| url.as_ref()));
         let of_pypi: BTreeSet<String> = of_pypi.filter_map(|url| address(url, name)).collect();
-        of_conda
-            .filter_map(|url| address(&url, name))
-            .any(|of| of_pypi.contains(&of))
+        let mut of_archive = of_archive.filter_map(|url| address(&url, name));
+        if !of_archive.any(|of| of_pypi.contains(&of)) {
+            return Err(UNPROVEN);
+        }
+        // Many projects have a placeholder in the metadata of a build from a repository, for example `0.0.0`.
+        // Only a release with the version of conda shows that the version of the metadata is one.
+        let is_release = |of: &str| project.releases.keys().any(|key| is_same_version(key, of));
+        let is_conda_release = is_release(of_conda);
+        let versions = own.iter().map(|of| of.version.as_str());
+        let versions: Vec<&str> = versions
+            .filter(|of| !is_conda_release || is_release(of))
+            .collect();
+        version_of(&versions)
     }
 }
 

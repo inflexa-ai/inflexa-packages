@@ -253,6 +253,16 @@ pub fn require_env_records(
     })
 }
 
+pub(crate) fn without_credentials(mut record: RepoDataRecord) -> RepoDataRecord {
+    record.url = strip_url_credentials(&record.url);
+    if let Some(ch) = &record.channel
+        && let Ok(parsed) = Url::parse(ch)
+    {
+        record.channel = Some(strip_url_credentials(&parsed).to_string());
+    }
+    record
+}
+
 fn extract_records_for_platform(
     env: rattler_lock::Environment<'_>,
     platform: rattler_lock::Platform<'_>,
@@ -264,19 +274,13 @@ fn extract_records_for_platform(
         for pkg in packages {
             match pkg {
                 CondaPackageData::Binary(binary) => {
-                    let mut record = RepoDataRecord::try_from(binary.as_ref()).map_err(|err| {
+                    let record = RepoDataRecord::try_from(binary.as_ref()).map_err(|err| {
                         PkgError::Lock(format!(
                             "failed to read `{env_name}` ({subdir}) conda record {:?}: {err}",
                             redact_url_or_path(&binary.location)
                         ))
                     })?;
-                    record.url = strip_url_credentials(&record.url);
-                    if let Some(ch) = &record.channel
-                        && let Ok(parsed) = Url::parse(ch)
-                    {
-                        record.channel = Some(strip_url_credentials(&parsed).to_string());
-                    }
-                    conda.push(record);
+                    conda.push(without_credentials(record));
                 }
                 CondaPackageData::Source(source) => {
                     return Err(PkgError::Lock(format!(
