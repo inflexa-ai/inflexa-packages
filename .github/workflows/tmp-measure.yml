@@ -1,0 +1,47 @@
+name: Measure
+# Temporary. It is not a part of a pull request.
+on:
+  push:
+    branches: [test/222-lab]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash --noprofile --norc {0}
+jobs:
+  list:
+    name: list ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [a, b]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with: {toolchain: stable}
+      - run: |
+          lscpu | grep "Model name"
+          short=()
+          for c in hashbrown libyaml-rs memchr rattler_conda_types rattler_solve resolvo serde_json sha2 zstd zstd-safe; do
+            short+=(--config "profile.dev.package.${c}.opt-level=0")
+          done
+          build() {
+            local name="$1" s="${SECONDS}"; shift
+            CARGO_TARGET_DIR="${RUNNER_TEMP}/${name}" cargo test "$@" --locked -p inflexa-pkg --test install --no-run >"list-${name}" 2>&1 || { tail -20 "list-${name}"; exit 1; }
+            echo "MEASURE build ${name} $((SECONDS - s)) s"
+          }
+          build long; build short "${short[@]}"
+          root="${PWD}"
+          cd crates/inflexa-pkg
+          for name in long short long short; do
+            bin="$(sed -n 's/.*tests\/install.rs (\(.*\))/\1/p' "${root}/list-${name}")"
+            case "${bin}" in /*) ;; *) bin="${root}/${bin}" ;; esac
+            /usr/bin/time -f "MEASURE ${name} wall %e user %U sys %S rc %x" "${bin}" >out 2>err
+            grep MEASURE err; grep -E "^test result|FAILED" out
+          done
