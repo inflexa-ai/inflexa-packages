@@ -15,6 +15,7 @@ use super::from_conda::{archives_from_pypi, has_python};
 use super::licenses::{
     Checked, LeftOut, LicenseCheck, NamedPackage, checked_dir, named, warnings_of,
 };
+use super::removed::changes;
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MAX_DOCUMENT_BYTES, MovedForBuild, PROJECT_FILE,
     PROJECT_LOCK, Plan, PlannedBuild, Source, create_dir, read_attestations, solve_request,
@@ -177,10 +178,8 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
     plan.open_not_stated.extend(open_not_stated);
     plan.open_not_stated.sort();
     let is_left = |environment: &str, ecosystem: Ecosystem, name: &str| {
-        left_out.iter().any(|of| {
-            let package = &of.package;
-            of.environment == environment && package.ecosystem == ecosystem && package.name == name
-        })
+        let mut left_out = left_out.iter();
+        left_out.any(|of| of.is(environment, ecosystem, name))
     };
     let environments: BTreeSet<&str> = left_out.iter().map(|of| &*of.environment).collect();
     for name in environments {
@@ -194,7 +193,6 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
         .moved
         .retain(|of| !is_left(&of.environment, of.to_ecosystem, &of.to_package));
     plan.left_out = left_out;
-    write_json(&dir.plan_file(), &plan)?;
     let lowered = match plan.active(dir) {
         Some(active) => lowered(
             &read_environments(&active, plan.platform)?,
@@ -234,6 +232,9 @@ pub async fn lock(request: LockRequest) -> Result<LockSummary> {
             .await?,
         );
     }
+    // After the fetch, because `custom-pkgs/` tells which packages are not of the base.
+    plan.changes = changes(dir, &plan, &base_lock)?;
+    write_json(&dir.plan_file(), &plan)?;
     Ok(LockSummary {
         environments,
         moved: solved.moved,
@@ -602,6 +603,7 @@ mod tests {
                 dropped: BTreeSet::new(),
                 open_not_stated: Vec::new(),
                 left_out: Vec::new(),
+                changes: crate::install::removed::Changes::default(),
             };
             let archive = BuiltArchive {
                 sha256: Some(Sha256Hash::from([9; 32])),

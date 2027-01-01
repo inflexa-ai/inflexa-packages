@@ -37,6 +37,7 @@ pub use layer::{EnvironmentLayer, LayerRequest, LayerSummary, layer};
 pub use licenses::{LeftOut, NamedPackage, NeedsAttestation, UnclearPackage};
 pub use lock::{LockRequest, LockSummary, lock};
 pub use plan::{PlanRequest, PlanSummary, PlannedRequest, RequestFlag, Requests, plan};
+use removed::Changes;
 pub use removed::{ChangedPackage, LeftPackage, LockedPackage, RemovedRequest};
 
 use crate::error::{PkgError, Result, read_file_bounded, write_atomic};
@@ -144,6 +145,8 @@ pub(crate) struct Plan {
     pub(crate) open_not_stated: Vec<NamedPackage>,
     /// As `open_not_stated`.
     pub(crate) left_out: Vec<LeftOut>,
+    /// `lock` calculates them with the base of its solve.
+    pub(crate) changes: Changes,
 }
 
 /// An archive of bioconda for one request of an environment.
@@ -241,6 +244,11 @@ impl Plan {
         self.removed
             .iter()
             .any(|of| of.environment == environment && of.section == section && of.name == name)
+    }
+
+    fn leaves_out(&self, environment: &str, section: Section, name: &str) -> bool {
+        let mut left_out = self.left_out.iter();
+        left_out.any(|of| of.is(environment, section.ecosystem(), name))
     }
 }
 

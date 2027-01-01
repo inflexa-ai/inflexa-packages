@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::data::{GetsData, SizeOfData};
 use super::licenses::{LeftOut, NamedPackage, named, warnings_of};
-use super::removed::{Changes, changes};
+use super::removed::Changes;
 use super::{
     ChangedPackage, FromConda, InstallDir, LeftPackage, LoadWarning, Plan, RemovedRequest,
     active_generation, content_of, digest_of, generation_name, read_json,
@@ -41,7 +41,8 @@ pub struct ActivateSummary {
     pub gets_data: Vec<GetsData>,
     /// The requests that left with this install.
     pub removed: Vec<RemovedRequest>,
-    /// The other packages of the last generation that this one does not have.
+    /// The other packages of the last generation that this one does not have. For a new environment,
+    /// the base is the last generation, here and in `changed`.
     pub left: Vec<LeftPackage>,
     /// The packages that have another version, archive, or source than in the last generation.
     pub changed: Vec<ChangedPackage>,
@@ -107,7 +108,7 @@ impl Report for ActivateSummary {
                 .iter()
                 .map(|of| format!("`{}` {}", of.package.name, of.package.version));
             out.push_str(&format!(
-                "not in `{}` any more: {}\n",
+                "not in `{}`: {}\n",
                 left[0].environment,
                 packages.collect::<Vec<_>>().join(", ")
             ));
@@ -162,11 +163,6 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
         )));
     }
 
-    let Changes {
-        removed,
-        left,
-        changed,
-    } = changes(dir, &plan)?;
     for file in &content.files {
         sync(&generation.join(file))?;
     }
@@ -190,6 +186,11 @@ pub fn activate(dir: &InstallDir, check_file: &Path) -> Result<ActivateSummary> 
             size,
         })
     });
+    let Changes {
+        removed,
+        left,
+        changed,
+    } = plan.changes;
     let gets_data = result.gets_data.into_iter();
     let gets_data = gets_data.filter_map(|of| of.confirmed_by(&plan.roots));
     Ok(ActivateSummary {

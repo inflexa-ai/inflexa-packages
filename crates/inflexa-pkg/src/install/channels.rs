@@ -479,6 +479,23 @@ pub(super) fn read_environments(active: &Path, platform: Subdir) -> Result<Vec<I
     Ok(environments)
 }
 
+/// The environment of the base that `environment` of a project starts from.
+pub(super) fn start_in_base(
+    base: &LockFile,
+    environment: &str,
+    platform: Subdir,
+) -> Result<InstalledEnv> {
+    let name = environment_of_base(environment);
+    let (conda, pypi) = extract_env_records(base, name, platform)?;
+    Ok(InstalledEnv {
+        environment: name.to_string(),
+        platform,
+        conda,
+        pypi,
+        released: Vec::new(),
+    })
+}
+
 fn add_packages(
     packages: &mut BTreeMap<String, PrivatePackage>,
     archives: &Path,

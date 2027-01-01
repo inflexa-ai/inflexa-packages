@@ -17,9 +17,7 @@ fn world_with(more: &[(&str, &str)]) -> World {
     let new = quiet("2.0", "lib >=2").license(None, &[("LICENSE", TERMS)]);
     let conda_user = pkg("conda-user", "1.0").depends(&["quiet"]);
     let (world, routes) = world_with_index(&base, &[lib("2.0"), new, conda_user]);
-    let address = world.text("channels.toml");
-    let address = address.split("http://").nth(1).expect("the index");
-    let address = address.split('/').next().expect("an address").to_string();
+    let address = world.index_address();
     let of_base = "lib-on-pypi<2";
     publish_files(
         &routes,
@@ -81,6 +79,7 @@ fn scenario_a_named_environment_leaves_out_what_no_request_needs() {
     let moved = lock.doc["moved"].as_array().expect("moved").iter();
     let moved: Vec<&str> = moved.map(|of| text_of(of, "name")).collect();
     assert_eq!(moved, ["lib"]);
+    assert_eq!(activate.doc["left"], json!([]), "`left_out` has them");
     assert_eq!(
         locked_archives(&world.path("project/gen-1"))["x"],
         [
@@ -110,6 +109,21 @@ fn scenario_a_named_environment_leaves_out_what_no_request_needs() {
     for file in ["silent-2.0-py3-none-any.whl", "user-1.0-py3-none-any.whl"] {
         assert!(is_there(&world, "gen-2", "x", file), "{file}");
     }
+}
+
+#[test]
+fn an_environment_that_was_there_names_what_left_it() {
+    let world = world_with_unclear();
+    world.install("one", &["--env", "x", "--pypi", "optional"]);
+    let run = world.prepare("two", &MOVES);
+    assert_eq!(run.code, 0);
+    let activate = passed(world.activate("two"));
+    assert_eq!(left_out(&activate).len(), 3);
+    let left = activate.doc["left"].as_array().expect("left").iter();
+    let left: Vec<String> = left
+        .map(|of| format!("{} {}", text_of(of, "name"), text_of(of, "version")))
+        .collect();
+    assert_eq!(left, ["quiet 1.0", "silent 1.0", "user 1.0"]);
 }
 
 #[test]

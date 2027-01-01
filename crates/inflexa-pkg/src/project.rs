@@ -136,6 +136,13 @@ impl Section {
             Self::Conda
         }
     }
+
+    pub(crate) fn ecosystem(self) -> Ecosystem {
+        match self {
+            Self::Conda | Self::Tool => Ecosystem::Conda,
+            Self::Pypi => Ecosystem::Pypi,
+        }
+    }
 }
 
 /// The place of a request in `project.toml`.

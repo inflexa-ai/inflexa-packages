@@ -7,10 +7,11 @@ use std::path::Path;
 
 use pep508_rs::{ExtraName, MarkerEnvironment, MarkerTree, Requirement};
 use rattler_conda_types::{PackageName, Subdir};
+use rattler_lock::LockFile;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::channels::{is_own, read_environments};
+use super::channels::{is_own, read_environments, start_in_base};
 use super::{CUSTOM_PKGS_DIR, InstallDir, PROJECT_FILE, Plan};
 use crate::error::{PkgError, Result};
 use crate::extract::sha256_hex;
@@ -23,7 +24,7 @@ use crate::solve::{
 };
 
 /// A package of one environment in one generation.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LockedPackage {
     pub section: Section,
     pub name: String,
@@ -36,7 +37,7 @@ pub struct LockedPackage {
 }
 
 /// A request that left.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RemovedRequest {
     pub environment: String,
     pub section: Section,
@@ -52,15 +53,16 @@ pub struct RemovedRequest {
     pub needed_by: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LeftPackage {
     pub environment: String,
     #[serde(flatten)]
     pub package: LockedPackage,
 }
 
-/// A package with another version, archive, or source than in the last generation.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+/// A package with another version, archive, or source than in the last generation, or than in the base
+/// for a new environment.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ChangedPackage {
     pub environment: String,
     pub from: LockedPackage,
@@ -366,27 +368,32 @@ pub(super) fn read(
         .collect()
 }
 
-#[derive(Default)]
-pub(super) struct Changes {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Changes {
     pub(super) removed: Vec<RemovedRequest>,
     pub(super) left: Vec<LeftPackage>,
     pub(super) changed: Vec<ChangedPackage>,
 }
 
-/// Compare the new generation, which is not active yet, with the active one.
-pub(super) fn changes(dir: &InstallDir, plan: &Plan) -> Result<Changes> {
-    let Some(active) = plan.active(dir) else {
-        return Ok(Changes::default());
-    };
+/// Compare the new generation, which is not active yet, with the active one. An environment that the
+/// active generation does not have starts from the one of the base.
+pub(super) fn changes(dir: &InstallDir, plan: &Plan, base: &LockFile) -> Result<Changes> {
     let generation = dir.generation();
     let project = ProjectManifest::from_file(&generation.join(PROJECT_FILE))?;
-    let old = read(
-        &active,
-        plan.platform,
-        plan.generation - 1,
-        &ProjectManifest::default(),
-    )?;
+    let no_requests = ProjectManifest::default();
+    let mut old = match plan.active(dir) {
+        Some(active) => read(&active, plan.platform, plan.generation - 1, &no_requests)?,
+        None => BTreeMap::new(),
+    };
     let new = read(&generation, plan.platform, plan.generation, &project)?;
+    let started = new.keys().filter(|name| !old.contains_key(*name));
+    let started: BTreeSet<&String> = started.collect();
+    for name in &started {
+        let base = start_in_base(base, name, plan.platform)?;
+        let base = Packages::new(&base, plan.generation, &no_requests)?;
+        old.insert(name.to_string(), base);
+    }
     // The solve omits `tools` when the base has no tools and no request is there.
     let none = Packages::default();
 
@@ -433,6 +440,9 @@ pub(super) fn changes(dir: &InstallDir, plan: &Plan) -> Result<Changes> {
                     to: successor.locked.clone(),
                 }),
                 None if plan.removes(environment, *section, name) => {}
+                // `left_out` of the result names it.
+                None if started.contains(environment)
+                    && plan.leaves_out(environment, *section, name) => {}
                 None => changes.left.push(LeftPackage {
                     environment: environment.clone(),
                     package: package.locked.clone(),

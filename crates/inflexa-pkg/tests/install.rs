@@ -390,6 +390,13 @@ done
         format!("file://{}", self.path(path).display())
     }
 
+    /// The address of the PyPI index of `world_with_index`.
+    fn index_address(&self) -> String {
+        let config = self.text("channels.toml");
+        let address = config.split("http://").nth(1).expect("the index");
+        address.split('/').next().expect("an address").to_string()
+    }
+
     /// Add a wheel to `default` of the base, with the URL of the index at `address`.
     fn add_base_wheel(&self, address: &str, name: &str, requires: &[&str]) {
         let (file, bytes, _) = wheel(name, "1.0", requires);
@@ -7395,7 +7402,7 @@ fn scenario_a_built_package_leaves() {
             "archive": "r-dep-0.2-0.conda",
         }])
     );
-    let line = "not in `default` any more: `r-dep` 0.2";
+    let line = "not in `default`: `r-dep` 0.2";
     assert!(two.stderr.contains(line), "{}", two.stderr);
     assert_eq!(snapshot(&world.path("project/gen-1")), first);
 }
@@ -7481,10 +7488,7 @@ fn scenario_a_package_of_the_base_comes_back() {
 #[test]
 fn a_wheel_of_the_base_comes_back() {
     let (world, routes) = world_with_index(&[python()], &[pkg("tiny", "1.0")]);
-    let address = world.text("channels.toml");
-    let address = address.split("http://").nth(1).expect("index");
-    let address = address.split('/').next().expect("address");
-    world.add_base_wheel(address, "demo", &[]);
+    world.add_base_wheel(&world.index_address(), "demo", &[]);
     publish_wheels(&routes, "demo", &["1.0", "2.0"], &[]);
     world.install("one", &["--pypi", "demo>=2", "--conda", "tiny"]);
     assert_eq!(
@@ -9025,7 +9029,7 @@ fn a_package_that_left_did_not_change_into_another_one_that_was_there() {
     let world = World::new(&[python(), small], &forge);
     world.install("one", &["--conda", "plots"]);
     let run = activated(&world, "two", &["--remove", "plots"]);
-    let line = "not in `default` any more: `matplotlib` 3.10.0, `pyside6` 6.9.0\n";
+    let line = "not in `default`: `matplotlib` 3.10.0, `pyside6` 6.9.0\n";
     assert!(run.stderr.contains(line), "{}", run.stderr);
     assert_eq!(run.doc["changed"], json!([]));
 }
@@ -9214,9 +9218,7 @@ fn a_package_that_goes_back_to_the_base_is_named() {
         pkg("oldtool", "1.0").depends(&["lib <2"]),
     ];
     let (world, routes) = world_with_index(&packages, &forge);
-    let address = world.text("channels.toml");
-    let address = address.split("http://").nth(1).expect("index");
-    world.add_base_wheel(address.split('/').next().expect("address"), "dep", &[]);
+    world.add_base_wheel(&world.index_address(), "dep", &[]);
     publish_wheels(&routes, "dep", &["1.0", "2.0"], &[]);
     publish_wheels(&routes, "needs", &["1.0"], &["dep>=2"]);
     let requests = ["--conda", "torch", "--conda", "oldtool", "--pypi", "needs"];
@@ -9231,6 +9233,68 @@ fn a_package_that_goes_back_to_the_base_is_named() {
     let line = "changed in `default`: `lib` 1.0 -> 2.0, `openblas` 1.0 (openblas-1.0-openmp_0.conda -> openblas-1.0-pthreads_0.conda), `dep` 2.0 -> 1.0\n";
     assert!(run.stderr.contains(line), "{}", run.stderr);
     assert_eq!(run.doc["changed"].as_array().expect("changed").len(), 3);
+}
+
+#[test]
+fn a_new_environment_names_what_changed_from_the_base() {
+    let forge = [
+        pkg("lib", "2.0"),
+        pkg("needs-two", "1.0").depends(&["lib >=2"]),
+        pkg("tiny", "1.0"),
+    ];
+    let world = World::new(&[pkg("lib", "1.0"), pkg("other", "1.0")], &forge);
+    world.publish("tools", &pkg("base-tool", "2.0"));
+    let needs = pkg("seqkit", "2.8").depends(&["base-tool >=2"]);
+    world.publish("tools", &needs.program(STARTS));
+
+    let requests = ["--conda", "needs-two", "--tool", "seqkit"];
+    let first = activated(&world, "one", &requests);
+    let changes = ["default lib 1.0 2.0", "tools base-tool 1.0 2.0"];
+    assert_eq!(changes_of(&first), changes);
+    let line = "changed in `default`: `lib` 1.0 -> 2.0\n";
+    assert!(first.stderr.contains(line), "{}", first.stderr);
+    assert_eq!(first.doc["left"], json!([]));
+
+    let named = activated(&world, "two", &["--env", "x", "--conda", "needs-two"]);
+    assert_eq!(changes_of(&named), ["x lib 1.0 2.0"]);
+    let same = activated(&world, "three", &["--env", "y", "--conda", "tiny"]);
+    assert_eq!(changes_of(&same), [""; 0]);
+}
+
+/// `<environment> <name> <version> <version>` of each package in `changed`.
+fn changes_of(run: &JsonRun) -> Vec<String> {
+    let changed = run.doc["changed"].as_array().expect("changed").iter();
+    changed
+        .map(|of| {
+            let [from, to] = ["from", "to"].map(|side| text_of(&of[side], "version"));
+            let environment = text_of(of, "environment");
+            format!("{environment} {} {from} {to}", text_of(&of["from"], "name"))
+        })
+        .collect()
+}
+
+#[test]
+fn a_first_install_names_the_wheel_of_the_base_that_moved() {
+    let (world, routes) = world_with_index(&[python()], &[]);
+    world.add_base_wheel(&world.index_address(), "demo", &[]);
+    publish_wheels(&routes, "demo", &["1.0", "2.0"], &[]);
+    let run = activated(&world, "one", &["--pypi", "demo>=2"]);
+    assert_eq!(changes_of(&run), ["default demo 1.0 2.0"]);
+}
+
+#[test]
+fn a_first_install_names_the_package_of_the_base_that_left() {
+    let forge = [
+        pkg("lib", "2.0"),
+        pkg("needs-two", "1.0").depends(&["lib >=2"]),
+    ];
+    let old = pkg("old", "1.0").depends(&["lib <2"]);
+    let world = World::new(&[pkg("lib", "1.0"), old], &forge);
+    let run = activated(&world, "one", &["--conda", "needs-two"]);
+    let left = &run.doc["left"];
+    assert_eq!(left.as_array().map(Vec::len), Some(1), "{left}");
+    assert_eq!(left[0]["name"], "old");
+    assert_eq!(left[0]["version"], "1.0");
 }
 
 #[test]
