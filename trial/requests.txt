@@ -1,0 +1,9 @@
+pypi=scikit-allel
+pypi=snakemake
+pypi=pytdc
+pypi=deeppurpose
+pypi=episcanpy
+pypi=mordred
+pypi=econml
+pypi=haddock3
+conda=bioservices
