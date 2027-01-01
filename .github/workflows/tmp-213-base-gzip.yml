@@ -1,0 +1,50 @@
+name: Temporary base of main for OrbStack
+# Deleted after the measurement. The kernel of OrbStack does not mount a SquashFS with zstd.
+on:
+  push:
+    branches: [tmp/213-base-gzip]
+    paths: [".github/workflows/tmp-213-base-gzip.yml"]
+permissions:
+  contents: read
+  actions: read
+env:
+  # The trial base of pull request 217. Its artifact lives until 2027-01-08, 06:09 UTC.
+  BASE_RUN: "53096710322"
+jobs:
+  pack:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q squashfs-tools >/dev/null
+          python3 -I trial/get_artifact.py "${BASE_RUN}" base-catalog-arm64 "${RUNNER_TEMP}/base.zip"
+          mkdir "${RUNNER_TEMP}/base" "${RUNNER_TEMP}/out"
+          unzip -q "${RUNNER_TEMP}/base.zip" -d "${RUNNER_TEMP}/base"
+          rm "${RUNNER_TEMP}/base.zip"
+          cd "${RUNNER_TEMP}/base"
+          name="$(echo *.sqfs)"
+          unsquashfs -pf - "${name}" | mksquashfs - "${RUNNER_TEMP}/out/base.sqfs" -pf - -comp gzip -mkfs-time 0 -no-progress | tail -20
+          # The files of the two images must be the same.
+          sudo mkdir /mnt/a /mnt/b
+          sudo mount -t squashfs -o loop,ro "${name}" /mnt/a
+          sudo mount -t squashfs -o loop,ro "${RUNNER_TEMP}/out/base.sqfs" /mnt/b
+          list() { (cd "$1" && sudo find . -printf '%P\t%y\t%m\t%U:%G\t%s\t%T@\t%n\t%l\n' | awk -F'\t' -v OFS='\t' '$2=="d"{$5="";$7=""}1' | LC_ALL=C sort); }
+          cmp <(list /mnt/a) <(list /mnt/b)
+          cmp <(cd /mnt/a && sudo cat base.lock manifest.json) <(cd /mnt/b && sudo cat base.lock manifest.json)
+          cmp /mnt/b/base.lock "${GITHUB_WORKSPACE}/pixi.lock" && echo "the base has the lock of main"
+          jq -c .inflexa_pkg_version /mnt/b/manifest.json
+          digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+          jq -n --arg base "${name%.sqfs}" --arg digest "$(digest "${name}")" --arg gzip "$(digest "${RUNNER_TEMP}/out/base.sqfs")" --arg lock "$(digest /mnt/b/base.lock)" \
+            '{base: $base, digest: $digest, gzip_sha256: $gzip, lock_sha256: $lock}' | tee "${RUNNER_TEMP}/out/base.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-main-arm64
+          path: ${{ runner.temp }}/out
+          compression-level: 0
+          retention-days: 30
