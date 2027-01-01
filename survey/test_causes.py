@@ -95,6 +95,11 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         self.assertEqual(program(own, "busco"), "other-python")
         self.assertEqual(program(own, "metaeuk"), "unknown")
 
+    def test_a_program_for_another_machine_is_no_unknown_failure(self):
+        for out in ("--- diamond --help: exit 255\nOrbStack ERROR: Dynamic loader not found: /lib64/ld-linux-x86-64.so.2\n\nFor more details and instructions, see https://orb.cx/multiarch",
+                    "bash: line 1: /opt/tools/bin/diamond: cannot execute binary file: Exec format error"):
+            self.assertEqual(causes.of_use(dict(language="program", rc=255, out=out), "humann")["key"], "other-machine")
+
     def test_the_refusals_of_the_check_that_the_run_of_300_showed(self):
         def check(category, target, detail):
             return causes.of_install(dict(rc=1, step="check", result=dict(outcome="failed", failures=[dict(category=category, target=target, detail=detail)])), "x")["key"]

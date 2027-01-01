@@ -292,6 +292,9 @@ def program_cause(out, tested, version_of):
     out = ANSI.sub("", out)
     if found := re.search(r"error while loading shared libraries: ([\w.+-]+)", out):
         return cause("absent-library", found[1], found[0])
+    # The second text is of OrbStack, which tries to emulate the program.
+    if found := re.search(r"Exec format error|Dynamic loader not found: \S+", out):
+        return cause("other-machine", None, found[0])
     # A script of a conda package names its files as `$CONDA_PREFIX/...`, and the variable is empty.
     if found := re.search(r"(?:can't open file|cannot open|cannot access) '?/(?:bin|share|libexec)/\S+", out):
         return cause("no-conda-prefix", None, found[0])
