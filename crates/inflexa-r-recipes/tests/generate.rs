@@ -310,10 +310,7 @@ async fn a_github_root_by_branch_pins_the_commit() {
         commit,
         "Package: branchpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats\n",
     );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/pkg/commits/main".to_string(),
-        common::github_commit_json(commit),
-    );
+    fake.add_reference("example/pkg@main", commit);
     let report = run(
         &GenerateRequest {
             github_roots: vec!["example/pkg/sub@main".to_string()],
@@ -334,6 +331,44 @@ async fn a_github_root_by_branch_pins_the_commit() {
         )),
         "{recipe}"
     );
+}
+
+/// Spec: "A ref that is not there", and a repository that is not there.
+#[tokio::test]
+async fn a_github_root_that_is_not_there_is_an_error_of_the_request() {
+    let fake = FakeFetch::empty();
+    for spec in ["example/pkg@gone", "example/gone"] {
+        let err = run(
+            &GenerateRequest {
+                github_roots: vec![spec.to_string()],
+                ..request()
+            },
+            &fake,
+        )
+        .await
+        .expect_err("nothing is there");
+        assert_eq!(err.exit_code(), usage(EXIT_USAGE), "{spec}: {err}");
+        assert!(
+            err.to_string().contains(&format!("{spec} is not there")),
+            "{spec}: {err}"
+        );
+    }
+}
+
+/// A usual error: the package of the repository is in another folder.
+#[tokio::test]
+async fn a_github_root_without_a_description_is_an_error_of_the_request() {
+    let mut fake = FakeFetch::empty();
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let source = fake.add_github("example/pkg", commit, "");
+    source.files.remove("DESCRIPTION");
+    let request = GenerateRequest {
+        github_roots: vec![format!("example/pkg@{commit}")],
+        ..request()
+    };
+    let err = run(&request, &fake).await.expect_err("no package");
+    assert_eq!(err.exit_code(), usage(EXIT_USAGE), "{err}");
+    assert!(err.to_string().contains("no file `DESCRIPTION`"), "{err}");
 }
 
 /// A GitHub root that names a `subdir` reads the `DESCRIPTION` there and
@@ -433,14 +468,7 @@ async fn a_github_root_without_a_ref_pins_the_default_branch_commit() {
         commit,
         "Package: defaultpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats\n",
     );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/pkg".to_string(),
-        common::github_repo_json("develop"),
-    );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/pkg/commits/develop".to_string(),
-        common::github_commit_json(commit),
-    );
+    fake.add_reference("example/pkg", commit);
     let report = run(
         &GenerateRequest {
             github_roots: vec!["example/pkg".to_string()],
@@ -450,10 +478,7 @@ async fn a_github_root_without_a_ref_pins_the_default_branch_commit() {
     )
     .await
     .expect("generates");
-    assert_eq!(
-        report.resolved,
-        [format!("example/pkg@develop -> {commit}")]
-    );
+    assert_eq!(report.resolved, [format!("example/pkg -> {commit}")]);
 }
 
 /// Spec: "A name that two sources give is refused", for an ad hoc root next
@@ -713,9 +738,9 @@ async fn a_moved_tag_is_refused() {
         "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
     );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/pkg/commits/v1.0".to_string(),
-        common::github_commit_json("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"),
+    fake.add_reference(
+        "example/pkg@refs/tags/v1.0",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
     );
     let err = run_catalog("bioconductor = \"3.24\"\ncran = []\nbioc = []\n[[github]]\nrepo = \"example/pkg\"\ntag = \"v1.0\"\ncommit = \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"\n", &fake)
     .await
@@ -1512,14 +1537,7 @@ async fn a_remotes_entry_gives_a_missing_dependency() {
         orphan_commit,
         "Package: orphanpkg\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
     );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/orphan".to_string(),
-        common::github_repo_json("main"),
-    );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/orphan/commits/main".to_string(),
-        common::github_commit_json(orphan_commit),
-    );
+    fake.add_reference("example/orphan", orphan_commit);
     let report = run(
         &GenerateRequest {
             github_roots: vec![format!("example/root@{commit}")],
@@ -1568,16 +1586,8 @@ async fn a_remotes_entry_can_name_a_subfolder() {
             &format!("Package: {name}\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n"),
         );
     }
-    fake.documents.insert(
-        "https://api.github.com/repos/example/mono".to_string(),
-        common::github_repo_json("main"),
-    );
-    for (reference, commit) in [("main", main), ("v2", tag)] {
-        fake.documents.insert(
-            format!("https://api.github.com/repos/example/mono/commits/{reference}"),
-            common::github_commit_json(commit),
-        );
-    }
+    fake.add_reference("example/mono", main);
+    fake.add_reference("example/mono@v2", tag);
     let report = run(
         &GenerateRequest {
             github_roots: vec![format!("example/root@{commit}")],
@@ -1615,12 +1625,11 @@ async fn a_remotes_entry_can_name_a_subfolder() {
 async fn a_remote_that_fails_with_a_network_error_fails_the_run() {
     use reqwest::StatusCode;
     let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
-    let api = "https://api.github.com/repos/example/orphan";
+    let reference = "the commit of example/orphan";
     let place = "example/orphan/r";
     let at_commit = format!("{place}@{commit}");
     for (url, status, label) in [
-        (api, StatusCode::INTERNAL_SERVER_ERROR, place),
-        (api, StatusCode::CONFLICT, place),
+        (reference, StatusCode::INTERNAL_SERVER_ERROR, place),
         (
             "https://github.com/example/orphan/r",
             StatusCode::CONFLICT,
@@ -1643,12 +1652,7 @@ async fn a_remote_that_fails_with_a_network_error_fails_the_run() {
             commit,
             "Package: orphanpkg\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
         );
-        fake.documents
-            .insert(api.to_string(), common::github_repo_json("main"));
-        fake.documents.insert(
-            format!("{api}/commits/main"),
-            common::github_commit_json(commit),
-        );
+        fake.add_reference("example/orphan", commit);
         fake.failing.push((url.to_string(), status));
         let err = run(
             &GenerateRequest {
@@ -1790,10 +1794,7 @@ async fn two_remotes_that_give_one_name_are_refused() {
             remote_commit,
             "Package: orphanpkg\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
         );
-        fake.documents.insert(
-            format!("https://api.github.com/repos/{repo}/commits/main"),
-            common::github_commit_json(remote_commit),
-        );
+        fake.add_reference(&format!("{repo}@main"), remote_commit);
     }
     let err = run(
         &GenerateRequest {
@@ -1839,14 +1840,7 @@ async fn a_remote_is_read_one_time() {
         "Package: unrelated\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
     );
     for repo in ["example/orphan", "example/unrelated"] {
-        fake.documents.insert(
-            format!("https://api.github.com/repos/{repo}"),
-            common::github_repo_json("main"),
-        );
-        fake.documents.insert(
-            format!("https://api.github.com/repos/{repo}/commits/main"),
-            common::github_commit_json(orphan_commit),
-        );
+        fake.add_reference(repo, orphan_commit);
     }
     let err = run(
         &GenerateRequest {
@@ -1870,43 +1864,35 @@ async fn a_remote_is_read_one_time() {
         .iter()
         .filter(|url| url.to_lowercase().contains("example/unrelated"))
         .count();
-    assert_eq!(unrelated, 2, "the default branch and the commit, one time");
+    assert_eq!(unrelated, 1);
 }
 
-/// GitHub answers HTTP 422 for a ref that does not exist, and HTTP 409 for an empty repository.
 #[tokio::test]
 async fn a_remote_without_its_commit_gives_no_source() {
-    use reqwest::StatusCode;
     let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
-    for status in [StatusCode::UNPROCESSABLE_ENTITY, StatusCode::CONFLICT] {
-        let mut fake = FakeFetch::empty();
-        fake.add_github(
-            "example/root",
-            commit,
-            &format!("Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: orphan\nRemotes: github::example/other@gone, example/orphan@gone, example/orphan@{commit}\n"),
-        );
-        fake.add_github(
-            "example/orphan",
-            commit,
-            "Package: orphan\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
-        );
-        let gone = ["other", "orphan"]
-            .map(|repo| format!("https://api.github.com/repos/example/{repo}/commits/gone"));
-        for url in &gone {
-            fake.failing.push((url.clone(), status));
-        }
-        let report = run(
-            &GenerateRequest {
-                github_roots: vec![format!("example/root@{commit}")],
-                ..request()
-            },
-            &fake,
-        )
-        .await
-        .expect("generates");
-        assert_eq!(sorted_names(&report), ["r-orphan", "r-rootpkg"]);
-        assert_eq!(fake.requests()[4..6], gone);
-    }
+    let mut fake = FakeFetch::empty();
+    fake.add_github(
+        "example/root",
+        commit,
+        &format!("Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: orphan\nRemotes: github::example/other@gone, example/orphan@gone, example/orphan@{commit}\n"),
+    );
+    fake.add_github(
+        "example/orphan",
+        commit,
+        "Package: orphan\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
+    );
+    let report = run(
+        &GenerateRequest {
+            github_roots: vec![format!("example/root@{commit}")],
+            ..request()
+        },
+        &fake,
+    )
+    .await
+    .expect("generates");
+    assert_eq!(sorted_names(&report), ["r-orphan", "r-rootpkg"]);
+    let gone = ["other", "orphan"].map(|repo| format!("the commit of example/{repo}@gone"));
+    assert_eq!(fake.requests()[4..6], gone);
 }
 
 /// An index gives each dependency, thus no `Remotes:` entry can change the run.
@@ -2382,14 +2368,7 @@ async fn a_remotes_entry_and_a_root_of_one_name_are_refused() {
         remote_commit,
         "Package: orphanpkg\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
     );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/orphan".to_string(),
-        common::github_repo_json("main"),
-    );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/orphan/commits/main".to_string(),
-        common::github_commit_json(remote_commit),
-    );
+    fake.add_reference("example/orphan", remote_commit);
     let sources = format!(
         "bioconductor = \"3.24\"\ncran = [\"orphanpkg\"]\nbioc = []\n[[github]]\nrepo = \"example/root\"\ncommit = \"{commit}\"\n"
     );
@@ -2495,44 +2474,9 @@ async fn a_remotes_ref_that_is_not_a_reference_gives_no_entry() {
     assert!(
         fake.requests()
             .iter()
-            .all(|url| !url.contains("api.github.com/user")),
-        "the ref reaches no URL: {:?}",
+            .all(|url| !url.contains("the commit of")),
+        "no request has the ref: {:?}",
         fake.requests()
-    );
-}
-
-/// A `sha` of the GitHub API that is not a commit SHA is refused before it
-/// reaches a URL or a recipe.
-#[tokio::test]
-async fn a_resolved_commit_that_is_not_a_sha_is_refused() {
-    let commit = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
-    let mut fake = FakeFetch::empty();
-    fake.add_github(
-        "example/pkg",
-        commit,
-        "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
-    );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/pkg/commits/main".to_string(),
-        serde_json::json!({ "sha": "${{ compiler('c') }}" })
-            .to_string()
-            .into_bytes(),
-    );
-    let err = run(
-        &GenerateRequest {
-            github_roots: vec!["example/pkg@main".to_string()],
-            ..request()
-        },
-        &fake,
-    )
-    .await
-    .expect_err("the answer of the API is not a commit SHA");
-    assert_eq!(err.exit_code(), usage(EXIT_NETWORK));
-    assert!(
-        err.to_string().contains(
-            "network error for example/pkg: example/pkg@main: \"${{ compiler('c') }}\" is not a commit SHA"
-        ),
-        "{err}"
     );
 }
 
@@ -2625,79 +2569,6 @@ async fn an_archive_document_over_the_limit_fails_the_run() {
         let message = format!("{message} more than the limit of 4194304 bytes");
         assert!(err.to_string().contains(&message), "{err}");
     }
-}
-
-/// The `default_branch` of the API obeys the rule of a ref before it enters
-/// a URL, for a `--github` root and for a `Remotes:` entry.
-#[tokio::test]
-async fn a_default_branch_that_is_not_a_reference_fails_the_run() {
-    let mut fake = FakeFetch::empty();
-    fake.add_github(
-        "example/pkg",
-        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-        "Package: pkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\n",
-    );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/pkg".to_string(),
-        serde_json::json!({ "default_branch": "x/%2e%2e/%2e%2e/user" })
-            .to_string()
-            .into_bytes(),
-    );
-    let err = run(
-        &GenerateRequest {
-            github_roots: vec!["example/pkg".to_string()],
-            ..request()
-        },
-        &fake,
-    )
-    .await
-    .expect_err("the default branch is not a reference");
-    assert_eq!(err.exit_code(), usage(EXIT_NETWORK));
-    assert!(
-        err.to_string().contains(
-            "network error for example/pkg: default_branch \"x/%2e%2e/%2e%2e/user\" is not a reference"
-        ),
-        "{err}"
-    );
-    let expected = |api: &str| {
-        let mut urls: Vec<String> = INDEX_URLS.iter().map(ToString::to_string).collect();
-        urls.push(api.to_string());
-        urls
-    };
-    assert_eq!(
-        fake.requests(),
-        expected("https://api.github.com/repos/example/pkg"),
-        "the branch reaches no URL"
-    );
-    fake.requests.lock().expect("requests").clear();
-
-    let commit = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
-    fake.add_github(
-        "example/root",
-        commit,
-        "Package: rootpkg\nTitle: T\nVersion: 1.0\nDescription: D.\nLicense: MIT\nImports: stats, orphanpkg\nRemotes: example/orphan\n",
-    );
-    fake.documents.insert(
-        "https://api.github.com/repos/example/orphan".to_string(),
-        serde_json::json!({ "default_branch": "x/%2e%2e/%2e%2e/user" })
-            .to_string()
-            .into_bytes(),
-    );
-    let err = run(
-        &GenerateRequest {
-            github_roots: vec![format!("example/root@{commit}")],
-            ..request()
-        },
-        &fake,
-    )
-    .await
-    .expect_err("the default branch of the remote is not a reference");
-    assert_eq!(err.exit_code(), usage(EXIT_NETWORK));
-    assert_eq!(
-        fake.requests(),
-        expected("https://api.github.com/repos/example/orphan"),
-        "the branch reaches no URL"
-    );
 }
 
 /// Spec: "A network error on a `Remotes:` repository fails the run": a
@@ -2951,7 +2822,7 @@ async fn remotes_at_the_cap_are_tried() {
     );
     assert!(
         fake.requests()
-            .contains(&"https://api.github.com/repos/o999/r999".to_string()),
+            .contains(&"the commit of o999/r999".to_string()),
         "the last remote is tried"
     );
 }

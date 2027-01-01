@@ -661,14 +661,7 @@ async fn a_repository_that_the_closure_does_not_need_wants_no_entry() {
         orphan,
         "Package: orphan\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
     );
-    world.fake.documents.insert(
-        "https://api.github.com/repos/example/orphan".to_string(),
-        common::github_repo_json("main"),
-    );
-    world.fake.documents.insert(
-        "https://api.github.com/repos/example/orphan/commits/main".to_string(),
-        common::github_commit_json(orphan),
-    );
+    world.fake.add_reference("example/orphan", orphan);
     world.release(CRAN, "ccc", "2.0", "Imports: orphan\n");
     world.release(CRAN, "lib", "2.0", "Imports: ccc (>= 2.0)\n");
     world.release(CRAN, "keep", "2.0", "Imports: ccc\n");
@@ -783,14 +776,7 @@ async fn a_package_of_remotes_needs_an_entry() {
             orphan,
             "Package: orphan\nTitle: T\nVersion: 2.1\nDescription: D.\nLicense: MIT\n",
         );
-        world.fake.documents.insert(
-            "https://api.github.com/repos/example/orphan".to_string(),
-            common::github_repo_json("main"),
-        );
-        world.fake.documents.insert(
-            "https://api.github.com/repos/example/orphan/commits/main".to_string(),
-            common::github_commit_json(orphan),
-        );
+        world.fake.add_reference("example/orphan", orphan);
         let tool = github("example/tool", COMMIT);
         world.sources(&["root"], &[], &tool);
         let err = world.lock().await.expect_err("an unpinned repository");
@@ -936,14 +922,7 @@ impl World {
             );
         }
         let (newest, _, _) = versions.last().expect("a version");
-        let api = format!("https://api.github.com/repos/{}", parts[..2].join("/"));
-        self.fake.documents.insert(
-            format!("{api}/commits/main"),
-            common::github_commit_json(newest),
-        );
-        self.fake
-            .documents
-            .insert(api, common::github_repo_json("main"));
+        self.fake.add_reference(&parts[..2].join("/"), newest);
     }
 
     /// Give the package of `repo` at `COMMIT` a `NAMESPACE`.

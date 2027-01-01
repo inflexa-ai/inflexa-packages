@@ -45,6 +45,18 @@ pub enum Origin {
     },
 }
 
+impl Origin {
+    /// The path of a file of the package directory, from the root of the repository.
+    pub fn path_of(&self, name: &str) -> String {
+        match self {
+            Self::GitHub { subdir, .. } | Self::Git { subdir, .. } => subdir
+                .as_ref()
+                .map_or_else(|| name.to_string(), |subdir| format!("{subdir}/{name}")),
+            Self::Cran | Self::Bioc(_) | Self::CranArchive { .. } => name.to_string(),
+        }
+    }
+}
+
 /// The packages that `PACKAGES` gives, by lowercase name.
 pub type Index = BTreeMap<String, IndexSlot>;
 

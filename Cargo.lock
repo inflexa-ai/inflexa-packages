@@ -2589,7 +2589,6 @@ dependencies = [
  "flickzeug",
  "futures-util",
  "hex",
- "http",
  "inflexa-catalog",
  "inflexa-pkg",
  "minijinja",

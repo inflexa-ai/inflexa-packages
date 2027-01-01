@@ -73,6 +73,18 @@ impl Transient {
         })
     }
 
+    /// The failure of a `git` command that asked the host of `url`, with the text that it wrote.
+    pub fn of_git(url: &str, text: &str) -> Self {
+        let is_cause = |line: &&str| line.starts_with("fatal: ") || line.starts_with("error: ");
+        let cause = text.lines().find(is_cause).unwrap_or("no message");
+        Self {
+            host: host_of(Url::parse(url).ok().as_ref()),
+            cause: format!("did not answer git ({cause})"),
+            advice: ". Wait some minutes, and start the command again",
+            retry_after: None,
+        }
+    }
+
     fn of_result(result: &Result<Response>) -> Option<Self> {
         match result {
             Ok(response) => Self::of_response(response),

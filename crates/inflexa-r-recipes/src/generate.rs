@@ -11,7 +11,6 @@ use inflexa_catalog::r_lock::{
 };
 use inflexa_catalog::r_sources::{GitSource, GithubSource, validate_r_sources_file};
 use serde::Serialize;
-use serde_json::Value as Json;
 use url::Url;
 
 use crate::builder::{
@@ -21,10 +20,10 @@ use crate::builder::{
 use crate::dcf::{Dependency, Description, IndexEntry, is_base_package, parse_index};
 use crate::error::{RecipeError, Sanitized};
 use crate::fetch::{
-    BIOCONDUCTOR_URL, CRAN_URL, ChannelVersions, Fetch, FetchError, GITHUB_API, GitHubRef,
-    MAX_API_BYTES, MAX_DOCUMENT_BYTES, MAX_INDEX_BYTES, MAX_TARBALL_BYTES, TarballFacts,
-    channel_versions, files_of_tarball, github_place, gunzip_bounded, is_commit_sha, is_github_ref,
-    map_fetch_error, parse_github_ref, scan_tarball, url,
+    BIOCONDUCTOR_URL, CRAN_URL, ChannelVersions, Fetch, FetchError, GitHubRef, MAX_DOCUMENT_BYTES,
+    MAX_INDEX_BYTES, MAX_TARBALL_BYTES, TarballFacts, channel_versions, files_of_tarball,
+    github_place, gunzip_bounded, is_commit_sha, map_fetch_error, parse_github_ref, scan_tarball,
+    url,
 };
 use crate::namespace::Namespace;
 use crate::published::patch::SourceTree;
@@ -42,7 +41,6 @@ use inflexa_pkg::lost_names::LostNames;
 use inflexa_pkg::repair::{Change, Repair};
 use rattler_conda_types::Version;
 use rattler_digest::{Sha256, compute_file_digest};
-use reqwest::StatusCode;
 use tempfile::TempPath;
 
 pub const DEFAULT_BIOCONDUCTOR_VERSION: &str = "3.24";
@@ -2115,52 +2113,6 @@ fn insert_index(index: &mut Index, entry: IndexEntry, origin: Origin) -> Result<
     }
 }
 
-async fn github_json(fetch: &dyn Fetch, text: String) -> std::result::Result<Json, FetchError> {
-    let url = url(text);
-    let bytes = fetch.get(&url, MAX_API_BYTES).await?;
-    serde_json::from_slice(&bytes).map_err(|err| FetchError::Api(err.to_string()))
-}
-
-/// The commit that a GitHub ref names: a commit SHA, or the commit that a
-/// tag or a branch resolves to.
-async fn github_commit(
-    fetch: &dyn Fetch,
-    repo: &str,
-    reference: &str,
-) -> std::result::Result<String, FetchError> {
-    if is_commit_sha(reference) {
-        return Ok(reference.to_string());
-    }
-    let json = github_json(fetch, format!("{GITHUB_API}/{repo}/commits/{reference}")).await?;
-    let sha = json
-        .get("sha")
-        .and_then(Json::as_str)
-        .ok_or_else(|| FetchError::Api(format!("{repo}@{reference}: no sha in the response")))?;
-    if !is_commit_sha(sha) {
-        return Err(FetchError::Api(format!(
-            "{repo}@{reference}: {sha:?} is not a commit SHA"
-        )));
-    }
-    Ok(sha.to_string())
-}
-
-async fn github_default_branch(
-    fetch: &dyn Fetch,
-    repo: &str,
-) -> std::result::Result<String, FetchError> {
-    let json = github_json(fetch, format!("{GITHUB_API}/{repo}")).await?;
-    let branch = json
-        .get("default_branch")
-        .and_then(Json::as_str)
-        .ok_or_else(|| FetchError::Api(format!("{repo}: no default_branch in the response")))?;
-    if !is_github_ref(branch) {
-        return Err(FetchError::Api(format!(
-            "default_branch {branch:?} is not a reference"
-        )));
-    }
-    Ok(branch.to_string())
-}
-
 pub(crate) fn github_entry(entry: &GithubSource) -> String {
     let place = github_place(&entry.repo, entry.subdir.as_deref());
     format!("github entry {place}")
@@ -2179,12 +2131,12 @@ pub(crate) async fn load_explicit(
             ExplicitSource::CatalogGithub(entry) => {
                 let label = github_entry(entry);
                 if let Some(tag) = &entry.tag {
-                    let resolved = github_commit(run.fetch, &entry.repo, tag)
-                        .await
-                        .map_err(|err| map_fetch_error(&label, err))?;
+                    let tag = format!("refs/tags/{tag}");
+                    let resolved = run.fetch.github_commit(&entry.repo, Some(&tag));
+                    let resolved = resolved.await.map_err(|err| map_fetch_error(&label, err))?;
                     if resolved != entry.commit {
                         return Err(RecipeError::source(format!(
-                            "{label}: refs/tags/{tag} resolves to {resolved}, not {}",
+                            "{label}: {tag} resolves to {resolved}, not {}",
                             entry.commit
                         )));
                     }
@@ -2201,20 +2153,15 @@ pub(crate) async fn load_explicit(
                     repo, reference, ..
                 } = root;
                 let place = root.place();
-                let failed = |err| map_fetch_error(&place, err);
-                let reference = match reference {
-                    Some(reference) => reference.clone(),
-                    None => github_default_branch(run.fetch, repo)
-                        .await
-                        .map_err(failed)?,
-                };
-                let commit = github_commit(run.fetch, repo, &reference)
-                    .await
-                    .map_err(failed)?;
-                if !is_commit_sha(&reference) {
-                    run.report
-                        .resolved
-                        .push(format!("{place}@{reference} -> {commit}"));
+                let commit = run.fetch.github_commit(repo, reference.as_deref());
+                let commit = commit.await.map_err(|err| map_fetch_error(&place, err))?;
+                match reference {
+                    Some(reference) if is_commit_sha(reference) => {}
+                    Some(reference) => {
+                        let resolved = format!("{place}@{reference} -> {commit}");
+                        run.report.resolved.push(resolved);
+                    }
+                    None => run.report.resolved.push(format!("{place} -> {commit}")),
                 }
                 (root.at(&commit), format!("github root {place}"), None)
             }
@@ -2223,7 +2170,7 @@ pub(crate) async fn load_explicit(
             .fetch
             .document(&origin, "DESCRIPTION")
             .await
-            .map_err(|err| map_fetch_error(&label, err))?;
+            .map_err(|err| map_description_error(&label, err))?;
         let file = format!("{label}/DESCRIPTION");
         let description = Description::parse(&text_to_string(&bytes, &file)?, &file)?;
         if let Some(declared) = &declared_name
@@ -2260,13 +2207,23 @@ pub(crate) async fn load_explicit(
     Ok(keys)
 }
 
+/// A repository without the file is an error of the request: the package can be in another folder.
+fn map_description_error(label: &str, err: FetchError) -> RecipeError {
+    if matches!(err, FetchError::NotFound) {
+        return RecipeError::source(format!(
+            "{label}: the commit has no file `DESCRIPTION` there"
+        ));
+    }
+    map_fetch_error(label, err)
+}
+
 /// The `DESCRIPTION` and the `src` entry of a git source at its commit.
 async fn read_explicit(fetch: &dyn Fetch, origin: Origin, label: &str) -> Result<ExplicitPackage> {
     let failed = |err| map_fetch_error(label, err);
     let bytes = fetch
         .document(&origin, "DESCRIPTION")
         .await
-        .map_err(failed)?;
+        .map_err(|err| map_description_error(label, err))?;
     let file = format!("{label}/DESCRIPTION");
     let description = Description::parse(&text_to_string(&bytes, &file)?, &file)?;
     let has_src = fetch.has_src(&origin).await.map_err(failed)?;
@@ -2496,17 +2453,8 @@ async fn read_remote(
     let fetch = run.fetch;
     let mut label = remote.place();
     let found = async {
-        let reference = match &remote.reference {
-            Some(reference) => reference.clone(),
-            None => github_default_branch(fetch, &remote.repo).await?,
-        };
-        let commit = match github_commit(fetch, &remote.repo, &reference).await {
-            // GitHub answers 422 for a ref that does not exist, and 409 for an empty repository.
-            Err(FetchError::Status(StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT)) => {
-                Err(FetchError::NotFound)
-            }
-            read => read,
-        }?;
+        let reference = remote.reference.as_deref();
+        let commit = fetch.github_commit(&remote.repo, reference).await?;
         label = format!("{label}@{commit}");
         let bytes = fetch.document(&remote.at(&commit), "DESCRIPTION").await?;
         Ok((commit, bytes))
@@ -2514,7 +2462,7 @@ async fn read_remote(
     .await;
     let (commit, bytes) = match found {
         Ok(found) => found,
-        Err(FetchError::NotFound) => return Ok(None),
+        Err(FetchError::NotFound | FetchError::NoCommit(_)) => return Ok(None),
         Err(err) => return Err(map_fetch_error(&label, err)),
     };
     run.remotes_bytes += bytes.len();

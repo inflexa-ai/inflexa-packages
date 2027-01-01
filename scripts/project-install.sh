@@ -185,6 +185,8 @@ step() {
 }
 
 after_mount=()
+# TODO(#213): `GITHUB_TOKEN` goes away with the images of the next release. The generator in the pinned image
+# still asks the API of GitHub.
 while :; do
   step plan "${locked[@]}" --tmpfs /tmp "${proxy[@]}" -e GITHUB_TOKEN \
     -v "${project}:/project" -v "${base}:/base:ro" -v "${cache}:/cache" \

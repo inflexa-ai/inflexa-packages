@@ -66,14 +66,12 @@ fn the_closure_of_crayon_and_rlang_comes_from_cran() {
     assert!(rlang.contains("  sha256: "), "{rlang}");
 }
 
-/// `cli` from the live GitHub API, by its tag: the production reader of the
-/// `DESCRIPTION` and of the `src` entry, which no offline test serves. The
-/// `DESCRIPTION` has no `NeedsCompilation`, so only the `src` directory makes
+/// `cli` from GitHub, by its tag. The `DESCRIPTION` has no `NeedsCompilation`, so only the `src` directory makes
 /// the recipe an architecture recipe with the fixed build set. Its
 /// dependencies are base packages, so the closure is the root.
 #[test]
 #[ignore = "reaches GitHub"]
-fn a_github_root_comes_from_the_contents_api() {
+fn a_github_root_comes_from_github() {
     let out = tempfile::tempdir().expect("tempdir");
     let output = Command::new(BIN)
         .args(["generate", "--github", "r-lib/cli@v3.6.4"])
