@@ -38,7 +38,8 @@ pub struct CheckRequest {
     pub base_lock: PathBuf,
     pub pkg_cache: PathBuf,
     pub exceptions: PathBuf,
-    /// The environments whose prefix is complete. The check changes nothing in it.
+    /// The environments whose prefix is complete. The check changes nothing in it. `default` can be one
+    /// for the check of `tools` only.
     pub ready: Vec<String>,
     /// Empty folders that receive the other environments. A named environment is at `env_prefix`, as in
     /// use, after `default`.
@@ -210,36 +211,41 @@ impl ToCheck {
         self.name() == "tools"
     }
 
-    pub(super) fn is_named(&self) -> bool {
-        !self.is_tools() && self.name() != "default"
+    fn is_default(&self) -> bool {
+        self.name() == "default"
     }
 
-    pub(super) fn materialize(
-        &self,
-        dir: &InstallDir,
-        plan: &Plan,
-        pkg_cache: PathBuf,
-        prefix: &Path,
-    ) -> MaterializeRequest {
-        let generation = dir.generation();
-        let name = self.name();
-        MaterializeRequest {
-            lock_path: if self.is_named() {
-                generation.join(ENVS_DIR).join(format!("{name}.lock"))
-            } else {
-                generation.join(PROJECT_LOCK)
-            },
-            pkg_cache_dir: pkg_cache,
-            custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(name)),
-            environment: name.to_string(),
-            prefix: Some(prefix.to_path_buf()),
-            platform: Some(plan.platform),
-            base: None,
-        }
+    pub(super) fn is_named(&self) -> bool {
+        !self.is_tools() && !self.is_default()
     }
 }
 
-/// The environments of the new generation that have something to load.
+/// The request for the environment `name` of the new generation.
+pub(super) fn of_generation(
+    dir: &InstallDir,
+    plan: &Plan,
+    name: &str,
+    pkg_cache: PathBuf,
+    prefix: &Path,
+) -> MaterializeRequest {
+    let generation = dir.generation();
+    MaterializeRequest {
+        lock_path: if matches!(name, "default" | "tools") {
+            generation.join(PROJECT_LOCK)
+        } else {
+            generation.join(ENVS_DIR).join(format!("{name}.lock"))
+        },
+        pkg_cache_dir: pkg_cache,
+        custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(name)),
+        environment: name.to_string(),
+        prefix: Some(prefix.to_path_buf()),
+        platform: Some(plan.platform),
+        base: None,
+    }
+}
+
+/// The environments of the new generation that have something to load: `default`, `tools`, and then the
+/// named ones, because `tools` needs `default` in the prefix that each named one takes.
 pub(super) fn environments_to_check(
     dir: &InstallDir,
     plan: &Plan,
@@ -293,6 +299,7 @@ pub(super) fn environments_to_check(
             });
         }
     }
+    to_check.sort_by_key(ToCheck::is_named);
     Ok(to_check)
 }
 
@@ -304,7 +311,11 @@ async fn check_environments(
 ) -> Result<()> {
     let exceptions = read_exceptions(&request.exceptions)?;
     let to_check = environments_to_check(&request.dir, plan, &request.base_lock)?;
-    let has_nothing = |ready: &&String| !to_check.iter().any(|of| of.name() == ready.as_str());
+    let has_tools = to_check.iter().any(ToCheck::is_tools);
+    let has_nothing = |ready: &&String| {
+        let is_for_tools = has_tools && ready.as_str() == "default";
+        !is_for_tools && !to_check.iter().any(|of| of.name() == ready.as_str())
+    };
     if let Some(ready) = request.ready.iter().find(has_nothing) {
         return Err(PkgError::Usage(format!(
             "`--ready {ready}`: this install has nothing to check in this environment"
@@ -332,19 +343,33 @@ async fn check_environments(
                     && row.prefix == Path::new(use_prefix)
             })
             .collect();
-        let (loaded, cleared) = if is_ready {
-            let loaded = load_in(prefix, None, of, plan, &rows).await;
-            (loaded, is_still_folder(prefix))
-        } else {
-            let pkg_cache = &request.pkg_cache;
-            let materialize = of.materialize(&request.dir, plan, pkg_cache.clone(), prefix);
-            let loaded = match materialize_prefix(materialize).await {
-                Ok(_) => load_in(prefix, Some(pkg_cache), of, plan, &rows).await,
-                Err(err) => Err(err),
-            };
-            // This run made the content of the prefix, and the next environment can need the place.
-            (loaded, clear(prefix))
+        // In a session, the programs of `tools` find the R and the Python of `default`.
+        let default_prefix = of.is_tools().then_some(request.env_prefix.as_path());
+        let makes_default = of.is_tools() && !request.is_ready("default");
+        let pkg_cache = (!is_ready).then_some(&request.pkg_cache);
+        let make = |name: &str, prefix: &Path| {
+            let pkg_cache = request.pkg_cache.clone();
+            materialize_prefix(of_generation(&request.dir, plan, name, pkg_cache, prefix))
         };
+        let loaded = async {
+            if makes_default && !to_check.iter().any(ToCheck::is_default) {
+                make("default", &request.env_prefix).await?;
+            }
+            if !is_ready {
+                make(name, prefix).await?;
+            }
+            load_in(prefix, pkg_cache, of, plan, &rows, default_prefix).await
+        }
+        .await;
+        // This run made the content of the prefix, and the next environment can need the place.
+        let is_for_tools = of.is_default() && has_tools && loaded.is_ok();
+        let mut cleared = match is_ready || is_for_tools {
+            true => is_still_folder(prefix),
+            false => clear(prefix),
+        };
+        if makes_default {
+            cleared = cleared.and(clear(&request.env_prefix));
+        }
         if let (Err(_), Err(err)) = (&loaded, &cleared) {
             eprintln!("warning: {err}");
         }
@@ -396,13 +421,15 @@ struct Loaded {
 
 /// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the side
 /// parts and the dependencies. A crash of a dependency ends the R process of its batch, and its code can
-/// change the prefix. A ready prefix has no `pkg_cache`, because none of its links leads out of it.
+/// change the prefix. A ready prefix has no `pkg_cache`, because none of its links leads out of it. The
+/// programs of `tools` get a `default_prefix`.
 async fn load_in(
     prefix: &Path,
     pkg_cache: Option<&PathBuf>,
     of: &ToCheck,
     plan: &Plan,
     rows: &[&Exception],
+    default_prefix: Option<&Path>,
 ) -> Result<Loaded> {
     let environment = of.name();
     let packages = &of.packages;
@@ -432,6 +459,7 @@ async fn load_in(
             None,
         )?;
         load.targets = Some(table.targets_of(packages, &main, is_main));
+        load.default_prefix = default_prefix.map(Path::to_path_buf);
         let reports = match run_load_check(load).await {
             Ok(summary) => summary.prefixes,
             Err(PkgError::LoadCheck(failure)) => {
