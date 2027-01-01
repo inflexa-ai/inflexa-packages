@@ -6,7 +6,7 @@ A tool can install with `activated`, and no program of it starts (#213, F10). A 
 
 ## What Changes
 
-- `materialize` writes the interpreter of `tools` into the first line of each script whose package requires this interpreter. Each other script keeps its first line. The `PATH` of the session does not change.
+- `materialize` writes the interpreter of `tools` into the first line of each script whose package requires this interpreter. A shell script that names `CONDA_PREFIX` gets this variable and the `PATH` of its tool. Each other script keeps its first line. The `PATH` of the session does not change.
 - The check of an install starts the programs of `tools` with the `PATH` of a session and with `default` at its place.
 - A program of `tools` that does not find its interpreter or a part that it loads is a failure. The main program of a requested tool stops the install, and each other one gives a warning.
 - `tools` of the base has `setuptools`. Python 3.12 has no `distutils`, and some tools of bioconda import it and do not name `setuptools`. `quast` started before only with the `setuptools` of `default`.

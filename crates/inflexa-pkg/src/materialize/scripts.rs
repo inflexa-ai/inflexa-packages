@@ -14,6 +14,8 @@ use crate::solve::required_names;
 
 /// Linux reads 256 bytes of a program, and the end of the line must be in them.
 const MAX_FIRST_LINE: usize = 255;
+/// A shell script can have an archive of any size behind its text.
+const MAX_SHELL_TEXT: u64 = 1024 * 1024;
 
 /// The packages of an environment, for the question which interpreter a package brings.
 struct Packages {
@@ -70,6 +72,10 @@ fn programs_of(record: &PrefixRecord) -> impl Iterator<Item = &Path> {
 /// folder of the `PATH` of a session, thus `#!/usr/bin/env python3` finds the Python of `default`, which
 /// does not have the modules of the tool. A package that names no such interpreter wants the one of the
 /// person: `bcftools` has plot scripts for a Python with matplotlib, and requires only Perl.
+///
+/// A shell script that names `CONDA_PREFIX` means the folder of its tool, and a session does not set this
+/// variable. Such a script gets it, and the `PATH` of the tool: a helper of `orthofinder` is
+/// `python $CONDA_PREFIX/bin/tools/<name>.py`.
 pub(super) fn set_interpreters(prefix: &Path, ready: Option<&Path>) -> Result<()> {
     let io_error = |path: &Path| {
         let path = path.display().to_string();
@@ -134,8 +140,15 @@ fn set_interpreter(
     let Some(end) = head.iter().position(|byte| *byte == b'\n') else {
         return Ok(());
     };
-    let line = std::str::from_utf8(&head[..end]).ok();
-    let Some(line) = line.and_then(|line| first_line(line, prefix, brings)) else {
+    let Ok(line) = std::str::from_utf8(&head[..end]) else {
+        return Ok(());
+    };
+    let line = if is_of_shell(line) && names_conda_prefix(&mut from)? {
+        line_with_environment(line, prefix)
+    } else {
+        line_with_interpreter(line, prefix, brings)
+    };
+    let Some(line) = line else {
         return Ok(());
     };
     // A new file, because this one can be a hard link into the package cache.
@@ -147,8 +160,47 @@ fn set_interpreter(
     })
 }
 
-/// The new first line, or `None` for a line that stays.
-fn first_line(line: &str, prefix: &Path, brings: impl Fn(&str) -> bool) -> Option<String> {
+fn is_of_shell(line: &str) -> bool {
+    let words = line.strip_prefix("#!").unwrap_or_default();
+    let mut names = words
+        .split_ascii_whitespace()
+        .filter_map(|word| Path::new(word).file_name()?.to_str())
+        .skip_while(|name| ["env", "-S"].contains(name));
+    matches!(names.next(), Some("sh" | "bash"))
+}
+
+fn names_conda_prefix(script: &mut fs::File) -> std::io::Result<bool> {
+    const NAME: &[u8] = b"CONDA_PREFIX";
+    script.seek(SeekFrom::Start(0))?;
+    let mut text = Vec::new();
+    script.take(MAX_SHELL_TEXT).read_to_end(&mut text)?;
+    Ok(text.windows(NAME.len()).any(|part| part == NAME))
+}
+
+/// The kernel ends a word at a space, and `env -S` gives the others a meaning of its own.
+fn is_special(c: char) -> bool {
+    matches!(c, '\\' | '"' | '\'' | '$' | '#')
+}
+
+/// `None` for a line that stays.
+fn line_with_environment(line: &str, prefix: &Path) -> Option<String> {
+    let command = line.strip_prefix("#!")?.trim();
+    let prefix = prefix.to_str()?;
+    if command.contains(is_special) || prefix.contains(|c: char| is_special(c) || c.is_whitespace())
+    {
+        return None;
+    }
+    let line =
+        format!("#!/usr/bin/env -S CONDA_PREFIX={prefix} PATH={prefix}/bin:${{PATH}} {command}");
+    (line.len() <= MAX_FIRST_LINE).then_some(line)
+}
+
+/// `None` for a line that stays.
+fn line_with_interpreter(
+    line: &str,
+    prefix: &Path,
+    brings: impl Fn(&str) -> bool,
+) -> Option<String> {
     let command = line.strip_prefix("#!")?.trim();
     let word = |text: &str| {
         let end = text.find(|c: char| c.is_ascii_whitespace());
@@ -175,8 +227,7 @@ fn first_line(line: &str, prefix: &Path, brings: impl Fn(&str) -> bool) -> Optio
     }
     let bin = prefix.join("bin");
     let bin = bin.to_str()?;
-    // The kernel ends the interpreter at a space, and `env -S` gives the others a meaning of its own.
-    if bin.contains(|c: char| c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | '$' | '#')) {
+    if bin.contains(|c: char| is_special(c) || c.is_whitespace()) {
         return None;
     }
     let line = format!("#!{start}{bin}/{interpreter}{arguments}");
@@ -190,7 +241,7 @@ mod tests {
     #[test]
     fn a_script_gets_the_interpreter_that_its_package_brings() {
         let brings = |program: &str| ["python3", "perl"].contains(&program);
-        let new = |line: &str| first_line(line, Path::new("/opt/tools"), brings);
+        let new = |line: &str| line_with_interpreter(line, Path::new("/opt/tools"), brings);
         for (line, wanted) in [
             ("#!/usr/bin/env python3", Some("#!/opt/tools/bin/python3")),
             ("#! /usr/bin/env perl\r", Some("#!/opt/tools/bin/perl")),
@@ -217,7 +268,50 @@ mod tests {
         let of_length = |len: usize| new(&format!("#!/bin/perl {}", "a".repeat(len)));
         assert_eq!(of_length(longest).expect("a line").len(), MAX_FIRST_LINE);
         assert_eq!(of_length(longest + 1), None);
-        assert_eq!(first_line("#!/bin/perl", Path::new("/a b"), brings), None);
+        assert_eq!(
+            line_with_interpreter("#!/bin/perl", Path::new("/a b"), brings),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_shell_script_gets_the_environment_of_its_tool() {
+        let in_tool = |command: &str| {
+            let environment = "CONDA_PREFIX=/opt/tools PATH=/opt/tools/bin:${PATH}";
+            Some(format!("#!/usr/bin/env -S {environment} {command}"))
+        };
+        let prefix = Path::new("/opt/tools");
+        for (line, wanted) in [
+            ("#!/bin/bash", in_tool("/bin/bash")),
+            ("#! /bin/sh -e\r", in_tool("/bin/sh -e")),
+            ("#!/usr/bin/env bash", in_tool("/usr/bin/env bash")),
+            (
+                "#!/usr/bin/env -S bash -eu",
+                in_tool("/usr/bin/env -S bash -eu"),
+            ),
+            ("#!/bin/sh -c 'a'", None),
+        ] {
+            assert!(is_of_shell(line), "{line}");
+            assert_eq!(line_with_environment(line, prefix), wanted, "{line}");
+        }
+        for line in [
+            "#!/usr/bin/env python3",
+            "#!/usr/bin/perl /bin/sh",
+            "#!/usr/bin/env",
+            "#!",
+            "bash",
+        ] {
+            assert!(!is_of_shell(line), "{line}");
+        }
+        let fixed = in_tool("").expect("a line").len();
+        let of_length = |len: usize| {
+            let line = format!("#!/bin/sh {}", "a".repeat(len - "/bin/sh ".len()));
+            line_with_environment(&line, prefix)
+        };
+        let longest = of_length(MAX_FIRST_LINE - fixed).expect("a line");
+        assert_eq!(longest.len(), MAX_FIRST_LINE);
+        assert_eq!(of_length(MAX_FIRST_LINE - fixed + 1), None);
+        assert_eq!(line_with_environment("#!/bin/sh", Path::new("/a b")), None);
     }
 
     #[test]

@@ -6,3 +6,4 @@
 - [x] 1.4 The tools of the list on hosted runners, and each new stop read by hand.
 - [x] 1.5 `setuptools` in `tools` of the base.
 - [x] 1.6 The interpreter only for a script whose package requires it, with each script of the 150 tools on hosted runners.
+- [x] 1.7 The environment of the tool for a shell script that names `CONDA_PREFIX`.

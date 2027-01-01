@@ -2868,6 +2868,20 @@ fn scenario_a_script_keeps_an_interpreter_that_its_package_does_not_name() {
     ));
 }
 
+/// A session sets no `CONDA_PREFIX`, and the helpers of `orthofinder` use it and the Python of the tool.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_shell_script_names_the_folder_of_its_tool() {
+    let mut packages = base();
+    packages.push(pkg("py", "1.0").program(NO_MODULE));
+    let world = World::new(&packages, &[]);
+    world.publish("tools", &pkg("py", "1.0").program(STARTS));
+    let helper = "#!/bin/sh\n[ -f \"$CONDA_PREFIX/share/helper/version\" ] || exit 127\nexec py\n";
+    let helper = pkg("helper", "1.0").depends(&["py"]).program(helper);
+    world.publish("tools", &helper);
+    passed(check_of(&world, "one", &["--tool", "helper"]));
+}
+
 /// `krona` has links whose target a script of the person makes.
 #[test]
 fn scenario_the_system_cannot_start_a_program_of_a_tool() {
