@@ -1,0 +1,85 @@
+name: Temporary trial of the base
+# Deleted after the measurement. It publishes nothing.
+on:
+  push:
+    branches: [tmp/213-base]
+permissions:
+  contents: read
+jobs:
+  fixture:
+    name: Fixture, ${{ matrix.program }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04, program: before}
+          - {arch: amd64, runner: ubuntu-24.04, program: after}
+          - {arch: arm64, runner: ubuntu-24.04-arm, program: after}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - if: matrix.program == 'before'
+        run: git checkout aa6c6bd3a34bd39768d5b03bf6eeef7b71511c90 -- crates scripts/base-catalog/check.sh
+      - run: bash trial/base-images.sh
+      - name: Build and check the fixture
+        run: |
+          set -euo pipefail
+          mkdir -p out/fixture
+          scripts/base-catalog/build.sh --builder inflexa-base-catalog:base-catalog \
+            --manifest scripts/base-catalog/smoke/pixi.toml --lock scripts/base-catalog/smoke/pixi.lock \
+            --arch "${ARCH}" --version fixture --out out/fixture >build.log 2>&1 || { cat build.log; exit 1; }
+          scripts/base-catalog/host-run.sh scripts/base-catalog/check.sh \
+            --image "out/fixture/base-catalog-fixture-${ARCH}.sqfs" \
+            --builder inflexa-base-catalog:base-catalog --runtime inflexa-runtime:base-catalog \
+            --arch "${ARCH}" --version fixture --lock scripts/base-catalog/smoke/pixi.lock
+      - if: matrix.program == 'after'
+        run: scripts/base-catalog/host-run.sh scripts/base-catalog/test.sh
+  base:
+    name: Base (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium
+          df -h /
+      - run: bash trial/base-images.sh && rm -rf target
+      - name: Build the image one time from the lockfile
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          scripts/base-catalog/build.sh --builder inflexa-base-catalog:base-catalog \
+            --manifest pixi.toml --lock pixi.lock --arch "${ARCH}" --version "${VERSION}" \
+            --out out >"${RUNNER_TEMP}/build.log" 2>&1 || { cat "${RUNNER_TEMP}/build.log"; exit 1; }
+          ls -l out; df -h /
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-catalog-${{ matrix.arch }}
+          path: out/*.sqfs
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Check the image against the lockfile
+        run: |
+          scripts/base-catalog/host-run.sh scripts/base-catalog/check.sh \
+            --image "out/base-catalog-${VERSION}-${ARCH}.sqfs" \
+            --builder inflexa-base-catalog:base-catalog --runtime inflexa-runtime:base-catalog \
+            --arch "${ARCH}" --version "${VERSION}" --lock pixi.lock
