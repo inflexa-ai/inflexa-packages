@@ -1,0 +1,97 @@
+name: Temporary time of a check after a move
+# Deleted after the measurement.
+on:
+  push:
+    branches: [tmp/213-time]
+    paths: ["trial/**", ".github/workflows/tmp-213-time.yml"]
+permissions:
+  contents: read
+  actions: read
+env:
+  BASE_RUN: "53000436291"
+  IMAGES_RUN: "53000436291"
+  SHARDS: "1"
+jobs:
+  build:
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p inflexa-pkg -p inflexa-r-recipes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.arch }}
+          path: |
+            target/release/inflexa-pkg
+            target/release/inflexa-r-recipes
+          retention-days: 7
+  tools:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        arch: [amd64, arm64]
+        shard: [1]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    env:
+      ARCH: ${{ matrix.arch }}
+      SHARD: ${{ matrix.shard }}
+      ROOT: /srv/trial
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-${{ matrix.arch }}
+          path: program
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-${{ matrix.arch }}
+          path: old
+          run-id: 53145555221
+          github-token: ${{ github.token }}
+      - name: Mount the base and make the images with the new program
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for name in "base-catalog-${ARCH}" "trial-images-${ARCH}"; do
+            run="${BASE_RUN}"; [[ "${name}" == base-* ]] || run="${IMAGES_RUN}"
+            python3 -I trial/get_artifact.py "${run}" "${name}" "${RUNNER_TEMP}/${name}.zip"
+            unzip -q -o "${RUNNER_TEMP}/${name}.zip" -d "${RUNNER_TEMP}/base"
+            rm "${RUNNER_TEMP}/${name}.zip"
+          done
+          sudo mkdir -p /mnt/base "${ROOT}/out/work" "${ROOT}/tmp"
+          sudo mount -t squashfs -o loop,ro "$(echo "${RUNNER_TEMP}"/base/*.sqfs)" /mnt/base
+          cmp /mnt/base/base.lock pixi.lock && echo 'the base has the lock of this commit'
+          zstd -d -q -c "${RUNNER_TEMP}/base/images.tar.zst" | docker load
+          rm "${RUNNER_TEMP}/base/images.tar.zst"
+          for image in provisioner:inflexa-r-recipes runtime:; do
+            more="${image#*:}"; image="${image%%:*}"
+            printf 'FROM trial:%s\nCOPY --chmod=0755 inflexa-pkg %s /usr/local/bin/\n' "${image}" "${more}" | docker build -q -t "new:${image}" -f - program
+            printf 'FROM trial:%s\nCOPY --chmod=0755 inflexa-pkg %s /usr/local/bin/\n' "${image}" "${more}" | docker build -q -t "old:${image}" -f - old
+          done
+          docker run --rm new:runtime sha256sum /usr/local/bin/inflexa-pkg
+          sudo cp -R scripts trial "${ROOT}/"
+          # The images use uid 1000, and the user of the runner is 1001.
+          sudo chown -R 1000:1000 "${ROOT}"
+      - name: Install each tool
+        run: |
+          set -uo pipefail
+          sudo env HOME="${ROOT}/tmp" TMPDIR="${ROOT}/tmp" RUNNER_TEMP="${ROOT}/tmp" \
+            setpriv --reuid 1000 --regid 1000 --groups "$(getent group docker | cut -d: -f3)" \
+            python3 -I "${ROOT}/trial/time.py" /mnt/base "${ROOT}/out" </dev/null
+          sudo rm -rf "${ROOT}/out/work"; sudo chmod -R a+rX "${ROOT}/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: time-${{ matrix.arch }}-${{ matrix.shard }}
+          path: /srv/trial/out
+          retention-days: 30
