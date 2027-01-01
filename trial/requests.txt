@@ -1,4 +1,4 @@
-tool=BASE
-tool=orthofinder
-tool=sirius-csifingerid
-tool=mlst
+tool=drep
+tool=humann
+tool=skani
+tool=alevin-fry

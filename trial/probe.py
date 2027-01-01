@@ -9,7 +9,7 @@ ERRORS = re.compile(r"ModuleNotFoundError|ImportError|DistributionNotFound|Packa
 
 
 def materialize(program):
-    for entry in glob.glob(f"{TOOLS}/*"):
+    for entry in [f"{TOOLS}/{name}" for name in (os.listdir(TOOLS) if os.path.isdir(TOOLS) else [])]:
         shutil.rmtree(entry) if os.path.isdir(entry) and not os.path.islink(entry) else os.remove(entry)
     lock, more = ("/mnt/base/base.lock", []) if name == "BASE" else ("/gen/project.lock", ["--custom-pkgs", "/gen/custom-pkgs/tools"])
     if more and not os.path.isdir(more[1]):
