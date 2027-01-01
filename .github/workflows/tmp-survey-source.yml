@@ -1,0 +1,51 @@
+name: Temporary trial of Python packages that have only source
+# Deleted after the measurement. `survey/source/list.tsv` has the packages.
+on:
+  push:
+    branches: [tmp/survey-1000]
+    paths: ["survey/source/list.tsv"]
+permissions:
+  contents: read
+env:
+  BASE_RUN: "53000436291"
+  ARCH: amd64
+jobs:
+  trial:
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mount the base image and get the two images
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for name in "base-catalog-${ARCH}" "trial-images-${ARCH}"; do
+            python3 -I survey/get_artifact.py "${BASE_RUN}" "${name}" "${RUNNER_TEMP}/${name}.zip"
+            unzip -q -o "${RUNNER_TEMP}/${name}.zip" -d "${RUNNER_TEMP}/base"
+            rm "${RUNNER_TEMP}/${name}.zip"
+          done
+          base="$(cd "${RUNNER_TEMP}/base" && echo *.sqfs)"
+          sudo mkdir -p /mnt/base
+          sudo mount -t squashfs -o loop,ro "${RUNNER_TEMP}/base/${base}" /mnt/base
+          zstd -d -q -c "${RUNNER_TEMP}/base/images.tar.zst" | docker load
+          rm "${RUNNER_TEMP}/base/images.tar.zst"
+      - env:
+          TRIAL_BASE: /mnt/base
+          PROVISIONER_IMAGE: trial:provisioner
+          RUNTIME_IMAGE: trial:runtime
+        run: python3 -I survey/source/trial.py survey/source/list.tsv "${{ matrix.shard }}" 23 "${RUNNER_TEMP}/work" "${RUNNER_TEMP}/out"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
