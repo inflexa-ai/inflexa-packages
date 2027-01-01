@@ -51,6 +51,11 @@ pub(crate) trait RootSolver<N> {
     /// Each base package that `output` holds: pinned when it has its base version, else by name.
     fn base_in(&self, output: &Self::Output) -> Vec<RootItem<N>>;
 
+    /// Whether the result explains the move of the base package `name`. Else the move has no entry.
+    fn explains_move(&self, _name: &N) -> bool {
+        true
+    }
+
     /// A pin of project requirement `index` can keep the base: the requirement has a version
     /// constraint, and it does not name a base package, whose pin would undo the request.
     fn relaxable(&self, index: usize) -> bool;
@@ -822,7 +827,11 @@ async fn settle_with<N: Clone + Ord, S: RootSolver<N>>(
             moves: Vec::new(),
         });
     }
-    if !moved.is_empty() {
+    let explained = moved.iter().copied().zip(forcing);
+    let explained: Vec<_> = explained
+        .filter(|(name, _)| solver.explains_move(name))
+        .collect();
+    if !explained.is_empty() {
         facts
             .solve_unforced(pinnable.iter().copied().cloned(), &pass1)
             .await?;
@@ -845,10 +854,10 @@ async fn settle_with<N: Clone + Ord, S: RootSolver<N>>(
             .map(|n| RootItem::Base((*n).clone()))
             .collect::<Vec<_>>()
     };
-    let mut explanations = Vec::with_capacity(moved.len());
+    let mut explanations = Vec::with_capacity(explained.len());
     let mut forced: BTreeMap<usize, Vec<&N>> = BTreeMap::new();
-    for (package, forcing) in moved.iter().zip(forcing) {
-        let mut fixed = vec![RootItem::Pinned((*package).clone())];
+    for (package, forcing) in explained {
+        let mut fixed = vec![RootItem::Pinned(package.clone())];
         fixed.extend(moved_by_name(&[package]));
         let explanation = facts.explain(&fixed, &kept_items, &forcing).await?;
         let mut project_set = explanation.set.iter().filter_map(|item| match item {
@@ -860,7 +869,7 @@ async fn settle_with<N: Clone + Ord, S: RootSolver<N>>(
         {
             forced.entry(index).or_default().push(package);
         }
-        explanations.push(explanation);
+        explanations.push((package, explanation));
     }
 
     // For each project requirement, the relaxed plan keeps the base of each package that the
@@ -894,7 +903,7 @@ async fn settle_with<N: Clone + Ord, S: RootSolver<N>>(
         }
     }
 
-    for (package, explanation) in moved.into_iter().zip(explanations) {
+    for (package, explanation) in explanations {
         let pin = forced
             .iter()
             .find(|(_, packages)| packages.contains(&package))

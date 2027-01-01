@@ -404,7 +404,7 @@ impl MoveAdvice {
 }
 
 /// A request without a version whose package is older than the newest one of its channel, or of its
-/// index for a request in `ecosystem` `pypi`.
+/// index for a request in `ecosystem` `pypi`. With `because`, a package that nobody requested.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Older {
@@ -427,10 +427,38 @@ pub struct Older {
     /// When the search in PyPI found none: a request for conda that gives a newer one.
     #[schemars(required, schema_with = "nullable::<String>")]
     pub hint: Option<String>,
+    /// Null for a request. Else no request names the package, and `newest` is its version in the solution
+    /// that replaces these wheels of the environment.
+    #[schemars(required, schema_with = "nullable::<Vec<KeptWheel>>")]
+    pub because: Option<Vec<KeptWheel>>,
+}
+
+/// A Python package of PyPI that the environment had before the solve, and that stays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeptWheel {
+    pub name: String,
+    pub version: String,
 }
 
 impl fmt::Display for Older {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(because) = &self.because {
+            let wheels: Vec<String> = because
+                .iter()
+                .map(|of| format!("`{}` {}", of.name, of.version))
+                .collect();
+            return write!(
+                f,
+                "`{}` in `{}` ({}) has the version {} and not {}, because the environment keeps {}.",
+                self.name,
+                self.environment,
+                self.platform,
+                self.version,
+                self.newest,
+                wheels.join(", ")
+            );
+        }
         let source = match self.ecosystem {
             Ecosystem::Conda => "the channel",
             Ecosystem::Pypi => "PyPI",

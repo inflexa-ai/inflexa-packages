@@ -8985,6 +8985,7 @@ fn an_older_version_of_a_request_names_the_newest_one_and_its_request() {
                 "request": { "name": "old", "specifier": ">=2.0", "source": "project" },
                 "searched": true,
                 "hint": null,
+                "because": null,
             }]);
             assert_eq!(plan.doc["older"], expected, "{}", plan.doc);
             passed(world.build("one"));
@@ -9409,6 +9410,176 @@ fn a_package_that_is_not_the_provider_is_not_needed_by_the_wheel() {
     let run = activated(&world, "three", &["--remove", "conda:demo"]);
     let package = &run.doc["removed"][0]["package"];
     assert_eq!(package, &Value::Null, "{}", run.doc);
+}
+
+/// As `librosa`, which needs `msgpack-python`: the base has the wheel `msgpack`.
+#[test]
+fn scenario_a_conda_package_needs_a_wheel() {
+    let conda = pkg("msgpack-python", "1.0")
+        .pypi_name("msgpack")
+        .depends(&["python"]);
+    let sound = pkg("sound", "1.0").depends(&["python", "msgpack-python"]);
+    let world = World::new(&[python()], &[conda, sound]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "msgpack", &["1.0"], &[]);
+    world.add_base_wheel(&address, "msgpack", &[]);
+    world.install("one", &["--conda", "sound", "--pypi", "msgpack"]);
+    let run = activated(&world, "two", &["--remove", "pypi:msgpack"]);
+    let removed = &run.doc["removed"][0];
+    assert_eq!(removed["package"]["name"], "msgpack");
+    assert_eq!(removed["needed_by"], json!(["conda:sound"]));
+}
+
+/// `tool` of PyPI brings the wheel `docs` 1.0 into the project, and conda has 2.0.
+#[test]
+fn scenario_a_conda_package_uses_a_wheel_of_an_earlier_install() {
+    let docs = pkg("docs", "2.0").pypi_name("docs").depends(&["python"]);
+    let snake = pkg("snake", "1.0").depends(&["python", "docs"]);
+    let (world, routes) = world_with_index(&[python()], &[docs, snake]);
+    publish_wheels(&routes, "docs", &["1.0"], &[]);
+    publish_wheels(&routes, "tool", &["1.0"], &["docs"]);
+    world.install("one", &["--pypi", "tool"]);
+    activated(&world, "two", &["--conda", "snake"]);
+    let conda = world.locked("gen-2/project.lock", "default");
+    assert_eq!(conda, ["python 3.12.16", "snake 1.0"]);
+    let lock = world.text("project/gen-2/project.lock");
+    assert!(lock.contains("docs-1.0-py3-none-any.whl"), "{lock}");
+}
+
+/// No request of PyPI is left, and the base has no wheel.
+#[test]
+fn scenario_a_removal_keeps_a_wheel_that_a_conda_package_uses() {
+    let docs = pkg("docs", "2.0").pypi_name("docs").depends(&["python"]);
+    let snake = pkg("snake", "1.0").depends(&["python", "docs"]);
+    let (world, routes) = world_with_index(&[python()], &[docs, snake]);
+    publish_wheels(&routes, "docs", &["1.0"], &[]);
+    publish_wheels(&routes, "tool", &["1.0"], &["docs"]);
+    world.install("one", &["--pypi", "tool"]);
+    world.install("two", &["--conda", "snake"]);
+    activated(&world, "three", &["--remove", "pypi:tool"]);
+    let conda = world.locked("gen-3/project.lock", "default");
+    let lock = world.text("project/gen-3/project.lock");
+    assert_eq!(conda, ["python 3.12.16", "snake 1.0"]);
+    assert!(lock.contains("docs-1.0-py3-none-any.whl"), "{lock}");
+}
+
+/// A PyPI request replaced `hmm` of the base, which comes back. No rule selects a wheel then, and the
+/// solution without the wheels counts.
+#[test]
+fn scenario_a_conda_package_of_the_base_comes_back_in_place_of_a_wheel() {
+    let hmm = pkg("hmm", "1.0").pypi_name("hmm").depends(&["python"]);
+    let docs = pkg("docs", "2.0").pypi_name("docs").depends(&["python"]);
+    let snake = pkg("snake", "1.0").depends(&["python", "docs"]);
+    let world = World::new(&[python(), hmm], &[docs, snake]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "docs", &["1.0"], &[]);
+    publish_wheels(&routes, "hmm", &["0.9"], &[]);
+    world.add_base_wheel(&address, "docs", &[]);
+    world.install("one", &["--conda", "snake", "--pypi", "hmm ==0.9"]);
+    let run = activated(&world, "two", &["--remove", "pypi:hmm"]);
+    let conda = world.locked("gen-2/project.lock", "default");
+    assert_eq!(
+        conda,
+        ["docs 2.0", "hmm 1.0", "python 3.12.16", "snake 1.0"]
+    );
+    let changed = run.doc["changed"].as_array().expect("changed");
+    let names: Vec<&Value> = changed.iter().map(|of| &of["to"]["name"]).collect();
+    assert_eq!(names, ["docs", "hmm"], "{changed:?}");
+}
+
+#[test]
+fn scenario_a_pypi_request_names_the_wheel_of_an_earlier_conda_request() {
+    let docs = pkg("docs", "2.0").pypi_name("docs").depends(&["python"]);
+    let snake = pkg("snake", "1.0").depends(&["python", "docs"]);
+    let world = World::new(&[python()], &[docs, snake]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "docs", &["1.0", "2.0"], &[]);
+    world.add_base_wheel(&address, "docs", &[]);
+    world.install("one", &["--conda", "snake"]);
+    let run = activated(&world, "two", &["--pypi", "docs"]);
+    let conda = world.locked("gen-2/project.lock", "default");
+    let lock = world.text("project/gen-2/project.lock");
+    assert_eq!(conda, ["python 3.12.16", "snake 1.0"]);
+    assert!(lock.contains("docs-1.0-py3-none-any.whl"), "{lock}");
+    assert_eq!(run.doc["changed"], json!([]));
+    assert_eq!(run.doc["older"][0]["newest"], "2.0");
+}
+
+/// As `igraph`, a C library in conda and a Python package in PyPI.
+#[test]
+fn scenario_a_removed_library_has_the_name_of_a_wheel() {
+    let world = World::new(&[python()], &[pkg("graph", "2.0")]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "graph", &["1.0"], &[]);
+    world.add_base_wheel(&address, "graph", &[]);
+    world.install("one", &["--conda", "graph"]);
+    let run = activated(&world, "two", &["--remove", "conda:graph"]);
+    assert_eq!(run.doc["removed"][0]["package"], Value::Null);
+    assert_eq!(run.doc["changed"], json!([]));
+}
+
+/// As `boto3`, whose newest version excludes the wheel `botocore` of the base.
+#[test]
+fn scenario_a_package_that_is_older_because_of_a_wheel_is_named() {
+    let docs = pkg("docs", "2.0").pypi_name("docs").depends(&["python"]);
+    let forge = [
+        docs,
+        pkg("boto", "2.0").depends(&["python", "docs >=2"]),
+        pkg("boto", "1.0").depends(&["python", "docs"]),
+        pkg("snake", "1.0").depends(&["python", "boto"]),
+    ];
+    let world = World::new(&[python()], &forge);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "docs", &["1.0"], &[]);
+    world.add_base_wheel(&address, "docs", &[]);
+    let line = format!(
+        "`boto` in `default` ({PLATFORM}) has the version 1.0 and not 2.0, because the environment keeps `docs` 1.0.\n"
+    );
+    let plan = passed(world.plan("one", &["--conda", "snake"]));
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    passed(world.check("one"));
+    for run in [plan, passed(world.activate("one"))] {
+        let older = &run.doc["older"];
+        assert_eq!(
+            older[0]["because"],
+            json!([{ "name": "docs", "version": "1.0" }])
+        );
+        assert_eq!(older.as_array().map(Vec::len), Some(1));
+        assert!(run.stderr.starts_with(&line), "{}", run.stderr);
+    }
+}
+
+/// An earlier request put `docs` of conda in the place of the wheel of the base.
+#[test]
+fn scenario_a_conda_package_of_an_earlier_install_stays_in_place_of_a_wheel() {
+    let docs = pkg("docs", "2.0").pypi_name("docs").depends(&["python"]);
+    let snake = pkg("snake", "1.0").depends(&["python", "docs"]);
+    let book = pkg("book", "2.0").pypi_name("book").depends(&["python"]);
+    let shelf = pkg("shelf", "1.0").depends(&["python", "book"]);
+    let world = World::new(&[python()], &[docs, snake, book, shelf]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    for name in ["docs", "book"] {
+        publish_wheels(&routes, name, &["1.0"], &[]);
+        world.add_base_wheel(&address, name, &[]);
+    }
+    world.install("one", &["--conda", "docs", "--conda", "snake"]);
+    activated(&world, "two", &["--remove", "docs", "--conda", "shelf"]);
+    let conda = world.locked("gen-2/project.lock", "default");
+    let expected = ["docs 2.0", "python 3.12.16", "shelf 1.0", "snake 1.0"];
+    assert_eq!(conda, expected);
 }
 
 /// The solver takes the wheel, because `9e` is no version of a Python package.

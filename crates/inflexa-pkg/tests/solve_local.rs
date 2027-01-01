@@ -5815,6 +5815,640 @@ impl Drop for LocalProject {
     }
 }
 
+/// Packages of Python code only.
+fn noarch(names: &[&str]) -> impl FnOnce(&mut Value) {
+    move |repodata| {
+        let records = repodata["packages.conda"].as_object_mut();
+        for record in records.expect("records").values_mut() {
+            if names.iter().any(|name| record["name"] == *name) {
+                record["subdir"] = json!("noarch");
+            }
+        }
+    }
+}
+
+/// As `snakemake-minimal` with `docutils` and `sphinx`: the base has the wheels `docs` and `book`, which
+/// needs `docs <23`. The channel has `docs` in two versions.
+async fn project_with_wheels(more: &[CondaRow], index: &[WheelRow<'_>]) -> LocalProject {
+    let channel = [
+        ("python", "3.12.16", "h0_0", vec![]),
+        ("python", "3.13.0", "h0_0", vec![]),
+        ("docs", "22.4", "h0_0", vec!["python"]),
+        ("docs", "23.2", "h0_0", vec!["python"]),
+    ];
+    let wheels: [WheelRow; 4] = [
+        ("docs", "22.4", &[]),
+        ("docs", "23.2", &[]),
+        ("book", "9.1", &["docs<23"]),
+        ("book", "3.5", &[]),
+    ];
+    LocalProject::new(
+        &[&channel, more].concat(),
+        &[&wheels, index].concat(),
+        &[("python", "3.12.16", "h0_0")],
+        &[("docs", "22.4"), ("book", "9.1")],
+        noarch(&["docs", "book"]),
+    )
+    .await
+}
+
+/// The packages of `default`: of conda, and of PyPI.
+fn locked_in_default(project: &LocalProject) -> [BTreeMap<String, String>; 2] {
+    let lock = project.lock();
+    [
+        conda_versions_in_lock(&lock, "default"),
+        pypi_versions_in_lock(&lock, "default"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_uses_a_wheel_of_the_base() {
+    for depends in ["docs", "docs >=20", "docs 22.*", "docs >=20,<23.0a0"] {
+        let snake = ("snake", "1.0", "h0_0", vec!["python", depends]);
+        let project = project_with_wheels(&[snake], &[]).await;
+        for (place, environment) in [("", "default"), ("envs.x.", "x")] {
+            let run = project.solve(&format!("[{place}dependencies]\nsnake = '*'"));
+            assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+            assert_eq!(run.doc["moved"], json!([]), "{depends}");
+            let lock = match environment {
+                "default" => project.lock(),
+                _ => project.tmp.path().join("envs/x.lock"),
+            };
+            let conda = conda_versions_in_lock(&lock, environment);
+            assert_eq!(names(&conda), ["python", "snake"], "{depends}");
+            let pypi = pypi_versions_in_lock(&lock, environment);
+            assert_eq!([&pypi["docs"], &pypi["book"]], ["22.4", "9.1"]);
+        }
+    }
+}
+
+/// As `stopit`, which needs `setuptools <82`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_excludes_a_wheel_of_the_base() {
+    let snake = ("snake", "1.0", "h0_0", vec!["python", "docs >=23"]);
+    let project = project_with_wheels(&[snake], &[]).await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(names_of(&run.doc, "moved"), ["book", "docs"]);
+    let docs = entry(&run.doc, "moved", "docs");
+    assert_eq!([&docs["from"], &docs["to"]], ["22.4", "23.2"]);
+    assert_eq!(
+        [&docs["ecosystem"], &docs["to_ecosystem"]],
+        ["pypi", "conda"]
+    );
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(conda["docs"], "23.2");
+    assert!(!pypi.contains_key("docs"));
+}
+
+/// As `igraph` and `symengine`: conda has a library of this name, which is not the package of the wheel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_library_has_the_name_of_a_wheel_of_the_base() {
+    for base in [&[][..], &[("graph", "0.9", "h0_0")]] {
+        let project = LocalProject::new(
+            &[
+                ("python", "3.12.16", "h0_0", vec![]),
+                ("graph", "1.0", "h0_0", vec![]),
+                ("graph", "0.10", "h0_0", vec![]),
+                ("graph", "0.9", "h0_0", vec![]),
+                ("snake", "1.0", "h0_0", vec!["python", "graph"]),
+            ],
+            &[("graph", "0.10", &[])],
+            &[&[("python", "3.12.16", "h0_0")], base].concat(),
+            &[("graph", "0.10")],
+            |_| {},
+        )
+        .await;
+        let run = project.solve("[dependencies]\nsnake = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        assert_eq!(run.doc["moved"], json!([]), "{base:?}");
+        let [conda, pypi] = locked_in_default(&project);
+        let library = if base.is_empty() { "1.0" } else { "0.9" };
+        assert_eq!([&conda["graph"], &pypi["graph"]], [library, "0.10"]);
+    }
+}
+
+/// As `bioservices`, whose newest version excludes the wheel `setuptools`, and whose older one permits it
+/// and does not load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_wheel_of_the_base_costs_a_request_its_newest_version() {
+    let more = [
+        ("snake", "1.0", "h0_0", vec!["python", "docs"]),
+        ("snake", "2.0", "h0_0", vec!["python", "docs >=23"]),
+    ];
+    let project = project_with_wheels(&more, &[]).await;
+    for (place, environment) in [("", "default"), ("envs.x.", "x")] {
+        for version in ["*", ">=1.0"] {
+            let run = project.solve(&format!("[{place}dependencies]\nsnake = '{version}'"));
+            assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+            assert_eq!(names_of(&run.doc, "moved"), ["book", "docs"]);
+            assert_eq!(run.doc["older"], json!([]));
+            let docs = entry(&run.doc, "moved", "docs");
+            assert_eq!(docs["environment"], environment);
+            assert_eq!([&docs["from"], &docs["to"]], ["22.4", "23.2"]);
+        }
+    }
+    let run = project.solve("[dependencies]\nsnake = '<2'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(run.doc["moved"], json!([]));
+}
+
+/// The wheel is not why the request is older than the newest version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_another_package_holds_the_request_down() {
+    let more = [
+        ("snake", "1.0", "h0_0", vec!["python", "docs"]),
+        ("snake", "2.0", "h0_0", vec!["python", "docs", "absent"]),
+    ];
+    let project = project_with_wheels(&more, &[]).await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(run.doc["moved"], json!([]));
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!([&conda["snake"], &pypi["docs"]], ["1.0", "22.4"]);
+    let snake = entry(&run.doc, "older", "snake");
+    assert_eq!([&snake["version"], &snake["newest"]], ["1.0", "2.0"]);
+    assert!(snake["because"].is_null());
+}
+
+/// The trial of the request knows no wheel, and its version is also the one of the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_trial_of_a_newer_version_has_no_wheel() {
+    let more = [
+        ("python", "3.12.17", "h0_0", vec![]),
+        ("snake", "1.0", "h0_0", vec!["python", "docs"]),
+        (
+            "snake",
+            "2.0",
+            "h0_0",
+            vec!["python >=3.12.17,<3.13", "docs"],
+        ),
+    ];
+    let project = project_with_wheels(&more, &[]).await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let request = &entry(&run.doc, "older", "snake")["request"];
+    assert_eq!(*request, requirement("snake", ">=2.0", "project"));
+    let run = project.solve("[dependencies]\nsnake = '>=2.0'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!([&conda["snake"], &pypi["docs"]], ["2.0", "22.4"]);
+}
+
+/// A program does not find a wheel, and a build of conda names its libraries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_package_needs_the_conda_package_itself() {
+    for (depends, needs) in [
+        (vec!["docs"], "no Python"),
+        (vec!["python", "docs * h0_*"], "a build"),
+    ] {
+        let snake = ("snake", "1.0", "h0_0", depends);
+        let other = ("other", "1.0", "h0_0", vec!["python", "docs"]);
+        let project = project_with_wheels(&[snake, other], &[]).await;
+        let run = project.solve("[dependencies]\nsnake = '*'\nother = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let [conda, pypi] = locked_in_default(&project);
+        assert_eq!(conda["docs"], "23.2", "{needs}");
+        assert!(!pypi.contains_key("docs"), "{needs}");
+        // `other` alone can use the wheel.
+        let docs = entry(&run.doc, "moved", "docs");
+        let snake = json!([requirement("snake", "*", "project")]);
+        assert_eq!(docs["needed_by"], snake, "{needs}");
+    }
+}
+
+/// `dask` and `dask-core` give one Python package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_another_conda_package_gives_the_wheel_of_the_base() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("dask-core", "2026.3.0", "h0_0", vec!["python"]),
+            ("dask", "2026.3.0", "h0_0", vec!["python", "dask-core"]),
+            (
+                "snake",
+                "1.0",
+                "h0_0",
+                vec!["python", "dask", "dask-core * h0_*"],
+            ),
+        ],
+        &[("dask", "2026.3.0", &[])],
+        &[("python", "3.12.16", "h0_0")],
+        &[("dask", "2026.3.0")],
+        noarch(&["dask", "dask-core"]),
+    )
+    .await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(names(&conda), ["dask", "dask-core", "python", "snake"]);
+    assert!(pypi.is_empty(), "{pypi:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_gives_more_than_the_wheel() {
+    for more in [&[][..], &["pkg:pypi/extra"]] {
+        let project = LocalProject::new(
+            &[
+                ("python", "3.12.16", "h0_0", vec![]),
+                ("docs", "22.4", "h0_0", vec!["python"]),
+                ("snake", "1.0", "h0_0", vec!["python", "docs"]),
+            ],
+            &[("docs", "22.4", &[])],
+            &[("python", "3.12.16", "h0_0")],
+            &[("docs", "22.4")],
+            |repodata| {
+                noarch(&["docs"])(repodata);
+                let names = [&["pkg:pypi/docs"][..], more].concat();
+                repodata["packages.conda"]["docs-22.4-h0_0.conda"]["purls"] = json!(names);
+            },
+        )
+        .await;
+        let run = project.solve("[dependencies]\nsnake = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let [conda, pypi] = locked_in_default(&project);
+        assert_eq!(conda.contains_key("docs"), !more.is_empty());
+        assert_eq!(pypi.contains_key("docs"), more.is_empty());
+    }
+}
+
+/// A later removal finds the wheel of a conda package only through the list of the names, and the list does
+/// not know this package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_list_of_names_does_not_know_the_conda_package() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("docs-of-conda", "22.4", "h0_0", vec!["python"]),
+            ("snake", "1.0", "h0_0", vec!["python", "docs-of-conda"]),
+        ],
+        &[("docs", "22.4", &[])],
+        &[("python", "3.12.16", "h0_0")],
+        &[("docs", "22.4")],
+        |repodata| {
+            noarch(&["docs-of-conda"])(repodata);
+            repodata["packages.conda"]["docs-of-conda-22.4-h0_0.conda"]["purls"] =
+                json!(["pkg:pypi/docs"]);
+        },
+    )
+    .await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(names(&conda), ["docs-of-conda", "python", "snake"]);
+    assert!(pypi.is_empty(), "{pypi:?}");
+}
+
+/// The conda package `book` needs a build of `docs`, and it leaves for its wheel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_that_leaves_needs_nothing() {
+    let book = ("book", "9.2", "h0_0", vec!["python", "docs * h0_*"]);
+    let snake = ("snake", "1.0", "h0_0", vec!["python", "docs", "book"]);
+    let project = project_with_wheels(&[book, snake], &[]).await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(names(&conda), ["python", "snake"]);
+    assert_eq!([&pypi["docs"], &pypi["book"]], ["22.4", "9.1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_one_wheel_stays_and_another_one_leaves() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("tools", "84.2", "h0_0", vec!["python"]),
+            ("book", "9.2", "h0_0", vec!["python"]),
+            ("snake", "1.0", "h0_0", vec!["python", "tools", "book"]),
+            ("snake", "2.0", "h0_0", vec!["python", "tools >=84", "book"]),
+        ],
+        &[("tools", "81.0", &[]), ("book", "9.1", &[])],
+        &[("python", "3.12.16", "h0_0")],
+        &[("tools", "81.0"), ("book", "9.1")],
+        noarch(&["tools", "book"]),
+    )
+    .await;
+    for requests in ["snake = '*'", "snake = '<2'\ntools = '*'"] {
+        let run = project.solve(&format!("[dependencies]\n{requests}"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let [conda, pypi] = locked_in_default(&project);
+        assert_eq!(names(&conda), ["python", "snake", "tools"], "{requests}");
+        assert_eq!(names(&pypi), ["book"], "{requests}");
+    }
+}
+
+/// A PyPI request moves the wheel only in the limits of `snake`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_pypi_request_obeys_the_users_of_a_wheel() {
+    let index: [WheelRow; 3] = [
+        ("docs", "22.6", &[]),
+        ("docs", "22.8", &[]),
+        ("tool", "1.0", &["docs!=22.4"]),
+    ];
+    let more = [
+        ("snake", "1.0", "h0_0", vec!["python", "docs >=20,<22.7"]),
+        ("docs", "22.6", "h0_0", vec!["python"]),
+    ];
+    let project = project_with_wheels(&more, &index).await;
+    let run = project.solve("[dependencies]\nsnake = '*'\n[pypi-dependencies]\ntool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(names(&conda), ["python", "snake"]);
+    assert_eq!([&pypi["docs"], &pypi["book"]], ["22.6", "9.1"]);
+    assert_eq!(run.doc["dropped"], json!([]));
+    assert_eq!(names_of(&run.doc, "moved"), ["docs"]);
+}
+
+/// Only conda has the version that the two requests need. Without the wheel the project solves, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_only_the_conda_package_solves_with_a_pypi_request() {
+    let snake = ("snake", "1.0", "h0_0", vec!["python", "docs"]);
+    let newest = ("docs", "24.0", "h0_0", vec!["python"]);
+    let index: [WheelRow; 1] = [("tool", "1.0", &["docs>=24"])];
+    let project = project_with_wheels(&[snake, newest], &index).await;
+    let run = project.solve("[dependencies]\nsnake = '*'\n[pypi-dependencies]\ntool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(conda["docs"], "24.0");
+    assert_eq!(pypi["tool"], "1.0");
+}
+
+/// A wheel is for the Python of the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_request_moves_python_and_a_wheel_has_a_conda_user() {
+    let snake = ("snake", "1.0", "h0_0", vec!["python", "docs"]);
+    let project = project_with_wheels(&[snake], &[]).await;
+    let run = project.solve("[dependencies]\nsnake = '*'\npython = '3.13.*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(conda["docs"], "23.2");
+    assert_eq!(names(&pypi), ["book"]);
+}
+
+/// As `pyramid`, whose newest version knows that it cannot use the wheel `setuptools`, and whose older one
+/// permits it and does not load. The wheel `book` stays, because each wheel is judged alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_wheel_is_too_new_for_a_package() {
+    for limit in [
+        "tools <82",
+        "tools !=84.2",
+        "tools <84.2",
+        "tools <=83|>=90",
+    ] {
+        let project = LocalProject::new(
+            &[
+                ("python", "3.12.16", "h0_0", vec![]),
+                ("tools", "84.2", "h0_0", vec!["python"]),
+                ("tools", "81.0", "h0_0", vec!["python"]),
+                ("book", "9.2", "h0_0", vec!["python"]),
+                ("web", "2.1", "h0_0", vec!["python", limit]),
+                ("web", "2.0", "h0_0", vec!["python", "tools"]),
+                ("snake", "1.0", "h0_0", vec!["python", "web", "book"]),
+            ],
+            &[("tools", "84.2", &[]), ("book", "9.1", &[])],
+            &[("python", "3.12.16", "h0_0")],
+            &[("tools", "84.2"), ("book", "9.1")],
+            noarch(&["tools", "book"]),
+        )
+        .await;
+        let run = project.solve("[dependencies]\nsnake = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let [conda, pypi] = locked_in_default(&project);
+        assert_eq!([&conda["web"], &conda["tools"]], ["2.1", "81.0"], "{limit}");
+        assert_eq!(names(&pypi), ["book"], "{limit}");
+        assert_eq!(pypi["book"], "9.1");
+        assert_eq!(names_of(&run.doc, "moved"), ["tools"], "{limit}");
+        assert_eq!(run.doc["older"], json!([]), "{limit}");
+    }
+}
+
+/// As `boto3`, whose newest version needs a newer `botocore` than the wheel of the base. Nobody requested
+/// it, thus the base stays, and the result names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_wheel_is_too_old_for_a_package_without_a_request() {
+    let more = [
+        ("boto", "2.0", "h0_0", vec!["python", "docs >=23"]),
+        ("boto", "1.0", "h0_0", vec!["python", "docs"]),
+        ("snake", "1.0", "h0_0", vec!["python", "boto"]),
+    ];
+    let project = project_with_wheels(&more, &[]).await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(run.doc["moved"], json!([]));
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!([&conda["boto"], &pypi["docs"]], ["1.0", "22.4"]);
+    let because = json!({ "name": "docs", "version": "22.4" });
+    let boto = json!([{
+        "name": "boto",
+        "version": "1.0",
+        "newest": "2.0",
+        "ecosystem": "conda",
+        "environment": "default",
+        "platform": "linux-64",
+        "request": null,
+        "searched": false,
+        "hint": null,
+        "because": [because],
+    }]);
+    assert_eq!(run.doc["older"], boto);
+
+    // A request for the package comes before the wheel.
+    let run = project.solve("[dependencies]\nboto = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, _] = locked_in_default(&project);
+    assert_eq!([&conda["boto"], &conda["docs"]], ["2.0", "23.2"]);
+}
+
+/// As `rdchiral_cpp`, which is linked to `librdkit` and names only `rdkit`, and `louvain`, which also names
+/// the library `igraph`. The wheel has its own copy of the library, in its own version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_compiled_package_needs_the_library_of_a_conda_package() {
+    for (of_docs, of_snake, stays) in [
+        ("linux-64", "linux-64", false),
+        ("linux-64", "noarch", true),
+        ("noarch", "linux-64", true),
+    ] {
+        let project = LocalProject::new(
+            &[
+                ("python", "3.12.16", "h0_0", vec![]),
+                ("docs", "22.4", "h0_0", vec!["python", "helper"]),
+                ("helper", "1.0", "h0_0", vec![]),
+                ("snake", "1.0", "h0_0", vec!["python", "docs", "helper"]),
+            ],
+            &[("docs", "22.4", &[])],
+            &[("python", "3.12.16", "h0_0")],
+            &[("docs", "22.4")],
+            |repodata| {
+                repodata["packages.conda"]["docs-22.4-h0_0.conda"]["subdir"] = json!(of_docs);
+                repodata["packages.conda"]["snake-1.0-h0_0.conda"]["subdir"] = json!(of_snake);
+            },
+        )
+        .await;
+        let run = project.solve("[dependencies]\nsnake = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let [conda, pypi] = locked_in_default(&project);
+        let found = [conda, pypi].map(|of| of.contains_key("docs"));
+        assert_eq!(found, [!stays, stays], "{of_docs} {of_snake}");
+    }
+}
+
+/// As `pandas`, which is compiled and limits the version of `pyarrow` with `constrains`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_compiled_package_only_limits_a_conda_package() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("docs", "23.2", "h0_0", vec!["python"]),
+            ("frames", "1.0", "h0_0", vec!["python"]),
+            ("snake", "1.0", "h0_0", vec!["python", "docs", "frames"]),
+        ],
+        &[("docs", "22.4", &[])],
+        &[("python", "3.12.16", "h0_0")],
+        &[("docs", "22.4")],
+        |repodata| {
+            noarch(&["snake"])(repodata);
+            repodata["packages.conda"]["frames-1.0-h0_0.conda"]["constrains"] =
+                json!(["docs >=20"]);
+        },
+    )
+    .await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!(names(&conda), ["frames", "python", "snake"]);
+    assert_eq!(pypi["docs"], "22.4");
+}
+
+/// The conda package `web` comes back for its library, and it excludes the wheel `tools`. Its old release
+/// permits the wheel only because nobody knew it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_conda_package_that_comes_back_excludes_another_wheel() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("helper", "1.0", "h0_0", vec![]),
+            ("tools", "84.2", "h0_0", vec!["python"]),
+            ("tools", "81.0", "h0_0", vec!["python"]),
+            ("book", "9.2", "h0_0", vec!["python"]),
+            ("web", "2.1", "h0_0", vec!["python", "helper", "tools <82"]),
+            ("web", "2.0", "h0_0", vec!["python", "helper", "tools"]),
+            (
+                "snake",
+                "1.0",
+                "h0_0",
+                vec!["python", "web", "tools", "book"],
+            ),
+        ],
+        &[
+            ("web", "2.1", &[]),
+            ("tools", "84.2", &[]),
+            ("book", "9.1", &[]),
+        ],
+        &[("python", "3.12.16", "h0_0")],
+        &[("web", "2.1"), ("tools", "84.2"), ("book", "9.1")],
+        noarch(&["tools", "book"]),
+    )
+    .await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!([&conda["web"], &conda["tools"]], ["2.1", "81.0"]);
+    assert_eq!(names(&pypi), ["book"]);
+}
+
+/// The conda package `web` is newer than the wheel of the base, and the wheel `tools` would put it below.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_wheel_puts_no_package_of_the_base_below_its_version() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("tools", "84.2", "h0_0", vec!["python"]),
+            ("web", "2.2", "h0_0", vec!["python", "tools >=84"]),
+            ("web", "1.0", "h0_0", vec!["python", "tools"]),
+            ("snake", "1.0", "h0_0", vec!["python", "web * h0_*"]),
+        ],
+        &[("web", "2.1", &[]), ("tools", "81.0", &[])],
+        &[("python", "3.12.16", "h0_0")],
+        &[("web", "2.1"), ("tools", "81.0")],
+        noarch(&["tools"]),
+    )
+    .await;
+    let run = project.solve("[dependencies]\nsnake = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, _] = locked_in_default(&project);
+    assert_eq!([&conda["web"], &conda["tools"]], ["2.2", "84.2"]);
+}
+
+/// The kept wheel would give the PyPI request a lower version than the solution without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_kept_wheel_costs_a_pypi_request_its_version() {
+    let snake = ("snake", "1.0", "h0_0", vec!["python", "docs"]);
+    let index: [WheelRow; 2] = [("tool", "2.0", &["docs>=23"]), ("tool", "1.0", &[])];
+    let project = project_with_wheels(&[snake], &index).await;
+    let run = project.solve("[dependencies]\nsnake = '*'\n[pypi-dependencies]\ntool = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    assert_eq!([&conda["docs"], &pypi["tool"]], ["23.2", "2.0"]);
+}
+
+/// The base has the wheel, thus the request keeps it, with a conda package beside it and without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_pypi_request_names_the_wheel_that_a_conda_package_uses() {
+    let snake = ("snake", "1.0", "h0_0", vec!["python", "docs"]);
+    let project = project_with_wheels(&[snake], &[]).await;
+    for dependencies in ["", "[dependencies]\nsnake = '*'\n"] {
+        let run = project.solve(&format!("{dependencies}[pypi-dependencies]\ndocs = '*'"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        assert_eq!(run.doc["moved"], json!([]), "{dependencies}");
+        let [conda, pypi] = locked_in_default(&project);
+        assert!(!conda.contains_key("docs"), "{dependencies}");
+        assert_eq!([&pypi["docs"], &pypi["book"]], ["22.4", "9.1"]);
+        assert_eq!(names_of(&run.doc, "older"), ["docs"], "{dependencies}");
+        let docs = entry(&run.doc, "older", "docs");
+        assert_eq!([&docs["version"], &docs["newest"]], ["22.4", "23.2"]);
+        assert!(docs["because"].is_null(), "{docs}");
+    }
+    // The request moves the wheel, and `snake` uses the new one.
+    let run = project.solve("[dependencies]\nsnake = '*'\n[pypi-dependencies]\ndocs = '>=23'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let [conda, pypi] = locked_in_default(&project);
+    let docs = [conda, pypi].map(|of| of.get("docs").cloned());
+    assert_eq!(docs, [None, Some("23.2".to_string())]);
+}
+
+/// The index does not give the package list of `docs`. Only the solution with the wheel needs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_second_solve_has_an_error() {
+    for is_down in [false, true] {
+        let project = LocalProject::with_index(
+            &[
+                ("python", "3.12.16", "h0_0", vec![]),
+                ("docs", "22.4", "h0_0", vec!["python"]),
+                ("snake", "1.0", "h0_0", vec!["python", "docs"]),
+            ],
+            &[("array", "1.0", &[]), ("docs", "22.4", &[])],
+            &[("python", "3.12.16", "h0_0")],
+            &[("array", "1.0"), ("docs", "22.4")],
+            noarch(&["docs"]),
+            |routes| {
+                let of_docs = routes.iter_mut().filter(|(path, _)| path.contains("docs"));
+                for (_, route) in of_docs.filter(|_| is_down) {
+                    route.0 = 403;
+                }
+            },
+        )
+        .await;
+        let run = project.solve("[dependencies]\nsnake = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let [conda, _] = locked_in_default(&project);
+        assert_eq!(conda.contains_key("docs"), is_down);
+    }
+}
+
+fn names(packages: &BTreeMap<String, String>) -> Vec<&str> {
+    packages.keys().map(String::as_str).collect()
+}
+
 /// A base with R, the wheels `cvxpy-base`, `msgpack`, and `torch`, and the build `base_build` of
 /// `libopenblas`. The channel has the real requirements of `pytorch` of conda-forge.
 async fn openblas_project(base_build: &str) -> LocalProject {
@@ -5868,6 +6502,7 @@ async fn openblas_project(base_build: &str) -> LocalProject {
             ("torch", "2.15.0"),
         ],
         |repodata| {
+            noarch(&["librosa"])(repodata);
             repodata["packages.conda"]["libtorch-2.15.0-h0_0.conda"]["constrains"] =
                 json!(["libopenblas * openmp_*", "pytorch 2.15.0"]);
         },
@@ -5878,18 +6513,20 @@ async fn openblas_project(base_build: &str) -> LocalProject {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_a_conda_package_with_another_python_name_replaces_the_wheel() {
     let project = openblas_project("pthreads_h0_2").await;
-    let run = project.solve("[dependencies]\nlibrosa = '*'");
-    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
-    let conda = conda_versions_in_lock(&project.lock(), "default");
-    assert_eq!(conda["msgpack-python"], "1.2.4");
-    let wheels = pypi_versions_in_lock(&project.lock(), "default");
-    assert_eq!(wheels.keys().collect::<Vec<_>>(), ["cvxpy-base", "torch"]);
-
     // The row of the conda package `cvxpy-base` has only `cvxpy`, and PyPI has the two names.
-    let run = project.solve("[dependencies]\ncvxpy = '*'");
-    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
-    let wheels = pypi_versions_in_lock(&project.lock(), "default");
-    assert_eq!(wheels.keys().collect::<Vec<_>>(), ["msgpack", "torch"]);
+    for (requests, python_packages) in [
+        ("librosa = '*'", &["cvxpy-base", "msgpack", "torch"][..]),
+        (
+            "librosa = '*'\nmsgpack-python = '*'",
+            &["cvxpy-base", "torch"],
+        ),
+        ("cvxpy = '*'", &["msgpack", "torch"]),
+    ] {
+        let run = project.solve(&format!("[dependencies]\n{requests}"));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let wheels = pypi_versions_in_lock(&project.lock(), "default");
+        assert_eq!(names(&wheels), python_packages, "{requests}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6408,7 +7045,7 @@ async fn replaced_project() -> LocalProject {
             vec!["python", "msgpack-python"],
         ),
         ("tables", "2.0", "h0_0", vec!["python"]),
-        ("tables", "1.0", "h0_0", vec!["python", "codecs >=2"]),
+        ("tables", "1.0", "h0_0", vec!["python", "codecs >=3"]),
         ("codecs", "3.0", "h0_0", vec!["python"]),
         ("old-array", "1.0", "h0_0", vec!["tables <2"]),
         ("rdkit", "2026.09.3", "h0_0", vec!["python"]),
@@ -6542,9 +7179,9 @@ async fn scenario_a_conda_package_replaces_a_wheel_with_an_older_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_each_request_that_brings_the_conda_package_is_named() {
     let project = replaced_project().await;
-    // No requirement excludes 1.2.4 of the base, thus the two requests bring the newer version.
+    // `librosa` alone uses the wheel of the base, thus it is not a cause.
     let run = project.solve(
-        "[dependencies]\nlibrosa = '*'\nmsgpack-python = '*'\nreader = '*'\n[envs.other.dependencies]\nlibrosa = '*'",
+        "[dependencies]\nlibrosa = '*'\nmsgpack-python = '*'\nreader = '*'\n[envs.other.dependencies]\nmsgpack-python = '>=1'",
     );
     assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
     assert_eq!(names_of(&run.doc, "moved"), ["msgpack", "msgpack"]);
@@ -6552,15 +7189,12 @@ async fn scenario_each_request_that_brings_the_conda_package_is_named() {
     assert_eq!(moved[0]["to_package"], "msgpack-python");
     assert_eq!(
         moved[0]["needed_by"],
-        json!([
-            requirement("librosa", "*", "project"),
-            requirement("msgpack-python", "*", "project")
-        ])
+        json!([requirement("msgpack-python", "*", "project")])
     );
     assert_eq!(moved[1]["environment"], "other");
     assert_eq!(
         moved[1]["needed_by"],
-        json!([requirement("librosa", "*", "project")])
+        json!([requirement("msgpack-python", ">=1", "project")])
     );
     assert!(moved[0]["warning"].is_null(), "{moved}");
     assert!(!run.stderr.contains("warning"), "{}", run.stderr);
@@ -6579,7 +7213,7 @@ async fn scenario_a_package_of_the_base_that_moved_brings_the_conda_package() {
     );
     assert_eq!(
         codecs["reason"],
-        "conda gives `codecs` 3.0 in place of the package of the base\n`tables` moved from 2.0 to 1.0\n`tables` 1.0 requires `codecs >=2`"
+        "conda gives `codecs` 3.0 in place of the package of the base\n`tables` moved from 2.0 to 1.0\n`tables` 1.0 requires `codecs >=3`"
     );
 }
 
@@ -6587,7 +7221,7 @@ async fn scenario_a_package_of_the_base_that_moved_brings_the_conda_package() {
 async fn scenario_a_replacement_with_the_same_version_is_no_move() {
     let project = replaced_project().await;
     // The second Python package of `rpy2` has a version that the channel does not tell.
-    let run = project.solve("[dependencies]\nrdkit = '*'\nrpy2 = '*'\nreader = '*'");
+    let run = project.solve("[dependencies]\nrdkit = '*'\nrpy2 = '*'\nfsspec = '*'");
     assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
     let wheels = pypi_versions_in_lock(&project.lock(), "default");
     for name in ["rdkit", "rpy2", "rpy2-rinterface", "fsspec"] {
@@ -6709,7 +7343,10 @@ async fn held_down_project() -> LocalProject {
     ];
     LocalProject::new(
         &channel,
-        &wheels.map(|(name, version)| (name, version, &[][..])),
+        &wheels.map(|(name, version)| {
+            let requires: &[&str] = if name == "store" { &["numpy>=2"] } else { &[] };
+            (name, version, requires)
+        }),
         &[
             ("python", "3.12.16", "h0_0"),
             ("numpy", "2.0", "h0_0"),
@@ -6862,6 +7499,7 @@ fn older_of(name: &str, version: &str, newest: &str) -> Value {
         "request": null,
         "searched": true,
         "hint": null,
+        "because": null,
     })
 }
 

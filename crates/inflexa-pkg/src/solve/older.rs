@@ -93,7 +93,8 @@ impl ProjectSolver<'_> {
         let mut found: BTreeMap<RequestPlace, Newer> = BTreeMap::new();
         for of in older.iter() {
             let place = of.place();
-            if found.len() < limit
+            if of.because.is_none()
+                && found.len() < limit
                 && !drops.contains(of.environment.as_str())
                 && !found.contains_key(&place)
             {
@@ -102,7 +103,7 @@ impl ProjectSolver<'_> {
                 found.insert(place, newer);
             }
         }
-        for of in older {
+        for of in older.iter_mut().filter(|of| of.because.is_none()) {
             match found.get(&of.place()) {
                 Some(Newer::Request(request)) => {
                     of.searched = true;

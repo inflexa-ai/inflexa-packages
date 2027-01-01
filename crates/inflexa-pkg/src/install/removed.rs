@@ -20,7 +20,7 @@ use crate::lockfile::pypi_sha256;
 use crate::output::variant_name;
 use crate::project::{ProjectManifest, Section};
 use crate::solve::{
-    InstalledEnv, build_target_environment, nullable, pypi_names, python_providers,
+    InstalledEnv, build_target_environment, conda_names, nullable, pypi_names, python_providers,
 };
 
 /// A package of one environment in one generation.
@@ -183,6 +183,9 @@ type Node = (usize, Option<ExtraName>);
 pub(super) struct Packages {
     pub(super) all: Vec<Package>,
     by_key: HashMap<Key, usize>,
+    /// The wheels by the names of the conda packages that they can serve for. A wheel is not the package of
+    /// such a name, thus only the requirements of a conda package use them.
+    wheels: HashMap<Key, usize>,
     requests: Vec<Need>,
     /// What needs a node directly.
     users: HashMap<Node, Vec<Node>>,
@@ -250,12 +253,21 @@ impl Packages {
                 .entry((Section::Pypi, name.to_string()))
                 .or_insert(index);
         }
+        let mut wheels = HashMap::new();
+        for (index, package) in all.iter().enumerate() {
+            if package.locked.section == Section::Pypi {
+                for name in conda_names(&package.locked.name) {
+                    wheels.insert((section, name), index);
+                }
+            }
+        }
         let (conda, pypi) = project.requests_of(&environment.environment);
         let conda = conda.iter().filter_map(|spec| spec.name.as_exact());
         let conda = conda.map(|name| Need::new(conda_key(section, name)));
         let mut packages = Self {
             all,
             by_key,
+            wheels,
             requests: conda.chain(pypi.iter().map(Need::of_pypi)).collect(),
             users: HashMap::new(),
         };
@@ -265,7 +277,8 @@ impl Packages {
 
     /// The nodes that `need` names.
     fn nodes(&self, need: &Need) -> impl Iterator<Item = Node> {
-        let index = self.by_key.get(&need.key).copied();
+        let index = self.by_key.get(&need.key);
+        let index = index.or_else(|| self.wheels.get(&need.key)).copied();
         let extras = need.extras.iter().cloned().map(Some);
         let nodes = std::iter::once(None).chain(extras);
         nodes.filter_map(move |extra| Some((index?, extra)))

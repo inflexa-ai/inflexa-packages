@@ -71,6 +71,7 @@ use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Older, PackageVersion,
     Requirement as SolveRequirement, SolveConflict,
 };
+use crate::solve::wheels::UsedWheel;
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 static INIT_UV_PREVIEW: Once = Once::new();
@@ -105,6 +106,8 @@ pub struct PypiSolveInput<'a> {
     pub for_conda: &'a BTreeSet<RequestPlace>,
     /// As in `SolveRequest`. The index gives no list for another request.
     pub reports_older_of: Option<&'a BTreeSet<RequestPlace>>,
+    /// The environment keeps each of them, in a version that the packages of conda permit.
+    pub(super) used_wheels: &'a [UsedWheel],
 }
 
 pub struct PypiSolveOutput {
@@ -150,7 +153,8 @@ pub(crate) fn conda_changes_require_pypi_resolve(
 
 pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     let explains = input.conda_changes.is_some();
-    if input.base_packages.is_empty() && input.requested.is_empty() {
+    let has_no_wheel = input.base_packages.is_empty() && input.used_wheels.is_empty();
+    if has_no_wheel && input.requested.is_empty() {
         return Ok(PypiSolveOutput {
             packages: Vec::new(),
             replaced: Vec::new(),
@@ -255,10 +259,24 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         downloads_semaphore: Arc::new(Semaphore::new(16)),
     };
 
+    let used_wheels = input.used_wheels.iter().flat_map(|wheel| {
+        let by_name = std::iter::once(VersionSpecifiers::empty());
+        by_name.chain(wheel.permitted.iter().cloned()).map(|limit| {
+            Requirement::from(uv_pep508::Requirement::<VerbatimParsedUrl> {
+                name: wheel.name.clone(),
+                extras: Box::new([]),
+                version_or_url: Some(uv_pep508::VersionOrUrl::VersionSpecifier(limit)),
+                marker: uv_pep508::MarkerTree::TRUE,
+                origin: None,
+            })
+        })
+    });
+    let used_wheels: Vec<Requirement> = used_wheels.collect();
     let root = PypiRoot {
         runner: &runner,
         requested: &requested_uv,
         base_versions: &base_versions,
+        used_wheels: &used_wheels,
         environment: input.environment,
         subdir: input.subdir,
     };
@@ -552,6 +570,7 @@ struct PypiRoot<'a> {
     runner: &'a PypiSolveRunner<'a>,
     requested: &'a [uv_pep508::Requirement<VerbatimParsedUrl>],
     base_versions: &'a BTreeMap<PackageName, Version>,
+    used_wheels: &'a [Requirement],
     environment: &'a str,
     subdir: Subdir,
 }
@@ -581,6 +600,7 @@ impl PypiRoot<'_> {
             }
         }
         project.extend(base);
+        project.extend(self.used_wheels.iter().cloned());
         project
     }
 }
@@ -692,7 +712,7 @@ static PYPI_NAMES: LazyLock<HashMap<&str, Vec<PackageName>>> = LazyLock::new(|| 
 });
 
 /// The PyPI packages in the metadata of a conda package: of its record, else of the list.
-fn metadata_names(record: &RepoDataRecord) -> Vec<PackageName> {
+pub(super) fn metadata_names(record: &RepoDataRecord) -> Vec<PackageName> {
     match &record.package_record.purls {
         Some(purls) => purls
             .iter()
@@ -1277,6 +1297,7 @@ async fn older_in(
                     request: None,
                     searched: false,
                     hint: None,
+                    because: None,
                 }))
             }
         })
@@ -2055,6 +2076,7 @@ mod tests {
             may_drop: true,
             for_conda: &BTreeSet::new(),
             reports_older_of: None,
+            used_wheels: &[],
         })
         .await;
         server.abort();

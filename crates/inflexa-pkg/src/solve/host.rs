@@ -11,7 +11,7 @@ use rattler_repodata_gateway::{ChannelRelationsMode, Gateway, RepoData, Source};
 use rattler_solve::SolveError;
 use url::Url;
 
-use super::conda::{build_gateway, build_sources, map_gateway_error, pinned, run_resolvo};
+use super::conda::{Wanted, build_gateway, build_sources, map_gateway_error, pinned, run_resolvo};
 use super::resolve_target_platforms;
 use crate::config::{DefaultChannels, is_forbidden_tools_r_package};
 use crate::error::{PkgError, Result};
@@ -277,8 +277,11 @@ impl<'a> HostSolver<'a> {
             &locked,
             &more,
             &self.virtual_packages,
-            host,
-            constraints.collect(),
+            Wanted {
+                specs: host,
+                constraints: constraints.collect(),
+                timeout: None,
+            },
             |record| {
                 let package = &record.package_record;
                 !self.built.contains(&package.name)

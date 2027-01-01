@@ -4,6 +4,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rattler_conda_types::version_spec::{EqualityOperator, RangeOperator};
@@ -32,6 +33,7 @@ use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Older, PackageVersion, Requirement,
     RequirementSource, SolveConflict,
 };
+use crate::solve::wheels::WithWheels;
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
 
 const MAX_CONCURRENT_REQUESTS: usize = 16;
@@ -71,6 +73,9 @@ pub struct CondaSolveInput<'a> {
     /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the records and
     /// the outcome are the same.
     pub explains: bool,
+    /// For a second solve. The version of each wheel is a version of the base, after the conda packages of
+    /// the base. The solution has the wheels that it uses.
+    pub(super) with_wheels: Option<WithWheels<'a>>,
     /// Whether the solve can drop a base package. When it cannot, a request that needs a drop is a
     /// conflict.
     pub may_drop: bool,
@@ -92,6 +97,12 @@ pub struct CondaSolveOutput {
         )
     )]
     pub relaxed_queries: usize,
+}
+
+impl CondaSolveInput<'_> {
+    fn is_wheel(&self, name: &PackageName) -> bool {
+        self.with_wheels.is_some_and(|of| of.wheels.contains(name))
+    }
 }
 
 impl CondaSolveOutput {
@@ -148,9 +159,11 @@ pub async fn solve_conda(
     }
 
     let sources = sources_of(gateway, input).await?;
+    let wheels = input.with_wheels.iter().flat_map(|of| of.wheels.records());
     let base_versions: BTreeMap<PackageName, VersionWithSource> = input
         .base_records
         .iter()
+        .chain(wheels)
         .map(|record| {
             (
                 record.package_record.name.clone(),
@@ -158,7 +171,12 @@ pub async fn solve_conda(
             )
         })
         .collect();
-    let base_sorted: Vec<PackageName> = base_versions.keys().cloned().collect();
+    // A package of conda stays before a wheel does.
+    let (wheels, mut base_sorted): (Vec<PackageName>, Vec<PackageName>) = base_versions
+        .keys()
+        .cloned()
+        .partition(|name| input.is_wheel(name));
+    base_sorted.extend(wheels);
     let unused_sorted = unused_of(input);
     let unused_names: BTreeSet<&PackageName> = unused_sorted.iter().collect();
 
@@ -176,6 +194,10 @@ pub async fn solve_conda(
     };
     root.candidates = root.query(input.requested).await?;
     let facts = Facts::new(&root, input.requested.len());
+    let facts = match input.with_wheels {
+        Some(of) => facts.with_limit(of.max_solves),
+        None => facts,
+    };
     let project = facts.with_project(&[]);
     let settle_base =
         async |base: &[PackageName], unused: &[PackageName], held: Option<&PackageName>| {
@@ -444,6 +466,7 @@ async fn find_holders(
     let of_requests = CondaSolveInput {
         base_records: &[],
         requested: &requested,
+        with_wheels: None,
         ..*input
     };
     let base_versions = BTreeMap::new();
@@ -867,6 +890,7 @@ impl<'a> CondaRoot<'a> {
             request: None,
             searched: false,
             hint: None,
+            because: None,
         });
         let mut older: Vec<Older> = older.collect();
         older.sort_by(|a, b| a.name.cmp(&b.name));
@@ -903,8 +927,16 @@ impl<'a> CondaRoot<'a> {
         items: &[RootSpec],
         relaxed: Option<&Relaxed>,
     ) -> Result<std::result::Result<Vec<RepoDataRecord>, Vec<String>>> {
-        let specs: Vec<MatchSpec> = items
+        // No package must need a wheel, thus its version is a limit and not a requirement.
+        let (of_wheels, items): (Vec<&RootSpec>, Vec<&RootSpec>) = items
             .iter()
+            .partition(|item| base_name(item).is_some_and(|name| self.input.is_wheel(name)));
+        let limits = of_wheels.into_iter().filter_map(|item| match item {
+            RootSpec::Pinned(name) => Some(pinned(name, self.base_versions[name].version())),
+            RootSpec::Project(_) | RootSpec::Base(_) => None,
+        });
+        let specs: Vec<MatchSpec> = items
+            .into_iter()
             .map(|item| match item {
                 RootSpec::Project(index) if relaxed.is_some_and(|r| r.index == *index) => {
                     let mut spec = relaxed_spec(&self.input.requested[*index]);
@@ -926,13 +958,20 @@ impl<'a> CondaRoot<'a> {
         let virtual_packages = input.virtual_packages.iter().chain(input.r_of_default);
         #[cfg(test)]
         SOLVES.set(SOLVES.get() + 1);
+        let of_wheels = input.with_wheels.iter().flat_map(|of| of.wheels.records());
+        let of_wheels: Vec<&RepoDataRecord> = of_wheels.collect();
+        let until = input.with_wheels.map(|of| of.until);
+        let timeout = until.map(|until| until.saturating_duration_since(Instant::now()));
         match run_resolvo(
             &candidates.repodata,
-            &self.locked,
-            &candidates.additional,
+            &[&self.locked[..], &of_wheels].concat(),
+            &[&candidates.additional[..], &of_wheels].concat(),
             &virtual_packages.cloned().collect::<Vec<_>>(),
-            &specs,
-            Vec::new(),
+            Wanted {
+                specs: &specs,
+                constraints: limits.collect(),
+                timeout,
+            },
             |record| self.is_candidate(record),
         ) {
             Ok(records) => Ok(Ok(records)),
@@ -1025,6 +1064,10 @@ impl RootSolver<PackageName> for CondaRoot<'_> {
                 })
             })
             .collect()
+    }
+
+    fn explains_move(&self, name: &PackageName) -> bool {
+        !self.input.is_wheel(name)
     }
 
     fn relaxable(&self, index: usize) -> bool {
@@ -1271,14 +1314,20 @@ pub(super) fn pinned(name: &PackageName, version: &Version) -> MatchSpec {
     spec
 }
 
-/// `more` are candidates beside the ones of the channels. A package of `constraints` can be absent.
+pub(super) struct Wanted<'a> {
+    pub specs: &'a [MatchSpec],
+    /// A package of one of them can be absent.
+    pub constraints: Vec<MatchSpec>,
+    pub timeout: Option<Duration>,
+}
+
+/// `more` are candidates beside the ones of the channels.
 pub(super) fn run_resolvo(
     repodata: &[RepoData],
     locked_records: &[&RepoDataRecord],
     more: &[&RepoDataRecord],
     virtual_packages: &[GenericVirtualPackage],
-    specs: &[MatchSpec],
-    constraints: Vec<MatchSpec>,
+    wanted: Wanted<'_>,
     is_candidate: impl Fn(&RepoDataRecord) -> bool,
 ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
     let available = repodata
@@ -1290,9 +1339,9 @@ pub(super) fn run_resolvo(
         pinned_packages: Vec::new(),
         additional_packages: more.to_vec(),
         virtual_packages: virtual_packages.to_vec(),
-        specs: specs.to_vec(),
-        constraints,
-        timeout: None,
+        specs: wanted.specs.to_vec(),
+        constraints: wanted.constraints,
+        timeout: wanted.timeout,
         channel_priority: ChannelPriority::Strict,
         exclude_newer: None,
         strategy: rattler_solve::SolveStrategy::Highest,
@@ -1313,12 +1362,11 @@ pub(crate) fn map_gateway_error(err: GatewayError, target: &str) -> PkgError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use rattler_conda_types::ParseStrictness;
     use serde_json::json;
 
     use super::*;
+    use crate::solve::wheels::{Before, Wheels};
 
     const INDEPENDENT: [&str; 6] = [
         "indep-1", "indep-2", "indep-3", "indep-4", "indep-5", "indep-6",
@@ -1628,6 +1676,7 @@ mod tests {
                 released_records: &[],
                 requested: &requested,
                 explains,
+                with_wheels: None,
                 may_drop: true,
             },
         )
@@ -1716,6 +1765,7 @@ mod tests {
             released_records: &[],
             requested: &[demo],
             explains: true,
+            with_wheels: None,
             may_drop,
         };
         let without_r = CondaSolveInput {
@@ -1757,6 +1807,141 @@ mod tests {
             more_solves_of_a_tool_that_stops(needs, "", 2, false).await,
             1
         );
+    }
+
+    fn wheel_of_docs() -> Vec<rattler_lock::PypiPackageData> {
+        let file = "https://example.com/docs-1.0.0-py3-none-any.whl";
+        let lock = format!(
+            "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64:\n      - pypi: {file}\npackages:\n- pypi: {file}\n  name: docs\n  version: 1.0.0\n  sha256: {}\n",
+            "0".repeat(64)
+        );
+        let lock = rattler_lock::LockFile::from_str_with_base_directory(&lock, None).expect("lock");
+        let env = crate::lockfile::extract_env_records(&lock, "default", Subdir::Linux64);
+        env.expect("environment").1
+    }
+
+    fn set_noarch(records: &mut [RepoDataRecord], name: &str) {
+        for record in records {
+            let package = &mut record.package_record;
+            if package.name.as_normalized() == name {
+                package.subdir = Subdir::NoArch.to_string();
+            }
+        }
+    }
+
+    /// Each wheel that the solver must refuse costs more solves, and the limit counts them.
+    #[test]
+    fn a_wheel_that_a_request_excludes_is_not_in_the_second_solve() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let packages = [
+            ("python", "3.12.1", "h0_0", vec![]),
+            ("docs", "2.0.0", "h0_0", vec!["python"]),
+            ("demo", "1.0.0", "h0_0", vec!["python", "docs >=2"]),
+        ];
+        let channel = write_repodata(tmp.path(), &packages);
+        let path = tmp.path().join("linux-64/repodata.json");
+        let mut first = rattler_conda_types::RepoData::from_path(path)
+            .expect("repodata")
+            .into_repo_data_records(&channel);
+        set_noarch(&mut first, "docs");
+        let before = Before {
+            base_conda: &first,
+            base_pypi: &wheel_of_docs(),
+            installed: None,
+        };
+        for (request, is_empty) in [("demo", true), ("other", false)] {
+            let request = [MatchSpec::from_str(request, ParseStrictness::Lenient).expect("spec")];
+            let wheels = Wheels::new(before, &first, &request).expect("wheels");
+            assert_eq!(wheels.is_empty(), is_empty, "{request:?}");
+        }
+    }
+
+    /// `demo` needs `docs`, of which the base has a wheel, and a `core` that moves.
+    #[tokio::test]
+    async fn the_second_solve_ends_at_each_of_its_limits() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("channel");
+        let needs = vec!["python", "docs", "core >=2"];
+        let channel = write_repodata(
+            &dir,
+            &[
+                ("python", "3.12.1", "h0_0", vec![]),
+                ("core", "1.0.0", "h0_0", vec![]),
+                ("core", "2.0.0", "h0_0", vec![]),
+                ("docs", "2.0.0", "h0_0", vec!["python"]),
+                ("demo", "1.0.0", "h0_0", needs),
+            ],
+        );
+        let all = rattler_conda_types::RepoData::from_path(dir.join("linux-64/repodata.json"))
+            .expect("repodata")
+            .into_repo_data_records(&channel);
+        let with = |files: &[&str]| -> Vec<RepoDataRecord> {
+            let is_in = |of: &&RepoDataRecord| {
+                let package = &of.package_record;
+                files.contains(
+                    &format!("{} {}", package.name.as_normalized(), package.version).as_str(),
+                )
+            };
+            all.iter().filter(is_in).cloned().collect()
+        };
+        let base = with(&["python 3.12.1", "core 1.0.0"]);
+        let mut first = with(&["python 3.12.1", "core 2.0.0", "docs 2.0.0", "demo 1.0.0"]);
+        set_noarch(&mut first, "docs");
+        let demo = [MatchSpec::from_str("demo", ParseStrictness::Lenient).expect("spec")];
+        let before = Before {
+            base_conda: &base,
+            base_pypi: &wheel_of_docs(),
+            installed: None,
+        };
+        let wheels = Wheels::new(before, &first, &demo).expect("wheels");
+        let gateway = build_gateway(&tmp.path().join("cache")).expect("gateway");
+        let solve = async |max_solves: usize, until: Instant| {
+            let input = CondaSolveInput {
+                environment: "default",
+                subdir: Subdir::Linux64,
+                channels: std::slice::from_ref(&channel),
+                r2_channel: None,
+                private_channel: None,
+                kept: None,
+                are_replaceable: false,
+                virtual_packages: &[],
+                r_of_default: None,
+                refuses_r_packages: false,
+                not_lower: None,
+                base_records: &base,
+                previous_records: &[],
+                released_records: &[],
+                requested: &demo,
+                explains: true,
+                with_wheels: Some(WithWheels {
+                    wheels: &wheels,
+                    max_solves,
+                    until,
+                }),
+                may_drop: false,
+            };
+            SOLVES.set(0);
+            solve_conda(&gateway, &input).await.map(|out| out.records)
+        };
+        let later = Instant::now() + Duration::from_secs(600);
+        let mut records = solve(100, later).await.expect("solution");
+        let count = SOLVES.take();
+        assert!(count > 1, "{count}");
+        let used = wheels.used_in(&mut records).expect("wheels");
+        assert_eq!(used[0].name.as_ref(), "docs");
+        solve(count, later).await.expect("solution");
+        let [of_count, of_time] = [
+            limit_error(),
+            PkgError::Solve(SolveError::Cancelled.to_string()),
+        ];
+        for (max_solves, until, expected) in [
+            (count - 1, later, &of_count),
+            (0, later, &of_count),
+            (100, Instant::now(), &of_time),
+        ] {
+            let err = solve(max_solves, until).await.expect_err("a limit");
+            assert_eq!(err.to_string(), expected.to_string());
+        }
     }
 
     async fn conflict_of(
