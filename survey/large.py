@@ -39,6 +39,8 @@ CHECK = 5
 WARNING, CRITICAL = 2, 4
 # Seconds until a stop shows in the level, and how often the pressure can stop one package before it has no result.
 REST, MAX_STOPS = 30, 2
+# Waits for a new hour of GitHub for one package. One package can need more than the requests of an hour.
+MAX_LIMITS = 1
 # Requests to GitHub that one install can need.
 GITHUB_LEAST = 20
 PRESSED = "stopped by the pressure"
@@ -180,6 +182,11 @@ def github():
     return core["remaining"], core["reset"]
 
 
+def is_limited(answer):
+    cause = (answer or {}).get("cause")
+    return causes.GITHUB_LIMIT == (cause.get("key") if isinstance(cause, dict) else cause)
+
+
 class Workers:
     """How many empty projects run at the same time."""
 
@@ -253,9 +260,10 @@ class Run:
         if changed or newest:
             self.write(part="pressure", id=self.running.get(newest, (0, None))[1], level=level, workers=self.turns.count)
 
-    def package(self, slot, part, line, commands, what, turn):
-        """The answer of `measure`, and one more try when the pressure stopped it. None when the run ends."""
-        stops = 0
+    def package(self, slot, part, line, commands, what, turn, limits=MAX_LIMITS):
+        """The answer of `measure`, and one more try when the pressure stopped it. None when the run ends. After
+        `limits` waits for GitHub, the limit is the answer."""
+        stops = waits = 0
         while stops < MAX_STOPS:
             with turn():
                 while self.level >= CRITICAL and not self.ended.is_set():
@@ -271,7 +279,8 @@ class Run:
                     self.marked.discard(slot)
             if answer == PRESSED:
                 stops += 1
-            elif answer and causes.GITHUB_LIMIT in (answer.get("cause"), (answer.get("cause") if isinstance(answer.get("cause"), dict) else {}).get("key")):
+            elif is_limited(answer) and waits < limits:
+                waits += 1
                 self.write(part="github", id=line[0])
                 self.wait_for_github()
             else:
@@ -279,13 +288,12 @@ class Run:
         return self.ask(slot, "failed", json.dumps(line), part, f"the memory of the Mac was critical {MAX_STOPS} times", what=what)
 
     def wait_for_github(self):
-        while not self.ended.is_set():
-            try:
-                remaining, reset = github()
-            except OSError:
-                remaining, reset = 0, time.time() + 60
-            if remaining >= GITHUB_LEAST:
-                return
+        """Until the next hour of GitHub, one time."""
+        try:
+            remaining, reset = github()
+        except OSError:
+            remaining, reset = 0, time.time() + 3600
+        if remaining < GITHUB_LEAST:
             self.ended.wait(max(5, reset - time.time() + 5))
 
     def step(self, slot, *arguments):
@@ -365,14 +373,18 @@ class Run:
         for name in set(done["alone"]) & set(ready):
             ready[name].set()
         slots, self.turns, first, finished = [f"alone-{i}" for i in range(workers)], Workers(workers), swapouts_gb(), threading.Event()
+        later = []
 
-        def alone(line):
+        def alone(line, limits=0):
             with self.lock:
                 slot = slots.pop()
-            answer = self.package(slot, "alone", line, ("install", "uses"), f"{line[0]} alone", self.turns.turn)
+            answer = self.package(slot, "alone", line, ("install", "uses"), f"{line[0]} alone", self.turns.turn, limits)
             with self.lock:
                 slots.append(slot)
-            if answer:
+            if is_limited(answer) and not limits:
+                self.write(part="github", id=line[0])
+                later.append(line)
+            elif answer:
                 self.write(part="alone", **answer)
                 ready[line[0]].set()
 
@@ -385,12 +397,20 @@ class Run:
 
         self.level = 1
         threading.Thread(target=watch, daemon=True).start()
-        with ThreadPoolExecutor(workers) as pool:
-            waiting = [pool.submit(alone, line) for line in lines if not ready[line[0]].is_set()]
+
+        def all_alone():
+            with ThreadPoolExecutor(workers) as pool:
+                for one in [pool.submit(alone, line) for line in lines if not ready[line[0]].is_set()]:
+                    one.result()
+            # One after the other, thus each one has the requests of a complete hour.
+            for line in later:
+                alone(line, MAX_LIMITS)
+
+        with ThreadPoolExecutor(1) as beside:
+            waiting = beside.submit(all_alone)
             if not alone_only:
                 self.large(lines, done, ready, count)
-            for one in waiting:
-                one.result()
+            waiting.result()
         finished.set()
         self.write(part="batch", id=f"to {count}", workers=workers, workers_at_the_end=self.turns.count, swapped_out_gb=round(swapouts_gb() - first, 3))
 

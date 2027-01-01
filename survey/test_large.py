@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -301,6 +302,36 @@ class Pressure(unittest.TestCase):
                 run.turns = large.Workers(1)
                 self.assertIsNone(run.package("alone-0", part, ["a", "--github", "a/a", ""], ("step",), "a", run.turns.turn)["cause"])
             self.assertEqual(waited, [0])
+
+    def test_a_package_that_needs_more_than_the_limit_of_github_ends_and_the_others_do_not_wait(self):
+        import causes
+        for alone_only in (True, False):
+            order, waits = [], []
+
+            class False_(large.Run):
+                def step(self, slot, command, *arguments):
+                    if command in ("done", "checked"):
+                        return dict(alone=[], packages=[], checked=0), None
+                    if command == "check":
+                        return dict(next=None, broke=[], ran=0), None
+                    name = json.loads(arguments[0])[0]
+                    order.append((command, name))
+                    limited = name == "big" and command != "install"
+                    return dict(id=name, result="not measured" if limited else "works", outcome="x", seconds=1, cause=causes.GITHUB_LIMIT if limited else None), None
+
+                def wait_for_github(self):
+                    waits.append(len(order))
+            lines = [["big", "--github", "x/big", ""]] + [[f"p{i}", "--cran", f"p{i}", ""] for i in range(3)]
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(large, "stop_leftovers"):
+                run = False_(f"{folder}/status", folder, lambda: 40, pressure=lambda: 1)
+                thread = threading.Thread(target=run.main, args=(lines, 4, 1, alone_only), daemon=True)
+                thread.start()
+                thread.join(20)
+                self.assertFalse(thread.is_alive())
+            tries = [i for i, call in enumerate(order) if call == ("uses", "big")]
+            self.assertEqual(len(tries), 2 + large.MAX_LIMITS)
+            self.assertGreater(tries[1], order.index(("uses", "p2")))
+            self.assertEqual(sum(name == "p2" and command == "step" for command, name in order), 0 if alone_only else 1)
 
     def test_the_token_goes_by_its_name_and_only_a_fine_grained_one_is_good(self):
         with tempfile.TemporaryDirectory() as folder:
