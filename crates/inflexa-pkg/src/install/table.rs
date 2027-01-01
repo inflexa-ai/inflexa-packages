@@ -257,8 +257,7 @@ impl Table {
     /// The check fails for a program that it cannot read, thus it does not pass over it.
     fn is_passed_over(&self, program: &str) -> bool {
         let path = self.prefix.join(program);
-        fs::metadata(&path)
-            .is_ok_and(|meta| meta.is_file() && is_no_program(&path, &meta).unwrap_or(false))
+        fs::metadata(&path).is_ok_and(|meta| is_no_program(&path, &meta).unwrap_or(false))
     }
 
     /// The one place that decides which parts of a package must load. `must_load` has each package
