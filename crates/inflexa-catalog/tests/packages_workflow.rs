@@ -828,10 +828,11 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
                 .flat_map(str::lines)
                 .find(|line| line.trim().starts_with("cargo build"))
                 .expect("cargo build");
-            // The architecture is a part of the key.
+            // The architecture is a part of the key. The cache has only the dependencies, thus a level
+            // of our own crates does not change it.
             let build = build
                 .split_whitespace()
-                .take_while(|arg| *arg != "--target");
+                .take_while(|arg| *arg != "--target" && !arg.starts_with("${level"));
             let mut build: Vec<&str> = build.filter(|arg| *arg != "-p").collect();
             // `inflexa-r-recipes` depends on the two other packages, thus the cache is the same with them.
             if build.contains(&"inflexa-r-recipes") {
@@ -857,6 +858,133 @@ fn the_jobs_of_one_rust_cache_build_the_same_packages() {
         ("plan", "recipe-tools"),
     ];
     assert_eq!(jobs, expected);
+}
+
+/// The arguments of `cargo` in the install suite for an event.
+fn build_of_the_suite(event: &str) -> String {
+    let sandbox = Sandbox::new();
+    let call = sandbox.temp("cargo-args");
+    sandbox.script("path/docker", "#!/bin/sh\nexit 0\n");
+    let cargo = format!("#!/bin/sh\necho \"$*\" >'{}'\n", call.display());
+    sandbox.script("path/cargo", &cargo);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let step = "Build inflexa-pkg and inflexa-r-recipes, and pull the image";
+    let env = [("GITHUB_EVENT_NAME", event)];
+    let run = sandbox.run_in(&root, "project-install", step, &env);
+    assert_eq!(run.code, Some(0), "{event}: {}", run.text);
+    fs::read_to_string(call).expect("the call of cargo")
+}
+
+/// Only the install suite of a pull request compiles our crates at level 1. No other event, no other
+/// workflow, no image, and no release profile has a level of its own.
+#[test]
+fn only_the_install_suite_of_a_pull_request_has_another_level_than_the_release() {
+    let level = ["inflexa-pkg", "inflexa-catalog", "inflexa-r-recipes"]
+        .map(|of| format!(" --config profile.release.package.{of}.opt-level=1"));
+    for (event, expected) in [
+        ("pull_request", level.concat()),
+        ("push", String::new()),
+        ("workflow_dispatch", String::new()),
+    ] {
+        let build = "build --locked --release -p inflexa-pkg -p inflexa-r-recipes";
+        let expected = format!("{build}{expected}\n");
+        assert_eq!(build_of_the_suite(event), expected, "{event}");
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let levels = |text: &str| {
+        let text = text.to_lowercase().replace('_', "-");
+        text.matches("opt-level").count()
+    };
+    let read = |path: &Path| fs::read_to_string(path).expect("read a file of the repository");
+    for entry in fs::read_dir(root.join(".github/workflows")).expect("workflows") {
+        let path = entry.expect("workflow").path();
+        let of_the_suite = path.ends_with("packages.yml");
+        let expected = if of_the_suite { level.len() } else { 0 };
+        assert_eq!(levels(&read(&path)), expected, "{}", path.display());
+    }
+    assert_eq!(levels(&read(&root.join("images/Dockerfile"))), 0);
+    let manifest = read(&root.join("Cargo.toml"));
+    let profiles = manifest.split("\n[profile.").skip(1);
+    for profile in profiles.filter(|profile| !profile.starts_with("dev")) {
+        assert_eq!(levels(profile), 0, "{profile}");
+    }
+}
+
+/// The cases that the install suite selects. The suite stops after them, at the stub of `docker`.
+fn cases_of_the_suite(sandbox: &Sandbox, part: &str) -> Vec<String> {
+    sandbox.script("path/docker", "#!/bin/sh\nexit 1\n");
+    let path = std::env::var("PATH").expect("PATH");
+    let out = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/project-install/test.sh"))
+        .args([
+            "--inflexa-pkg-bin",
+            "/bin/sh",
+            "--inflexa-r-recipes-bin",
+            "/bin/sh",
+        ])
+        .args(["--part", part])
+        .env(
+            "PATH",
+            format!("{}/path:{path}", sandbox.root.path().display()),
+        )
+        .output()
+        .expect("run the install suite");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let cases = text.lines().find_map(|line| line.strip_prefix("cases: "));
+    let cases = cases.unwrap_or_else(|| panic!("{part}: {out:?}"));
+    cases.split(' ').map(str::to_string).collect()
+}
+
+#[test]
+fn the_parts_of_the_install_suite_have_each_case_one_time_on_each_architecture() {
+    let sandbox = Sandbox::new();
+    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/project-install/test.sh");
+    let text = fs::read_to_string(suite).expect("read the install suite");
+    // The first ones need the base catalog (`--base`), and the others are the check of the suite.
+    let not_listed = [
+        "sf",
+        "seedmatchr",
+        "numpy",
+        "scanpy",
+        "drop",
+        "passes",
+        "fails_by_command",
+        "fails_by_text",
+    ];
+    let mut expected: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("case_")?.split_once("() {"))
+        .map(|(name, _)| name.to_string())
+        .filter(|name| !not_listed.contains(&name.as_str()))
+        .collect();
+    expected.sort();
+    let job = &sandbox.workflow["jobs"]["project-install"];
+    let mut commands = sandbox.steps("project-install").iter();
+    let command = commands.find_map(|step| {
+        step["run"]
+            .as_str()
+            .filter(|run| run.contains("project-install/test.sh"))
+    });
+    let command = command.expect("the step of the suite");
+    assert!(command.contains(" --part ${{ matrix.part }} "), "{command}");
+    let include = job["strategy"]["matrix"]["include"].as_sequence();
+    let mut of_arch: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for entry in include.expect("the matrix") {
+        let (arch, part) = (entry["arch"].as_str(), entry["part"].as_str());
+        of_arch
+            .entry(arch.expect("arch"))
+            .or_default()
+            .extend(cases_of_the_suite(&sandbox, part.expect("part")));
+    }
+    assert_eq!(
+        of_arch.keys().copied().collect::<Vec<_>>(),
+        ["amd64", "arm64"]
+    );
+    for (arch, mut cases) in of_arch {
+        cases.sort();
+        assert_eq!(cases, expected, "{arch}");
+    }
 }
 
 /// Run the step that plans, with a `dag-plan` that writes `plan` into `plan.json`.

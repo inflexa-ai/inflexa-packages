@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # `scripts/project-install.sh` with real packages in the two images. Needs docker, jq, and the
 # network. The images are the pinned ones with the binaries and the files of this commit.
-#   scripts/project-install/test.sh --inflexa-pkg-bin <path> --inflexa-r-recipes-bin <path> [case]...
+#   scripts/project-install/test.sh --inflexa-pkg-bin <path> --inflexa-r-recipes-bin <path> [--jobs <n>] [--part <i>/<n>] [case]...
+# `--jobs` is the count of cases that run at the same time. The log of such a case comes at its end. It is
+# for CI: with more than one job, Ctrl-C can leave cases that run.
+# `--part 1/2` runs the first one of each two cases, and `--part 2/2` the others.
 # With `--base`, `project-install.sh` takes its default images, and the base is a given
 # directory with the layout of the base image. `scripts/acceptance/run.sh` runs these cases:
 #   scripts/project-install/test.sh --base <dir> --channel <url> --times <file> <case>...
@@ -31,6 +34,8 @@ recipes_bin=""
 given_base=""
 channel=""
 times=""
+jobs=1
+part="1/1"
 cases=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +44,8 @@ while [[ $# -gt 0 ]]; do
     --base) given_base="$2"; shift 2 ;;
     --channel) channel="$2"; shift 2 ;;
     --times) times="$2"; shift 2 ;;
+    --jobs) jobs="$2"; shift 2 ;;
+    --part) part="$2"; shift 2 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
     *) cases+=("$1"); shift ;;
   esac
@@ -50,11 +57,24 @@ else
   [[ -x "${pkg_bin}" && -x "${recipes_bin}" ]] || { echo "pass the two binaries" >&2; exit 2; }
   readonly provisioner="inflexa-project-install:provisioner" runtime="inflexa-project-install:runtime"
 fi
-[[ ${#cases[@]} -gt 0 ]] || cases=(arguments packages remove rust geospatial strangers rebuild channel jobs repair data licenses ready)
+[[ "${jobs}" =~ ^[1-9][0-9]*$ ]] || { echo "\`--jobs ${jobs}\` is not a count" >&2; exit 2; }
+# The longest ones are first, because the run is as long as its last case.
+[[ ${#cases[@]} -gt 0 ]] || cases=(packages remove fork data rust licenses repair strangers geospatial channel rebuild arguments jobs ready)
+[[ -z "$(printf '%s\n' "${cases[@]}" | sort | uniq -d)" ]] || { echo "a case is there two times: ${cases[*]}" >&2; exit 2; }
+[[ "${part}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ && "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ]] ||
+  { echo "\`--part ${part}\` is not a part" >&2; exit 2; }
+all=("${cases[@]}")
+cases=()
+for ((i = BASH_REMATCH[1] - 1; i < ${#all[@]}; i += BASH_REMATCH[2])); do
+  cases+=("${all[i]}")
+done
+[[ ${#cases[@]} -gt 0 ]] || { echo "\`--part ${part}\` has no case" >&2; exit 2; }
+echo "cases: ${cases[*]}"
 
 tmp="$(mktemp_dir)"
 trap 'rm -rf -- "${tmp}"' EXIT
 base="${tmp}/base"
+readonly cache="${tmp}/cache"
 times="${times:-${tmp}/times.tsv}"
 
 fail() {
@@ -174,7 +194,7 @@ install() {
   start="${SECONDS}"
   mkdir -p "${tmp}/${project}"
   "${root}/scripts/project-install.sh" --json --project "${tmp}/${project}" --base "${base}" \
-    --cache "${tmp}/cache" ${images[@]+"${images[@]}"} \
+    --cache "${cache}" ${images[@]+"${images[@]}"} \
     ${channel_config[@]+"${channel_config[@]}"} "$@" 2>&1 >"${tmp}/result.json" |
     tee "${tmp}/install.log" >&2 || rc=$?
   record "${name}" "${start}" "${rc}"
@@ -192,7 +212,7 @@ attest() {
 solve_catalog() {
   local rc=0 start="${SECONDS}"
   docker run --rm --init --user "$(caller_uid_gid)" --cap-drop ALL --security-opt no-new-privileges \
-    --read-only --tmpfs /tmp -e HOME=/tmp -v "${tmp}/cache:/cache" \
+    --read-only --tmpfs /tmp -e HOME=/tmp -v "${cache}:/cache" \
     -v "${root}/pixi.lock:/base.lock:ro" -v "$2:/project.toml:ro" "${provisioner}" \
     inflexa-pkg solve --json --base-lock /base.lock --project /project.toml --platform "${platform}" \
     --cache-dir /cache --output /tmp/project.lock >"${tmp}/result.json" || rc=$?
@@ -271,8 +291,9 @@ host_archive() {
     ' bash "$2" "$3"
 }
 
+# fingerprint <folder>: a folder of the case, or an absolute path.
 fingerprint() {
-  (cd "${tmp}/$1" && find . -type f -print0 | sort -z | xargs -0 "${sha256[@]}")
+  (cd "${tmp}" && cd "$1" && find . -type f -print0 | sort -z | xargs -0 "${sha256[@]}")
 }
 
 generations() {
@@ -348,7 +369,7 @@ assert polars.Series([1, 2, 3]).to_numpy().sum() == 6'
   first="$(fingerprint project/gen-1)"
   other="$(fingerprint other)"
   # The full catalog is too large for this, and each step has it read-only.
-  [[ -n "${given_base}" ]] || base_files="$(fingerprint base)"
+  [[ -n "${given_base}" ]] || base_files="$(fingerprint "${base}")"
   # `tools` has a layer in the first install, and the check makes `default` beside it.
   decided_by ""
   # conda-forge has it, but not always in the version of CRAN of today. Thus no check of its source.
@@ -380,11 +401,11 @@ assert pandas.__version__ == "1.5.3" and pandas.DataFrame({"a": [1, 2]}).a.sum()
     fail "the impossible request changed the project"
   [[ "$(fingerprint project/gen-1)" == "${first}" ]] || fail "a later install changed gen-1"
   [[ "$(fingerprint other)" == "${other}" ]] || fail "an install changed another project"
-  [[ -n "${given_base}" || "$(fingerprint base)" == "${base_files}" ]] || fail "an install changed the base"
+  [[ -n "${given_base}" || "$(fingerprint "${base}")" == "${base_files}" ]] || fail "an install changed the base"
 }
 
 case_remove() {
-  local first message rc=0 of_base numpy got
+  local first message rc=0 of_base numpy
   install remove-first remove --build --cran dbscan --conda polars --conda 'numpy >=2.5'
   first="$(fingerprint remove/gen-1)"
 
@@ -417,13 +438,16 @@ case_remove() {
     model <- outlier.tree(data, outliers_print = FALSE, save_outliers = TRUE, nthreads = 1)
     found <- vapply(model$outliers_data, function(row) !is.na(row$outlier_score), logical(1))
     stopifnot(identical(unname(which(found)), 201L))'
+}
 
-  # `ANN2` has `testthat` only in `LinkingTo`, and conda-forge has `r-testthat`. Its build must not
-  # get the fork that the same install removes.
+# `catsim` has `testthat` only in `LinkingTo`, and conda-forge has `r-testthat`. Its build must not
+# get the fork that the same install removes.
+case_fork() {
+  local got
   install remove-fork fork --github "${testthat}"
-  install remove-fork-host fork --remove r-testthat --cran ANN2
-  got="$(host_archive fork/gen-2 r-ann2 r-testthat)"
-  [[ -n "${got}" && ! -e "${tmp}/fork/gen-1/custom-pkgs/default/${got}" ]] || fail "the build of r-ann2 got '${got}'"
+  install remove-fork-host fork --remove r-testthat --cran catsim
+  got="$(host_archive fork/gen-2 r-catsim r-testthat)"
+  [[ -n "${got}" && ! -e "${tmp}/fork/gen-1/custom-pkgs/default/${got}" ]] || fail "the build of r-catsim got '${got}'"
 }
 
 # `clarabel` has its crates in `vendor.tar.xz`, and Cargo links it with BLAS and LAPACK of `host`.
@@ -717,7 +741,7 @@ EOF
   grep -q "does not work in a session" "${tmp}/install.log" || fail "$(cat "${tmp}/install.log")"
 
   local image="${hostile}"
-  GITHUB_TOKEN=canary install data-first-use first-use --cran firstuse --cran jobs-r
+  CPU_COUNT=3 GITHUB_TOKEN=canary install data-first-use first-use --cran firstuse --cran jobs-r
   jq -e '.gets_data == [{package: "r-firstuse", namespace: "firstuse",
     arguments: "--cran firstuse --data \u0027r-firstuse=<R code>\u0027"}]' "${tmp}/result.json" >/dev/null || fail "$(cat "${tmp}/result.json")"
 }
@@ -745,13 +769,13 @@ case_licenses() {
 
 case_ready() {
   local image="${hostile}" files
-  files="$(fingerprint base)"
+  files="$(fingerprint "${base}")"
   # `writes` passes only when it cannot write into its prefix.
   GITHUB_TOKEN=canary install ready ready --cran writes --conda r-praise --pypi polars --tool seqkit
   decided_by ""
   same_environment ready/gen-1 default env
   same_environment ready/gen-1 tools tools
-  [[ "$(fingerprint base)" == "${files}" ]] || fail "an install changed the base"
+  [[ "$(fingerprint "${base}")" == "${files}" ]] || fail "an install changed the base"
 
   install ready-nothing nothing --conda bottleneck
   grep -qx "project-install: check" "${tmp}/install.log" || fail "the base does not have bottleneck"
@@ -774,7 +798,7 @@ case_ready() {
   # Job control gives the script a process group of its own, as a terminal does.
   set -m
   GITHUB_TOKEN=canary "${root}/scripts/project-install.sh" --project "${tmp}/stopped" --base "${base}" \
-    --cache "${tmp}/cache" --provisioner-image "${hostile}" --runtime-image "${runtime}" --cran sleeps >"${log}" 2>&1 &
+    --cache "${cache}" --provisioner-image "${hostile}" --runtime-image "${runtime}" --cran sleeps >"${log}" 2>&1 &
   stopped="$!"
   set +m
   until docker ps --no-trunc --filter "volume=${tmp}/stopped" --format '{{.Command}}' | grep -q "install check"; do
@@ -796,7 +820,7 @@ esac
 sha256=(sha256sum)
 command -v sha256sum >/dev/null || sha256=(shasum -a 256)
 
-mkdir "${tmp}/cache"
+mkdir "${cache}" "${tmp}/cases"
 channel_config=()
 if [[ -n "${given_base}" ]]; then
   base="$(real_dir "${given_base}")"
@@ -807,9 +831,77 @@ else
   build_base
   record base 0 0
 fi
+
+# run_case <name>: each case has a folder of its own. All of them share the base and the cache.
+run_case() {
+  tmp="${tmp}/cases/$1"
+  "case_$1"
+  echo "ok: $1"
+}
+
+# worker <name>...: each worker goes through all cases, and the one that makes the folder of a case runs it.
+worker() {
+  local name
+  for name; do
+    mkdir "${tmp}/cases/${name}" 2>/dev/null || continue
+    echo "start: ${name}"
+    # Not `run_case || ...`, because Bash then ignores `set -e` in the case.
+    run_case "${name}" >"${tmp}/cases/${name}.log" 2>&1 &
+    if wait "$!"; then
+      touch "${tmp}/cases/${name}.passed"
+    fi
+    cat "${tmp}/cases/${name}.log"
+  done
+}
+
+# run_together <name>...: `failed` gets each case without the mark of a success, thus also the cases of
+# a worker that stopped.
+run_together() {
+  local name i workers=()
+  for ((i = 0; i < jobs; i++)); do
+    worker "$@" &
+    workers+=("$!")
+  done
+  wait "${workers[@]}" || :
+  failed=""
+  for name; do
+    [[ -e "${tmp}/cases/${name}.passed" ]] || failed+="${name} "
+  done
+}
+
+# The cases of the check of `run_together`.
+case_passes() { :; }
+case_fails_by_command() {
+  false
+  echo "the case goes on after a failed command"
+}
+case_fails_by_text() { fail "on purpose"; }
+
+together=()
+alone=()
 for name in "${cases[@]}"; do
-  "case_${name}"
-  echo "ok: ${name}"
+  # `jobs` needs the free memory of the machine. `ready` moves the base, and a command of the
+  # background ignores the Ctrl-C that it sends.
+  if [[ "${jobs}" -eq 1 || "${name}" == jobs || "${name}" == ready ]]; then
+    alone+=("${name}")
+  else
+    together+=("${name}")
+  fi
+done
+if [[ ${#together[@]} -gt 0 ]]; then
+  (
+    tmp="${tmp}/on-purpose"
+    mkdir -p "${tmp}/cases"
+    run_together fails_by_command passes fails_by_text >/dev/null
+    [[ "${failed}" == "fails_by_command fails_by_text " ]] || fail "the suite does not see each failed case: '${failed}'"
+  )
+  run_together "${together[@]}"
+  [[ -z "${failed}" ]] || fail "these cases failed: ${failed}"
+fi
+for name in ${alone[@]+"${alone[@]}"}; do
+  mkdir "${tmp}/cases/${name}"
+  echo "start: ${name}"
+  (run_case "${name}")
 done
 echo "project-install: each case passed"
 column -t "${times}"

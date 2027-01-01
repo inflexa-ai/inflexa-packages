@@ -179,21 +179,27 @@ jobs:
           echo "project_install=${changed}" >> "${GITHUB_OUTPUT}"
 
   project-install:
-    name: Install packages into a project (${{ matrix.arch }})
+    name: Install packages into a project (${{ matrix.arch }}, part ${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.project_install == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The runners of amd64 are slower.
           - arch: amd64
             runner: ubuntu-24.04
+            part: 1/2
+          - arch: amd64
+            runner: ubuntu-24.04
+            part: 2/2
           - arch: arm64
             runner: ubuntu-24.04-arm
+            part: 1/1
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     concurrency:
-      group: packages-project-install-${{ github.ref }}-${{ matrix.arch }}
+      group: packages-project-install-${{ github.ref }}-${{ matrix.arch }}-${{ matrix.part }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -211,12 +217,28 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
 
       # The glibc of the images (trixie) is newer than the one of the runner.
-      - name: Build inflexa-pkg and inflexa-r-recipes
-        run: cargo build --locked --release -p inflexa-pkg -p inflexa-r-recipes
+      # No case of the suite checks a speed, thus our own crates compile at level 1 in a pull request. The
+      # dependencies keep the level of the cache. `main` runs the suite with level 3, the level of each
+      # published program.
+      - name: Build inflexa-pkg and inflexa-r-recipes, and pull the image
+        run: |
+          set -euo pipefail
+          source scripts/project-install/images.sh
+          level=()
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
+            level=(
+              --config profile.release.package.inflexa-pkg.opt-level=1
+              --config profile.release.package.inflexa-catalog.opt-level=1
+              --config profile.release.package.inflexa-r-recipes.opt-level=1
+            )
+          fi
+          docker pull --quiet "${PROJECT_PROVISIONER_IMAGE}" &
+          cargo build --locked --release -p inflexa-pkg -p inflexa-r-recipes ${level[@]+"${level[@]}"}
+          wait "$!"
 
       - name: Install real packages in the two images
         run: |
-          bash scripts/project-install/test.sh \
+          bash scripts/project-install/test.sh --jobs 4 --part ${{ matrix.part }} \
             --inflexa-pkg-bin "${GITHUB_WORKSPACE}/target/release/inflexa-pkg" \
             --inflexa-r-recipes-bin "${GITHUB_WORKSPACE}/target/release/inflexa-r-recipes"
 

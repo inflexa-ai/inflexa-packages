@@ -618,8 +618,8 @@ An install with removals and new requests SHALL give the same generation, and th
 - **THEN** the new generation has `r-fork` 1.0 of the channel
 
 #### Scenario: A build does not get a removed package
-- **WHEN** the project built `r-testthat` from GitHub, conda-forge has `r-testthat`, and an install gets `--remove r-testthat --cran ANN2`, which has `testthat` only in `LinkingTo`
-- **THEN** the build of `r-ann2` gets `r-testthat` of conda-forge
+- **WHEN** the project built `r-testthat` from GitHub, conda-forge has `r-testthat`, and an install gets `--remove r-testthat --cran catsim`, which has `testthat` only in `LinkingTo`
+- **THEN** the build of `r-catsim` gets `r-testthat` of conda-forge
 
 #### Scenario: A build needs a removed package that no channel has
 - **WHEN** the project built `r-rcereal`, no channel has it, and an install gets `--remove r-rcereal --cran outliertree`, which has `Rcereal` only in `LinkingTo`
