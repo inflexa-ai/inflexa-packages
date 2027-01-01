@@ -9201,10 +9201,66 @@ fn scenario_a_layer_has_the_proj_link_that_the_ready_environment_does_not_have()
     }
 }
 
+#[test]
+fn scenario_a_script_of_tools_gets_the_environment_of_its_tool() {
+    let base = OnBase::new();
+    let script = "#!/usr/bin/env python3\nprint('a\\0')\n";
+    let link = |path: &str, target: &str| FixtureFileSpec::SoftLink {
+        rel_path: path.to_string(),
+        target: target.to_string(),
+    };
+    let files = vec![
+        fixture_file("bin/script", script.as_bytes(), true),
+        fixture_file("bin/data.py", script.as_bytes(), false),
+        fixture_file("bin/program", b"\x7fELF", true),
+        fixture_file("share/tool/linked", script.as_bytes(), true),
+        fixture_file("share/tool/other", script.as_bytes(), true),
+        link("bin/linked", "../share/tool/linked"),
+        link("bin/again", "linked"),
+    ];
+    let tool = base.cached(&base.arch("tool", "1.0", files));
+    let cache = base.path("base/pkg-cache");
+    let before = tree(&cache);
+    let prefix = base.path("env");
+    for environment in ["default", "tools"] {
+        let made = base.run(environment, vec![tool.clone()], Vec::new(), None);
+        assert!(made.out.status.success(), "{}", stderr_of(&made.out));
+        assert!(tree(&cache) == before, "`{environment}` changed the cache");
+        let prefix = prefix.display();
+        let in_tool = format!(
+            "#!/usr/bin/env -S CONDA_PREFIX={prefix} PATH={prefix}/bin:${{PATH}} /usr/bin/env python3\nprint('a\\0')\n"
+        );
+        let wanted = match environment {
+            "tools" => in_tool.as_str(),
+            _ => script,
+        };
+        for (path, text) in [
+            ("bin/script", wanted),
+            ("share/tool/linked", wanted),
+            ("bin/data.py", script),
+            ("bin/program", "\x7fELF"),
+            ("share/tool/other", script),
+        ] {
+            let (mode, content) = &made.tree[Path::new(path)];
+            assert_eq!(String::from_utf8_lossy(content), text, "{path}");
+            assert_eq!(mode & 0o111 != 0, path != "bin/data.py", "{path}");
+        }
+        for path in ["bin/linked", "bin/again"] {
+            assert_eq!(made.tree[Path::new(path)].0 & 0o170_000, 0o120_000);
+        }
+        fs::remove_dir_all(base.path("made")).expect("delete the environment");
+    }
+}
+
 /// `FILES_SINCE` lets `inflexa-pkg` take a base of an older release. Thus it must move with the files.
 #[test]
 fn scenario_the_files_of_a_prefix_name_their_first_release() {
     let mut base = OnBase::new();
+    let script = fixture_file("bin/script", b"#!/usr/bin/env python3\n", true);
+    let script = base.cached(&base.arch("script", "1.0", vec![script]));
+    let tools = base.run("tools", vec![script], Vec::new(), None);
+    assert!(tools.out.status.success(), "{}", stderr_of(&tools.out));
+    fs::remove_dir_all(base.path("made")).expect("delete the environment");
     let files = |name: &str| {
         let placeholder = "/placeholder".to_string();
         vec![
@@ -9293,13 +9349,13 @@ fn scenario_the_files_of_a_prefix_name_their_first_release() {
     fs::write(&of_us, "").expect("write");
     let mode = of_us.metadata().expect("stat").mode() & 0o777;
     assert_eq!(mode, 0o644, "the modes are of the umask 022, thus set it");
-    let listing = listing(&made.tree, &env);
+    let listing = listing(&tools.tree, &env) + &listing(&made.tree, &env);
     let digest = sha256_hex(&compute_bytes_digest::<Sha256>(&listing));
     assert_eq!(
         (FILES_SINCE, digest.as_str()),
         (
-            "0.5.0",
-            "4a0b0ebdc1f5c5749b8c583d1f64c96b46be7848c64f169b1e879046785479f8"
+            "0.7.0",
+            "41ee5d70d0d4d78c1f72ff509ac171aca79384580892d393bcd603bd704d0fea"
         ),
         "`materialize` writes other files. Set `FILES_SINCE` to the next version of `inflexa-pkg`, \
          thus a base of an older release gets no layer. Then change the two values here. The files:\n\
