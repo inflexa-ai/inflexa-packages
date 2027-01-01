@@ -5903,21 +5903,61 @@ async fn scenario_a_library_has_the_name_of_a_wheel_of_the_base() {
     }
 }
 
-/// The newest version of the request excludes the wheel, and an older one permits it. A package of conda in
-/// the base decides in the same way.
+/// As `bioservices`, whose newest version excludes the wheel `setuptools`, and whose older one permits it
+/// and does not load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_a_wheel_of_the_base_holds_a_request_at_an_old_version() {
+async fn scenario_a_wheel_of_the_base_costs_a_request_its_newest_version() {
     let more = [
         ("snake", "1.0", "h0_0", vec!["python", "docs"]),
         ("snake", "2.0", "h0_0", vec!["python", "docs >=23"]),
     ];
     let project = project_with_wheels(&more, &[]).await;
-    let run = project.solve("[dependencies]\nsnake = '*'");
+    for (place, environment) in [("", "default"), ("envs.x.", "x")] {
+        for version in ["*", ">=1.0"] {
+            let run = project.solve(&format!("[{place}dependencies]\nsnake = '{version}'"));
+            assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+            assert_eq!(names_of(&run.doc, "moved"), ["book", "docs"]);
+            assert_eq!(run.doc["older"], json!([]));
+            let docs = entry(&run.doc, "moved", "docs");
+            assert_eq!(docs["environment"], environment);
+            assert_eq!([&docs["from"], &docs["to"]], ["22.4", "23.2"]);
+        }
+    }
+    let run = project.solve("[dependencies]\nsnake = '<2'");
     assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
     assert_eq!(run.doc["moved"], json!([]));
-    let snake = entry(&run.doc, "older", "snake");
-    assert_eq!([&snake["version"], &snake["newest"]], ["1.0", "2.0"]);
-    assert_eq!(snake["request"], requirement("snake", ">=2.0", "project"));
+}
+
+/// The wheel stays when its move gives no newer version of the request: another package holds the request
+/// down, or the newest version has no solution in a later step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_the_move_of_a_wheel_gives_no_newer_version() {
+    for (newest, index) in [
+        (
+            vec!["python", "docs", "absent"],
+            [("other", "1.0", &[][..])],
+        ),
+        (
+            vec!["python", "docs >=23"],
+            [("tool", "1.0", &["docs<23"][..])],
+        ),
+    ] {
+        let more = [
+            ("snake", "1.0", "h0_0", vec!["python", "docs"]),
+            ("snake", "2.0", "h0_0", newest.clone()),
+        ];
+        let project = project_with_wheels(&more, &index).await;
+        let name = index[0].0;
+        let run = project.solve(&format!(
+            "[dependencies]\nsnake = '*'\n[pypi-dependencies]\n{name} = '*'"
+        ));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        assert_eq!(run.doc["moved"], json!([]), "{newest:?}");
+        let [conda, pypi] = locked_in_default(&project);
+        assert_eq!([&conda["snake"], &pypi["docs"]], ["1.0", "22.4"]);
+        let snake = entry(&run.doc, "older", "snake");
+        assert_eq!([&snake["version"], &snake["newest"]], ["1.0", "2.0"]);
+    }
 }
 
 /// A program does not find a wheel, and a build of conda names its libraries. The conda package then has the

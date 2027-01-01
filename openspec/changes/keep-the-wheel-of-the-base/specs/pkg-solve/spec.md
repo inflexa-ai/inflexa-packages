@@ -9,6 +9,7 @@ The conda package SHALL take the place of the wheel, as in the requirement of a 
 3. A package that is not a Python package needs it, or a requirement on it is more than a version, for example a build. The conda package SHALL then have the version of the wheel, if the solve permits it.
 4. Another conda package of the solution gives the same Python package.
 5. The PyPI solve has a conflict with the wheels that the conda packages use. `solve` SHALL then solve the environment again with no wheel in the conda solve.
+6. The wheels cost a conda request a newer version. When the solution with the wheels has an older version or build of a conda request than a candidate of the request, `solve` SHALL do one conda solve with no wheel. When this solve gives a newer version of a conda request, `solve` SHALL solve the environment with no wheel, and this solution SHALL be the result. When it is a conflict, the solution with the wheels SHALL be the result.
 
 A name SHALL have no such package when conda gives the name in the base or in the project, and when the channels have packages of this name and none of them depends on `python` or `python_abi`. The conda package `igraph` is a C library, and the wheel `igraph` is not that library.
 
@@ -24,9 +25,15 @@ A name SHALL have no such package when conda gives the name in the base or in th
 - **WHEN** the base has the wheel `graph 0.10`, the packages `graph` of the channel do not depend on Python, and a conda request needs `graph`
 - **THEN** the environment has the library `graph` of conda in the version that the solve gives without the wheel, and also the wheel, and `moved` is empty
 
-#### Scenario: A wheel of the base holds a request at an old version
-- **WHEN** the version `2.0` of a conda request without a version needs `docs >=23`, and its version `1.0` needs `docs`
-- **THEN** the environment has the version `1.0`, `moved` is empty, and `older` names `2.0` with its request
+#### Scenario: A wheel of the base costs a request its newest version
+- **WHEN** the version `2.0` of a conda request needs `docs >=23`, its version `1.0` needs `docs`, and the request has no version or `>=1.0`
+- **THEN** the environment of the request, `default` or a named one, has the version `2.0`, and `moved` has an entry for `docs`, from `pypi` to `conda`
+- **WHEN** the request is `<2`
+- **THEN** the environment has the version `1.0`, and `moved` is empty
+
+#### Scenario: The move of a wheel gives no newer version
+- **WHEN** the version `2.0` of the request needs a package that no channel has, or a PyPI request excludes the conda package `docs` that `2.0` needs
+- **THEN** the environment has the version `1.0` and the wheel `docs 22.4`, `moved` is empty, and `older` names `2.0`
 
 #### Scenario: A package needs the conda package itself
 - **WHEN** a conda request that is no Python package needs `docs`, or a Python package needs a build of `docs`

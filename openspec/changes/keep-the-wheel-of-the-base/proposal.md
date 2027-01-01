@@ -8,6 +8,7 @@ The conda solve does not know that the base has wheels (#213, F16). A conda pack
 
 - The conda solve has one package for each wheel of the base and of the project. A conda package that permits the version of the wheel uses it.
 - The conda package takes the place of the wheel only when something needs it: a limit of a version, a request, a package that is not a Python package, or a build.
+- What a person asks for comes first: when the wheels cost a conda request a newer version, the solution without them is the result. `--conda bioservices` gives 1.16.1, as before.
 - The PyPI solve keeps each wheel that a conda package uses, in the limits of its users.
 
 ## Impact
