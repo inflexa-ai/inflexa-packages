@@ -365,7 +365,9 @@ async fn a_github_root_with_a_subdir_enters_it() {
         "{recipe}"
     );
     assert!(
-        recipe.contains("  script:\n  - cd pkg && R CMD INSTALL .\n"),
+        recipe.contains(
+            "  script:\n  - rm -f pkg/src/*.o pkg/src/*.so\n  - cd pkg && R CMD INSTALL .\n"
+        ),
         "{recipe}"
     );
     assert!(recipe.contains("  - ${{ compiler('cxx') }}\n"), "{recipe}");
@@ -1464,7 +1466,9 @@ async fn a_git_source_reads_the_description_at_the_commit() {
         "{recipe}"
     );
     assert!(
-        recipe.contains("  script:\n  - cd pkg && R CMD INSTALL .\n"),
+        recipe.contains(
+            "  script:\n  - rm -f pkg/src/*.o pkg/src/*.so\n  - cd pkg && R CMD INSTALL .\n"
+        ),
         "{recipe}"
     );
     assert!(recipe.contains(FIXED_BUILD), "{recipe}");
