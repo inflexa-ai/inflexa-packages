@@ -19,6 +19,8 @@ pub enum Fault {
     NoAnswer,
     /// The answer is not HTTP.
     NotHttp,
+    /// The answer of the path, before a later fault.
+    Nothing,
 }
 
 /// An HTTP server that gives one body for each path and HTTP 404 for each other path, and keeps
@@ -82,8 +84,12 @@ impl Server {
                 let body = b"refused".as_slice();
                 (format!("{status}{}", pause.unwrap_or_default()), body)
             }
-            (Some(Fault::HalfBody) | None, Some(body)) => ("200 OK".to_string(), body.as_slice()),
-            (Some(Fault::HalfBody) | None, None) => ("404 Not Found".to_string(), b"".as_slice()),
+            (Some(Fault::HalfBody | Fault::Nothing) | None, Some(body)) => {
+                ("200 OK".to_string(), body.as_slice())
+            }
+            (Some(Fault::HalfBody | Fault::Nothing) | None, None) => {
+                ("404 Not Found".to_string(), b"".as_slice())
+            }
         };
         let content_type = if path.contains("/simple/") {
             "application/vnd.pypi.simple.v1+json"
@@ -100,7 +106,7 @@ impl Server {
             Some(Fault::HalfBody | Fault::HalfStatus(..)) => {
                 stream.write_all(&body[..body.len() / 2])
             }
-            Some(Fault::Status(..) | Fault::NoAnswer | Fault::NotHttp) | None => {
+            Some(Fault::Status(..) | Fault::NoAnswer | Fault::NotHttp | Fault::Nothing) | None => {
                 stream.write_all(body)
             }
         }

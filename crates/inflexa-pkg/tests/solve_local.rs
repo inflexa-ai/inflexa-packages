@@ -5700,6 +5700,18 @@ impl LocalProject {
         base_wheels: &[(&str, &str)],
         edit: impl FnOnce(&mut Value),
     ) -> Self {
+        Self::with_index(channel, index, base_conda, base_wheels, edit, |_| {}).await
+    }
+
+    /// `edit_index` changes the answers of the index.
+    async fn with_index(
+        channel: &[CondaRow],
+        index: &[WheelRow<'_>],
+        base_conda: &[(&str, &str, &str)],
+        base_wheels: &[(&str, &str)],
+        edit: impl FnOnce(&mut Value),
+        edit_index: impl FnOnce(&mut RouteMap),
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let forge = tmp.path().join("conda-forge");
         let packages = channel
@@ -5733,7 +5745,9 @@ impl LocalProject {
                 is_wheel: true,
             });
         }
-        let (pypi, _, server) = start_mock_http_server(build_pep503_routes(wheels)).await;
+        let mut routes = build_pep503_routes(wheels);
+        edit_index(&mut routes);
+        let (pypi, _, server) = start_mock_http_server(routes).await;
         let forge = file_channel_url(&forge);
         fs::write(
             tmp.path().join("channels.toml"),
@@ -6807,9 +6821,9 @@ async fn a_newer_version_that_a_wheel_excludes_has_no_request() {
         assert_eq!(old["request"], request, "{wheels}");
         let line = "`old` in `default` (linux-64) has the version 1.0, and the channel has 2.0";
         let line = if request.is_null() {
-            format!("{line}\n")
+            format!("{line}. The solve found no newer version that fits.\n")
         } else {
-            format!("{line}; request `old >=2.0` for a newer one\n")
+            format!("{line}. Request `old >=2.0` for a newer one.\n")
         };
         assert!(run.stderr.contains(&line), "{}", run.stderr);
         let packages = conda_versions_in_lock(&project.lock(), "default");
@@ -6818,39 +6832,368 @@ async fn a_newer_version_that_a_wheel_excludes_has_no_request() {
     }
 }
 
-/// One project has one request for all platforms, thus one search is sufficient for them.
-#[test]
-fn one_request_for_a_newer_version_is_for_each_platform() {
+/// A project with Python and the wheel `lib` 2.0 in its base.
+async fn project_of_index(
+    index: &[WheelRow<'_>],
+    edit_index: impl FnOnce(&mut RouteMap),
+) -> LocalProject {
+    LocalProject::with_index(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("numlib", "1.0", "h0_0", vec!["python"]),
+        ],
+        index,
+        &[("python", "3.12.16", "h0_0"), ("numlib", "1.0", "h0_0")],
+        &[("lib", "2.0")],
+        |_| {},
+        edit_index,
+    )
+    .await
+}
+
+fn older_of(name: &str, version: &str, newest: &str) -> Value {
+    json!({
+        "name": name,
+        "version": version,
+        "newest": newest,
+        "ecosystem": "pypi",
+        "environment": "default",
+        "platform": "linux-64",
+        "request": null,
+        "searched": true,
+        "hint": null,
+    })
+}
+
+/// As `starfish`: each version after the first placeholder needs a package that has no wheel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_only_an_old_version_of_pypi_fits() {
+    let index: [WheelRow; 3] = [
+        ("lib", "2.0", &[]),
+        ("fish", "0.0.0a0", &[]),
+        ("fish", "0.5.0", &["absent"]),
+    ];
+    let project = project_of_index(&index, |_| {}).await;
+    let run = project.solve("[pypi-dependencies]\nfish = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let locked = pypi_versions_in_lock(&project.lock(), "default");
+    assert_eq!(locked["fish"], "0.0.0a0");
+    let older = json!([older_of("fish", "0.0.0a0", "0.5.0")]);
+    assert_eq!(run.doc["older"], older);
+    assert_eq!(
+        run.stderr.lines().next(),
+        Some(
+            "`fish` in `default` (linux-64) has the version 0.0.0a0, and PyPI has 0.5.0. The solve found no newer version that fits."
+        )
+    );
+}
+
+/// As `pybids`: PyPI has no newer version that fits, and conda has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_conda_has_a_newer_version_than_pypi_gives() {
+    let index: [WheelRow; 3] = [
+        ("lib", "2.0", &[]),
+        ("fish", "1.0", &[]),
+        ("fish", "1.5", &["absent"]),
+    ];
+    let hint = "conda has a Python package `fish` 1.4: request `fish >1.0` in";
+    for (version, depends, expected) in [
+        ("1.4", vec!["python"], Some(hint)),
+        ("1.0", vec!["python"], None),
+        ("1.4", vec![], None),
+        ("1.4", vec!["python", "aux <2"], None),
+    ] {
+        let base = [("python", "3.12.16", "h0_0"), ("aux", "2.0", "h0_0")];
+        let project = LocalProject::new(
+            &[
+                ("python", "3.12.16", "h0_0", vec![]),
+                ("aux", "2.0", "h0_0", vec![]),
+                ("fish", version, "h0_0", depends.clone()),
+            ],
+            &index,
+            &base,
+            &[("lib", "2.0")],
+            |_| {},
+        )
+        .await;
+        for (place, environment) in [("", "default"), ("envs.x.", "x")] {
+            let hint =
+                expected.map(|hint| format!("{hint} `[{place}dependencies]`, not from PyPI"));
+            let run = project.solve(&format!("[{place}pypi-dependencies]\nfish = '*'"));
+            assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+            let mut fish = older_of("fish", "1.0", "1.5");
+            fish["hint"] = json!(hint);
+            fish["environment"] = json!(environment);
+            assert_eq!(run.doc["older"], json!([fish]), "{version} {depends:?}");
+            let mut line = format!(
+                "`fish` in `{environment}` (linux-64) has the version 1.0, and PyPI has 1.5. The solve found no newer version that fits."
+            );
+            if let Some(hint) = hint {
+                line.push_str(&format!(" Hint: {hint}."));
+                let run = project.solve(&format!("[{place}dependencies]\nfish = '>1.0'"));
+                assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+            }
+            assert_eq!(run.stderr.lines().next(), Some(line.as_str()));
+        }
+    }
+}
+
+/// `numlib` 2.0 of conda solves only without `user`, a package of the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_version_of_conda_that_drops_a_package_of_the_base_is_no_hint() {
+    let base = [
+        ("python", "3.12.16", "h0_0"),
+        ("numlib", "1.0", "h0_0"),
+        ("user", "1.0", "h0_0"),
+    ];
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("numlib", "1.0", "h0_0", vec!["python"]),
+            ("numlib", "2.0", "h0_0", vec!["python"]),
+            ("user", "1.0", "h0_0", vec!["numlib <2"]),
+        ],
+        &[("numlib", "1.5", &["absent"])],
+        &base,
+        &[],
+        |_| {},
+    )
+    .await;
+    let run = project.solve("[pypi-dependencies]\nnumlib = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(run.doc["older"], json!([older_of("numlib", "1.0", "1.5")]));
+    let run = project.solve("[dependencies]\nnumlib = '>1.0'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let dropped = entry(&run.doc, "dropped", "user");
+    assert_eq!(dropped["version"], "1.0");
+}
+
+/// As `rpy2` 3.6.9, which has `rpy2-rinterface` 3.6.7: the channel does not tell the version of the second
+/// Python package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_python_package_of_a_conda_package_gets_no_hint() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("rpy2", "3.6.9", "h0_0", vec!["python"]),
+            ("rpy2", "3.7.0", "h0_0", vec!["python"]),
+        ],
+        &[("rpy2-rinterface", "3.8.0", &["absent"])],
+        &[("python", "3.12.16", "h0_0"), ("rpy2", "3.6.9", "h0_0")],
+        &[],
+        |_| {},
+    )
+    .await;
+    let run = project.solve("[pypi-dependencies]\nrpy2-rinterface = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let older = json!([older_of("rpy2-rinterface", "3.6.9", "3.8.0")]);
+    assert_eq!(run.doc["older"], older);
+}
+
+/// As `plotly >=7` with `anndata`: `big` drops `user` of the base, thus each search that drops nothing
+/// fails, and a newer `old` solves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_another_request_drops_a_package_of_the_base() {
+    let project = LocalProject::new(
+        &[
+            ("python", "3.12.16", "h0_0", vec![]),
+            ("lib", "1.0", "h0_0", vec![]),
+            ("lib", "2.0", "h0_0", vec![]),
+            ("aux", "1.0", "h0_0", vec![]),
+            ("aux", "2.0", "h0_0", vec![]),
+            ("user", "1.0", "h0_0", vec!["lib <2"]),
+            ("big", "1.0", "h0_0", vec!["lib >=2"]),
+            ("old", "1.0", "h0_0", vec![]),
+            ("old", "2.0", "h0_0", vec!["aux <2"]),
+        ],
+        &[
+            ("wheel", "2.0", &[]),
+            ("wheel", "1.0", &[]),
+            ("fish", "1.0", &[]),
+            ("fish", "2.0", &["wheel<2"]),
+        ],
+        &[
+            ("python", "3.12.16", "h0_0"),
+            ("lib", "1.0", "h0_0"),
+            ("aux", "2.0", "h0_0"),
+            ("user", "1.0", "h0_0"),
+        ],
+        &[("wheel", "2.0")],
+        |_| {},
+    )
+    .await;
+    let solve = |old: &str, fish: &str| {
+        let run = project.solve(&format!(
+            "[dependencies]\nbig = '*'\nold = '{old}'\n[pypi-dependencies]\nfish = '{fish}'"
+        ));
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        assert_eq!(names_of(&run.doc, "dropped"), ["user"]);
+        run
+    };
+    let run = solve("*", "*");
+    for name in ["old", "fish"] {
+        let of = entry(&run.doc, "older", name);
+        assert_eq!([&of["version"], &of["newest"]], ["1.0", "2.0"]);
+        assert!(of["request"].is_null(), "{of}");
+        assert_eq!(of["searched"], false, "{of}");
+    }
+    assert!(!run.stderr.contains("found no newer"), "{}", run.stderr);
+    solve(">=2.0", ">=2.0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_a_newer_version_of_pypi_moves_a_wheel_of_the_base() {
+    let index: [WheelRow; 5] = [
+        ("lib", "2.0", &[]),
+        ("lib", "1.0", &[]),
+        ("tool", "1.0", &[]),
+        ("tool", "2.0", &["lib<2"]),
+        ("tool", "3.0", &["absent"]),
+    ];
+    let project = project_of_index(&index, |_| {}).await;
+    for (place, environment) in [("", "default"), ("envs.x.", "x")] {
+        let solve = |request: &str| {
+            let run = project.solve(&format!("[{place}pypi-dependencies]\ntool = '{request}'"));
+            assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+            run
+        };
+        let run = solve("*");
+        let tool = entry(&run.doc, "older", "tool");
+        assert_eq!(tool["environment"], environment);
+        assert_eq!([&tool["version"], &tool["newest"]], ["1.0", "3.0"]);
+        assert_eq!(tool["request"], requirement("tool", ">=2.0", "project"));
+        assert_eq!(tool["searched"], true);
+        let line = format!(
+            "`tool` in `{environment}` (linux-64) has the version 1.0, and PyPI has 3.0. Request `tool >=2.0` for a newer one."
+        );
+        assert_eq!(run.stderr.lines().next(), Some(line.as_str()));
+
+        let run = solve(">=2.0");
+        assert_eq!(run.doc["older"], json!([]), "a request with a version");
+        let lib = entry(&run.doc, "moved", "lib");
+        assert_eq!([&lib["from"], &lib["to"]], ["2.0", "1.0"]);
+    }
+}
+
+/// The newest version is the newest release that a person can get from the index with this Python, also
+/// when it has no wheel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_newest_version_of_pypi_is_a_release_for_this_python() {
+    let file = |name: &str, more: Value| {
+        let mut file = json!({
+            "filename": name,
+            "url": format!("/files/{name}"),
+            "hashes": { "sha256": fake_sha256(name) },
+            "requires-python": ">=3.8",
+        });
+        let fields = file.as_object_mut().expect("a file");
+        fields.extend(more.as_object().expect("fields").clone());
+        file
+    };
+    for (more, newest) in [
+        (file("old-2.0.tar.gz", json!({})), Some("2.0")),
+        (file("old-2.0.tar.gz", json!({ "yanked": true })), None),
+        (
+            file("old-2.0.tar.gz", json!({ "yanked": "a broken file" })),
+            None,
+        ),
+        (
+            file("old-2.0.tar.gz", json!({ "requires-python": ">=3.13" })),
+            None,
+        ),
+        (file("old-2.0rc1.tar.gz", json!({})), None),
+        (file("old-1.0.0.tar.gz", json!({})), None),
+        (file("old-1.0.post1.tar.gz", json!({})), Some("1.0.post1")),
+    ] {
+        let index: [WheelRow; 2] = [("lib", "2.0", &[]), ("old", "1.0", &[])];
+        let project = project_of_index(&index, |routes| {
+            let (_, _, body) = routes.get_mut("/simple/old/").expect("the list of old");
+            let mut list: Value = serde_json::from_slice(body).expect("the list parses");
+            list["files"]
+                .as_array_mut()
+                .expect("files")
+                .push(more.clone());
+            *body = list.to_string().into_bytes();
+        })
+        .await;
+        let run = project.solve("[pypi-dependencies]\nold = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let expected = newest.map(|newest| older_of("old", "1.0", newest));
+        let expected: Vec<Value> = expected.into_iter().collect();
+        assert_eq!(run.doc["older"], json!(expected), "{more}");
+    }
+}
+
+/// `>1.0` of PEP 440 does not permit `1.0.post1`, and a limit can have no local part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_newer_version_of_pypi_counts_in_the_search() {
+    for (version, newer, request) in [
+        ("1.0", "1.0.post1", ">=1.0.post1"),
+        ("1.0+cpu", "1.1+cpu", ">=1.1"),
+    ] {
+        let index: [WheelRow; 4] = [
+            ("lib", "2.0", &[]),
+            ("lib", "1.0", &[]),
+            ("old", version, &[]),
+            ("old", newer, &["lib<2"]),
+        ];
+        let project = project_of_index(&index, |_| {}).await;
+        let run = project.solve("[pypi-dependencies]\nold = '*'");
+        assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+        let old = entry(&run.doc, "older", "old");
+        assert_eq!([&old["version"], &old["newest"]], [version, newer]);
+        assert_eq!(old["request"], requirement("old", request, "project"));
+    }
+}
+
+/// A PyPI request for a package that conda gives in the base takes the one of conda.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_a_conda_package_of_the_base_gives_names_the_newest_one_of_pypi() {
+    let index: [WheelRow; 2] = [("lib", "2.0", &[]), ("numlib", "1.5", &[])];
+    let project = project_of_index(&index, |_| {}).await;
+    let run = project.solve("[pypi-dependencies]\nnumlib = '*'\nlib = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    let mut numlib = older_of("numlib", "1.0", "1.5");
+    numlib["request"] = requirement("numlib", ">=1.5", "project");
+    assert_eq!(run.doc["older"], json!([numlib]));
+
+    // Only conda has it, thus there is nothing to compare.
+    let project = project_of_index(&index[..1], |_| {}).await;
+    let run = project.solve("[pypi-dependencies]\nnumlib = '*'");
+    assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    assert_eq!(run.doc["older"], json!([]));
+}
+
+type PlatformRow = (&'static str, &'static str, Vec<&'static str>);
+
+/// Solves `requests` for each platform of `channel`. The base has `lib` 2.0 on each one.
+fn solve_on_platforms(
+    channel: &[(&'static str, Vec<PlatformRow>)],
+    requests: &[&str],
+) -> json::JsonRun {
     let tmp = TempDir::new().expect("tempdir");
     let forge = tmp.path().join("conda-forge");
     let url = file_channel_url(&forge);
-    let names = [
-        "old-10", "old-11", "old-12", "old-13", "old-14", "old-15", "old-16", "old-17", "old-18",
-        "old-19", "old-20",
-    ];
-    let platforms = [("linux-64", "2.0"), ("linux-aarch64", "3.0")];
-    let mut channel = vec![("noarch", vec![])];
+    let mut rows = vec![("noarch", vec![])];
     let (mut env, mut packages) = (String::new(), String::new());
-    for (subdir, newest) in platforms {
-        let row = |name, version, depends| CondaPkgSpec {
+    for (subdir, more) in channel {
+        let libs = [("lib", "1.0", vec![]), ("lib", "2.0", vec![])];
+        let specs = libs.iter().chain(more);
+        let specs = specs.map(|(name, version, depends)| CondaPkgSpec {
             name,
             version,
             build: "h0_0",
             subdir,
-            depends,
-        };
-        let mut rows = vec![row("lib", "1.0", vec![]), row("lib", "2.0", vec![])];
-        for name in names {
-            rows.extend([row(name, "1.0", vec![]), row(name, newest, vec!["lib <2"])]);
-        }
-        channel.push((subdir, rows));
+            depends: depends.clone(),
+        });
+        rows.push((*subdir, specs.collect()));
         let lib = format!("{url}{subdir}/lib-2.0-h0_0.conda");
         env.push_str(&format!("      {subdir}:\n      - conda: {lib}\n"));
         packages.push_str(&format!(
             "- conda: {lib}\n  subdir: {subdir}\n  sha256: {SHA256_A}\n  md5: {MD5_A}\n"
         ));
     }
-    write_conda_channel(&forge, &channel);
+    write_conda_channel(&forge, &rows);
     let path = |name: &str| tmp.path().join(name);
     fs::write(
         path("pixi.lock"),
@@ -6864,7 +7207,8 @@ fn one_request_for_a_newer_version_is_for_each_platform() {
         format!("[default]\nconda_channels = [\"{url}\"]\npypi_indexes = [\"http://127.0.0.1:1/simple\"]\n\n[tools]\nconda_channels = [\"{url}\"]\n"),
     )
     .expect("write channels.toml");
-    let requests = names.map(|name| format!("{name} = '*'\n")).concat();
+    let requests = requests.iter().map(|name| format!("{name} = '*'\n"));
+    let requests: String = requests.collect();
     fs::write(path("project.toml"), format!("[dependencies]\n{requests}"))
         .expect("write project.toml");
     let run = solve_json(
@@ -6875,6 +7219,24 @@ fn one_request_for_a_newer_version_is_for_each_platform() {
         &path("cache"),
     );
     assert_eq!(run.code, i32::from(EXIT_OK), "{}", run.stderr);
+    run
+}
+
+/// One project has one request for all platforms, thus one search is sufficient for them.
+#[test]
+fn one_request_for_a_newer_version_is_for_each_platform() {
+    let names = [
+        "old-10", "old-11", "old-12", "old-13", "old-14", "old-15", "old-16", "old-17", "old-18",
+        "old-19", "old-20",
+    ];
+    let platforms = [("linux-64", "2.0"), ("linux-aarch64", "3.0")];
+    let channel = platforms.map(|(subdir, newest)| {
+        let rows = names
+            .iter()
+            .flat_map(|name| [(*name, "1.0", vec![]), (*name, newest, vec!["lib <2"])]);
+        (subdir, rows.collect())
+    });
+    let run = solve_on_platforms(&channel, &names);
     let older = run.doc["older"].as_array().expect("older");
     assert_eq!(older.len(), 22);
     for of in older {
@@ -6890,6 +7252,7 @@ fn one_request_for_a_newer_version_is_for_each_platform() {
             requirement(text(&of["name"]), ">=2.0", "project")
         };
         assert_eq!(of["request"], request, "{of}");
+        assert_eq!(of["searched"], of["name"] != "old-20", "{of}");
     }
 }
 

@@ -81,6 +81,9 @@ impl fmt::Display for PackageData {
 impl Report for ActivateSummary {
     fn format_report(&self) -> String {
         let mut out = String::new();
+        for older in &self.older {
+            out.push_str(&format!("{older}\n"));
+        }
         for repair in &self.repairs {
             let repair = sanitize_single_line(&repair.to_string());
             out.push_str(&format!("repaired: {repair}\n"));
@@ -93,9 +96,6 @@ impl Report for ActivateSummary {
         }
         for lost in &self.lost_names {
             out.push_str(&format!("{lost}\n"));
-        }
-        for older in &self.older {
-            out.push_str(&format!("{older}\n"));
         }
         for from_conda in &self.from_conda {
             out.push_str(&format!("{from_conda}\n"));

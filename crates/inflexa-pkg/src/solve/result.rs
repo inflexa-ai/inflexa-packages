@@ -403,14 +403,17 @@ impl MoveAdvice {
     }
 }
 
-/// A conda request without a version whose package is older than the newest one of its channel.
+/// A request without a version whose package is older than the newest one of its channel, or of its
+/// index for a request in `ecosystem` `pypi`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Older {
     pub name: String,
     pub version: String,
-    /// The newest version of the channel.
+    /// The newest version of the channel or of the index, also when it has no wheel.
     pub newest: String,
+    /// The one of the request.
+    pub ecosystem: Ecosystem,
     pub environment: String,
     pub platform: String,
     /// A request that gives a newer version and drops no package of the base. It is proved alone, thus
@@ -418,17 +421,33 @@ pub struct Older {
     /// one had a search, or when the install has an R package.
     #[schemars(required, schema_with = "nullable::<Requirement>")]
     pub request: Option<Requirement>,
+    /// A search for `request` ran. Without a `request`, it found no newer version that fits, which is no
+    /// proof that there is none.
+    pub searched: bool,
+    /// When the search in PyPI found none: a request for conda that gives a newer one.
+    #[schemars(required, schema_with = "nullable::<String>")]
+    pub hint: Option<String>,
 }
 
 impl fmt::Display for Older {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let source = match self.ecosystem {
+            Ecosystem::Conda => "the channel",
+            Ecosystem::Pypi => "PyPI",
+        };
         write!(
             f,
-            "`{}` in `{}` ({}) has the version {}, and the channel has {}",
+            "`{}` in `{}` ({}) has the version {}, and {source} has {}.",
             self.name, self.environment, self.platform, self.version, self.newest
         )?;
         match &self.request {
-            Some(request) => write!(f, "; request `{}` for a newer one", request.text()),
+            Some(request) => write!(f, " Request `{}` for a newer one.", request.text()),
+            None if self.searched => {
+                f.write_str(" The solve found no newer version that fits.")?;
+                self.hint
+                    .iter()
+                    .try_for_each(|hint| write!(f, " Hint: {hint}."))
+            }
             None => Ok(()),
         }
     }
@@ -447,6 +466,9 @@ pub struct SolveSummary {
 impl Report for SolveSummary {
     fn format_report(&self) -> String {
         let mut out = String::new();
+        for older in &self.older {
+            out.push_str(&format!("{older}\n"));
+        }
         for group in self.dropped.chunk_by(|a, b| {
             a.environment == b.environment && a.platform == b.platform && a.ecosystem == b.ecosystem
         }) {
@@ -462,9 +484,6 @@ impl Report for SolveSummary {
         }
         for moved in &self.moved {
             out.push_str(&format!("{moved}\n"));
-        }
-        for older in &self.older {
-            out.push_str(&format!("{older}\n"));
         }
         out.push_str(&format!("solved lockfile: {}\n", self.lock));
         for (name, path) in &self.envs {
