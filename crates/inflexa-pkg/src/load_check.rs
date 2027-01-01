@@ -1678,6 +1678,8 @@ pub(crate) type Starts = BTreeMap<String, bool>;
 enum CliCheckOutcome {
     Ended(String, Option<CheckFailure>),
     Crashed(CheckFailure),
+    /// The system cannot start the file, or the file is a link with no target.
+    NotStarted(String, CheckFailure),
     PreflightFailed(CheckFailure),
     Skipped,
 }
@@ -1734,6 +1736,13 @@ async fn check_cli_binaries(
             };
             let meta = match installed {
                 Ok(meta) => meta,
+                Err(failure) if reader.has_dangling_symlink(&full_path) => {
+                    let failure = CheckFailure {
+                        target: target.clone(),
+                        ..failure
+                    };
+                    return CliCheckOutcome::NotStarted(target, failure);
+                }
                 Err(failure) => {
                     return CliCheckOutcome::PreflightFailed(CheckFailure { target, ..failure });
                 }
@@ -1796,18 +1805,24 @@ async fn check_cli_binaries(
                     }
                 }
                 Err(err) => {
-                    let is_started = matches!(err, CommandError::TimedOut(_));
-                    let failure = CheckFailure {
+                    let failure = |detail, is_of_check| CheckFailure {
                         prefix: prefix_owned,
                         category: CheckCategory::Cli,
-                        target,
-                        is_of_check: matches!(err, CommandError::OfCheck(_)),
-                        detail: err.into_detail(),
+                        target: target.clone(),
+                        is_of_check,
+                        detail,
                     };
-                    if is_started {
-                        CliCheckOutcome::Crashed(failure)
-                    } else {
-                        CliCheckOutcome::PreflightFailed(failure)
+                    match err {
+                        CommandError::NotStarted(detail) => {
+                            let failure = failure(detail, false);
+                            CliCheckOutcome::NotStarted(target, failure)
+                        }
+                        CommandError::TimedOut(detail) => {
+                            CliCheckOutcome::Crashed(failure(detail, false))
+                        }
+                        CommandError::OfCheck(detail) => {
+                            CliCheckOutcome::PreflightFailed(failure(detail, true))
+                        }
                     }
                 }
             }
@@ -1825,6 +1840,12 @@ async fn check_cli_binaries(
                 executed += 1;
                 starts.insert(target, failure.is_none());
                 failures.extend(failure);
+            }
+            Ok(CliCheckOutcome::NotStarted(target, failure)) => {
+                if must_start {
+                    starts.insert(target, false);
+                }
+                failures.insert(failure);
             }
             Ok(CliCheckOutcome::PreflightFailed(failure)) => {
                 failures.insert(failure);

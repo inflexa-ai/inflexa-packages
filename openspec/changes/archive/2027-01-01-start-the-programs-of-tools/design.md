@@ -1,21 +1,24 @@
 # Design
 
-Tried on the real `orthofinder` (2027-01-01): 1 of 11 programs start before the change, 11 of 11 after it.
-
 | Rule | Place | Test |
 | --- | --- | --- |
-| T1. A script of `bin/` of `tools` whose interpreter is not in the prefix gets the environment of the tool in its first line. Each other script stays | `materialize/scripts.rs` | `a_script_that_finds_its_interpreter_outside_of_the_prefix_gets_the_environment`, `scenario_a_script_of_tools_gets_the_environment_of_its_tool` |
-| T2. The file of `pkg-cache` never changes, because it can be a hard link | `materialize/scripts.rs`, a new file and a rename | the same scenario |
-| T3. The check starts a program of `tools` with the `PATH` of a session and with `default` of the new generation at `/opt/env` | `install/check.rs`, `install/layer.rs`, `load_check.rs` (`default_prefix`) | `scenario_a_script_of_a_tool_finds_its_own_interpreter`, `scenario_a_tool_uses_an_interpreter_of_default` |
-| T4. A program does not start when it ends with 126 or 127, or with an error and the message of its interpreter for an absent part. Each other error is a start | `load_check.rs`, `is_started` | `a_program_that_does_not_find_its_parts_is_not_started` |
+| T1. A script of `bin/` of `tools` gets the interpreter of `tools` in its first line when its package requires the package of this interpreter, directly or through others. Each other script stays, because `bcftools` requires no Python and its plot scripts need the matplotlib of `default` | `materialize/scripts.rs` | `a_script_gets_the_interpreter_that_its_package_brings`, `a_package_brings_the_programs_of_the_packages_that_it_requires`, `scenario_a_script_of_tools_gets_the_interpreter_that_its_package_brings`, `scenario_a_script_keeps_an_interpreter_that_its_package_does_not_name`, `check_modules_of_tools` in `check.sh` |
+| T2. The file of `pkg-cache` never changes, because it can be a hard link | `materialize/scripts.rs`, a new file and a rename | `scenario_a_script_of_tools_gets_the_interpreter_that_its_package_brings` |
+| T3. The check starts a program of `tools` with the `PATH` of a session and with `default` of the new generation at `/opt/env` | `install/check.rs`, `install/layer.rs`, `load_check.rs` (`default_prefix`) | `scenario_a_script_of_a_tool_finds_its_own_interpreter`, `scenario_a_tool_uses_an_interpreter_of_default`, `scenario_the_ready_default_of_a_tool_is_another_environment`, `the_program_of_a_tool_replaces_the_ready_default` |
+| T4. A program does not start when the system refuses it, when it is a link with no target, when it ends with 126 or 127, or with an error and the message of its interpreter for an absent part. Each other error is a start | `load_check.rs`, `is_started`, `CliCheckOutcome::NotStarted` | `a_program_that_does_not_find_its_parts_is_not_started`, `scenario_the_system_cannot_start_a_program_of_a_tool` |
 | T5. An install stops when no main program of a requested tool starts. Each other one that does not start is a warning, because a tool with no program of its name (`entrez-direct`) has only main programs. A crash of a main program stops the install, as before. In `default`, nothing changes | `install/check.rs` | `scenario_only_the_main_program_of_a_tool_must_start`, `scenario_one_program_of_a_tool_without_its_name_does_not_start` |
 | T6. An older base gets no layer after the next release | `FILES_SINCE` | `scenario_the_files_of_a_prefix_name_their_first_release` |
 
+## Why only the interpreter
+
+The first version of this change gave each script the `PATH` and the `CONDA_PREFIX` of the tool. `plot-vcfstats` of `bcftools` is a Perl script that starts `python3` by its name. With the `PATH` of the tool it got a Python without matplotlib, and it stopped. With only the interpreter, each program that a tool starts by its name is the one of the session, as before.
+
 ## Not done
 
-- A program that is no script and starts `python` by its name gets the Python of `default`, as before.
-- The variables that a package sets in `activate.d`.
-- Accepted: a workflow manager that is a shell script (`nextflow`) gives its steps the `PATH` of the tool first.
+- A program that starts `python3` or `perl` by its name gets the one of `default`, as before.
+- The variables that a package sets in `activate.d`, and `CONDA_PREFIX`.
+- The check knows only the messages in the list of T4. A `SyntaxError` of Python and a module that Node does not find count as a start.
+- A tool whose programs all fail gives only warnings when it also has a Python module with its name.
 
 ## Concurrency and copies
 

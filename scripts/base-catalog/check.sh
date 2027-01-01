@@ -17,7 +17,8 @@
 # the trust root. A check that runs a program of the prefix is an exception, and
 # the program must print its result: only the Python of the prefix can load an
 # entry of the warm caches, only it knows if a source compiles for it, only the
-# R of the prefix knows which Python it finds, and only they show that `rpy2` ends.
+# R of the prefix knows which Python it finds, and only they show that `rpy2` ends
+# and that a tool finds its modules.
 #
 # The host touches no path of the image: no read, no write, no bind mount of
 # a path of the image without the lstat of its source before it, no blocking
@@ -607,6 +608,38 @@ print("rpy2 has its result", flush=True)
   fi
 }
 
+# `--help` of these scripts does not load matplotlib, and no record names `distutils`. Thus
+# `load-check` cannot see that one of the two is absent.
+check_modules_of_tools() {
+  local name="the scripts of /opt/tools find their modules offline" out rc=0
+  if ! grep -q '/bcftools-' "${lock_dir}/${lock_name}"; then
+    echo "skipped: ${name}: the lockfile has no bcftools"
+    return
+  fi
+  out="$(docker run --rm --env "PATH=${stage_path}" --network none --cap-drop ALL --security-opt no-new-privileges \
+    --mount "type=bind,source=${mountpoint}/base-env,target=/opt/env,readonly" \
+    --mount "type=bind,source=${mountpoint}/base-tools,target=/opt/tools,readonly" \
+    "${runtime}" timeout -k 5 120 bash -ec '
+      export PATH=/opt/env/bin:/usr/bin:/bin:/opt/tools/bin
+      cd "$(mktemp -d)"
+      {
+        printf "##fileformat=VCFv4.2\n##contig=<ID=1,length=1000>\n"
+        printf "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        for n in $(seq 40); do printf "1\t%s\t.\tA\tG\t%s\tPASS\t.\n" "${n}0" "${n}"; done
+      } >a.vcf
+      bcftools stats a.vcf >a.stats
+      plot-vcfstats -P -p plots a.stats
+      compgen -G "plots/*.png" >/dev/null
+      /opt/tools/bin/python3 -c "import distutils.version"
+      echo "the modules are there"
+    ' 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -qx 'the modules are there' <<<"${out}"; then
+    pass "${name}"
+  else
+    fail "${name}" "the scripts exited ${rc}: $(tail -n 5 <<<"${out}" | tr '\n' ' ')"
+  fi
+}
+
 check_checksum
 [[ "${#failures[@]}" -eq 0 ]] || stop
 
@@ -644,6 +677,7 @@ check_load_check
 check_warm_cache
 check_python_of_r
 check_end_of_rpy2
+check_modules_of_tools
 
 [[ "${#failures[@]}" -eq 0 ]] || stop
 echo "all base catalog checks passed (${image_name})"

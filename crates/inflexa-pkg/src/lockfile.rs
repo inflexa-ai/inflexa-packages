@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use rattler_conda_types::{RepoDataRecord, Subdir};
+use rattler_conda_types::{MatchSpec, PackageRecord, ParseStrictness, RepoDataRecord, Subdir};
 use rattler_digest::Sha256Hash;
 use rattler_lock::{
     CondaPackageData, LockFile, LockFileBuilder, PlatformData, PypiPackageData, UrlOrPath,
@@ -219,6 +219,14 @@ pub(crate) fn extract_env_records(
     };
 
     extract_records_for_platform(env, platform, env_name, subdir)
+}
+
+/// The names of the packages that a conda package requires.
+pub(crate) fn required_names(package: &PackageRecord) -> impl Iterator<Item = String> {
+    package.depends.iter().filter_map(|depend| {
+        let spec = MatchSpec::from_str(depend, ParseStrictness::Lenient).ok()?;
+        Some(spec.name.as_exact()?.as_normalized().to_string())
+    })
 }
 
 pub(crate) fn pypi_sha256(package: &PypiPackageData) -> Option<Sha256Hash> {

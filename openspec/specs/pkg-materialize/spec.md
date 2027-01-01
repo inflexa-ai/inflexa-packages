@@ -215,12 +215,16 @@ When the assembled prefix has the directories `share/proj` and `lib/R/share`, `i
 - **WHEN** a user installs `sf` into a project, and measures the distance between (0, 0) and (1, 0) with `crs = 4326` with `Rscript --vanilla` in `runtime`
 - **THEN** the coordinate reference system is `EPSG:4326`, and the distance is 111195 metres
 
-### Requirement: A script of `tools` has the environment of its tool
-In the environment `tools`, `materialize` SHALL write a new first line into each script of `bin/` with an execute bit, also behind a link that stays in the prefix, when its interpreter is not in the prefix: `#!/usr/bin/env -S CONDA_PREFIX=<prefix> PATH=<prefix>/bin:${PATH} <the interpreter and its arguments>`. Thus `#!/usr/bin/env python3` finds the Python of the tool, and the `PATH` of the session does not change. The rest of the file, its mode, its path, and the file of `pkg-cache` SHALL stay as they are. The first line SHALL stay when the new one has more than 255 bytes, which is the limit of Linux, or when the old one has a backslash, a quote, `$`, or `#`, to which `env -S` gives another meaning. A script with an interpreter of the prefix SHALL stay as it is, and so SHALL each script of another environment.
+### Requirement: A script of `tools` has the interpreter of its tool
+In the environment `tools`, `materialize` SHALL write the interpreter of the tool, `<prefix>/bin/<name>`, into the first line of each script of `bin/` with an execute bit, also behind a link that stays in the prefix, when the package of the script requires the package that has `bin/<name>`, directly or through other packages, or is this package. The name SHALL be the one that `env` looks for, also after `env -S`, else the file name of the path. The arguments SHALL stay, and the line SHALL have `/usr/bin/env` only with `-S`. Thus `#!/usr/bin/env python3` of such a package is `#!<prefix>/bin/python3`. A script whose package does not require the interpreter SHALL keep its first line, and finds the interpreter of the session: its author expects the one of the person. So SHALL a script with an interpreter of the prefix, a script whose new first line has more than 255 bytes, which is the limit of Linux, and each script of another environment. With a layer, the interpreter can be in the ready environment. `materialize` SHALL not change `PATH`. The rest of the file, its mode, its path, and the file of `pkg-cache` SHALL stay as they are.
 
-#### Scenario: A script of tools gets the environment of its tool
-- **WHEN** a package of `tools` has the script `bin/a` with the first line `#!/usr/bin/env python3`, and a link `bin/b` to such a script in `share/`
-- **THEN** the two scripts have the new first line, each link is still a link, and the files of `pkg-cache` have the same bytes as before
+#### Scenario: A script of tools gets the interpreter that its package brings
+- **WHEN** a package of `tools` requires a library that requires `python`, and has the script `bin/a` with the first line `#!/usr/bin/env python3`, and a link `bin/b` to such a script in `share/`
+- **THEN** the two scripts have the first line `#!<prefix>/bin/python3`, also in a layer on a ready environment that has the Python, each link is still a link, and the files of `pkg-cache` have the same bytes as before
+
+#### Scenario: The package does not require the interpreter
+- **WHEN** `bcftools` requires `perl` and no `python`, another package brings a Python into `tools`, and `bcftools` has a script with the first line `#!/usr/bin/env python3`
+- **THEN** the script keeps its first line, and starts with the Python of the session
 
 #### Scenario: The same package in default
 - **WHEN** `default` has the same package
