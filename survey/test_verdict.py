@@ -6,7 +6,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grade
 import verdict
-from use import experiment_of, heaviest, ordered, tried
+from use import experiment_of, heaviest, ordered, says_ok, tried
 
 OK = dict(rc=0, ok=True, runnable=True, out="")
 PUBLIC = dict(examples="ok", version="1.0", date="2026-12-31")
@@ -200,6 +200,12 @@ class Verdict(unittest.TestCase):
             with open(f"{folder}/{idle['log']}") as log:
                 self.assertIn("astral.sh", log.read())
         self.assertNotIn("log", good)
+
+    def test_a_progress_bar_before_the_ok_of_a_test_by_hand(self):
+        self.assertTrue(says_ok("x\nOK 3\n"))
+        self.assertTrue(says_ok("\rMap:   0%|          | 0/2 [00:00<?, ? examples/s]OK\n"))
+        self.assertFalse(says_ok("NOT OK\n"))
+        self.assertFalse(says_ok("BOOK\n"))
 
     def test_the_test_by_hand_counts_only_when_it_is_asked(self):
         hand = use(failed("odd"), failed("odd"), failed("odd"), what="by hand")

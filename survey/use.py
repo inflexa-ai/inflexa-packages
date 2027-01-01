@@ -208,6 +208,11 @@ def command_of(use):
     return "Rscript --vanilla /facts/script.R" if use["language"] == "R" else f"python /survey/recorder.py /uses/{use['file']}"
 
 
+def says_ok(output):
+    """A progress bar on the other stream can stand before the word in the same line."""
+    return re.search(r"(?:^|[^\w\s])OK\b", output, re.M) is not None
+
+
 def run_use(place, use, folder, limit, network=False, memory="3500m"):
     facts = f"{place.work}/facts-{uuid.uuid4().hex}"
     os.mkdir(facts)
@@ -223,7 +228,7 @@ def run_use(place, use, folder, limit, network=False, memory="3500m"):
     state, output = place.run(command_of(use), limit, network, memory, mounts)
     ok = state["rc"] == 0 and not state["timeout"]
     if use["what"] == "by hand":
-        ok = ok and any(line.startswith("OK") for line in output.splitlines())
+        ok = ok and says_ok(output)
     result = state | dict(ok=ok, runnable=state["rc"] != NOT_RUNNABLE, out=output, facts=None if ok else facts_of(facts, use["language"]))
     shutil.rmtree(facts, ignore_errors=True)
     return result
