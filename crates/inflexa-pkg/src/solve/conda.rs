@@ -861,9 +861,12 @@ impl<'a> CondaRoot<'a> {
             name: name.as_normalized().to_string(),
             version: solved[name].to_string(),
             newest: newest.to_string(),
+            ecosystem: Ecosystem::Conda,
             environment: input.environment.to_string(),
             platform: input.subdir.to_string(),
             request: None,
+            searched: false,
+            hint: None,
         });
         let mut older: Vec<Older> = older.collect();
         older.sort_by(|a, b| a.name.cmp(&b.name));

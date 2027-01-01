@@ -9,7 +9,7 @@ use crate::error::PkgError;
 use crate::lockfile::extract_env_records;
 use crate::project::{RequestPlace, Section, conda_limits, parse_conda_specs};
 use crate::solve::gives_way::in_pep440;
-use crate::solve::pypi::{depends_on_python, pypi_names};
+use crate::solve::pypi::{depends_on_python, pypi_names, versioned_pypi_names};
 use crate::solve::result::{Ecosystem, Requirement, RequirementSource, SolveConflict, section};
 use crate::solve::{ProjectSolver, r_of};
 
@@ -52,6 +52,16 @@ pub(crate) fn conda_request_hint(gives: &str, request: &str, environment: &str) 
 
 pub(crate) fn gives_package(record: &RepoDataRecord, pypi: &str) -> bool {
     pypi_names(record).iter().any(|name| name.as_ref() == pypi)
+}
+
+/// What a request for conda is an answer to.
+#[derive(Clone, Copy)]
+pub(super) enum HintFor {
+    /// A conflict. The caller tries the same name itself when the request `is_for_conda`. A request for a
+    /// package of the base can drop another one.
+    Conflict { is_for_conda: bool },
+    /// An old version. The hint names the version that conda gives, and the request drops no package.
+    Older,
 }
 
 /// `solve` ran each hint: it names a request and a section, and comes only from a solve with that
@@ -107,8 +117,11 @@ impl ProjectSolver<'_> {
                 }
             }
             (Ecosystem::Pypi, [request]) => {
-                let is_for_conda = conflict.absent_with_python.is_some();
-                self.conda_section_hint(env_name, pypi_req(request)?, conda, pypi, is_for_conda)
+                let of = HintFor::Conflict {
+                    is_for_conda: conflict.absent_with_python.is_some(),
+                };
+                let req = pypi_req(request)?;
+                self.conda_section_hint(env_name, req, conda, pypi, of)
                     .await
             }
             (ecosystem, _) => {
@@ -217,7 +230,8 @@ impl ProjectSolver<'_> {
         with_wheel.insert(place, request.clone());
         let solved = self
             .trial(env_name, &without(conda, spec), &with_wheel, false)
-            .await?;
+            .await
+            .ok()?;
         let is_given = solved
             .values()
             .all(|packages| packages.pypi.iter().any(|package| package.name() == name));
@@ -231,15 +245,14 @@ impl ProjectSolver<'_> {
     }
 
     /// The hint for a PyPI request that conda can satisfy: with the package of the base that gives
-    /// it, else with the conda package of the same name. The caller tries the same name itself when the
-    /// request `is_for_conda`.
-    async fn conda_section_hint(
+    /// it, else with the conda package of the same name.
+    pub(super) async fn conda_section_hint(
         &self,
         env_name: &str,
         req: &pep508_rs::Requirement,
         conda: &[MatchSpec],
         pypi: &[pep508_rs::Requirement],
-        is_for_conda: bool,
+        of: HintFor,
     ) -> Option<String> {
         let provider = self.targets.iter().find_map(|target| {
             let (base, _) =
@@ -253,7 +266,10 @@ impl ProjectSolver<'_> {
             None => PackageName::from_str(req.name.as_ref()).ok()?,
         };
         // Conda has no extras.
-        if !req.extras.is_empty() || is_for_conda && name.as_normalized() == req.name.as_ref() {
+        let is_same_name = name.as_normalized() == req.name.as_ref();
+        if !req.extras.is_empty()
+            || is_same_name && matches!(of, HintFor::Conflict { is_for_conda: true })
+        {
             return None;
         }
         let of_pypi = Requirement::pypi(req);
@@ -265,24 +281,38 @@ impl ProjectSolver<'_> {
         let with_spec = with_request(conda, &request)?;
         // The search for the packages to drop takes minutes, and a request that drops a part of the
         // catalog is no way out for a package that the base does not have.
+        let can_drop = is_in_base && matches!(of, HintFor::Conflict { .. });
         let solved = self
-            .trial(env_name, &with_spec, &without(pypi, req), is_in_base)
-            .await?;
-        let is_given = solved.values().all(|packages| {
-            packages.conda.iter().any(|record| {
-                record.package_record.name == name && gives_package(record, req.name.as_ref())
-            })
+            .trial(env_name, &with_spec, &without(pypi, req), can_drop)
+            .await
+            .ok()?;
+        let gives = |record: &RepoDataRecord| match of {
+            HintFor::Conflict { .. } => gives_package(record, req.name.as_ref()),
+            // The version of the archive must be the one of the Python package.
+            HintFor::Older => versioned_pypi_names(record)
+                .iter()
+                .any(|name| name.as_ref() == req.name.as_ref()),
+        };
+        let given = solved.values().map(|packages| {
+            let mut records = packages.conda.iter();
+            let record = records.find(|of| of.package_record.name == name && gives(of))?;
+            Some(&record.package_record.version)
         });
+        let given: Vec<_> = given.collect::<Option<_>>()?;
+        let version = match of {
+            HintFor::Conflict { .. } => String::new(),
+            HintFor::Older => format!(" {}", given.into_iter().min()?),
+        };
         // An equal name does not prove an equal project, thus the text does not say that it gives `req`.
         let gives = if is_in_base {
             format!(
-                "the conda package `{}` gives `{}`",
+                "the conda package `{}`{version} gives `{}`",
                 name.as_source(),
                 req.name
             )
         } else {
-            format!("conda has a Python package `{}`", name.as_source())
+            format!("conda has a Python package `{}`{version}", name.as_source())
         };
-        is_given.then(|| conda_request_hint(&gives, &request.text(), env_name))
+        Some(conda_request_hint(&gives, &request.text(), env_name))
     }
 }

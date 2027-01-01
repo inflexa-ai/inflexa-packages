@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock, Once};
 
+use futures_util::{StreamExt, TryStreamExt};
 use rattler_conda_types::{
     GenericVirtualPackage, MatchSpec, PackageName as CondaName, PackageRecord, ParseStrictness,
     RepoDataRecord, Subdir,
@@ -67,7 +68,7 @@ use crate::solve::explain::{
 use crate::solve::gives_way::GivesWay;
 use crate::solve::replaced::CondaChanges;
 use crate::solve::result::{
-    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion,
+    ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Older, PackageVersion,
     Requirement as SolveRequirement, SolveConflict,
 };
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
@@ -102,6 +103,8 @@ pub struct PypiSolveInput<'a> {
     pub may_drop: bool,
     /// As in `SolveRequest`.
     pub for_conda: &'a BTreeSet<RequestPlace>,
+    /// As in `SolveRequest`. The index gives no list for another request.
+    pub reports_older_of: Option<&'a BTreeSet<RequestPlace>>,
 }
 
 pub struct PypiSolveOutput {
@@ -110,6 +113,8 @@ pub struct PypiSolveOutput {
     pub replaced: Vec<CondaName>,
     pub dropped: Vec<Dropped>,
     pub moved: Vec<Moved>,
+    /// Without their requests.
+    pub older: Vec<Older>,
     #[cfg_attr(
         not(test),
         expect(
@@ -119,6 +124,8 @@ pub struct PypiSolveOutput {
     )]
     pub solves: usize,
 }
+
+const MAX_CONCURRENT_LISTS: usize = 16;
 
 type RootReq = RootItem<PackageName>;
 
@@ -149,6 +156,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
             replaced: Vec::new(),
             dropped: Vec::new(),
             moved: Vec::new(),
+            older: Vec::new(),
             solves: 0,
         });
     }
@@ -284,6 +292,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
     let tier1_conflict = match settle_base(&base_sorted, &unused_sorted).await? {
         Ok((packages, moved)) => {
             return Ok(PypiSolveOutput {
+                older: older_in(input, &client, &runner.conda_installed, &packages).await?,
                 packages,
                 replaced: gives_way.conda_names(),
                 dropped: Vec::new(),
@@ -352,6 +361,7 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         .collect();
     match settle_base(&final_base, &kept_unused).await? {
         Ok((packages, moved)) => Ok(PypiSolveOutput {
+            older: older_in(input, &client, &runner.conda_installed, &packages).await?,
             packages,
             replaced: gives_way.conda_names(),
             dropped,
@@ -390,6 +400,7 @@ async fn with_absence(err: PkgError, input: &PypiSolveInput<'_>) -> PkgError {
         if !others.is_empty() {
             let of_others = PypiSolveInput {
                 requested: &others,
+                reports_older_of: Some(&BTreeSet::new()),
                 ..*input
             };
             match Box::pin(solve_pypi(&of_others)).await {
@@ -1218,6 +1229,116 @@ async fn require_package_lists(input: &PypiSolveInput<'_>, client: &RegistryClie
     Ok(())
 }
 
+/// The requests without a version whose package is older than the newest release of its index. A
+/// release counts also without a wheel, when its author did not withdraw it and it permits the Python of
+/// the environment.
+async fn older_in(
+    input: &PypiSolveInput<'_>,
+    client: &RegistryClient,
+    conda: &CondaInstalledPackages,
+    packages: &[PypiPackageData],
+) -> Result<Vec<Older>> {
+    if input.conda_changes.is_none() {
+        return Ok(Vec::new());
+    }
+    let python = Version::from_str(input.python_version)
+        .map_err(|err| PkgError::Solve(format!("invalid Python version: {err}")))?;
+    let wheels = packages.iter().map(locked_name_and_version);
+    let wheels = wheels.collect::<Result<BTreeMap<_, _>>>()?;
+    let of_conda = conda.versions();
+    let mut asked = Vec::new();
+    for request in convert_requested_pypi(input.requested)? {
+        let has_version = match &request.version_or_url {
+            Some(uv_pep508::VersionOrUrl::VersionSpecifier(specifiers)) => !specifiers.is_empty(),
+            Some(uv_pep508::VersionOrUrl::Url(_)) => true,
+            None => false,
+        };
+        let name = request.name;
+        let solved = wheels.get(&name).or_else(|| of_conda.get(&name).copied());
+        let is_reported = input.reports_older_of.is_none_or(|places| {
+            places.contains(&RequestPlace::pypi(input.environment, name.to_string()))
+        });
+        if let Some(solved) = solved.filter(|_| is_reported && !has_version) {
+            asked.push((name, solved.clone()));
+        }
+    }
+    let newest = futures_util::stream::iter(asked)
+        .map(|(name, solved)| {
+            let python = &python;
+            async move {
+                let newest = newest_release(input, client, &name, &solved, python).await?;
+                Ok::<_, PkgError>(newest.map(|newest| Older {
+                    name: name.to_string(),
+                    version: solved.to_string(),
+                    newest: newest.to_string(),
+                    ecosystem: Ecosystem::Pypi,
+                    environment: input.environment.to_string(),
+                    platform: input.subdir.to_string(),
+                    request: None,
+                    searched: false,
+                    hint: None,
+                }))
+            }
+        })
+        .buffered(MAX_CONCURRENT_LISTS);
+    let older: Vec<Option<Older>> = newest.try_collect().await?;
+    Ok(older.into_iter().flatten().collect())
+}
+
+/// The newest release of `name` that a request without a version would take before `solved`. None when no
+/// index has the package, because only conda gives it, and when the index does not answer.
+async fn newest_release(
+    input: &PypiSolveInput<'_>,
+    client: &RegistryClient,
+    name: &PackageName,
+    solved: &Version,
+    python: &Version,
+) -> Result<Option<Version>> {
+    let mut base = input.base_packages.iter();
+    let of_base = base.find(|package| package.name().as_ref() == name.as_ref());
+    let own = of_base.and_then(|package| own_index(input, package));
+    let index = own.map(index_url).transpose()?.map(IndexMetadata::from);
+    let answer = client
+        .simple_detail(
+            name,
+            index.as_ref().map(Into::into),
+            &IndexCapabilities::default(),
+            &Semaphore::new(1),
+        )
+        .await;
+    let lists = match answer {
+        Ok(lists) => lists,
+        // The list is no part of the solution, thus its error does not stop the solve.
+        Err(_) => return Ok(None),
+    };
+    let is_newer = |version: &Version| {
+        version.clone().without_local() > solved.clone().without_local()
+            && (solved.any_prerelease() || !version.any_prerelease())
+    };
+    let mut newest = None;
+    for (_, list) in lists {
+        let MetadataFormat::Simple(list) = list else {
+            continue;
+        };
+        for release in OwnedArchive::deserialize(&list) {
+            let is_permitted = |file: &VerbatimFile| {
+                let python_of_file = file.requires_python.as_ref();
+                file.yanked.as_ref().is_none_or(|of| !of.is_yanked())
+                    && python_of_file.is_none_or(|of| of.contains(python))
+            };
+            if is_newer(&release.version)
+                && newest
+                    .as_ref()
+                    .is_none_or(|newest| release.version > *newest)
+                && release.files.all(name).any(|(_, file)| is_permitted(&file))
+            {
+                newest = Some(release.version);
+            }
+        }
+    }
+    Ok(newest)
+}
+
 /// A requirement with an index for each base package whose index is not an index of the base
 /// environment. As constraints, uv obeys them also for a package that only a dependency names.
 fn own_index_requirements(input: &PypiSolveInput<'_>) -> Result<Vec<Requirement>> {
@@ -1933,6 +2054,7 @@ mod tests {
             conda_changes: explains.then_some(&changes),
             may_drop: true,
             for_conda: &BTreeSet::new(),
+            reports_older_of: None,
         })
         .await;
         server.abort();

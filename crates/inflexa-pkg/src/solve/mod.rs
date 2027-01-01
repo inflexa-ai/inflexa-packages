@@ -202,6 +202,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         installed: &request.installed,
         solves_for_holders: Cell::new(request.solves_for_holders),
         for_conda: &request.for_conda,
+        reports_older_of: request.reports_older_of.as_ref(),
         r_of_tools: None,
     };
     let default_solved = solver
@@ -262,7 +263,7 @@ pub async fn solve_project(request: SolveRequest) -> Result<SolveSummary> {
         older.retain(|of| places.contains(&of.place()));
     }
     solver
-        .search_newer(&mut older, request.searches_for_newer)
+        .search_newer(&mut older, request.searches_for_newer, &changes.dropped)
         .await;
 
     write_atomic(&request.output_lock_path, &primary_rendered)?;
@@ -297,6 +298,7 @@ struct ProjectSolver<'a> {
     /// The solves that `holders` can still do.
     solves_for_holders: Cell<usize>,
     for_conda: &'a BTreeSet<RequestPlace>,
+    reports_older_of: Option<&'a BTreeSet<RequestPlace>>,
     /// The R of `default` with which `tools` solved. None until then.
     r_of_tools: Option<ROfDefault>,
 }
@@ -411,6 +413,7 @@ impl ProjectSolver<'_> {
                     replaced: Vec::new(),
                     dropped: Vec::new(),
                     moved: Vec::new(),
+                    older: Vec::new(),
                     solves: 0,
                 }
             } else {
@@ -436,6 +439,7 @@ impl ProjectSolver<'_> {
                     conda_changes: conda_changes.as_ref(),
                     may_drop,
                     for_conda: self.for_conda,
+                    reports_older_of: self.reports_older_of,
                 })
                 .await?
             };
@@ -459,6 +463,7 @@ impl ProjectSolver<'_> {
                 changes.moved.extend(replaced);
                 changes.moved.extend(pypi_out.moved);
                 changes.older.extend(conda_out.older);
+                changes.older.extend(pypi_out.older);
             }
 
             solved.insert(
@@ -480,22 +485,20 @@ impl ProjectSolver<'_> {
         requested_conda: &[rattler_conda_types::MatchSpec],
         requested_pypi: &[pep508_rs::Requirement],
         may_drop: bool,
-    ) -> Option<SolvedEnv> {
+    ) -> Result<SolvedEnv> {
         let solved = self
             .env(env_name, requested_conda, requested_pypi, may_drop, None)
-            .await
-            .ok()?;
+            .await?;
         if env_name == "default" {
             let r = r_of(&solved);
             if self.r_of_tools.as_ref() != Some(&r) {
                 // Before `tools` is solved, a drop there is one of the project and not of the trial.
                 let may_drop = may_drop || self.r_of_tools.is_none();
                 self.tools(&r, &self.manifest.tools_conda, may_drop, None)
-                    .await
-                    .ok()?;
+                    .await?;
             }
         }
-        Some(solved)
+        Ok(solved)
     }
 
     /// Solves `tools`. A tool starts the R of `default`, because `/opt/env/bin` is first on `PATH`.

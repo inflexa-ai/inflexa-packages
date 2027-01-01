@@ -168,7 +168,7 @@ pub struct PlanSummary {
     /// The names that a package imports and that the newest version of a dependency does not export. The
     /// install builds at least one of the two.
     pub lost_names: Vec<LostNames>,
-    /// The new requests whose package is older than the newest one of its channel.
+    /// The new requests whose package is older than the newest one of its channel or of PyPI.
     pub older: Vec<Older>,
     /// The `--pypi` requests that PyPI cannot give, with their package of conda: the new ones, and each earlier
     /// one that needs a new archive.
@@ -183,16 +183,17 @@ pub struct PlanSummary {
 
 impl Report for PlanSummary {
     fn format_report(&self) -> String {
-        let mut out = format!(
+        let mut out = String::new();
+        for older in &self.older {
+            out.push_str(&format!("{older}\n"));
+        }
+        out.push_str(&format!(
             "planned generation {} ({} packages to build)\n",
             self.generation,
             self.builds.len()
-        );
+        ));
         for request in &self.requests {
             out.push_str(&format!("  {request}\n"));
-        }
-        for older in &self.older {
-            out.push_str(&format!("  {older}\n"));
         }
         for from_conda in &self.from_conda {
             out.push_str(&format!("  {from_conda}\n"));

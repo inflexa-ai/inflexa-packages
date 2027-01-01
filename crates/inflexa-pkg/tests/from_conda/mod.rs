@@ -2027,3 +2027,29 @@ fn an_index_with_no_project_address_gives_no_proof() {
     ));
     refuses(&world, &["--pypi", "demo"], "demo");
 }
+
+#[test]
+fn scenario_an_install_from_pypi_gets_an_old_version() {
+    let index = Index::new();
+    publish_wheels(&index.routes, "ship", &["1.0"], &[]);
+    let world = world(&index, &[], &[]);
+    world.install("one", &["--pypi", "ship"]);
+    for (name, old, newest) in [("fish", "0.0.0a0", "0.5.0"), ("ship", "1.0", "2.0")] {
+        let wheels = vec![wheel(name, old, &[]), wheel(name, newest, &["absent"])];
+        publish_files(&index.routes, name, wheels);
+    }
+    let plan = passed(world.plan("two", &["--pypi", "fish"]));
+    passed(world.build("two"));
+    passed(world.lock("two"));
+    passed(world.check("two"));
+    let active = passed(world.activate("two"));
+    let line = format!(
+        "`fish` in `default` ({PLATFORM}) has the version 0.0.0a0, and PyPI has 0.5.0. The solve found no newer version that fits."
+    );
+    for run in [&plan, &active] {
+        assert_eq!(run.stderr.lines().next(), Some(line.as_str()));
+        // `ship` is a request of an earlier install.
+        let older = run.doc["older"].as_array().expect("older");
+        assert_eq!(older.len(), 1, "{older:?}");
+    }
+}

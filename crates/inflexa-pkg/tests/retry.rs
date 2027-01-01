@@ -3,10 +3,14 @@
 mod http;
 mod json;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::{Duration, Instant};
 
 use http::{Fault, Server};
+use inflexa_pkg::config::ChannelConfig;
+use inflexa_pkg::project::ProjectManifest;
+use inflexa_pkg::solve::{InstalledProject, SolveRequest, solve_project};
 use json::{JsonRun, run_json, run_json_in};
 use rattler_conda_types::package::DistArchiveIdentifier;
 use rattler_conda_types::{
@@ -425,31 +429,107 @@ fn scenario_a_channel_without_shards_gives_no_wait() {
 
 /// `solve` of one package from a package index with these faults.
 fn solve_demo(faults: &[Fault]) -> (Server, JsonRun) {
-    let metadata = b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n";
+    // A request without a version asks the index for the list again after the solve.
+    let (server, _dir, run) = solve_demo_request(">=1", faults);
+    (server, run)
+}
+
+fn solve_demo_request(request: &str, faults: &[Fault]) -> (Server, TempDir, JsonRun) {
+    let request = format!("demo = \"{request}\"");
+    solve_from_index(&[("demo", "1.0", "")], &request, ("/simple/demo/", faults))
+}
+
+/// `solve` of `requests` from an index with these wheels (name, version, and the package that it needs).
+fn solve_from_index(
+    wheels: &[(&str, &str, &str)],
+    requests: &str,
+    faults: (&str, &[Fault]),
+) -> (Server, TempDir, JsonRun) {
     let hash = |bytes: &[u8]| hex(&compute_bytes_digest::<Sha256>(bytes));
-    let list = json!({
-        "meta": { "api-version": "1.1" },
-        "name": "demo",
-        "files": [{
-            "filename": "demo-1.0-py3-none-any.whl",
-            "url": "/files/demo-1.0-py3-none-any.whl",
-            "hashes": { "sha256": hash(b"wheel") },
-            "core-metadata": { "sha256": hash(metadata) },
-        }],
-    })
-    .to_string();
-    let routes: [(&str, &[u8]); 2] = [
-        ("/simple/demo/", list.as_bytes()),
-        ("/files/demo-1.0-py3-none-any.whl.metadata", metadata),
-    ];
-    let server = Server::with_faults(&routes, &[("/simple/demo/", faults)]);
+    let mut lists: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    let mut routes: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, version, needs) in wheels {
+        let file = format!("{name}-{version}-py3-none-any.whl");
+        let mut metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+        if !needs.is_empty() {
+            metadata.push_str(&format!("Requires-Dist: {needs}\n"));
+        }
+        lists.entry(name.to_string()).or_default().push(json!({
+            "filename": file,
+            "url": format!("/files/{file}"),
+            "hashes": { "sha256": hash(file.as_bytes()) },
+            "core-metadata": { "sha256": hash(metadata.as_bytes()) },
+        }));
+        routes.push((format!("/files/{file}.metadata"), metadata.into_bytes()));
+    }
+    for (name, files) in lists {
+        let list = json!({ "meta": { "api-version": "1.1" }, "name": name, "files": files });
+        routes.push((format!("/simple/{name}/"), list.to_string().into_bytes()));
+    }
+    let routes = routes.iter().map(|(path, body)| (&**path, &**body));
+    let server = Server::with_faults(&routes.collect::<Vec<_>>(), &[faults]);
     let dir = TempDir::new().expect("tempdir");
     let config = format!(
         "[default]\nconda_channels = [\"https://conda.anaconda.org/conda-forge\"]\npypi_indexes = [\"{}/simple\"]\n",
         server.origin
     );
-    let run = solve(&dir, &config, "[pypi-dependencies]\ndemo = \"*\"\n");
-    (server, run)
+    let run = solve(&dir, &config, &format!("[pypi-dependencies]\n{requests}\n"));
+    (server, dir, run)
+}
+
+/// The list and the search for a newer version are no part of the solution.
+#[test]
+fn an_index_that_fails_after_the_solution_keeps_the_solution() {
+    let wheels = [("demo", "1.0", ""), ("demo", "2.0", "absent")];
+    let faults = [
+        [Fault::Nothing].as_slice(),
+        &[Fault::Status("503 Service Unavailable", Some("0")); 20],
+    ]
+    .concat();
+    let check = |path: &str| {
+        let (server, dir, run) = solve_from_index(&wheels, "demo = \"*\"", (path, &faults));
+        assert_eq!(run.code, 0, "{path}: {}", run.stderr);
+        assert!(server.count(path) > 1, "{path} failed");
+        let lock = fs::read_to_string(dir.path().join("project.lock")).expect("read lock");
+        assert!(lock.contains("demo-1.0-py3"), "{lock}");
+        run.doc["older"].as_array().expect("older").clone()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert!(check("/simple/demo/").is_empty()));
+        scope.spawn(|| {
+            let older = check("/simple/absent/");
+            assert_eq!(older.len(), 1);
+            assert_eq!(older[0]["newest"], "2.0");
+            assert!(older[0]["request"].is_null(), "{older:?}");
+            assert_eq!(older[0]["searched"], false, "the search did not end");
+        });
+    });
+}
+
+/// `install lock` reports no request, and it solves the requests of each earlier install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_the_result_does_not_name_gets_no_second_list() {
+    let (server, dir, run) = solve_demo_request("*", &[]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(server.count("/simple/demo/"), 2);
+    let path = |name: &str| dir.path().join(name);
+    solve_project(SolveRequest {
+        base_lock_path: path("pixi.lock"),
+        output_lock_path: path("other.lock"),
+        envs_dir: path("envs"),
+        config: ChannelConfig::from_file(&path("channels.toml")).expect("channels.toml"),
+        manifest: ProjectManifest::from_file(&path("project.toml")).expect("project.toml"),
+        platforms: None,
+        cache_dir: Some(path("other-cache")),
+        installed: InstalledProject::default(),
+        solves_for_holders: 0,
+        reports_older_of: Some(BTreeSet::new()),
+        searches_for_newer: 0,
+        for_conda: BTreeSet::new(),
+    })
+    .await
+    .expect("a solution");
+    assert_eq!(server.count("/simple/demo/"), 3);
 }
 
 #[test]

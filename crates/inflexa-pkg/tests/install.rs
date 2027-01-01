@@ -8957,9 +8957,12 @@ fn an_older_version_of_a_request_names_the_newest_one_and_its_request() {
                 "name": "old",
                 "version": "1.0",
                 "newest": newest,
+                "ecosystem": "conda",
                 "environment": environment,
                 "platform": PLATFORM,
                 "request": { "name": "old", "specifier": ">=2.0", "source": "project" },
+                "searched": true,
+                "hint": null,
             }]);
             assert_eq!(plan.doc["older"], expected, "{}", plan.doc);
             passed(world.build("one"));
@@ -8968,10 +8971,10 @@ fn an_older_version_of_a_request_names_the_newest_one_and_its_request() {
             let active = passed(world.activate("one"));
             assert_eq!(active.doc["older"], expected, "{}", active.doc);
             let line = format!(
-                "`old` in `{environment}` ({PLATFORM}) has the version 1.0, and the channel has {newest}; request `old >=2.0` for a newer one\n"
+                "`old` in `{environment}` ({PLATFORM}) has the version 1.0, and the channel has {newest}. Request `old >=2.0` for a newer one."
             );
             for run in [&plan, &active] {
-                assert!(run.stderr.contains(&line), "{}", run.stderr);
+                assert_eq!(run.stderr.lines().next(), Some(line.as_str()));
             }
             assert_has(&locked("gen-1"), &["old 1.0", "lib 2.0"]);
 
@@ -9004,6 +9007,7 @@ fn a_newer_version_that_drops_a_package_of_the_base_has_no_request() {
         assert_eq!(older.len(), 1, "{older:?}");
         assert_eq!(older[0]["newest"], "2.0");
         assert!(older[0]["request"].is_null(), "{older:?}");
+        assert_eq!(older[0]["searched"], true, "{older:?}");
     }
 }
 
@@ -9059,6 +9063,7 @@ fn an_older_version_has_no_request_in_an_install_with_an_r_package() {
     let plan = passed(world.plan("one", &["--cran", "demo", "--conda", "old"]));
     assert_eq!(plan.doc["older"][0]["newest"], "2.0", "{}", plan.doc);
     assert!(plan.doc["older"][0]["request"].is_null(), "{}", plan.doc);
+    assert_eq!(plan.doc["older"][0]["searched"], false, "{}", plan.doc);
     let plan = world.plan("two", &["--cran", "demo", "--conda", "old >=2.0"]);
     assert_eq!(plan.code, 3, "{}", plan.doc);
 }
