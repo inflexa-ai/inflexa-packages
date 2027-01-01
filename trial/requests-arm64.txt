@@ -1,0 +1,3 @@
+tool=orthofinder
+pypi=scikit-allel
+cran=tidyverse
