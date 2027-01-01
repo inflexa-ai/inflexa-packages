@@ -56,7 +56,7 @@ All network clients in the workspace SHALL use `rustls` exclusively and SHALL di
 ### Requirement: A refused or lost request gets another attempt
 Each request of `solve`, `install`, and `fetch` to a conda channel, to a package index, and for an archive of the lock, and each HTTP request of `inflexa-r-recipes`, SHALL get another attempt after HTTP `408`, `429`, an HTTP `5xx` but `501`, and a connection that fails or ends before the answer is complete. One request SHALL have at most 4 attempts. Before each attempt the program SHALL wait for the seconds of `Retry-After`, and at least for 1, 2, and 4 seconds. One second and up to a quarter SHALL come on top, because a server can round `Retry-After` down. A `Retry-After` of more than 60 seconds SHALL end the request at once. Each other HTTP status, and a request whose method has an effect, SHALL lead to no other attempt.
 
-The libraries of the two solvers have a loop of their own around these attempts for a connection that ends in the body of an answer, uv also for `501`. The program does not see the turns of these loops, thus the lines and the count do not have them. The `git` commands of `inflexa-r-recipes` for a `[[git]]` source of the catalog, and the downloads of `rattler-build`, are not part of this requirement. `403` and `429` of the GitHub API SHALL lead to no other attempt, because its limit is for one hour, and the error SHALL name `GITHUB_TOKEN`.
+The libraries of the two solvers have a loop of their own around these attempts for a connection that ends in the body of an answer, uv also for `501`. The program does not see the turns of these loops, thus the lines and the count do not have them. The downloads of `rattler-build` are not part of this requirement. A `git` command of `inflexa-r-recipes` that asks a host SHALL get the same number of attempts after the same failures, with the pauses of 1, 2, and 4 seconds: `git` does not tell `Retry-After`. Each other HTTP status, also `403`, SHALL lead to no other attempt.
 
 Each wait SHALL give one line on stderr that names the host, the cause, and the seconds of the complete pause. The host SHALL be the one that refused, also after a redirect. Requests to one host that wait at the same time SHALL share a line. `install plan` SHALL show the line of a wait of `inflexa-r-recipes` when the wait starts, and not in the error message. When no attempt is left, or when `Retry-After` is too long, the last error SHALL have exit code `4` and SHALL name the host, the cause, and the number of attempts. No line SHALL hold a credential.
 
@@ -104,9 +104,13 @@ Each wait SHALL give one line on stderr that names the host, the cause, and the 
 - **WHEN** CRAN ends the connection of `inflexa-r-recipes` before the answer or in the middle of it, and the next attempt gets the complete answer
 - **THEN** the generator goes on, and its file has the bytes of the complete answer only
 
-#### Scenario: The GitHub API at its limit
-- **WHEN** the GitHub API answers `403` or `429` to `inflexa-r-recipes`
-- **THEN** the generator sends no other request for it, exits `4`, and names `GITHUB_TOKEN`
+#### Scenario: A git host at its limit
+- **WHEN** a git host answers `429` or `503` to each request of `inflexa-r-recipes`
+- **THEN** the generator exits `4` after 4 attempts, and names the host and the status
+
+#### Scenario: A git host refuses a request
+- **WHEN** a git host answers `403`
+- **THEN** the generator exits `4` after one request, and names the status
 
 #### Scenario: A shard that is too large
 - **WHEN** a channel gives more than 64 MiB for one shard
