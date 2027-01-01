@@ -27,6 +27,8 @@ use crate::exceptions::{
     Check, Exception, LoadTarget, PrefixExceptions, accepted_note, failure_text, load_target,
 };
 use crate::lockfile::normalize_lexical_path;
+use crate::materialize::conda::MAX_CONDA_PATHS_BYTES;
+use crate::materialize::pypi::MAX_WHEEL_RECORD_BYTES;
 use crate::materialize::wheel_identity::is_same_release;
 use crate::output::{ErrorReport, Report, serialize_path, serialize_redacted, variant_name};
 
@@ -43,7 +45,9 @@ const TAIL_CAPTURE_BYTES: usize = 64 * 1024;
 const STREAM_WINDOW_OVERLAP: usize = 128;
 const MAX_LOADER_ERROR_BYTES: usize = 4096;
 const MAX_TOP_LEVEL_BYTES: usize = 1024 * 1024;
-const MAX_PREFIX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+// `materialize` writes the record from the `paths.json` of the package, and the record is larger: it
+// names each path two times, with an indent. `google-cloud-sdk` 582.0.0 has 430 bytes for each file.
+const MAX_PREFIX_RECORD_BYTES: usize = 4 * MAX_CONDA_PATHS_BYTES;
 const MAX_NAMESPACE_DEPTH: usize = 2;
 const R_FAIL_PREFIX: &str = "LOAD_CHECK_R_FAIL\t";
 const R_DONE_PREFIX: &str = "LOAD_CHECK_R_DONE\t";
@@ -733,10 +737,10 @@ impl PrefixReader<'_> {
             if !file_name.to_str().is_some_and(|n| n.ends_with(".json")) {
                 continue;
             }
-            if let Ok(Some(meta)) = self.metadata(&path).map_err(|f| failures.push(f))
-                && meta.is_file()
-            {
-                json_files.push(path);
+            match self.metadata(&path) {
+                Ok(Some(meta)) if meta.is_file() => json_files.push(path),
+                Ok(_) => failures.push(self.failure(&path, "read file", "not a file")),
+                Err(failure) => failures.push(failure),
             }
         }
         json_files.sort();
@@ -807,7 +811,7 @@ impl PrefixReader<'_> {
     /// The files of a wheel, relative to `site-packages`.
     pub(crate) fn wheel_files(&self, dist_info: &Path) -> PrefixRead<Vec<String>> {
         let record = dist_info.join("RECORD");
-        let text = self.read_to_string(&record, MAX_PREFIX_RECORD_BYTES)?;
+        let text = self.read_to_string(&record, MAX_WHEEL_RECORD_BYTES)?;
         let entries = read_record(text.as_bytes())
             .map_err(|err| self.failure(&record, "parse wheel RECORD", err))?;
         Ok(entries.into_iter().map(|entry| entry.path).collect())

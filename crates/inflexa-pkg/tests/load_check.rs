@@ -46,6 +46,32 @@ fn write_prefix_record(prefix: &Path, name: &str, version: &str, build: &str, pa
     );
 }
 
+/// The record of `google-cloud-sdk` 582.0.0 has 46490 files and about 20 MB.
+#[test]
+fn scenario_a_package_with_very_many_files_has_its_record_read() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let paths: Vec<String> = (0..80_000)
+        .map(|number| format!("share/many/{number:0>100}"))
+        .collect();
+    let mut paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    paths.push("bin/many");
+    write_executable(&prefix.join("bin/many"), "#!/bin/sh\nexit 0\n");
+    write_prefix_record(&prefix, "many", "1.0", "0", &paths);
+    let record = prefix.join("conda-meta/many-1.0-0.json");
+    let size = fs::metadata(record).expect("stat the record").len();
+    assert!(size > 20 * 1024 * 1024, "{size}");
+    let run = Command::new(env!("CARGO_BIN_EXE_inflexa-pkg"))
+        .args(["load-check", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .expect("run load-check");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("cli: 1)"), "{stdout}{stderr}");
+}
+
 #[cfg(unix)]
 #[test]
 fn scenario_parallel_python_discovery_env_isolation_and_imports_succeed() {

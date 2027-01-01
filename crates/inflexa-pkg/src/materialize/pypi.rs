@@ -45,7 +45,7 @@ use crate::materialize::wheel_identity::{
 
 const INFLEXA_INSTALLER_TAG: &str = "inflexa-pkg";
 const MAX_WHEEL_METADATA_BYTES: usize = 2 * 1024 * 1024;
-const MAX_WHEEL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_WHEEL_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WHEEL_TREE_DEPTH: usize = 64;
 
 fn read_wheel_metadata_file_bounded(path: &Path, max_bytes: usize) -> Result<String> {

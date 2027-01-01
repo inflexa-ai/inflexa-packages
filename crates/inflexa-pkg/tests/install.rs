@@ -2891,6 +2891,31 @@ fn scenario_the_prefix_has_not_the_packages_of_the_lockfile() {
     }
 }
 
+#[test]
+fn scenario_a_record_that_the_check_cannot_read_gives_the_reason() {
+    let forge = [pkg("extra", "1.0").program(STARTS)];
+    let world = locked_on_ready(&base(), &forge, &["--conda", "extra"]);
+    passed(world.layer("one"));
+    world.merge(&["default".to_string()]);
+    let record = world.path("env/conda-meta/extra-1.0-0.json");
+    let name = "`conda-meta/extra-1.0-0.json` in the environment `default`";
+    let refuses = |reason: &str| {
+        let run = world.check_with("one", &["default"]);
+        let message = refused(&run, 1);
+        let reason = format!("the check cannot read {name}: {reason}");
+        assert!(message.contains(&reason), "{message}");
+        assert!(message.len() < 1000, "{} bytes", message.len());
+    };
+    write_file(&record, "{");
+    refuses("parse conda PrefixRecord: ");
+    // The error of the parser has the complete text.
+    write_file(&record, format!("\"{}\"", "x".repeat(10_000)));
+    refuses("parse conda PrefixRecord: ");
+    fs::remove_file(&record).expect("delete the record");
+    fs::create_dir(&record).expect("make a folder");
+    refuses("read file: not a file");
+}
+
 /// `check` without `--ready` permits the links of `materialize` into `pkg-cache/`.
 #[test]
 fn a_link_out_of_a_ready_prefix_is_a_failure() {

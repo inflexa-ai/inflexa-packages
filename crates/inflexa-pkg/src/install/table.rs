@@ -6,12 +6,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::elf_audit::{Roots, resolve_pkg_cache};
-use crate::error::{PkgError, Result, canonical_dir};
+use crate::error::{PkgError, Result, canonical_dir, sanitize_single_line};
 use crate::exceptions::{LoadTarget, load_target};
 use crate::load_check::{
     CheckCategory, CheckFailure, InstalledPackages, PrefixReader, RBatches, Targets, conda_files,
-    discover_targets, installed_wheel_file, is_no_program, is_program_file, program_of_target,
-    wheel_name,
+    discover_targets, installed_wheel_file, is_no_program, is_program_file, one_line_cause,
+    program_of_target, wheel_name,
 };
 use crate::solve::InstalledEnv;
 
@@ -89,6 +89,7 @@ fn of_module(modules: &BTreeMap<String, Packages>, module: &str) -> Packages {
 impl Table {
     /// With `expected`, the prefix must have exactly the packages of this environment.
     pub(super) fn read(
+        environment: &str,
         prefix: &Path,
         pkg_cache: Option<&Path>,
         expected: Option<&InstalledEnv>,
@@ -105,6 +106,13 @@ impl Table {
         };
         let mut of_conda = Vec::new();
         let conda = reader.conda_records(&mut of_conda);
+        // Without this record, each later step finds a false reason, such as an absent package.
+        if let Some(CheckFailure { target, detail, .. }) = of_conda.first() {
+            return Err(PkgError::Install(sanitize_single_line(&format!(
+                "the check cannot read `{target}` in the environment `{environment}`: {}",
+                one_line_cause(detail)
+            ))));
+        }
         // The search for the targets reports each failed read of `site-packages`.
         let installed = InstalledPackages::read(&reader, conda, &mut Vec::new());
         if let Some(expected) = expected
@@ -117,7 +125,6 @@ impl Table {
             )));
         }
         let (targets, mut unread) = discover_targets(roots, &installed.conda);
-        unread.extend(of_conda);
         let mut files: BTreeMap<PathBuf, Packages> = BTreeMap::new();
         let mut add = |file: PathBuf, package: &str| {
             files.entry(file).or_default().insert(package.to_string());
