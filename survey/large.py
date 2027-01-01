@@ -27,7 +27,8 @@ ROOT = f"/var/lib/docker/volumes/{VOLUME}/_data"
 DRIVER = "inflexa-packages-1000-large-driver"
 # One limit of memory for all containers of the survey, thus the kernel never stops a container of another lane for us.
 CGROUP = "/inflexa-packages-1000"
-TELL, STOP, STOP_IN_STEP = 25, 15, 12
+# GiB. The user keeps 30, thus a package does not start when it can go below that.
+TELL, STOP, STOP_IN_STEP = 40, 33, 30
 EVERY = 100
 MAX_USES = 6
 MAX_FAULTS = 3
@@ -372,7 +373,7 @@ class Run:
         ready = {line[0]: threading.Event() for line in lines}
         for name in set(done["alone"]) & set(ready):
             ready[name].set()
-        slots, self.turns, first, finished = [f"alone-{i}" for i in range(workers)], Workers(workers), swapouts_gb(), threading.Event()
+        slots, self.turns, first, finished = [f"alone-{i}" for i in range(max(1, workers))], Workers(max(1, workers)), swapouts_gb(), threading.Event()
         later = []
 
         def alone(line, limits=0):
@@ -406,19 +407,24 @@ class Run:
             for line in later:
                 alone(line, MAX_LIMITS)
 
-        with ThreadPoolExecutor(1) as beside:
-            waiting = beside.submit(all_alone)
-            if not alone_only:
-                self.large(lines, done, ready, count)
-            waiting.result()
+        if workers:
+            with ThreadPoolExecutor(1) as beside:
+                waiting = beside.submit(all_alone)
+                if not alone_only:
+                    self.large(lines, done, ready, count)
+                waiting.result()
+        else:
+            self.large(lines, done, ready, count, lambda line: alone(line, MAX_LIMITS))
         finished.set()
         self.write(part="batch", id=f"to {count}", workers=workers, workers_at_the_end=self.turns.count, swapped_out_gb=round(swapouts_gb() - first, 3))
 
-    def large(self, lines, done, ready, count):
+    def large(self, lines, done, ready, count, alone=None):
         finished = {p["id"] for p in done["packages"]}
         for number, line in enumerate(lines, 1):
             name = line[0]
             if name not in finished:
+                if alone and not ready[name].is_set():
+                    alone(line)
                 while not ready[name].wait(1):
                     if self.ended.is_set():
                         return
@@ -477,7 +483,7 @@ if __name__ == "__main__":
     arguments.add_argument("count", type=int)
     arguments.add_argument("status")
     arguments.add_argument("folder")
-    arguments.add_argument("--workers", type=int, default=2)
+    arguments.add_argument("--workers", type=int, default=2, help="0: each empty project comes directly before its step of the large one")
     arguments.add_argument("--alone-only", action="store_true")
     arguments.add_argument("--memory", type=float, default=10, help="GiB for all containers of the survey, as the cgroup has it")
     arguments.add_argument("--peaks", help="a JSON file {id: [GiB of the install, GiB of the uses]}")

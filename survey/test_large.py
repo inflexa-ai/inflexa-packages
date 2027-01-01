@@ -27,8 +27,8 @@ def here(state="installs", version="1.0", failed=(), ran=("example 1",), kind=No
 
 class Rules(unittest.TestCase):
     def test_the_free_space_of_the_mac_decides(self):
-        self.assertEqual([large.decide(gb) for gb in (26, 25, 24.9, 15, 14.9)], ["go", "go", "tell", "tell", "stop"])
-        self.assertEqual([large.decide(gb, True) for gb in (24, 12, 11.9)], ["go", "go", "stop"])
+        self.assertEqual([large.decide(gb) for gb in (41, 40, 39.9, 33, 32.9)], ["go", "go", "tell", "tell", "stop"])
+        self.assertEqual([large.decide(gb, True) for gb in (32, 30, 29.9)], ["go", "go", "stop"])
 
     def test_the_uses_are_six_that_passed_alone_and_the_proof_comes_first(self):
         failed = [dict(name="example 0", what="example", state="failed"), dict(name="example 9", what="example", state="ok", met="no network")]
@@ -103,7 +103,7 @@ class State(unittest.TestCase):
 class Loop(unittest.TestCase):
     """The loop with a false Docker: `step` answers at once and writes what it was asked."""
 
-    def run_it(self, names, count=None, workers=2, free=lambda: 40, done=(), alone=(), fails=(), alone_only=False):
+    def run_it(self, names, count=None, workers=2, free=lambda: 50, done=(), alone=(), fails=(), alone_only=False):
         calls, lock, now, most = [], threading.Lock(), [0], [0]
 
         class False_(large.Run):
@@ -140,6 +140,10 @@ class Loop(unittest.TestCase):
             self.assertLess(calls.index(("uses", name)), calls.index(("step", name)))
         self.assertEqual(most, 2)
 
+    def test_with_no_worker_only_one_package_is_on_the_mac(self):
+        calls, most, _ = self.run_it(["a", "b", "c"], workers=0, alone=["b"])
+        self.assertEqual([c for c in calls if c[1]], [("install", "a"), ("uses", "a"), ("step", "a"), ("step", "b"), ("install", "c"), ("uses", "c"), ("step", "c")])
+
     def test_a_second_start_does_only_what_is_open(self):
         calls, _, _ = self.run_it(["a", "b", "c"], done=["a"], alone=["a", "b"])
         self.assertEqual(sorted(c for c in calls if c[1]), [("install", "c"), ("step", "b"), ("step", "c"), ("uses", "c")])
@@ -149,7 +153,7 @@ class Loop(unittest.TestCase):
         self.assertEqual({c for c, _ in calls}, {"install", "uses"})
 
     def test_a_full_disk_stops_both_parts_and_says_so(self):
-        space = iter([40, 40, 14])
+        space = iter([50, 50, 14])
         calls, _, text = self.run_it([f"p{i}" for i in range(9)], workers=1, free=lambda: next(space, 14))
         self.assertLess(len(calls), 6)
         self.assertTrue(text.startswith("needs-decision: disk"), text)
