@@ -526,6 +526,8 @@ def of_install(run, tested, version_of=lambda name: None):
         elif first["category"] == "python":
             facts = py_facts_of_text(detail) or dict(type="Error", message="\n".join(detail.strip().splitlines()[-3:]), frames=[])
             found = py_cause(facts, package.split(".")[0], version_of)
+            if not found and "/lib/python2." in detail and facts["type"] in ("ImportError", "SyntaxError"):
+                found = cause("not-for-python-2", package, f"the tool has Python 2, and `{package}` needs Python 3: {plain(facts['message'])}")
         else:
             found = program_cause(detail, package, version_of)
         found = found or cause("unknown", None, detail)

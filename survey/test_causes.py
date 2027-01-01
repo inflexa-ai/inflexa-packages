@@ -117,6 +117,8 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         def check(category, target, detail):
             return causes.of_install(dict(rc=1, step="check", result=dict(outcome="failed", failures=[dict(category=category, target=target, detail=detail)])), "x")["key"]
         self.assertEqual(check("python", "<interpreter>", "in the environment `tools`: exited with status 2: Unknown option: -I\n      | usage: /opt/tools/bin/python [option] ..."), "python-2")
+        text = "in the environment `tools`: exited with status 1: Traceback (most recent call last):\n      |   File \"/opt/tools/lib/python2.7/site-packages/executing/executing.py\", line 36, in <module>\n      |     from functools import lru_cache\n      | ImportError: cannot import name lru_cache"
+        self.assertEqual(check("python", "executing", text), "not-for-python-2: executing")
         self.assertEqual(check("cli", "bin/modules (package `ensembl-vep`)", "in the environment `tools`: installed `bin/*` entry is not a regular file"), "folder-in-bin")
         self.assertEqual(check("cli", "bin/freebayes (package `freebayes`)", "in the environment `tools`: exited with status 127: /opt/tools/bin/freebayes: symbol lookup error: /opt/tools/bin/freebayes: undefined symbol: _ZN6vcflib"), "other-abi: _ZN6vcflib")
 

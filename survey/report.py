@@ -40,6 +40,7 @@ WORDS = {
     "absent-program": "It needs a program that the environment does not have", "absent-slot": "It has data that an older version of its class made",
     "same-file": "Two packages have the same file, and one of them is in our base", "lost-in-check": "The check of our install loses a package", "own-example": "Its own example does not fit its own function", "own-module": "It names a module or a name of its own that it does not have", "absent-python-module": "It needs a module of Python that the environment does not have",
     "no-conda-prefix": "A script of a tool needs `CONDA_PREFIX`, and a session does not have it", "other-python": "A script of a tool runs with the Python of the main environment",
+    "not-for-python-2": "The tool has Python 2, and one of its packages needs Python 3",
     "own-environment": "A script of a tool needs a module that no archive of the tool asks for",
     "other-machine": "Its archive has programs for another machine",
     "no-python-in-r": "R does not find the Python of our base", "machine": "The machine failed", "harness": "The harness failed"}
