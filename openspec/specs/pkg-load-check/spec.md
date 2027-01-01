@@ -138,3 +138,10 @@ A row whose `failure` is the complete text of the time limit of the check (`proc
 #### Scenario: A row does not cover the same output with another library
 - **WHEN** a row is a copy of a `detail` with `ImportError: liba.so.1` in an indented traceback, or with a `SyntaxError` in the file `a.py`, and the program or the module then fails for `libssl.so.3` or in the file `b.py`
 - **THEN** the row does not accept the failure, and the check exits with code `1`
+
+### Requirement: The record of a package with very many files
+`inflexa-pkg load-check` SHALL read a `conda-meta` record of 256 MiB at most, and a larger one SHALL be a failure with its name and this limit. This is four times the limit of `materialize` for the `paths.json` of a package, because the record has each path two times and an indent.
+
+#### Scenario: A package with very many files has its record read
+- **WHEN** a package has 80000 files, and its record has more than 20 MiB
+- **THEN** `load-check` reads the record and checks the programs of the package
