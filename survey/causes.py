@@ -428,6 +428,9 @@ def of_build_log(log, tested, version_of):
 def of_conflict(conflict):
     reason = conflict.get("reason") or ""
     text = one_line(reason)
+    # The versions with a wheel need another version of a package than the base has.
+    if found := re.search(r"depends on ([\w.\-]+?)[<>=!~][^ ]* and \1==", reason):
+        return cause("conflict", found[1], text)
     if found := re.findall(r"([\w.\-]+)(?:[<>=!~][^ ]*)? ha(?:s|ve) no (?:usable )?wheels", reason):
         names = sorted(set(found))
         return cause("no-wheel", None, f"no wheel for this machine: {', '.join(names)}", package=names[-1], packages=names)

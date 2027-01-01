@@ -101,6 +101,12 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         self.assertEqual(check("python", "<interpreter>", "in the environment `tools`: exited with status 2: Unknown option: -I\n      | usage: /opt/tools/bin/python [option] ..."), "python-2")
         self.assertEqual(check("cli", "bin/modules (package `ensembl-vep`)", "in the environment `tools`: installed `bin/*` entry is not a regular file"), "folder-in-bin")
 
+    def test_an_old_version_with_no_wheel_does_not_hide_the_conflict_of_the_newer_ones(self):
+        old = "Because bioservices<=1.11.2 has no usable wheels, we can conclude that bioservices<1.12.0 cannot be used. (1)\n\n"
+        new = "Because bioservices>=1.12.0 depends on wrapt>=1.17.2,<2.0.0 and wrapt==2.5.2, we can conclude that bioservices>=1.12.0 cannot be used."
+        self.assertEqual(causes.of_conflict(dict(reason=old + new))["key"], "conflict: wrapt")
+        self.assertEqual(causes.of_conflict(dict(reason=old))["key"], "no-wheel")
+
     def test_the_builds_that_the_run_of_300_showed(self):
         def build(kind, log):
             failure = dict(package="r-x", cause=dict(kind=kind, name=None))
