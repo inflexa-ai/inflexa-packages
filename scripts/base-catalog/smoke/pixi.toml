@@ -26,15 +26,16 @@ numpy = "*"
 numba = "*"
 patool = "==5.0.0"
 
-# `jq` is a CLI that links `libonig`: `load-check` runs `jq --help`. `bwa` has
-# scripts with `#!/usr/bin/env perl` and requires Perl, thus `materialize`
-# writes the interpreter of `tools` into them.
+# `jq` is a CLI that links `libonig`: `load-check` runs `jq --help`. `minimap2`
+# has a script with `#!/usr/bin/env k8` and requires `k8`, thus `materialize`
+# writes the interpreter of `tools` into it. Perl has a program that hangs for
+# the 30 seconds of `load-check`, in each case of `test.sh`.
 [feature.tools]
 channels = ["conda-forge", "bioconda"]
 
 [feature.tools.dependencies]
 jq = "*"
-bwa = { version = "*", channel = "bioconda" }
+minimap2 = { version = "*", channel = "bioconda" }
 
 [environments]
 tools = { features = ["tools"], no-default-feature = true }

@@ -2578,10 +2578,10 @@ defect("a prefix with one package as copies fails",
 defect("a script of the tools that is not the one of its record fails the check",
        """python3 -I -c 'import json, sys
 record = json.load(open(sys.argv[1]))
-entry, = (of for of in record["paths_data"]["paths"] if of["_path"] == "bin/qualfa2fq.pl")
+entry, = (of for of in record["paths_data"]["paths"] if of["_path"] == "bin/paftools.js")
 entry["sha256_in_prefix"] = "0" * 64
-json.dump(record, open(sys.argv[1], "w"))' base-tools/conda-meta/bwa-*.json""",
-       1, "does not have the sha256_in_prefix of its record: base-tools/bin/qualfa2fq.pl")
+json.dump(record, open(sys.argv[1], "w"))' base-tools/conda-meta/minimap2-*.json""",
+       1, "does not have the sha256_in_prefix of its record: base-tools/bin/paftools.js")
 defect("a prefix without a file that a record lists fails the check",
        "rm base-env/share/zoneinfo/Africa/Abidjan", 1, "is absent")
 defect("a file that uid 1000 cannot read fails",
