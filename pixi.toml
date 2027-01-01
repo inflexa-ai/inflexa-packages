@@ -275,6 +275,8 @@ channels = ["conda-forge", "bioconda"]
 python = { version = "3.12.*", channel = "conda-forge" }
 # `python` pulls `tk`, whose `libtk8.6.so` links `libX11.so.6` without declaring `xorg-libx11`.
 xorg-libx11 = { version = "*", channel = "conda-forge" }
+# Python 3.12 has no `distutils`. Some tools of bioconda import it and do not name `setuptools`, which has it.
+setuptools = { version = "*", channel = "conda-forge" }
 # Pin samtools (1.22.1) and bcftools (1.22) so both Linux arches ship identical
 # versions under the `linux-aarch64` `cellsnp-lite` `htslib (<1.23)` cap.
 samtools = { version = "==1.22.1", channel = "bioconda" }

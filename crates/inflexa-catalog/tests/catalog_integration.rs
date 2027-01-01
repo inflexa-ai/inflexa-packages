@@ -2231,7 +2231,7 @@ fn scenario_conda_forge_sdist_replacements_and_woff_extras_hold() {
 }
 
 #[test]
-fn scenario_tools_environment_supplies_libx11_for_tk() {
+fn scenario_tools_environment_supplies_what_its_packages_do_not_declare() {
     let root = repo_root();
     let lock = rattler_lock::LockFile::from_path(&root.join("pixi.lock")).expect("read pixi.lock");
     let tools_env = lock.environment("tools").expect("tools environment");
@@ -2241,17 +2241,20 @@ fn scenario_tools_environment_supplies_libx11_for_tk() {
             .conda_packages_by_platform()
             .find(|(p, _)| p.name().to_string() == plat_name)
             .expect("platform in tools conda packages");
-        let has_xorg_libx11 = conda_pkgs.into_iter().any(|pkg| {
-            pkg.name().as_normalized() == "xorg-libx11"
-                && pkg
-                    .location()
-                    .as_str()
-                    .starts_with("https://conda.anaconda.org/conda-forge/")
-        });
-        assert!(
-            has_xorg_libx11,
-            "tools ({plat_name}) must lock `xorg-libx11` from conda-forge for tk"
-        );
+        let conda_pkgs: Vec<_> = conda_pkgs.into_iter().collect();
+        for name in ["xorg-libx11", "setuptools"] {
+            let is_locked = conda_pkgs.iter().any(|pkg| {
+                pkg.name().as_normalized() == name
+                    && pkg
+                        .location()
+                        .as_str()
+                        .starts_with("https://conda.anaconda.org/conda-forge/")
+            });
+            assert!(
+                is_locked,
+                "tools ({plat_name}) must lock `{name}` from conda-forge"
+            );
+        }
     }
 
     verify_lock_file(&root.join("pixi.lock")).expect("committed pixi.lock must pass check-lock");
