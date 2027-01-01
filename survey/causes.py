@@ -514,7 +514,9 @@ def of_install(run, tested, version_of=lambda name: None):
     elif outcome == "failed" and result.get("failures"):
         first = result["failures"][0]
         package, detail = first["target"], re.sub(r"^ *\| ?", "", first["detail"], flags=re.M)
-        if first["category"] == "r":
+        if found := re.search(r"terminated by signal (\d+)", detail):
+            found = cause("crash", SIGNALS.get(int(found[1]), found[1]), f"{package}: {detail}")
+        elif first["category"] == "r":
             facts = r_facts_of_text(detail) or dict(message=detail)
             found = r_cause(facts, package, version_of)
         elif found := re.search(r"Unknown option: -I", detail):

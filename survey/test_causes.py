@@ -119,6 +119,8 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         self.assertEqual(check("python", "<interpreter>", "in the environment `tools`: exited with status 2: Unknown option: -I\n      | usage: /opt/tools/bin/python [option] ..."), "python-2")
         text = "in the environment `tools`: exited with status 1: Traceback (most recent call last):\n      |   File \"/opt/tools/lib/python2.7/site-packages/executing/executing.py\", line 36, in <module>\n      |     from functools import lru_cache\n      | ImportError: cannot import name lru_cache"
         self.assertEqual(check("python", "executing", text), "not-for-python-2: executing")
+        text = "in the environment `default`: R batch did not finish all 48 namespaces (completed: None): terminated by signal 11: Registered S3 method overwritten by 'lme4':\n      |  *** caught segfault ***"
+        self.assertEqual(check("r", "batch-1 (AUCell..nhanesA)", text), "crash: SIGSEGV")
         self.assertEqual(check("cli", "bin/modules (package `ensembl-vep`)", "in the environment `tools`: installed `bin/*` entry is not a regular file"), "folder-in-bin")
         self.assertEqual(check("cli", "bin/freebayes (package `freebayes`)", "in the environment `tools`: exited with status 127: /opt/tools/bin/freebayes: symbol lookup error: /opt/tools/bin/freebayes: undefined symbol: _ZN6vcflib"), "other-abi: _ZN6vcflib")
 
