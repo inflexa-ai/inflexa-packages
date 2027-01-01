@@ -9,8 +9,8 @@ use rattler_conda_types::PrefixRecord;
 use crate::elf_audit::Roots;
 use crate::error::{PkgError, Result};
 use crate::load_check::{CheckCategory, PrefixReader, conda_files};
-use crate::lockfile::required_names;
 use crate::materialize::conda::atomic_replace_path;
+use crate::solve::required_names;
 
 /// Linux reads 256 bytes of a program, and the end of the line must be in them.
 const MAX_FIRST_LINE: usize = 255;

@@ -21,7 +21,7 @@ use crate::load_check::{
     CheckFailure, DEFAULT_R_BATCH_SIZE, LoadCheckFailure, LoadCheckRequest, PrefixLoadReport,
     RBatches, Starts, one_line_cause, program_of_target, row_target, run_load_check,
 };
-use crate::lockfile::{extract_env_records, pypi_sha256, read_lockfile, required_names};
+use crate::lockfile::{extract_env_records, pypi_sha256, read_lockfile};
 use crate::materialize::{
     DEFAULT_ENV_PREFIX, MaterializeRequest, TOOLS_ENV_PREFIX, materialize_prefix,
     refuse_existing_prefix,
@@ -29,7 +29,7 @@ use crate::materialize::{
 use crate::output::{Report, serialize_redacted};
 use crate::project::{ProjectFile, ProjectManifest};
 use crate::repair::Repair;
-use crate::solve::{InstalledEnv, pypi_names};
+use crate::solve::{InstalledEnv, pypi_names, required_names};
 
 #[derive(Debug, Clone)]
 pub struct CheckRequest {

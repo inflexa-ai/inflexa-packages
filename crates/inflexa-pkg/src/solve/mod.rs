@@ -52,6 +52,7 @@ use crate::solve::pypi::{
 };
 pub(crate) use crate::solve::pypi::{
     build_target_environment, conda_names, depends_on_python, pypi_names, python_providers,
+    required_names,
 };
 use crate::solve::replaced::CondaChanges;
 pub use crate::solve::result::{

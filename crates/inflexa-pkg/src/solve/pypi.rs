@@ -5,7 +5,8 @@ use std::str::FromStr;
 use std::sync::{Arc, LazyLock, Once};
 
 use rattler_conda_types::{
-    GenericVirtualPackage, MatchSpec, PackageName as CondaName, RepoDataRecord, Subdir,
+    GenericVirtualPackage, MatchSpec, PackageName as CondaName, PackageRecord, ParseStrictness,
+    RepoDataRecord, Subdir,
 };
 use rattler_lock::{PackageHashes, PypiDistributionData, PypiPackageData, UrlOrPath, Verbatim};
 use tokio::sync::Semaphore;
@@ -654,6 +655,14 @@ pub(crate) fn depends_on_python(record: &RepoDataRecord) -> bool {
         .depends
         .iter()
         .any(|dep| matches!(dep.split_whitespace().next(), Some("python" | "python_abi")))
+}
+
+/// The names of the packages that a conda package requires.
+pub(crate) fn required_names(package: &PackageRecord) -> impl Iterator<Item = String> {
+    package.depends.iter().filter_map(|depend| {
+        let spec = MatchSpec::from_str(depend, ParseStrictness::Lenient).ok()?;
+        Some(spec.name.as_exact()?.as_normalized().to_string())
+    })
 }
 
 /// The PyPI packages of the conda packages of conda-forge and bioconda that give another one than their own name.
