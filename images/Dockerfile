@@ -71,6 +71,8 @@ FROM rust:slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f3
 WORKDIR /src
 COPY Cargo.toml Cargo.lock LICENSE NOTICE ./
 COPY crates crates
+# Each image that we publish has the default. A pull request passes another level.
+ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 RUN cargo build --locked --release -p inflexa-r-recipes -p inflexa-catalog
 
 # The source of the pinned release: Cargo.lock of the repository can have other crates.

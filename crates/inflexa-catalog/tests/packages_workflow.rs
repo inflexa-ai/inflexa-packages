@@ -1,4 +1,4 @@
-//! Runs the shell of the jobs of `packages.yml` on stubs of the programs that it starts.
+//! Runs the shell of the jobs of `packages.yml` and `images.yml` on stubs of the programs that it starts.
 #![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,12 +47,17 @@ struct StepRun {
 
 impl Sandbox {
     fn new() -> Self {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/packages.yml");
-        let text = fs::read_to_string(path).expect("read packages.yml");
+        Self::of("packages.yml")
+    }
+
+    fn of(workflow: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.github/workflows")
+            .join(workflow);
+        let text = fs::read_to_string(path).expect("read the workflow");
         let sandbox = Self {
             root: TempDir::new().expect("tempdir"),
-            workflow: yaml_serde::from_str(&text).expect("packages.yml is YAML"),
+            workflow: yaml_serde::from_str(&text).expect("the workflow is YAML"),
         };
         for bin in ["inflexa-pkg", "inflexa-catalog"] {
             sandbox.script(&format!("temp/bin/{bin}"), "#!/bin/sh\necho branch\n");
@@ -875,10 +880,42 @@ fn build_of_the_suite(event: &str) -> String {
     fs::read_to_string(call).expect("the call of cargo")
 }
 
-/// Only the install suite of a pull request compiles our crates at level 1. No other event, no other
-/// workflow, no image, and no release profile has a level of its own.
+/// The step of the two images, and the arguments of each `docker`. `docker` and the tests of the
+/// publication end with the given codes.
+fn build_of_the_images(event: &str, docker: i32, tests: i32) -> (StepRun, Vec<String>) {
+    let sandbox = Sandbox::of("images.yml");
+    let calls = sandbox.temp("docker-args");
+    let text = format!(
+        "#!/bin/sh\necho \"$*\" >>'{}'\nexit {docker}\n",
+        calls.display()
+    );
+    sandbox.script("path/docker", &text);
+    let text = format!("#!/bin/sh\necho 'FAIL: a case'\nexit {tests}\n");
+    sandbox.script("images/test-publish.sh", &text);
+    let step = "Build the two images, with the tests of the publication beside them";
+    let env = [("GITHUB_EVENT_NAME", event), ("ARCH", "amd64")];
+    let run = sandbox.run("build", step, &env);
+    let calls = fs::read_to_string(calls).expect("the calls of docker");
+    (run, calls.lines().map(str::to_string).collect())
+}
+
 #[test]
-fn only_the_install_suite_of_a_pull_request_has_another_level_than_the_release() {
+fn a_failed_build_and_a_failed_test_of_the_publication_fail_the_step_of_the_images() {
+    let (run, builds) = build_of_the_images("push", 5, 0);
+    assert_eq!(run.code, Some(5), "{}", run.text);
+    assert_eq!(builds.len(), 1, "{builds:?}");
+
+    let (run, _) = build_of_the_images("push", 0, 7);
+    assert_eq!(run.code, Some(1), "{}", run.text);
+    for line in ["FAIL: a case\n", "FAIL: images/test-publish.sh\n"] {
+        assert!(run.text.contains(line), "{}", run.text);
+    }
+}
+
+/// Only the install suite and the images of a pull request have another level. No other event, no other
+/// workflow, and no release profile has one.
+#[test]
+fn only_a_pull_request_has_another_level_than_the_release() {
     let level = ["inflexa-pkg", "inflexa-catalog", "inflexa-r-recipes"]
         .map(|of| format!(" --config profile.release.package.{of}.opt-level=1"));
     for (event, expected) in [
@@ -889,6 +926,21 @@ fn only_the_install_suite_of_a_pull_request_has_another_level_than_the_release()
         let build = "build --locked --release -p inflexa-pkg -p inflexa-r-recipes";
         let expected = format!("{build}{expected}\n");
         assert_eq!(build_of_the_suite(event), expected, "{event}");
+
+        let (run, builds) = build_of_the_images(event, 0, 0);
+        assert_eq!(run.code, Some(0), "{event}: {}", run.text);
+        let level = match event {
+            "pull_request" => "--build-arg CARGO_PROFILE_RELEASE_OPT_LEVEL=0 ",
+            _ => "",
+        };
+        let images = ["provisioner", "runtime"];
+        assert_eq!(builds.len(), images.len(), "{event}: {builds:?}");
+        for (image, build) in images.iter().zip(&builds) {
+            let start = format!(
+                "build --file images/Dockerfile --target {image} --tag inflexa-{image}:ci-amd64 {level}--iidfile "
+            );
+            assert!(build.starts_with(&start), "{event}: {build}");
+        }
     }
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -899,11 +951,17 @@ fn only_the_install_suite_of_a_pull_request_has_another_level_than_the_release()
     let read = |path: &Path| fs::read_to_string(path).expect("read a file of the repository");
     for entry in fs::read_dir(root.join(".github/workflows")).expect("workflows") {
         let path = entry.expect("workflow").path();
-        let of_the_suite = path.ends_with("packages.yml");
-        let expected = if of_the_suite { level.len() } else { 0 };
+        let expected = match path.file_name().and_then(|name| name.to_str()) {
+            Some("packages.yml") => level.len(),
+            Some("images.yml") => 1,
+            _ => 0,
+        };
         assert_eq!(levels(&read(&path)), expected, "{}", path.display());
     }
-    assert_eq!(levels(&read(&root.join("images/Dockerfile"))), 0);
+    let dockerfile = read(&root.join("images/Dockerfile"));
+    assert_eq!(levels(&dockerfile), 1);
+    let default = "ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3";
+    assert!(dockerfile.lines().any(|line| line == default));
     let manifest = read(&root.join("Cargo.toml"));
     let profiles = manifest.split("\n[profile.").skip(1);
     for profile in profiles.filter(|profile| !profile.starts_with("dev")) {

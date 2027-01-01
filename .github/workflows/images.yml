@@ -35,7 +35,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 30
     outputs:
       publish: ${{ env.PUBLISH }}
     steps:
@@ -46,26 +46,29 @@ jobs:
       - name: Tests of the check tools
         run: images/test-check-tools.sh
 
-      - name: Tests of the publication
-        run: images/test-publish.sh
-
       - name: Pins of the Dockerfile
         run: images/check-pins.sh images/Dockerfile
 
-      - name: Build the runtime image
+      # The tests of the publication use no image of this build and little CPU, thus they run beside the compile.
+      # A pull request publishes no image, thus it compiles without optimization.
+      - name: Build the two images, with the tests of the publication beside them
         env:
           ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
+          level=()
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
+            level=(--build-arg CARGO_PROFILE_RELEASE_OPT_LEVEL=0)
+          fi
+          images/test-publish.sh &
+          tests="$!"
           mkdir "${RUNNER_TEMP}/images"
-          docker build --file images/Dockerfile --target runtime --tag "inflexa-runtime:ci-${ARCH}" \
-            --iidfile "${RUNNER_TEMP}/images/runtime-${ARCH}.id" .
-
-      - name: Build the provisioner image
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          docker build --file images/Dockerfile --target provisioner --tag "inflexa-provisioner:ci-${ARCH}" \
-            --iidfile "${RUNNER_TEMP}/images/provisioner-${ARCH}.id" .
+          # The build of the provisioner also makes the layers of the runtime image.
+          for image in provisioner runtime; do
+            docker build --file images/Dockerfile --target "${image}" --tag "inflexa-${image}:ci-${ARCH}" \
+              ${level[@]+"${level[@]}"} --iidfile "${RUNNER_TEMP}/images/${image}-${ARCH}.id" .
+          done
+          wait "${tests}" || { echo "FAIL: images/test-publish.sh" >&2; exit 1; }
 
       - name: Check the runtime image
         env:
