@@ -2856,7 +2856,9 @@ fn scenario_a_script_keeps_an_interpreter_that_its_package_does_not_name() {
     let mut packages = base();
     packages.push(pkg("py", "1.0").program(STARTS));
     let world = World::new(&packages, &[]);
-    world.publish("tools", &pkg("py", "1.0").program(NO_MODULE));
+    // The check starts this interpreter too, with `--help` and no script.
+    let other = NO_MODULE.replacen('\n', "\n[ \"$1\" != --help ] || exit 0\n", 1);
+    world.publish("tools", &pkg("py", "1.0").program(&other));
     world.publish("tools", &pkg("other", "1.0").depends(&["py"]));
     world.publish("tools", &script_for("plots", "py"));
     passed(check_of(
