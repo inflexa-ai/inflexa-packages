@@ -303,7 +303,7 @@ class Run:
                    "--user", "1000:1000", "--group-add", "0", "--cgroupns", "host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock",
                    "-v", f"{ROOT}:{ROOT}", "-e", f"SURVEY_ROOT={ROOT}", "-e", f"SURVEY_LABEL=survey=large-{slot}", "-e", f"SURVEY_CGROUP={CGROUP}",
                    # Its name only, thus the value is in no log. The product gives it to `plan` and to no other step.
-                   "-e", "GITHUB_TOKEN", f"{DRIVER}:1",
+                   "-e", "GITHUB_TOKEN", "-e", "CPU_COUNT", f"{DRIVER}:1",
                    "python3", "-I", f"{ROOT}/code/survey/large_step.py", *arguments]
         reason = None
         with open(log_path, "w") as log:

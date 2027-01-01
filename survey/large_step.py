@@ -18,7 +18,7 @@ import large  # noqa: E402
 
 # One use at a time and few compilers: Docker has 8 GB here, and other lanes use it too.
 os.environ.update(WORK=f"{ROOT}/work/{os.environ['SURVEY_LABEL'].split('-', 1)[-1]}", RUNNER_TEMP=f"{ROOT}/tmp", TMPDIR=f"{ROOT}/tmp", HOME=f"{ROOT}/home", SURVEY_WORKERS="2", SURVEY_MEMORY="6g",
-                  SURVEY_DOCKER="/usr/local/bin/docker", SURVEY_INSTALL_LIMIT="1200", CPU_COUNT="4", PROVISIONER_IMAGE=f"{large.VOLUME}-provisioner:1", RUNTIME_IMAGE=f"{large.VOLUME}-runtime:1", PUBLIC=f"{HERE}/public.json",
+                  SURVEY_DOCKER="/usr/local/bin/docker", SURVEY_INSTALL_LIMIT="1200", CPU_COUNT=os.environ.get("CPU_COUNT", "4"), PROVISIONER_IMAGE=f"{large.VOLUME}-provisioner:1", RUNTIME_IMAGE=f"{large.VOLUME}-runtime:1", PUBLIC=f"{HERE}/public.json",
                   SURVEY_DEADLINE=str(time.time() + 1100))
 import causes  # noqa: E402
 import grade  # noqa: E402
