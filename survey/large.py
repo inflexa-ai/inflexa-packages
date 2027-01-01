@@ -28,7 +28,7 @@ DRIVER = "inflexa-packages-1000-large-driver"
 # One limit of memory for all containers of the survey, thus the kernel never stops a container of another lane for us.
 CGROUP = "/inflexa-packages-1000"
 TELL, STOP, STOP_IN_STEP = 25, 15, 12
-EVERY = 50
+EVERY = 100
 MAX_USES = 6
 MAX_FAULTS = 3
 # GiB. A known peak gets a part more, because it is of another run. 8 of 10 packages of the calibration stay below 2.6.

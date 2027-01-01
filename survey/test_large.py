@@ -71,8 +71,8 @@ class Rules(unittest.TestCase):
         self.assertEqual(large.first_bad(3, 50, bad), 38)
         self.assertLessEqual(len(asked), 6)
 
-    def test_a_check_of_all_comes_after_each_fifty_and_at_the_end(self):
-        self.assertEqual([n for n in range(1, 121) if large.is_check(n, 120)], [50, 100, 120])
+    def test_a_check_of_all_comes_after_each_hundred_and_at_the_end(self):
+        self.assertEqual([n for n in range(1, 121) if large.is_check(n, 120)], [100, 120])
 
 
 class Order(unittest.TestCase):
