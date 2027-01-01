@@ -2821,6 +2821,108 @@ fn an_install_can_have_a_layer_in_the_two_prefixes() {
     assert_eq!(layered, ["default", "tools"]);
 }
 
+/// The program of `name`, and the line of an interpreter that `env` finds in `PATH`.
+#[cfg(target_os = "linux")]
+fn script_for(name: &str, interpreter: &str) -> Pkg {
+    pkg(name, "1.0").program(&format!("#!/usr/bin/env {interpreter}\n"))
+}
+
+/// A Python without the module of the tool.
+const NO_MODULE: &str = "#!/bin/sh\nprintf '%s\\n' 'Traceback (most recent call last):' '  File \"finder\", line 1, in <module>' \"ModuleNotFoundError: No module named 'rich'\" >&2\nexit 1\n";
+
+// The kernel of macOS divides a first line at each space, thus `env -S` there gets no `${PATH}`.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_script_of_a_tool_finds_its_own_interpreter() {
+    let mut packages = base();
+    packages.push(pkg("py", "1.0").program(NO_MODULE));
+    let world = World::new(&packages, &[]);
+    world.publish("tools", &pkg("py", "1.0").program(STARTS));
+    world.publish("tools", &script_for("finder", "py").depends(&["py"]));
+    passed(check_of(&world, "one", &["--tool", "finder"]));
+
+    // Without its own one, the tool gets the one of `default`, which does not have the module.
+    world.publish("tools", &script_for("lost", "py"));
+    let run = check_of(&world, "two", &["--tool", "lost"]);
+    assert_eq!(failed_targets(&run), ["bin/lost (package `lost`)"]);
+    let detail = run.doc["failures"][0]["detail"].as_str().expect("detail");
+    assert!(detail.contains("No module named 'rich'"), "{detail}");
+}
+
+/// The check has `default` of the new generation, also when an earlier install changed it.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_tool_uses_an_interpreter_of_default() {
+    let world = World::new(&base(), &[pkg("rs", "1.0").program(STARTS)]);
+    world.publish("tools", &script_for("finder", "rs"));
+    let run = check_of(&world, "one", &["--tool", "finder"]);
+    assert_eq!(failed_targets(&run), ["bin/finder (package `finder`)"]);
+    for (id, requests) in [
+        ("two", &["--conda", "rs", "--tool", "finder"][..]),
+        ("three", &["--conda", "rs"]),
+        ("four", &["--tool", "finder"]),
+    ] {
+        passed(check_of(&world, id, requests));
+        if id != "two" {
+            passed(world.activate(id));
+        }
+    }
+}
+
+#[test]
+fn scenario_only_the_main_program_of_a_tool_must_start() {
+    let mut tool = pkg("finder", "1.0").program(STARTS);
+    let broken = ("bin/finder-utils".to_string(), NO_MODULE.to_string());
+    tool.files.push(broken.clone());
+    let world = World::new(&base(), &[pkg("library", "1.0").program(NO_MODULE)]);
+    world.publish("tools", &tool);
+    let run = passed(check_of(&world, "one", &["--tool", "finder"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["target"], "bin/finder-utils (package `finder`)");
+    assert_eq!(
+        warnings[0]["cause"],
+        "ModuleNotFoundError: No module named 'rich'"
+    );
+    // A program of `default` can need a part that is a choice of the person.
+    passed(check_of(&world, "two", &["--conda", "library"]));
+}
+
+/// `entrez-direct` has no program with its name, and one of its scripts needs a program that no package
+/// has.
+#[test]
+fn scenario_one_program_of_a_tool_without_its_name_does_not_start() {
+    let world = World::new(&base(), &[]);
+    let kit = |version: &str, scripts: [&str; 2]| {
+        let mut tool = pkg("kit", version);
+        for (name, script) in ["bin/one", "bin/two"].into_iter().zip(scripts) {
+            tool.files.push((name.to_string(), script.to_string()));
+        }
+        tool
+    };
+    world.publish("tools", &kit("1.0", [STARTS, NO_MODULE]));
+    let run = passed(check_of(&world, "one", &["--tool", "kit"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["target"], "bin/two (package `kit`)");
+    assert_eq!(warnings[0]["side_part"], true);
+
+    for (version, scripts, failed) in [
+        ("2.0", [NO_MODULE; 2], &["bin/one", "bin/two"][..]),
+        // A crash stays a failure.
+        ("3.0", [STARTS, CRASHES], &["bin/two"]),
+    ] {
+        world.publish("tools", &kit(version, scripts));
+        let request = format!("kit =={version}");
+        let run = check_of(&world, &version.replace('.', "-"), &["--tool", &request]);
+        let wanted: Vec<_> = failed
+            .iter()
+            .map(|of| format!("{of} (package `kit`)"))
+            .collect();
+        assert_eq!(failed_targets(&run), wanted, "{version}");
+    }
+}
+
 /// Each case changes the prefix of a correct mount.
 #[test]
 fn scenario_the_prefix_has_not_the_packages_of_the_lockfile() {

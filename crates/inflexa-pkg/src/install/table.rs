@@ -326,6 +326,12 @@ impl Table {
             .collect()
     }
 
+    pub(super) fn owners_of_program(&self, target: &str) -> impl Iterator<Item = &String> {
+        let program = program_of_target(target).to_string();
+        let owners = self.owners.get(&(CheckCategory::Cli, program));
+        owners.into_iter().flatten()
+    }
+
     /// The packages that own `targets`, else the file that the failure names. Empty when no package
     /// has it.
     pub(super) fn owners_of(&self, failure: &CheckFailure, targets: &[Target]) -> Packages {

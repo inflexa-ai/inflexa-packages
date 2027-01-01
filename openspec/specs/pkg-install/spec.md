@@ -438,7 +438,7 @@ When a compiled package that the install builds has a system requirement with no
 - **THEN** `lock` exits `0`, the generation has `r-dep` 1.0 and `r-demo`, and `lock` names `r-dep` with 2.0 and 1.0
 
 ### Requirement: The layer of an install
-`install layer --base <dir>` SHALL look at each environment that `install check` loads, with the same rule. For `default` it SHALL write the layer of `materialize --base` at `--env-prefix`, and for `tools` at `--tools-prefix`. When no layer is possible, it SHALL leave the prefix empty, exit `0`, and give the reason in its result. When `check` loads a named environment in the same install, `default` SHALL get no layer, because the two have the same prefix. The step SHALL run no code of a package, and SHALL need no network and no right to write the project. The two prefixes SHALL be empty, else it SHALL exit `2`.
+`install layer --base <dir>` SHALL look at each environment that `install check` loads, with the same rule, and at `default` when `check` loads `tools`. For `default` it SHALL write the layer of `materialize --base` at `--env-prefix`, and for `tools` at `--tools-prefix`. When no layer is possible, it SHALL leave the prefix empty, exit `0`, and give the reason in its result. When `check` loads a named environment in the same install, `default` SHALL get no layer, because the two have the same prefix. The step SHALL run no code of a package, and SHALL need no network and no right to write the project. The two prefixes SHALL be empty, else it SHALL exit `2`.
 
 #### Scenario: An install adds an R package
 - **WHEN** an install adds a package to `default` and changes no package of the base
@@ -457,7 +457,7 @@ When a compiled package that the install builds has a system requirement with no
 - **THEN** its layer has the paths and the bytes of the one of `install layer`
 
 ### Requirement: The check of a ready environment
-`install check --ready <environment>`, one time for `default` and one time for `tools`, SHALL load the packages of this environment in the prefix as it is. It SHALL not materialize it, and SHALL not change or delete a file of it. Before the code of a package runs, `check` SHALL compare the prefix with the lockfile: each conda package SHALL have one record with the same SHA-256, each PyPI package SHALL have its `.dist-info` folder with the same version, and the prefix SHALL have no other record and no other `.dist-info` folder that is not of a conda package. Else `check` SHALL exit `2` and name a package that differs. A link that leads out of the prefix SHALL be a failure. `--ready` with a named environment SHALL be a usage error. So SHALL be `--ready default` when `check` loads a named environment in the same install, `--ready` for an environment in which this install has nothing to check, and `--ready` when the prefix is not a folder, for example a link to one. When the prefix is not a folder any more after the load, `check` SHALL exit `1`. The other rules of `check` SHALL be the same with `--ready` as without it. The result SHALL say for each environment if it was a ready one.
+`install check --ready <environment>`, one time for `default` and one time for `tools`, SHALL load the packages of this environment in the prefix as it is. It SHALL not materialize it, and SHALL not change or delete a file of it. Before the code of a package runs, `check` SHALL compare the prefix with the lockfile: each conda package SHALL have one record with the same SHA-256, each PyPI package SHALL have its `.dist-info` folder with the same version, and the prefix SHALL have no other record and no other `.dist-info` folder that is not of a conda package. Else `check` SHALL exit `2` and name a package that differs. A link that leads out of the prefix SHALL be a failure. `--ready` with a named environment SHALL be a usage error. So SHALL be `--ready default` when `check` loads a named environment in the same install, `--ready` for an environment in which this install has nothing to check, except `--ready default` when `check` loads `tools`, and `--ready` when the prefix is not a folder, for example a link to one. When the prefix is not a folder any more after the load, `check` SHALL exit `1`. The other rules of `check` SHALL be the same with `--ready` as without it. The result SHALL say for each environment if it was a ready one.
 
 #### Scenario: The same answer as with the complete environment
 - **WHEN** a package of an install loads, does not load, or gives a warning
@@ -482,6 +482,29 @@ When a compiled package that the install builds has a system requirement with no
 #### Scenario: The prefix stays as it is
 - **WHEN** `check --ready` ends, with each exit code
 - **THEN** each file of the prefix is as before
+
+### Requirement: The main program of a tool starts
+`install check` SHALL start each program of `tools` with the `PATH` of a session: `/opt/env/bin`, the folders of the system, and `/opt/tools/bin` last. The complete `default` of the new generation SHALL be at `--env-prefix` during this check, also when this install does not change `default`. Without `--ready default`, `check` SHALL materialize it there, and delete it after the check of `tools`. A program of `tools` SHALL be a failure when it ends with `126` or `127`, and when it ends with another exit code than `0` and its output has the message of an interpreter that does not find the program or a part that the program loads: Python (a traceback that ends with `ModuleNotFoundError`, `ImportError`, `DistributionNotFound`, or `PackageNotFoundError`, a script or a module that is absent), Perl (`Can't locate ... in @INC`, a script that is absent), R (`there is no package called`, a script that is absent), Java (a main class or an archive that is absent), and Ruby (`cannot load such file`). Each other exit code SHALL be no failure. The cause of the failure SHALL be this message. The failure SHALL obey the rules for main parts, side parts, and dependencies: when no main program of a requested tool starts, the install stops, and each other program that does not start gives a warning. In `default` and in a named environment, such a program SHALL be no failure, because a program of a library can need a package that is a choice of the user.
+
+#### Scenario: A script of a tool finds its own interpreter
+- **WHEN** a tool has a script with the first line `#!/usr/bin/env python3`, the tool brings a Python with its modules, and the Python of `default` does not have them
+- **THEN** the program starts, and `check` exits `0`
+
+#### Scenario: The main program does not start
+- **WHEN** the main program of a requested tool ends with `ModuleNotFoundError: No module named 'rich'`
+- **THEN** `check` exits `1`, and the failure names the program and this message
+
+#### Scenario: Only another program of the tool does not start
+- **WHEN** the program with the name of the tool starts, and another program of the tool ends with `ModuleNotFoundError`
+- **THEN** `check` exits `0`, and `warnings` has the other program with its cause
+
+#### Scenario: A tool has no program with its name
+- **WHEN** a tool such as `entrez-direct` has no program with its name, one of its programs starts, and another one ends with `127` because no package has the program that it calls
+- **THEN** `check` exits `0`, and `warnings` has the other program; AND when none of its programs starts, `check` exits `1`
+
+#### Scenario: A tool uses an interpreter of default
+- **WHEN** an earlier install put an interpreter into `default`, and an install adds only a tool whose script uses it
+- **THEN** the program starts, with the complete environment and with `--ready`
 
 ### Requirement: The script checks on the ready base first
 After `lock`, `scripts/project-install.sh` SHALL run `layer` in the runtime image, with the project and the base read-only and without a network. For each folder that got a layer, the Docker daemon SHALL show the layer and the ready environment of the base as one read-only prefix, and `check --ready` SHALL run there. No container SHALL get a capability or another right for it. When this check passes, its result SHALL be the one of `check`. After each other result of the two steps, and when no folder got a layer, the script SHALL write one line to stderr (none when no environment has something to load), and `check` SHALL run with the complete environment, as without this requirement. Only that check SHALL decide then: the output of the earlier try SHALL not be in the result, and stderr SHALL show no failure of a package two times. When Docker refuses one of the two steps, stderr SHALL have the message of Docker. The script SHALL need no list of reasons. After an interrupt (`SIGINT`) in one of the two steps, the script SHALL exit `130` and start no other step.
