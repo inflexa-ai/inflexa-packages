@@ -48,6 +48,11 @@ sceptre	--github	Katsevich-Lab/sceptre			arm64
 survcomp	--bioc	survcomp			arm64
 JASPAR2024	--bioc	JASPAR2024			arm64
 moscot	--pypi	moscot			arm64
+CATALYST	--bioc	CATALYST			arm64
+diffcyt	--bioc	diffcyt			arm64
+flowCore	--bioc	flowCore			arm64
+ChAMP	--bioc	ChAMP			arm64
+SomaDataIO	--cran	SomaDataIO			arm64
 randomForestSRC	--cran	randomForestSRC			arm64
 frailtypack	--cran	frailtypack			arm64
 hierfstat	--cran	hierfstat			arm64
