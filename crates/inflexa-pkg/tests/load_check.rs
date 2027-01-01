@@ -121,11 +121,12 @@ if [ -f "./alpha.py" ]; then
   echo "child inherited caller CWD" >&2
   exit 98
 fi
-if [ "$1" != "-I" ] || [ "$2" != "-c" ]; then
-  echo "expected isolated -I -c python flags, got: $*" >&2
+if [ "$1" != "-c" ]; then
+  # Python 2.7 does not know `-I`.
+  echo "Unknown option: $1" >&2
   exit 97
 fi
-mod="$4"
+mod="$3"
 printf '%s\t%s\t%s\n' "$mod" "${{NUMBA_CACHE_DIR:-}}" "${{NUMBA_CPU_NAME:-}}" > "{}/$mod.log"
 "#,
         log_dir.display()
@@ -279,7 +280,7 @@ fn scenario_broken_python_extension_and_bad_top_level_report_failures() {
         .expect("create escaping namespace symlink");
 
     let fake_python = r#"#!/bin/sh
-mod="$4"
+mod="$3"
 if [ "$mod" = "broken_ext" ]; then
   echo "ImportError: libmissing_py.so.9: cannot open shared object file: No such file or directory" >&2
   exit 1
@@ -1940,7 +1941,7 @@ fn write_real_python(prefix: &Path) {
             r#"#!/bin/sh
 exec python3 -I -c 'import sys
 sys.path.insert(0, "{}")
-code, sys.argv = sys.argv[3], ["-c", *sys.argv[4:]]
+code, sys.argv = sys.argv[2], ["-c", *sys.argv[3:]]
 exec(code)' "$@"
 "#,
             prefix.join("lib/python3.12/site-packages").display()
@@ -2026,6 +2027,29 @@ fn scenario_a_library_that_is_no_python_module_passes_after_the_loader_opened_it
     );
 }
 
+// An `ImportError` of Python 2.7 has no `name` and no `path`.
+#[cfg(unix)]
+#[test]
+fn scenario_a_tool_with_python_2_7() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let sp = prefix.join("lib/python3.12/site-packages");
+    write_real_python(&prefix);
+    write_file(&sp.join("healthy.py"), "");
+    write_file(
+        &sp.join("old.py"),
+        "class Old(ImportError):\n    name = path = property()\nraise Old('No module named absent')\n",
+    );
+    let (doc, failed) = failed_targets(&prefix);
+    assert_eq!(failed, ["old"], "{doc}");
+    let detail = doc["failures"][0]["detail"].as_str().expect("a detail");
+    // An error of the driver comes after the one of the module.
+    assert!(
+        detail.trim_end().ends_with("Old: No module named absent"),
+        "{detail}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn scenario_a_top_level_name_without_a_file_is_no_module_unless_no_name_has_one() {
@@ -2082,6 +2106,31 @@ fn scenario_a_top_level_name_without_a_file_is_no_module_unless_no_name_has_one(
         ],
         "{doc}"
     );
+}
+
+// `ensembl-vep` has the link `bin/modules` beside its programs, which load their code through it.
+#[cfg(unix)]
+#[test]
+fn scenario_a_link_to_a_folder_in_bin_is_no_program() {
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("env");
+    let paths = ["bin/modules", "bin/tool"];
+    write_prefix_record(&prefix, "ensembl-vep", "116.3", "0", &paths);
+    write_file(&prefix.join("share/vep/modules/VEP.pm"), "1;\n");
+    write_executable(&prefix.join("bin/tool"), "#!/bin/sh\nexit 0\n");
+    let link = |target: &Path| {
+        std::os::unix::fs::symlink(target, prefix.join("bin/modules")).expect("link");
+    };
+    link(Path::new("../share/vep/modules"));
+    let (doc, failed) = failed_targets(&prefix);
+    assert!(failed.is_empty(), "{doc}");
+    assert_eq!(doc["prefixes"][0]["cli_binaries_checked"], 1, "{doc}");
+
+    fs::remove_file(prefix.join("bin/modules")).expect("delete the link");
+    fs::create_dir(tmp.path().join("outside")).expect("a folder");
+    link(&tmp.path().join("outside"));
+    let (doc, failed) = failed_targets(&prefix);
+    assert_eq!(failed, ["bin/modules (package `ensembl-vep`)"], "{doc}");
 }
 
 #[cfg(unix)]

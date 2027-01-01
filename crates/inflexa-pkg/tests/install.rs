@@ -2046,16 +2046,19 @@ fn a_dependency_replaces_a_side_part_of_the_base() {
     assert!(run.stderr.contains(line), "{}", run.stderr);
 }
 
-/// A file with no program in it is no part that can load.
+/// A file with no program in it is no part that can load, and a link to a folder is none too.
 #[test]
 fn a_file_with_the_name_of_the_request_that_nothing_starts_is_not_its_main_part() {
-    let suite = with_files(
-        pkg("suite", "1.0"),
-        &[("bin/suite", "only data\n"), ("bin/run-suite", CRASHES)],
-    );
-    let world = World::new(&base(), &[suite]);
-    let run = check_of(&world, "one", &["--conda", "suite"]);
-    assert_eq!(failed_targets(&run), ["bin/run-suite (package `suite`)"]);
+    for content in ["only data\n", "link to ../share/suite"] {
+        let files = [
+            ("share/suite/part.pm", ""),
+            ("bin/suite", content),
+            ("bin/run-suite", CRASHES),
+        ];
+        let world = World::new(&base(), &[with_files(pkg("suite", "1.0"), &files)]);
+        let run = check_of(&world, "one", &["--conda", "suite"]);
+        assert_eq!(failed_targets(&run), ["bin/run-suite (package `suite`)"]);
+    }
 }
 
 #[test]
