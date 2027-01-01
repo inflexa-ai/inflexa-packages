@@ -22,7 +22,7 @@ use crate::fetch::{
 use crate::licenses::{Attestations, Decision, Package, Stated, Unclear, decide};
 use crate::lockfile::pypi_sha256;
 use crate::output::variant_name;
-use crate::project::{ProjectManifest, Section};
+use crate::project::ProjectManifest;
 use crate::sbom::pypi::fetch_wheel_metadata;
 use crate::solve::{Ecosystem, nullable};
 
@@ -86,6 +86,15 @@ pub struct LeftOut {
     /// clear.
     #[schemars(required, schema_with = "nullable::<NamedPackage>")]
     pub needs: Option<NamedPackage>,
+}
+
+impl LeftOut {
+    /// A lock can have a conda name with a capital letter, and another version of it without one.
+    pub(super) fn is(&self, environment: &str, ecosystem: Ecosystem, name: &str) -> bool {
+        self.environment == environment
+            && self.package.ecosystem == ecosystem
+            && self.package.name.eq_ignore_ascii_case(name)
+    }
 }
 
 /// One line for each environment.
@@ -310,10 +319,7 @@ impl From<&LockedArchive> for NamedPackage {
 impl From<&Locked> for NamedPackage {
     fn from(package: &Locked) -> Self {
         Self {
-            ecosystem: match package.locked.section {
-                Section::Conda | Section::Tool => Ecosystem::Conda,
-                Section::Pypi => Ecosystem::Pypi,
-            },
+            ecosystem: package.locked.section.ecosystem(),
             name: package.locked.name.clone(),
             version: package.locked.version.clone(),
         }
@@ -388,6 +394,22 @@ mod tests {
             package,
         };
         assert!(warnings_of(&[left_out]).contains("`--env x --pypi user`"));
+    }
+
+    #[test]
+    fn a_conda_name_with_a_capital_letter_is_the_same_package() {
+        let of = |ecosystem| LeftOut {
+            environment: "x".to_string(),
+            package: NamedPackage {
+                ecosystem,
+                name: "Quiet".to_string(),
+                version: "2.0".to_string(),
+            },
+            needs: None,
+        };
+        assert!(of(Ecosystem::Conda).is("x", Ecosystem::Conda, "quiet"));
+        assert!(!of(Ecosystem::Conda).is("x", Ecosystem::Pypi, "quiet"));
+        assert!(!of(Ecosystem::Conda).is("y", Ecosystem::Conda, "quiet"));
     }
 
     #[test]

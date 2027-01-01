@@ -25,6 +25,7 @@ use super::from_conda::{
 use super::licenses::{
     Checked, LeftOut, LicenseCheck, NamedPackage, checked_dir, named, warnings_of,
 };
+use super::removed::Changes;
 use super::sources::{self, Recipe, Requirements, Sources};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, MovedForBuild, Offered, PROJECT_FILE, PROJECT_LOCK,
@@ -267,6 +268,7 @@ async fn plan_in(request: &PlanRequest, after: &After, given: Attestations) -> R
         dropped: BTreeSet::new(),
         open_not_stated: Vec::new(),
         left_out: Vec::new(),
+        changes: Changes::default(),
     };
     let mut knowledge = Knowledge {
         failures: after.failures.clone(),

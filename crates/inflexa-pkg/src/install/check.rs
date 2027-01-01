@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::channels::{is_own, read_environments};
+use super::channels::{is_own, read_environments, start_in_base};
 use super::data::{GetsData, SizeOfData, check_data, find_first_use};
 use super::table::{Packages, Table, normalized};
 use super::{
@@ -22,7 +22,7 @@ use crate::load_check::{
     CheckFailure, DEFAULT_R_BATCH_SIZE, LoadCheckFailure, LoadCheckRequest, PrefixLoadReport,
     RBatches, one_line_cause, program_of_target, row_target, run_load_check,
 };
-use crate::lockfile::{extract_env_records, pypi_sha256, read_lockfile};
+use crate::lockfile::{pypi_sha256, read_lockfile};
 use crate::materialize::{
     DEFAULT_ENV_PREFIX, MaterializeRequest, TOOLS_ENV_PREFIX, materialize_prefix,
     refuse_existing_prefix,
@@ -263,15 +263,7 @@ pub(super) fn environments_to_check(
     let mut to_check = Vec::new();
     for environment in read_environments(&generation, plan.platform)? {
         let name = &environment.environment;
-        let base_name = if name == "tools" { "tools" } else { "default" };
-        let (conda, pypi) = extract_env_records(&base, base_name, plan.platform)?;
-        let base = InstalledEnv {
-            environment: base_name.to_string(),
-            platform: plan.platform,
-            conda,
-            pypi,
-            released: Vec::new(),
-        };
+        let base = start_in_base(&base, name, plan.platform)?;
         let base = packages_of(&base);
         let base_names = names_of(&base);
         let packages = packages_to_check(&environment, &base);

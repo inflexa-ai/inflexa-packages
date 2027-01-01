@@ -311,6 +311,10 @@ case_packages() {
   # `sodium` needs a system library that only its published recipe names correctly.
   install first project --build --cran dbscan --cran sodium --github "${praise}" --tool seqkit --tool picard --pypi polars --conda 'numpy >=2.5'
   [[ "$(jq -c '[.outcome, .generation]' "${tmp}/result.json")" == '["activated",1]' ]] || fail "first: $(cat "${tmp}/result.json")"
+  # The base of the acceptance run can have this version already.
+  [[ -n "${given_base}" ]] ||
+    jq -e 'any(.changed[]; .environment == "default" and .from.name == "numpy")' "${tmp}/result.json" >/dev/null ||
+    fail "first does not name the move of numpy: $(jq -c .changed "${tmp}/result.json")"
   use project/gen-1 default Rscript --vanilla -e '
     r <- dbscan::dbscan(as.matrix(iris[, 1:4]), eps = 0.5, minPts = 5)
     key <- sodium::keygen()
