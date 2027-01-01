@@ -10,6 +10,7 @@ mod openblas;
 mod pypi;
 mod replaced;
 mod result;
+mod wheels;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,7 @@ pub use crate::solve::result::{
     SolveResult, SolveSummary, Solver, Suggestion,
 };
 pub(crate) use crate::solve::result::{nullable, section};
+use crate::solve::wheels::Wheels;
 /// Each search has at most three trials of its environment. On the catalog, a trial of `default` takes
 /// 2 s, and one of `tools` can search minutes for the packages to drop. A `project.toml` has no limit
 /// for its requests.
@@ -344,104 +346,129 @@ impl ProjectSolver<'_> {
                 extract_env_records(self.base_lock, "default", target.data.subdir)?;
             let previous = self.installed.env(env_name, target.data.subdir);
             let private_channel = self.installed.private_channel.as_ref();
-            let conda_input = CondaSolveInput {
-                environment: env_name,
-                subdir: target.data.subdir,
-                channels: &self.config.default.conda_channels,
-                r2_channel: self.config.default.r2_channel.as_ref(),
-                private_channel,
-                kept: (env_name == "default").then_some(&self.installed.kept),
-                are_replaceable: self.installed.are_replaceable,
-                virtual_packages: &target.virtual_packages,
-                r_of_default: None,
-                refuses_r_packages: false,
-                not_lower: None,
-                base_records: &base_conda,
-                previous_records: previous.map_or(&[], |env| &env.conda),
-                released_records: previous.map_or(&[], |env| &env.released),
-                requested: requested_conda,
-                explains: changes.is_some(),
-                may_drop,
-            };
-            let mut conda_out = solve_conda(self.gateway, &conda_input).await?;
-            check_openblas(
-                env_name,
-                target.data.subdir,
-                requested_conda,
-                &base_conda,
-                &conda_out.records,
-            )?;
-            if let Some(private) = private_channel {
-                let own = private.base_url.to_string();
-                for record in &mut conda_out.records {
-                    if record.channel.as_ref() == Some(&own) {
-                        // The index of the private channel is a temporary folder.
-                        record.channel = None;
-                        record.url = own_archive_url(&record.url, env_name);
+            let mut wheels = Wheels::new(&base_conda, &base_pypi, previous, requested_conda)?;
+            let (mut conda_out, replaced, pypi_out) = loop {
+                let conda_input = CondaSolveInput {
+                    environment: env_name,
+                    subdir: target.data.subdir,
+                    channels: &self.config.default.conda_channels,
+                    r2_channel: self.config.default.r2_channel.as_ref(),
+                    private_channel,
+                    kept: (env_name == "default").then_some(&self.installed.kept),
+                    are_replaceable: self.installed.are_replaceable,
+                    virtual_packages: &target.virtual_packages,
+                    r_of_default: None,
+                    refuses_r_packages: false,
+                    not_lower: None,
+                    base_records: &base_conda,
+                    previous_records: previous.map_or(&[], |env| &env.conda),
+                    released_records: previous.map_or(&[], |env| &env.released),
+                    requested: requested_conda,
+                    explains: changes.is_some(),
+                    wheels: &wheels,
+                    may_drop,
+                };
+                let mut conda_out = solve_conda(self.gateway, &conda_input).await?;
+                let used_wheels = match wheels.used_in(&mut conda_out.records) {
+                    Ok(used) => used,
+                    Err(refused) => {
+                        wheels.refuse(&refused);
+                        continue;
                     }
-                }
-            }
-
-            let conda_changes = if changes.is_some() {
-                let changes = CondaChanges::new(
+                };
+                check_openblas(
                     env_name,
                     target.data.subdir,
                     requested_conda,
                     &base_conda,
-                    &base_pypi,
-                    &conda_out,
-                );
-                let held_down = changes.held_down();
-                let left = &self.solves_for_holders;
-                let (holders, error) = holders(self.gateway, &conda_input, &held_down, left).await;
-                Some(changes.with_holders(held_down, holders, error))
-            } else {
-                None
-            };
-
-            let base_python = find_python_version(&base_conda);
-            let solved_python = find_python_version(&conda_out.records);
-            let pypi_out = if requested_pypi.is_empty()
-                && base_python == solved_python
-                && !conda_changes_require_pypi_resolve(&base_conda, &conda_out.records, &base_pypi)
-            {
-                PypiSolveOutput {
-                    packages: base_pypi.clone(),
-                    replaced: Vec::new(),
-                    dropped: Vec::new(),
-                    moved: Vec::new(),
-                    solves: 0,
+                    &conda_out.records,
+                )?;
+                if let Some(private) = private_channel {
+                    let own = private.base_url.to_string();
+                    for record in &mut conda_out.records {
+                        if record.channel.as_ref() == Some(&own) {
+                            // The index of the private channel is a temporary folder.
+                            record.channel = None;
+                            record.url = own_archive_url(&record.url, env_name);
+                        }
+                    }
                 }
-            } else {
-                let py_ver = solved_python
-                    .or(base_python)
-                    .unwrap_or_else(|| "3.12.0".to_string());
-                solve_pypi(&PypiSolveInput {
-                    environment: env_name,
-                    subdir: target.data.subdir,
-                    python_version: &py_ver,
-                    virtual_packages: &target.virtual_packages,
-                    indexes: &self.config.default.pypi_indexes,
-                    base_indexes: &base_indexes,
-                    conda_records: &conda_out.records,
-                    conda_requests: requested_conda,
-                    base_conda: &base_conda,
-                    base_packages: &base_pypi,
-                    previous_packages: previous.map_or(&[], |env| &env.pypi),
-                    has_base_python: python_minor(&conda_out.records)
-                        .is_none_or(|minor| Some(minor) == python_minor(&base_conda)),
-                    requested: requested_pypi,
-                    cache_dir: self.cache_dir,
-                    conda_changes: conda_changes.as_ref(),
-                    may_drop,
-                    for_conda: self.for_conda,
-                })
-                .await?
+
+                let conda_changes = if changes.is_some() {
+                    let changes = CondaChanges::new(
+                        env_name,
+                        target.data.subdir,
+                        requested_conda,
+                        &base_conda,
+                        &base_pypi,
+                        &conda_out,
+                    );
+                    let held_down = changes.held_down();
+                    let left = &self.solves_for_holders;
+                    let (holders, error) =
+                        holders(self.gateway, &conda_input, &held_down, left).await;
+                    Some(changes.with_holders(held_down, holders, error))
+                } else {
+                    None
+                };
+
+                let base_python = find_python_version(&base_conda);
+                let solved_python = find_python_version(&conda_out.records);
+                let pypi_out = if requested_pypi.is_empty()
+                    && base_python == solved_python
+                    && !conda_changes_require_pypi_resolve(
+                        &base_conda,
+                        &conda_out.records,
+                        &base_pypi,
+                    ) {
+                    PypiSolveOutput {
+                        packages: base_pypi.clone(),
+                        replaced: Vec::new(),
+                        dropped: Vec::new(),
+                        moved: Vec::new(),
+                        solves: 0,
+                    }
+                } else {
+                    let py_ver = solved_python
+                        .or(base_python)
+                        .unwrap_or_else(|| "3.12.0".to_string());
+                    let pypi_input = PypiSolveInput {
+                        environment: env_name,
+                        subdir: target.data.subdir,
+                        python_version: &py_ver,
+                        virtual_packages: &target.virtual_packages,
+                        indexes: &self.config.default.pypi_indexes,
+                        base_indexes: &base_indexes,
+                        conda_records: &conda_out.records,
+                        conda_requests: requested_conda,
+                        base_conda: &base_conda,
+                        base_packages: &base_pypi,
+                        previous_packages: previous.map_or(&[], |env| &env.pypi),
+                        has_base_python: python_minor(&conda_out.records)
+                            .is_none_or(|minor| Some(minor) == python_minor(&base_conda)),
+                        requested: requested_pypi,
+                        cache_dir: self.cache_dir,
+                        conda_changes: conda_changes.as_ref(),
+                        may_drop,
+                        for_conda: self.for_conda,
+                        used_wheels: &used_wheels,
+                    };
+                    match solve_pypi(&pypi_input).await {
+                        // Conda can have a version that PyPI does not have.
+                        Err(PkgError::Conflict(_)) if !used_wheels.is_empty() => {
+                            wheels = Wheels::default();
+                            continue;
+                        }
+                        solved => solved?,
+                    }
+                };
+                let replaced = conda_changes
+                    .as_ref()
+                    .map(|changes| changes.moves(&pypi_out.packages))
+                    .unwrap_or_default();
+                drop(conda_changes);
+                break (conda_out, replaced, pypi_out);
             };
-            let replaced = conda_changes
-                .as_ref()
-                .map(|changes| changes.moves(&pypi_out.packages))
-                .unwrap_or_default();
             let is_replaced = |name: &str| {
                 let mut names = pypi_out.replaced.iter();
                 names.any(|of| of.as_normalized() == name)
@@ -518,6 +545,7 @@ impl ProjectSolver<'_> {
                 )));
             }
             let r = r_of_default.get(target.data.name.as_str());
+            let no_wheels = Wheels::default();
             let previous = self.installed.env("tools", target.data.subdir);
             let input = CondaSolveInput {
                 environment: "tools",
@@ -536,6 +564,7 @@ impl ProjectSolver<'_> {
                 released_records: previous.map_or(&[], |env| &env.released),
                 requested,
                 explains: changes.is_some(),
+                wheels: &no_wheels,
                 may_drop,
             };
             let conda_out = solve_tools(self.gateway, &input)

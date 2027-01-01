@@ -10,7 +10,7 @@ use uv_normalize::PackageName as PypiName;
 
 use crate::error::PkgError;
 use crate::solve::conda::{CondaSolveOutput, Holders};
-use crate::solve::gives_way::GivesWay;
+use crate::solve::gives_way::{self, GivesWay};
 use crate::solve::pypi::{python_providers, versioned_pypi_names};
 use crate::solve::python_minor;
 use crate::solve::result::{Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion, Requirement};
@@ -287,7 +287,8 @@ impl<'a> CondaChanges<'a> {
     }
 
     /// The requirements on `name` that decide its version, and whether they exclude the version of
-    /// the base: the ones that exclude it, else each one.
+    /// the base: the ones that exclude it, else the ones that need the conda package itself in place of
+    /// a wheel of the base, else each one.
     fn deciding(&self, name: &PackageName) -> (Vec<&Need<'a>>, bool) {
         let needs = self.needs.get(name).map_or(&[][..], Vec::as_slice);
         let excludes = |need: &&Need<'a>| {
@@ -305,11 +306,26 @@ impl<'a> CondaChanges<'a> {
             }
         };
         let excluding: Vec<_> = needs.iter().filter(excludes).collect();
-        if excluding.is_empty() {
-            (needs.iter().collect(), false)
-        } else {
-            (excluding, true)
+        if !excluding.is_empty() {
+            return (excluding, true);
         }
+        let is_wheel = !self.base_records.contains_key(name);
+        let needs_conda = |need: &&Need<'a>| match need {
+            Need::Request(_) => true,
+            Need::Dependency(user, text) => {
+                let need = gives_way::Need {
+                    user,
+                    text,
+                    is_limit: false,
+                };
+                need.bound().is_err()
+            }
+        };
+        let of_conda: Vec<_> = needs.iter().filter(needs_conda).collect();
+        if is_wheel && !of_conda.is_empty() {
+            return (of_conda, false);
+        }
+        (needs.iter().collect(), false)
     }
 
     /// Goes from `package`, a package of the solution, back to the requests.

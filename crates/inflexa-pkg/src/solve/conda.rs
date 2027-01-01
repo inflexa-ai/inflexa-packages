@@ -32,6 +32,7 @@ use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, Older, PackageVersion, Requirement,
     RequirementSource, SolveConflict,
 };
+use crate::solve::wheels::Wheels;
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT, strip_url_credentials};
 
 const MAX_CONCURRENT_REQUESTS: usize = 16;
@@ -71,6 +72,9 @@ pub struct CondaSolveInput<'a> {
     /// Give the moves, the drops, and the minimal chain of a conflict. Without them, the records and
     /// the outcome are the same.
     pub explains: bool,
+    /// The wheels that a package can use in place of a conda package. Each one is preferred, and its
+    /// version is a version of the base. The solution has the ones that it uses.
+    pub(super) wheels: &'a Wheels,
     /// Whether the solve can drop a base package. When it cannot, a request that needs a drop is a
     /// conflict.
     pub may_drop: bool,
@@ -148,6 +152,7 @@ pub async fn solve_conda(
     }
 
     let sources = sources_of(gateway, input).await?;
+    let wheels = input.wheels.versions();
     let base_versions: BTreeMap<PackageName, VersionWithSource> = input
         .base_records
         .iter()
@@ -157,8 +162,8 @@ pub async fn solve_conda(
                 record.package_record.version.clone(),
             )
         })
+        .chain(wheels.map(|(name, version)| (name.clone(), version.clone().into())))
         .collect();
-    let base_sorted: Vec<PackageName> = base_versions.keys().cloned().collect();
     let unused_sorted = unused_of(input);
     let unused_names: BTreeSet<&PackageName> = unused_sorted.iter().collect();
 
@@ -175,6 +180,10 @@ pub async fn solve_conda(
         stored: stored_records(input),
     };
     root.candidates = root.query(input.requested).await?;
+    let base_sorted = base_versions.keys().cloned();
+    let base_sorted: Vec<PackageName> = base_sorted
+        .filter(|name| !root.candidates.libraries.contains(name))
+        .collect();
     let facts = Facts::new(&root, input.requested.len());
     let project = facts.with_project(&[]);
     let settle_base =
@@ -520,6 +529,9 @@ struct Candidates<'a> {
     repodata: Vec<RepoData>,
     /// The archives of `CondaRoot::stored` that the solver does not take from `repodata`.
     additional: Vec<&'a RepoDataRecord>,
+    wheels: Vec<&'a RepoDataRecord>,
+    /// The names of `Wheels::of_libraries`.
+    libraries: HashSet<PackageName>,
 }
 
 /// The conda solve of one environment and platform over root items.
@@ -777,8 +789,14 @@ impl<'a> CondaRoot<'a> {
             .await
             .map(|output| output.repodata)
             .map_err(|err| map_gateway_error(err, self.input.environment))?;
+        let wheels = self.input.wheels;
+        let libraries = wheels.of_libraries(&repodata);
+        let wheels = wheels.records();
+        let wheels = wheels.filter(|wheel| !libraries.contains(&wheel.package_record.name));
         Ok(Candidates {
             additional: self.additional(requested, &repodata),
+            wheels: wheels.collect(),
+            libraries,
             repodata,
         })
     }
@@ -900,8 +918,17 @@ impl<'a> CondaRoot<'a> {
         items: &[RootSpec],
         relaxed: Option<&Relaxed>,
     ) -> Result<std::result::Result<Vec<RepoDataRecord>, Vec<String>>> {
-        let specs: Vec<MatchSpec> = items
+        let wheels = self.input.wheels;
+        // No package must need a wheel, thus its version is a limit and not a requirement.
+        let (of_wheels, items): (Vec<&RootSpec>, Vec<&RootSpec>) = items
             .iter()
+            .partition(|item| base_name(item).is_some_and(|name| wheels.contains(name)));
+        let limits = of_wheels.into_iter().filter_map(|item| match item {
+            RootSpec::Pinned(name) => Some(pinned(name, self.base_versions[name].version())),
+            RootSpec::Project(_) | RootSpec::Base(_) => None,
+        });
+        let specs: Vec<MatchSpec> = items
+            .into_iter()
             .map(|item| match item {
                 RootSpec::Project(index) if relaxed.is_some_and(|r| r.index == *index) => {
                     let mut spec = relaxed_spec(&self.input.requested[*index]);
@@ -923,13 +950,14 @@ impl<'a> CondaRoot<'a> {
         let virtual_packages = input.virtual_packages.iter().chain(input.r_of_default);
         #[cfg(test)]
         SOLVES.set(SOLVES.get() + 1);
+        let with_wheels = |records: &[&'a RepoDataRecord]| [records, &candidates.wheels].concat();
         match run_resolvo(
             &candidates.repodata,
-            &self.locked,
-            &candidates.additional,
+            &with_wheels(&self.locked),
+            &with_wheels(&candidates.additional),
             &virtual_packages.cloned().collect::<Vec<_>>(),
             &specs,
-            Vec::new(),
+            limits.collect(),
             |record| self.is_candidate(record),
         ) {
             Ok(records) => Ok(Ok(records)),
@@ -1061,6 +1089,8 @@ fn moved_entries(
 ) -> Vec<Moved> {
     moves
         .into_iter()
+        // `CondaChanges` names the moves of the wheels.
+        .filter(|found| !input.wheels.contains(&found.moved))
         .map(|found| {
             let package = |version: &VersionWithSource| PackageVersion {
                 ecosystem: Ecosystem::Conda,
@@ -1625,6 +1655,7 @@ mod tests {
                 released_records: &[],
                 requested: &requested,
                 explains,
+                wheels: &Wheels::default(),
                 may_drop: true,
             },
         )
@@ -1713,6 +1744,7 @@ mod tests {
             released_records: &[],
             requested: &[demo],
             explains: true,
+            wheels: &Wheels::default(),
             may_drop,
         };
         let without_r = CondaSolveInput {

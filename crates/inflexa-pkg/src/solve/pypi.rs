@@ -69,6 +69,7 @@ use crate::solve::result::{
     ConflictRoot, Dropped, Ecosystem, MoveAdvice, Moved, PackageVersion,
     Requirement as SolveRequirement, SolveConflict,
 };
+use crate::solve::wheels::UsedWheel;
 use crate::solve::{CONNECT_TIMEOUT, READ_TIMEOUT};
 
 static INIT_UV_PREVIEW: Once = Once::new();
@@ -101,6 +102,8 @@ pub struct PypiSolveInput<'a> {
     pub may_drop: bool,
     /// As in `SolveRequest`.
     pub for_conda: &'a BTreeSet<RequestPlace>,
+    /// The environment keeps each of them, in a version that the packages of conda permit.
+    pub(super) used_wheels: &'a [UsedWheel],
 }
 
 pub struct PypiSolveOutput {
@@ -246,10 +249,24 @@ pub async fn solve_pypi(input: &PypiSolveInput<'_>) -> Result<PypiSolveOutput> {
         downloads_semaphore: Arc::new(Semaphore::new(16)),
     };
 
+    let used_wheels = input.used_wheels.iter().flat_map(|wheel| {
+        let by_name = std::iter::once(VersionSpecifiers::empty());
+        by_name.chain(wheel.permitted.iter().cloned()).map(|limit| {
+            Requirement::from(uv_pep508::Requirement::<VerbatimParsedUrl> {
+                name: wheel.name.clone(),
+                extras: Box::new([]),
+                version_or_url: Some(uv_pep508::VersionOrUrl::VersionSpecifier(limit)),
+                marker: uv_pep508::MarkerTree::TRUE,
+                origin: None,
+            })
+        })
+    });
+    let used_wheels: Vec<Requirement> = used_wheels.collect();
     let root = PypiRoot {
         runner: &runner,
         requested: &requested_uv,
         base_versions: &base_versions,
+        used_wheels: &used_wheels,
         environment: input.environment,
         subdir: input.subdir,
     };
@@ -540,6 +557,7 @@ struct PypiRoot<'a> {
     runner: &'a PypiSolveRunner<'a>,
     requested: &'a [uv_pep508::Requirement<VerbatimParsedUrl>],
     base_versions: &'a BTreeMap<PackageName, Version>,
+    used_wheels: &'a [Requirement],
     environment: &'a str,
     subdir: Subdir,
 }
@@ -569,6 +587,7 @@ impl PypiRoot<'_> {
             }
         }
         project.extend(base);
+        project.extend(self.used_wheels.iter().cloned());
         project
     }
 }
@@ -1924,6 +1943,7 @@ mod tests {
             conda_changes: explains.then_some(&changes),
             may_drop: true,
             for_conda: &BTreeSet::new(),
+            used_wheels: &[],
         })
         .await;
         server.abort();

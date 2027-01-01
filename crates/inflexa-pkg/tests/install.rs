@@ -9115,6 +9115,26 @@ fn a_package_that_is_not_the_provider_is_not_needed_by_the_wheel() {
     assert_eq!(package, &Value::Null, "{}", run.doc);
 }
 
+/// As `librosa`, which needs `msgpack-python`: the base has the wheel `msgpack`.
+#[test]
+fn scenario_a_conda_package_needs_a_wheel() {
+    let conda = pkg("msgpack-python", "2.0")
+        .pypi_name("msgpack")
+        .depends(&["python"]);
+    let sound = pkg("sound", "1.0").depends(&["python", "msgpack-python"]);
+    let world = World::new(&[python()], &[conda, sound]);
+    let routes = Routes::default();
+    let address = serve(&routes);
+    world.write_config(&format!("pypi_indexes = [\"http://{address}/simple\"]"));
+    publish_wheels(&routes, "msgpack", &["1.0", "2.0"], &[]);
+    world.add_base_wheel(&address, "msgpack", &[]);
+    world.install("one", &["--conda", "sound", "--pypi", "msgpack"]);
+    let run = activated(&world, "two", &["--remove", "pypi:msgpack"]);
+    let removed = &run.doc["removed"][0];
+    assert_eq!(removed["package"]["version"], "1.0");
+    assert_eq!(removed["needed_by"], json!(["conda:sound"]));
+}
+
 /// The solver takes the wheel, because `9e` is no version of a Python package.
 #[test]
 fn scenario_a_conda_package_without_a_python_version_is_not_the_pypi_package() {

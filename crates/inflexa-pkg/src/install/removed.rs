@@ -19,7 +19,7 @@ use crate::lockfile::pypi_sha256;
 use crate::output::variant_name;
 use crate::project::{ProjectManifest, Section};
 use crate::solve::{
-    InstalledEnv, build_target_environment, nullable, pypi_names, python_providers,
+    InstalledEnv, build_target_environment, conda_names, nullable, pypi_names, python_providers,
 };
 
 /// A package of one environment in one generation.
@@ -247,6 +247,14 @@ impl Packages {
             by_key
                 .entry((Section::Pypi, name.to_string()))
                 .or_insert(index);
+        }
+        // A conda package can use a wheel in place of the conda package that it names.
+        for (index, package) in all.iter().enumerate() {
+            if package.locked.section == Section::Pypi {
+                for name in conda_names(&package.locked.name) {
+                    by_key.entry((section, name)).or_insert(index);
+                }
+            }
         }
         let (conda, pypi) = project.requests_of(&environment.environment);
         let conda = conda.iter().filter_map(|spec| spec.name.as_exact());

@@ -52,8 +52,8 @@ impl Replaced<'_> {
 }
 
 /// A requirement of a package that stays.
-struct Bound {
-    specifiers: VersionSpecifiers,
+pub(super) struct Bound {
+    pub(super) specifiers: VersionSpecifiers,
     text: String,
 }
 
@@ -64,19 +64,19 @@ struct Held<'a> {
 }
 
 /// A requirement of a conda package on a conda package.
-struct Need<'a> {
-    user: &'a RepoDataRecord,
-    text: &'a str,
+pub(super) struct Need<'a> {
+    pub(super) user: &'a RepoDataRecord,
+    pub(super) text: &'a str,
     /// It comes from `constrains`, which does not need the package.
-    is_limit: bool,
+    pub(super) is_limit: bool,
 }
 
 /// The requirements on each conda package.
-type Needs<'a> = HashMap<PackageName, Vec<Need<'a>>>;
+pub(super) type Needs<'a> = HashMap<PackageName, Vec<Need<'a>>>;
 
 impl Need<'_> {
     /// The bound that the user sets, else why it needs the conda package itself.
-    fn bound(&self) -> std::result::Result<Bound, String> {
+    pub(super) fn bound(&self) -> std::result::Result<Bound, String> {
         let verb = if self.is_limit {
             "permits only"
         } else {
@@ -425,7 +425,7 @@ fn own_cause(
     ))
 }
 
-fn needs(records: &[RepoDataRecord]) -> Needs<'_> {
+pub(super) fn needs(records: &[RepoDataRecord]) -> Needs<'_> {
     let mut needs = Needs::new();
     for user in records {
         let package = &user.package_record;
