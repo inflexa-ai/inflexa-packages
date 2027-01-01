@@ -51,8 +51,8 @@ def of_raw(raw, out):
                         state = {k: v for k, v in d[key].items() if k not in ("out", "facts")}
                         log.write(f"==== {d['use']['name']}, {key}: {json.dumps(state)}\n{json.dumps(d[key].get('facts'))}\n{d[key]['out'][-20000:]}\n")
         kept.append(entry)
-    return found | dict(about={k: v for k, v in raw["about"].items() if k != "modules"}, public=raw["public"], automatic=verdict.of_package(done, False),
-                        with_test_by_hand=verdict.of_package(done, True) if raw["has_tests"] else None), kept
+    return found | dict(about={k: v for k, v in raw["about"].items() if k != "modules"}, public=raw["public"], automatic=verdict.of_package(done, False, found["name"]),
+                        with_test_by_hand=verdict.of_package(done, True, found["name"]) if raw["has_tests"] else None), kept
 
 
 def of_install(run, log, tested):

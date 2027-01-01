@@ -65,7 +65,7 @@ def host_of(text):
 def r_facts_of_text(text):
     """The same facts as `use.R` records, for a log that has no recorder: a build, or a check of the product."""
     lines = ANSI.sub("", text).splitlines()
-    starts = [i for i, line in enumerate(lines) if re.match(r"\s*(?:Error in |Error:|Error |! )", line) and not re.match(r"\s*Error:\s+×", line)]
+    starts = [i for i, line in enumerate(lines) if re.match(r"\s*(?:Error in |Error:|Error |! )", line) and not re.match(r"\s*Error:\s+(?:×|unable to load R code in package)", line)]
     ends = re.compile(r"\s*(?:Calls:|Execution halted|Backtrace:|ERROR:|In addition:|\* removing)")
     if not starts:
         return None
@@ -296,6 +296,8 @@ def program_cause(out, tested, version_of):
     if found := re.search(r"(?:can't open file|cannot open|cannot access) '?/(?:bin|share|libexec)/\S+", out):
         return cause("no-conda-prefix", None, found[0])
     if found := re.search(r"Can't locate (\S+?)\.pm in @INC", out):
+        if "/opt/env/lib/perl5" in out and "/opt/tools/lib/perl5" not in out and " at /opt/tools/" in out:
+            return cause("other-perl", None, f"a script of the tools environment runs with the Perl of `default`: {found[0]}")
         return cause("absent-perl-module", found[1].replace("/", "::"), found[0])
     if found := re.search(r"failed to run command .+?: No such file or directory\ninterpreter: #! ?(.+)", out):
         return cause("absent-interpreter", found[1].strip(), found[0])
@@ -309,6 +311,8 @@ def program_cause(out, tested, version_of):
         if found and found["kind"] == "absent-package" and '"/opt/tools/bin/' in out and "/opt/tools/lib/python" not in out:
             return cause("other-python", None, f"a script of the tools environment runs with the Python of `default`: {found['sentence']}")
         return found
+    if (found := re.search(r"^No module named '([\w.]+)'", out, re.M)) and normal(found[1]) == normal(tested):
+        return cause("other-python", None, f"the program does not find the module of its own package: {found[0]}")
     if "Execution halted" in out and (facts := r_facts_of_text(out)):
         return r_cause(facts, tested, version_of)
     if NETWORK.search(out):
@@ -402,6 +406,8 @@ def of_use(use, tested, version_of=lambda name: None):
 
 def of_build_log(log, tested, version_of):
     log = ANSI.sub("", log)
+    if found := re.search(r"(\S+\.o): file not recognized.*", log):
+        return cause("object-file-in-source", None, found[0])
     if found := re.search(r"undefined reference to [`'](.+?)'", log):
         return cause("link", found[1], found[0])
     if found := re.search(r"fatal error: (\S+): No such file or directory", log):
@@ -413,7 +419,10 @@ def of_build_log(log, tested, version_of):
     if found := re.search(r"configure: error: (.+)", log):
         return cause("configure", plain(found[1]), found[0])
     facts = r_facts_of_text(log)
-    return facts and r_cause(facts | {"out": ""}, tested, version_of)
+    found = facts and r_cause(facts | {"out": ""}, tested, version_of)
+    if facts and not found and "unable to load R code in package" in log:
+        return cause("r-code-of-the-package", None, f"{facts['call'] or ''}: {facts['message'].splitlines()[0]}")
+    return found
 
 
 def of_conflict(conflict):
@@ -493,6 +502,10 @@ def of_install(run, tested, version_of=lambda name: None):
         if first["category"] == "r":
             facts = r_facts_of_text(detail) or dict(message=detail)
             found = r_cause(facts, package, version_of)
+        elif found := re.search(r"Unknown option: -I", detail):
+            found = cause("python-2", None, "the check starts Python with `-I`, and Python 2 does not have this option")
+        elif "`bin/*` entry is not a regular file" in detail:
+            found = cause("folder-in-bin", None, f"{first['target']}: the check refuses a folder in `bin/`")
         elif first["category"] == "python":
             facts = py_facts_of_text(detail) or dict(type="Error", message="\n".join(detail.strip().splitlines()[-3:]), frames=[])
             found = py_cause(facts, package.split(".")[0], version_of)

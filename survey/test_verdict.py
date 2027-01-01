@@ -96,6 +96,27 @@ class Verdict(unittest.TestCase):
         self.assertEqual((found["fault"], found["fact"]), ("unknown", "the example names `hexbin`, which is optional and absent"))
         self.assertEqual(self.one(use(bad, bad, bad, (False, "odd"), suggests=["hexbin"]), installed=("hexbin",))["fault"], "ours")
 
+    def test_an_optional_package_behind_the_network_is_not_ours(self):
+        first, then = failed("Could not resolve host: x.org"), failed("there is no package called 'parameters'")
+        found = self.one(use(first, first, then, (False, "there is no package called 'parameters'")), about=dict(Suggests="parameters (>= 0.28.0)"))
+        self.assertEqual((found["cause"]["kind"], found["fault"]), ("network", "needs one more package"))
+
+    def test_a_program_of_python_has_the_metadata_of_its_package(self):
+        bad = dict(rc=1, ok=False, runnable=True, out="Traceback (most recent call last):\n  File \"/opt/env/bin/x\", line 4, in <module>\n    from showit import tile\nModuleNotFoundError: No module named 'showit'")
+        done = use(bad, bad, bad, name="program x", what="program", language="program", part=None)
+        self.assertEqual(self.one(dict(done), about=dict(requires=[]))["cause"]["key"], "undeclared-package: showit")
+        self.assertEqual(self.one(dict(done), about=dict(requires=["showit"]))["fault"], "ours")
+        self.assertEqual(self.one(dict(done), about={})["fault"], "ours")
+
+    def test_a_tool_whose_own_program_does_not_start_does_not_load(self):
+        text = "Can't locate XML/Simple.pm in @INC (@INC entries checked: /opt/env/lib/perl5 .) at /opt/tools/bin/mypkg line 1."
+        bad, like = dict(rc=1, ok=False, runnable=True, out=text), dict(what="program", language="program", part=None)
+        main, other = use(bad, bad, bad, name="program mypkg", **like), use(OK, name="program mypkg-help", **like)
+        done = verdict.of_uses([main, other], {}, None, "mypkg", "1.0", lambda name: None)
+        self.assertEqual((done[0]["cause"]["key"], done[0]["fault"]), ("other-perl", "ours"))
+        self.assertEqual(verdict.of_package(done, False, "mypkg"), "does not work")
+        self.assertEqual(verdict.of_package(done, False, "another"), "loads")
+
     def test_a_version_of_r_with_a_dash_is_the_same_in_conda(self):
         bad = failed("odd")
         self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=PUBLIC | dict(version="4.13-31"), version="4.13_31")["fault"], "ours")

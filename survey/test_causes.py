@@ -85,6 +85,31 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         self.assertEqual(program(trace.format("/opt/env/bin/x")), "absent-package: ete4")
         self.assertEqual(program(trace.format("/opt/tools/bin/orthofinder") + "\nran /opt/tools/lib/python3.13/x.py"), "absent-package: ete4")
 
+    def test_a_script_of_a_tool_that_runs_with_the_perl_of_default(self):
+        def program(out, tested="mlst"):
+            return causes.of_use(dict(language="program", rc=1, out=out), tested)["key"]
+        text = "Can't locate List/MoreUtils.pm in @INC (you may need to install the List::MoreUtils module) (@INC entries checked: {} .) at /opt/tools/bin/mlst line 9."
+        self.assertEqual(program(text.format("/opt/env/lib/perl5/5.44/site_perl")), "other-perl")
+        self.assertEqual(program(text.format("/opt/tools/lib/perl5/5.32/site_perl")), "absent-perl-module: List::MoreUtils")
+        own = "--- busco : exit 1\nNo module named 'busco'\nThere was a problem installing BUSCO or importing one of its dependencies."
+        self.assertEqual(program(own, "busco"), "other-python")
+        self.assertEqual(program(own, "metaeuk"), "unknown")
+
+    def test_the_refusals_of_the_check_that_the_run_of_300_showed(self):
+        def check(category, target, detail):
+            return causes.of_install(dict(rc=1, step="check", result=dict(outcome="failed", failures=[dict(category=category, target=target, detail=detail)])), "x")["key"]
+        self.assertEqual(check("python", "<interpreter>", "in the environment `tools`: exited with status 2: Unknown option: -I\n      | usage: /opt/tools/bin/python [option] ..."), "python-2")
+        self.assertEqual(check("cli", "bin/modules (package `ensembl-vep`)", "in the environment `tools`: installed `bin/*` entry is not a regular file"), "folder-in-bin")
+
+    def test_the_builds_that_the_run_of_300_showed(self):
+        def build(kind, log):
+            failure = dict(package="r-x", cause=dict(kind=kind, name=None))
+            return causes.of_install(dict(rc=1, step="build", log=log, result=dict(outcome="not-built", message="failed", failures=[failure])), "x")
+        self.assertEqual(build("compiler", "RcppExports.o: file not recognized: file format not recognized\ncollect2: error: ld returned 1 exit status")["key"], "object-file-in-source")
+        found = build("unknown", 'Error in setwd("$HOME/x_test") : cannot change working directory\nError: unable to load R code in package ‘x’\nERROR: lazy loading failed for package ‘x’')
+        self.assertIn("cannot change working directory", found["sentence"])
+        self.assertNotEqual(found["key"], "unknown")
+
     def test_a_long_detail_of_the_check_has_its_error_at_the_end(self):
         detail = "in the environment `default`: exited with status 1: " + "\n      | /opt/env/a.py:1: SyntaxWarning: invalid escape sequence" * 60 + "\n      | cptac error: Unable to initialize cptac without index file. Please run the package at least once with an internet connection. (<string>, line 5)"
         result = dict(outcome="failed", failures=[dict(category="python", target="cptac", detail=detail)])

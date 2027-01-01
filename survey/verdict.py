@@ -51,7 +51,7 @@ def fault_of(done, cause, about, public, version, version_of):
         return "needs one more package", f"no metadata of the package names `{cause['object']}`"
     if cause["kind"] == "no-python-in-r":
         return "ours", "the base has Python, and the image does not show it to R"
-    if cause["kind"] in ("no-conda-prefix", "other-python"):
+    if cause["kind"] in ("no-conda-prefix", "other-python", "other-perl"):
         return "ours", "the session does not give a tool its own environment"
     if cause["kind"] == "own-example":
         return "theirs", "the example does not fit the function of its own package"
@@ -72,6 +72,8 @@ def fault_of(done, cause, about, public, version, version_of):
                 return "unknown", f"the example names `{absent[0]}`, which is optional and absent"
             if "reticulate" in names_of(about, "Depends", "Imports"):
                 return "unknown", "the public check passes, but its machine can have no Python for R, and then the example does nothing"
+            if (then := done.get("then")) and then["kind"] == "optional-package":
+                return "needs one more package", f"behind the network: the package names `{then['object']}` as optional"
             # conda has no dash in a version: `4.13-31` of CRAN is `4.13_31` there.
             if public["version"].replace("-", "_") != version:
                 return "unknown", f"the public check passes with version {public['version']}, and this one is {version}"
@@ -87,7 +89,8 @@ def of_uses(done, about, public, tested, version, version_of):
     """Adds `cause`, `fault`, `fact`, and `state` to each use. The state is ok, failed, not stable, or not runnable."""
     def cause_of(d, run):
         found = causes.of_use(d["use"] | run, tested, version_of)
-        if d["use"]["language"] == "python":
+        # A tool has no metadata of Python, thus no `requires`.
+        if d["use"]["language"] == "python" or d["use"]["language"] == "program" and "requires" in about:
             return causes.declared(found, *python_needs(about), causes.normal, causes.distributions_of)
         if d["use"]["language"] == "R":
             optional = names_of(about, "Suggests", "Enhances")
@@ -139,8 +142,9 @@ def of_uses(done, about, public, tested, version, version_of):
 COUNTS = ("ours", "too old for the base", "needs the network")
 
 
-def of_package(done, by_hand):
-    """The result of an installed package from the uses, with the tests by hand (`by_hand`) or without them."""
+def of_package(done, by_hand, tested=None):
+    """The result of an installed package from the uses, with the tests by hand (`by_hand`) or without them. A tool that
+    has a program of its own name (`tested`) does nothing when this one does not start."""
     done = [d for d in done if by_hand or d["use"]["what"] != "by hand"]
     ran = [d for d in done if d["state"] != "not runnable"]
     real = [d for d in ran if d["use"]["what"] in REAL]
@@ -162,6 +166,8 @@ def of_package(done, by_hand):
         return "does not work"
     tops = [d for d in ran if d["use"]["what"] == "import" and "." not in d["use"]["module"]]
     if tops and all(d["state"] == "failed" and d["fault"] in ("ours", "too old for the base") for d in tops):
+        return "does not work"
+    if any(d["use"]["name"].lower() == f"program {tested}".lower() and d["state"] == "failed" and d["fault"] in ("ours", "too old for the base") for d in ran):
         return "does not work"
     loads = [d for d in ran if d["use"]["what"] in ("import", "program") and d["state"] == "ok"]
     if loads:
