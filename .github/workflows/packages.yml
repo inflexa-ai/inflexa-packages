@@ -214,10 +214,7 @@ jobs:
       - name: Build inflexa-pkg and inflexa-r-recipes
         run: cargo build --locked --release -p inflexa-pkg -p inflexa-r-recipes
 
-      # The test gives the token to the step that writes the recipes only.
       - name: Install real packages in the two images
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash scripts/project-install/test.sh \
             --inflexa-pkg-bin "${GITHUB_WORKSPACE}/target/release/inflexa-pkg" \
@@ -367,7 +364,6 @@ jobs:
         env:
           PUBLISH_MODE: ${{ inputs.publish_mode }}
           TEST_PREFIX: ${{ inputs.test_prefix }}
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cargo build --locked --release -p inflexa-catalog -p inflexa-r-recipes

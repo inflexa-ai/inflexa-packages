@@ -12,7 +12,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use inflexa_r_recipes::fetch::{Fetch, FetchError, MAX_DOCUMENT_BYTES};
+use inflexa_r_recipes::fetch::{Fetch, FetchError, MAX_DOCUMENT_BYTES, is_commit_sha};
+use inflexa_r_recipes::git::GitRepos;
 use inflexa_r_recipes::resolve::Origin;
 use rattler_conda_types::{Channel, RepoData, RepoDataRecord};
 use tempfile::TempDir;
@@ -298,6 +299,9 @@ pub struct FakeFetch {
     /// GitHub sources by `owner/repo@commit`.
     pub github: BTreeMap<String, GithubSource>,
     pub requests: Mutex<Vec<String>>,
+    /// The commit of each `<owner>/<name>`, for the default branch, and of each
+    /// `<owner>/<name>@<reference>`.
+    pub references: BTreeMap<String, String>,
     /// The files that `source_file` read from GitHub, in order, each as its URL.
     pub files: Mutex<Vec<String>>,
     /// The sources that `has_src` received, in order.
@@ -307,6 +311,7 @@ pub struct FakeFetch {
     pub live_archives: Mutex<usize>,
     /// A local git repository for each `[[git]]` URL.
     pub git_repos: BTreeMap<String, TempDir>,
+    pub git: GitRepos,
 }
 
 pub struct GithubSource {
@@ -326,6 +331,8 @@ impl FakeFetch {
             origins: Mutex::new(Vec::new()),
             live_archives: Mutex::new(0),
             git_repos: BTreeMap::new(),
+            references: BTreeMap::new(),
+            git: GitRepos::default(),
         };
         for url in INDEX_URLS {
             fake.documents.insert(url.to_string(), gzip(b""));
@@ -387,6 +394,12 @@ impl FakeFetch {
         self.github
             .get_mut(&format!("{repo}@{commit}"))
             .expect("just inserted")
+    }
+
+    /// Give `place`, `<owner>/<name>` or `<owner>/<name>@<reference>`, its commit.
+    pub fn add_reference(&mut self, place: &str, commit: &str) {
+        self.references
+            .insert(place.to_string(), commit.to_string());
     }
 
     /// A local git repository for the `[[git]]` source at `url`. Its commit
@@ -469,7 +482,7 @@ impl FakeFetch {
             .expect("requests")
             .push(format!("{url}@{commit}"));
         let repo = self.git_repos.get(url).ok_or(FetchError::NotFound)?;
-        Ok(repo.path().display().to_string())
+        Ok(format!("file://{}", repo.path().display()))
     }
 }
 
@@ -509,6 +522,29 @@ impl Fetch for FakeFetch {
         Ok(())
     }
 
+    /// A complete commit needs no request, as in `GitRepos`.
+    async fn github_commit(
+        &self,
+        repo: &str,
+        reference: Option<&str>,
+    ) -> Result<String, FetchError> {
+        if let Some(commit) = reference.filter(|of| is_commit_sha(of)) {
+            return Ok(commit.to_string());
+        }
+        let place = match reference {
+            Some(reference) => format!("{repo}@{reference}"),
+            None => repo.to_string(),
+        };
+        let request = format!("the commit of {place}");
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(request.clone());
+        self.refuse(&request)?;
+        let commit = self.references.get(&place).cloned();
+        commit.ok_or_else(|| FetchError::NoCommit(format!("{place} is not there")))
+    }
+
     async fn source_file(&self, origin: &Origin, name: &str) -> Result<Vec<u8>, FetchError> {
         match origin {
             Origin::GitHub { repo, subdir, .. } => {
@@ -526,14 +562,9 @@ impl Fetch for FakeFetch {
                 }
                 Ok(bytes.clone())
             }
-            Origin::Git {
-                url,
-                subdir,
-                commit,
-            } => {
+            Origin::Git { url, commit, .. } => {
                 let repo = self.git_repo(url, commit)?;
-                inflexa_r_recipes::fetch::git_source_file(&repo, subdir.as_deref(), commit, name)
-                    .await
+                self.git.file(&repo, commit, &origin.path_of(name)).await
             }
             Origin::Cran | Origin::Bioc(_) | Origin::CranArchive { .. } => Err(FetchError::Api(
                 "an index package has no source tree".to_string(),
@@ -548,13 +579,9 @@ impl Fetch for FakeFetch {
                 self.refuse(&format!("https://github.com/{repo}/has_src"))?;
                 Ok(self.github_source(origin)?.has_src)
             }
-            Origin::Git {
-                url,
-                subdir,
-                commit,
-            } => {
+            Origin::Git { url, commit, .. } => {
                 let repo = self.git_repo(url, commit)?;
-                inflexa_r_recipes::fetch::git_source_has_src(&repo, subdir.as_deref(), commit).await
+                self.git.has(&repo, commit, &origin.path_of("src")).await
             }
             Origin::Cran | Origin::Bioc(_) | Origin::CranArchive { .. } => Err(FetchError::Api(
                 "an index package has no source tree".to_string(),
@@ -584,17 +611,4 @@ impl Fetch for FakeFetch {
         records.retain(|record| names.contains(record.package_record.name.as_normalized()));
         Ok(records)
     }
-}
-
-/// The GitHub API responses that the resolution of a ref needs.
-pub fn github_commit_json(commit: &str) -> Vec<u8> {
-    serde_json::json!({ "sha": commit })
-        .to_string()
-        .into_bytes()
-}
-
-pub fn github_repo_json(default_branch: &str) -> Vec<u8> {
-    serde_json::json!({ "default_branch": default_branch })
-        .to_string()
-        .into_bytes()
 }
