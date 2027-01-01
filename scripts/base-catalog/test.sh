@@ -2270,13 +2270,14 @@ expect "a runtime image without touch fails the read-only check" 1 \
   "${here}/check.sh" --image "$(image a)" --builder "${builder}" --runtime "${runtime}-notouch" \
   --arch "${arch}" --version "${version}" --lock "${fixture}/pixi.lock"
 
-# The fixture has no R. The comment only starts the two checks, and the other checks see another lockfile.
-sed '$a # /r-reticulate- /rpy2-rinterface-' "${fixture}/pixi.lock" >"${work}/reticulate.lock"
+# The fixture has no R and no bcftools. The comment only starts the three checks, and the other checks see another lockfile.
+sed '$a # /r-reticulate- /rpy2-rinterface- /bcftools-' "${fixture}/pixi.lock" >"${work}/reticulate.lock"
 run_once "${here}/check.sh" --image "$(image a)" --builder "${builder}" --runtime "${runtime}" \
   --arch "${arch}" --version "${version}" --lock "${work}/reticulate.lock"
 expect_out "an image without R fails the check of the Python of R" 1 \
   "FAIL: an R package uses the Python of /opt/env offline: R exited 127"
 expect_out "an image without rpy2 fails the check of its end, with the message of Python" 1 "No module named 'rpy2'"
+expect_out "an image without bcftools fails the check of the modules of the tools" 1 "bcftools: command not found"
 
 # A row without its failure fails `load-check`. Thus this case shows that the check reads the file.
 docker build --quiet --tag "${runtime}-row" - >/dev/null <<EOF
@@ -2574,6 +2575,13 @@ defect("a prefix whose packages are copies fails",
 defect("a prefix with one package as copies fails",
        'find base-env/share/zoneinfo -type f -links +1 -print0 | while IFS= read -r -d "" f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done',
        1, "share/zoneinfo/")
+defect("a script of the tools that is not the one of its record fails the check",
+       """python3 -I -c 'import json, sys
+record = json.load(open(sys.argv[1]))
+entry, = (of for of in record["paths_data"]["paths"] if of["_path"] == "bin/paftools.js")
+entry["sha256_in_prefix"] = "0" * 64
+json.dump(record, open(sys.argv[1], "w"))' base-tools/conda-meta/minimap2-*.json""",
+       1, "does not have the sha256_in_prefix of its record: base-tools/bin/paftools.js")
 defect("a prefix without a file that a record lists fails the check",
        "rm base-env/share/zoneinfo/Africa/Abidjan", 1, "is absent")
 defect("a file that uid 1000 cannot read fails",

@@ -1,6 +1,7 @@
 pub mod conda;
 mod layer;
 pub mod pypi;
+mod scripts;
 pub(crate) mod wheel_identity;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -33,6 +34,7 @@ use crate::materialize::pypi::{
     ResolvedWheel, WheelDestinations, build_python_layout, index_custom_wheels,
     install_resolved_wheel, resolve_pypi_wheels,
 };
+use crate::materialize::scripts::set_interpreters;
 use crate::output::{ErrorReport, Report, serialize_path, variant_name};
 
 pub use crate::materialize::conda::LinkStrategy;
@@ -42,7 +44,7 @@ pub const TOOLS_ENV_PREFIX: &str = "/opt/tools";
 /// The first release that writes the same files as this one. A layer needs a ready environment with the
 /// files of this release. When a change gives a package another path, mode, content, or link target,
 /// set the next version here, thus the older base images get no layer.
-pub const FILES_SINCE: &str = "0.5.0";
+pub const FILES_SINCE: &str = "0.7.0";
 const INSTALL_IO_CONCURRENCY_LIMIT: usize = 100;
 
 #[derive(Debug, Clone)]
@@ -422,6 +424,9 @@ async fn place(
     }
 
     link_proj_data_for_r(prefix.path(), ready)?;
+    if request.environment == "tools" {
+        set_interpreters(prefix.path(), ready)?;
+    }
 
     let prefix_bytes = compute_prefix_bytes(prefix.path())?;
 
