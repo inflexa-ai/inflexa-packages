@@ -51,7 +51,9 @@ const R_DONE_PREFIX: &str = "LOAD_CHECK_R_DONE\t";
 // CPython gives this message only after `dlopen` opened the file and the file has no `PyInit_`
 // symbol. `name` is the module whose file it opened, thus a broken extension in a package fails.
 // The ABI tag in the name of a file, such as `x.abi3.so`, says that the file is an extension.
+// An `ImportError` of Python 2.7 has no `name` and no `path`.
 const PYTHON_DRIVER_SCRIPT: &str = r#"import importlib, sys
+sys.path[:] = filter(None, sys.path)
 name = sys.argv[1]
 try:
     if name:
@@ -59,8 +61,8 @@ try:
 except ImportError as err:
     last = name.rpartition(".")[2]
     no_export = "dynamic module does not define module export function (PyInit_%s)"
-    is_library = (err.path or "").rpartition("/")[2] == last + ".so"
-    if err.name != name or str(err) != no_export % last or not is_library:
+    is_library = (getattr(err, "path", None) or "").rpartition("/")[2] == last + ".so"
+    if getattr(err, "name", None) != name or str(err) != no_export % last or not is_library:
         raise
 "#;
 
@@ -1236,9 +1238,9 @@ async fn check_python_modules(
             };
 
             let mut cmd = Command::new(&python_bin);
-            // `-I` enables isolated mode (ignores PYTHON* env vars, omits user site, and omits CWD
-            // from sys.path[0] while keeping prefix site-packages and `.pth` execution intact).
-            cmd.arg("-I")
+            // Python 2.7 does not know `-I`. These two are the same, because the driver takes the working
+            // directory out of `sys.path`.
+            cmd.args(["-E", "-s"])
                 .arg("-c")
                 .arg(PYTHON_DRIVER_SCRIPT)
                 .arg(&module_owned)
@@ -1628,10 +1630,13 @@ pub(crate) fn is_program_file(path: &Path) -> std::io::Result<bool> {
     Ok(start.starts_with(b"\x7fELF") || start.starts_with(b"#!"))
 }
 
-/// Whether the check passes over the file of `bin/`, because nothing starts it. An empty file is no such
-/// file: the check refuses it.
+/// Whether the check passes over the file of `bin/`, because nothing starts it, or over a link to a
+/// folder. An empty file is no such file: the check refuses it.
 pub(crate) fn is_no_program(path: &Path, meta: &fs::Metadata) -> std::io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
+    if meta.is_dir() {
+        return Ok(path.is_symlink());
+    }
     let is_executable = meta.permissions().mode() & 0o111 != 0;
     Ok(!is_executable || (meta.len() > 0 && !is_program_file(path)?))
 }
@@ -1706,7 +1711,7 @@ async fn check_cli_binaries(
                 category: CheckCategory::Cli,
             };
             let installed = match reader.metadata(&full_path) {
-                Ok(Some(meta)) if !meta.is_file() => {
+                Ok(Some(meta)) if !meta.is_file() && !(meta.is_dir() && full_path.is_symlink()) => {
                     Err(reader.finding(&full_path, "installed `bin/*` entry is not a regular file"))
                 }
                 Ok(Some(meta)) => reader.resolve(&full_path).map(|_| meta),

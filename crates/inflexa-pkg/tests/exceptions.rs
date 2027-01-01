@@ -82,7 +82,7 @@ fn env() -> Env {
     write_executable(
         &prefix.join("bin/python"),
         &format!(
-            "#!/bin/sh\ncase \"$4\" in docs.conf) cat >&2 <<'E'\n{TRACEBACK}\nE\nexit 1;; esac\n"
+            "#!/bin/sh\ncase \"$5\" in docs.conf) cat >&2 <<'E'\n{TRACEBACK}\nE\nexit 1;; esac\n"
         ),
     );
     Env {
