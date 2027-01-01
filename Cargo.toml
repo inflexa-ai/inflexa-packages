@@ -80,7 +80,7 @@ uv-normalize = "=0.0.107"
 uv-pep440 = { version = "=0.0.107", features = ["version-ranges"] }
 uv-pep508 = "=0.0.107"
 uv-platform-tags = "=0.0.107"
-uv-preview = "=0.0.107"
+uv-preview = "=0.0.110"
 uv-pypi-types = "=0.0.107"
 uv-python-interpreter = "=0.0.107"
 uv-resolver = "=0.0.107"
