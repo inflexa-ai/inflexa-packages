@@ -117,6 +117,12 @@ class Verdict(unittest.TestCase):
         self.assertEqual(verdict.of_package(done, False, "mypkg"), "does not work")
         self.assertEqual(verdict.of_package(done, False, "another"), "loads")
 
+    def test_a_tool_whose_own_environment_lacks_a_module_is_not_ours(self):
+        text = "Traceback (most recent call last):\n  File \"/opt/tools/bin/x.py\", line 1, in <module>\n    import pandas\nModuleNotFoundError: No module named 'pandas'\ninterpreter: #!/opt/tools/bin/python3.12\n"
+        bad = dict(rc=1, ok=False, runnable=True, out=text)
+        found = self.one(use(bad, bad, bad, name="program x.py", what="program", language="program", part=None), about={})
+        self.assertEqual((found["cause"]["key"], found["fault"]), ("own-environment: pandas", "theirs"))
+
     def test_a_version_of_r_with_a_dash_is_the_same_in_conda(self):
         bad = failed("odd")
         self.assertEqual(self.one(use(bad, bad, bad, (False, "odd")), public=PUBLIC | dict(version="4.13-31"), version="4.13_31")["fault"], "ours")

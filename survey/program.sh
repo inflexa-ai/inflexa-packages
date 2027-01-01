@@ -16,6 +16,6 @@ for argument in --help --version -h ''; do
   fi
 done
 printf '%s' "${all}"
-if [ "${rc}" -eq 127 ] && file="$(command -v "$1")"; then printf 'interpreter: %s\n' "$(head -c 200 "${file}" | head -n 1 | tr -d '\0')"; fi
+if file="$(command -v "$1")" && [ "$(head -c 2 "${file}" | tr -d '\0')" = '#!' ]; then printf 'interpreter: %s\n' "$(head -c 200 "${file}" | head -n 1 | tr -d '\0')"; fi
 [ "${rc}" -ge 128 ] && [ "${rc}" -lt 192 ] && kill -"$((rc - 128))" $$
 exit 1

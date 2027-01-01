@@ -21,6 +21,7 @@ HOST = re.compile(r"(?:https?|ftp)://([A-Za-z0-9.-]+)|resolve host(?:name)?:? \[
 LANGUAGES = {"Java", "Python", "Perl", "Julia", "Conda", "conda", "Miniconda", "miniconda"}
 # A name of a column is an attribute of these too, thus only the names that pandas removed are sure.
 PANDAS = {"DataFrame", "Series"}
+REMOVED_OF_PYTHON = {"asynchat", "asyncore", "distutils", "imp", "smtpd"}
 REMOVED_OF_PANDAS = {"append", "iteritems", "ix", "as_matrix", "mad", "lookup", "applymap", "get_value", "set_value", "swaplevels", "to_msgpack", "is_monotonic", "slice_shift", "tshift"}
 # The name of a module that differs from the name of its distribution.
 DISTRIBUTIONS = {"cv2": ("opencv-python", "opencv-python-headless", "opencv-contrib-python"), "sklearn": ("scikit-learn",), "skimage": ("scikit-image",),
@@ -238,7 +239,9 @@ def py_cause(facts, tested, version_of):
         top = found[1].split(".")[0]
         if "." in found[1] and dist(top) == tested:
             return cause("own-module", found[1], text)
-        return removed(top, found[1], found[1]) if facts.get("top_exists") else cause("absent-package", top, text)
+        if facts.get("top_exists") or top in REMOVED_OF_PYTHON:
+            return removed(top, found[1], found[1])
+        return cause("absent-package", top, text)
     if found := re.search(r"cannot import name '(\w+)' from (?:partially initialized module )?'([\w.]+)'", message):
         if dist(found[2]) != tested:
             return removed(found[2], f"{found[2]}.{found[1]}", found[1])
@@ -290,6 +293,7 @@ def normal(name):
 
 def program_cause(out, tested, version_of):
     out = ANSI.sub("", out)
+    of_tools = re.search(r"^interpreter: #! ?/opt/tools/", out, re.M)
     if found := re.search(r"error while loading shared libraries: ([\w.+-]+)", out):
         return cause("absent-library", found[1], found[0])
     # The second text is of OrbStack, which tries to emulate the program.
@@ -310,11 +314,16 @@ def program_cause(out, tested, version_of):
         return cause("java", None, found[0])
     if "Traceback (most recent call last)" in out and (facts := py_facts_of_text(out)):
         found = py_cause(facts, tested, version_of)
+        absent = re.match(r"No module named '?([\w.]+)", facts.get("message") or "")
+        if absent and of_tools:
+            return cause("own-environment", absent[1], found["sentence"])
         # Without a library of the tools environment in the traceback, `/usr/bin/env python3` found the Python of `default`.
-        if found and found["kind"] == "absent-package" and '"/opt/tools/bin/' in out and "/opt/tools/lib/python" not in out:
+        if found and found["kind"] in ("absent-package", "removed") and '"/opt/tools/bin/' in out and "/opt/tools/lib/python" not in out:
             return cause("other-python", None, f"a script of the tools environment runs with the Python of `default`: {found['sentence']}")
         return found
     if (found := re.search(r"^No module named '([\w.]+)'", out, re.M)) and normal(found[1]) == normal(tested):
+        if of_tools:
+            return cause("own-environment", found[1], found[0])
         return cause("other-python", None, f"the program does not find the module of its own package: {found[0]}")
     if "Execution halted" in out and (facts := r_facts_of_text(out)):
         return r_cause(facts, tested, version_of)

@@ -85,6 +85,19 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         self.assertEqual(program(trace.format("/opt/env/bin/x")), "absent-package: ete4")
         self.assertEqual(program(trace.format("/opt/tools/bin/orthofinder") + "\nran /opt/tools/lib/python3.13/x.py"), "absent-package: ete4")
 
+    def test_the_interpreter_of_a_script_tells_whose_python_runs(self):
+        def program(interpreter, module="pandas", tested="augustus"):
+            out = f"Traceback (most recent call last):\n  File \"/opt/tools/bin/x.py\", line 12, in <module>\n    import {module}\nModuleNotFoundError: No module named '{module}'\ninterpreter: {interpreter}\n"
+            return causes.of_use(dict(language="program", rc=1, out=out), tested)["key"]
+        self.assertEqual(program("#!/opt/tools/bin/python3.12"), "own-environment: pandas")
+        self.assertEqual(program("#!/opt/tools/bin/python3.12", "imp"), "own-environment: imp")
+        self.assertEqual(program("#!/usr/bin/env python3"), "other-python")
+        own = "No module named 'busco'\nThere was a problem installing BUSCO\ninterpreter: {}\n"
+        self.assertEqual(causes.of_use(dict(language="program", rc=1, out=own.format("#!/opt/tools/bin/python3.12")), "busco")["key"], "own-environment: busco")
+
+    def test_a_module_that_python_removed_is_no_package(self):
+        self.assertEqual(self.use("python", facts=dict(type="ModuleNotFoundError", message="No module named 'imp'", frames=[]))["key"], "removed: imp")
+
     def test_a_script_of_a_tool_that_runs_with_the_perl_of_default(self):
         def program(out, tested="mlst"):
             return causes.of_use(dict(language="program", rc=1, out=out), tested)["key"]
@@ -313,6 +326,15 @@ class Rules(unittest.TestCase):
         self.assertEqual(rc("odd", 255), 0)
         self.assertEqual(rc("odd", 139), -11)
         self.assertEqual(rc("tool: line 5: /opt/x/java: No such file or directory"), 1)
+
+    def test_a_failed_program_shows_its_interpreter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(f"{folder}/tool", "w") as handle:
+                handle.write("#!/bin/sh\necho 'Execution halted'\nexit 1\n")
+            os.chmod(f"{folder}/tool", 0o755)
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "program.sh")
+            out = subprocess.run(["bash", script, f"{folder}/tool"], capture_output=True, text=True).stdout
+        self.assertEqual(out.splitlines()[-1], "interpreter: #!/bin/sh")
 
     def test_a_kill_of_the_kernel_is_memory_also_when_the_product_does_not_know_it(self):
         result = dict(outcome="not-built", message="m", failures=[dict(package="r-x", version="1", cause=dict(kind="unknown", name=None), builds=2)])
