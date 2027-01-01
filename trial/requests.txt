@@ -1,0 +1,4 @@
+tool=BASE
+tool=orthofinder
+tool=mlst
+tool=quast,setuptools

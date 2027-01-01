@@ -12,7 +12,7 @@ FIRST = 300
 
 def attempt(project, name, tag, claims):
     command = [f"{here}/scripts/project-install.sh", "--project", project, "--base", base, "--provisioner-image", f"{tag}:provisioner",
-               "--runtime-image", f"{tag}:runtime", "--json", f"--{flag}", request]
+               "--runtime-image", f"{tag}:runtime", "--json"] + [word for one in request.split(",") for word in (f"--{flag}", one)]
     if claims:
         path = f"{out}/work/{tool}-{name}.claims.json"
         with open(path, "w") as handle:
@@ -62,12 +62,34 @@ def programs(project):
     return {line: [len(names), names[0]] for line, names in found.items()}
 
 
+def probe(name, project):
+    """The scripts of the tool in a session, with the program of the release and with the new one."""
+    mounts = ["-v", "/mnt/base:/mnt/base:ro", "-v", "/mnt/base/base-env:/opt/env:ro", "-v", f"{here}/old:/old:ro", "-v", f"{here}/trial:/trial:ro"]
+    if project:
+        mounts += ["-v", f"{project}/gen-1:/gen:ro"]
+    with open(f"{out}/{tool}.probe.log", "w") as log:
+        run = sp.run(["docker", "run", "--rm", "--init", "--network", "none", "--user", "0:0", *mounts, "new:runtime", "/opt/env/bin/python", "-I", "/trial/probe.py", name],
+                     stdout=sp.PIPE, stderr=log, text=True, timeout=2400)
+    try:
+        return json.loads(run.stdout)
+    except ValueError:
+        return dict(error=run.returncode, text=run.stdout[-500:])
+
+
 record = {"tool": tool}
+if tool == "BASE":
+    record["probe"] = probe("BASE", None)
+    with open(f"{out}/{tool}.json", "w") as handle:
+        json.dump(record, handle)
+    print(tool, json.dumps(record["probe"].get("plots") or record["probe"])[:1500])
+    sys.exit()
 project, record["new"] = install("new", "new")
 try:
     record["lines"] = programs(project)
 except Exception as err:
     record["lines"] = repr(err)
+if os.path.isfile(f"{project}/gen-1/project.lock"):
+    record["probe"] = probe(tool, project)
 if record["new"]["code"] != 0:
     _, record["old"] = install("old", "trial")
 with open(f"{out}/{tool}.json", "w") as handle:

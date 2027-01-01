@@ -34,7 +34,7 @@ use crate::materialize::pypi::{
     ResolvedWheel, WheelDestinations, build_python_layout, index_custom_wheels,
     install_resolved_wheel, resolve_pypi_wheels,
 };
-use crate::materialize::scripts::set_environment_of_scripts;
+use crate::materialize::scripts::set_interpreters;
 use crate::output::{ErrorReport, Report, serialize_path, variant_name};
 
 pub use crate::materialize::conda::LinkStrategy;
@@ -425,7 +425,7 @@ async fn place(
 
     link_proj_data_for_r(prefix.path(), ready)?;
     if request.environment == "tools" {
-        set_environment_of_scripts(prefix.path())?;
+        set_interpreters(prefix.path(), ready)?;
     }
 
     let prefix_bytes = compute_prefix_bytes(prefix.path())?;

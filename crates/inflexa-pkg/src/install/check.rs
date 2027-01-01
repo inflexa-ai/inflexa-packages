@@ -4,7 +4,6 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use rattler_conda_types::{MatchSpec, ParseStrictness};
 use rattler_digest::Sha256Hash;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,7 @@ use url::Url;
 
 use super::channels::{is_own, read_environments};
 use super::data::{GetsData, SizeOfData, check_data, find_first_use};
-use super::table::{Packages, Table, normalized};
+use super::table::{Packages, Table, normalized, refuse_other_prefix};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, content_digest,
 };
@@ -22,7 +21,7 @@ use crate::load_check::{
     CheckFailure, DEFAULT_R_BATCH_SIZE, LoadCheckFailure, LoadCheckRequest, PrefixLoadReport,
     RBatches, Starts, one_line_cause, program_of_target, row_target, run_load_check,
 };
-use crate::lockfile::{extract_env_records, pypi_sha256, read_lockfile};
+use crate::lockfile::{extract_env_records, pypi_sha256, read_lockfile, required_names};
 use crate::materialize::{
     DEFAULT_ENV_PREFIX, MaterializeRequest, TOOLS_ENV_PREFIX, materialize_prefix,
     refuse_existing_prefix,
@@ -326,6 +325,12 @@ async fn check_environments(
             "`--ready default` leaves no empty prefix for the named environments".to_string(),
         ));
     }
+    if request.is_ready("default") && !to_check.iter().any(ToCheck::is_default) {
+        let environments = read_environments(&request.dir.generation(), plan.platform)?;
+        for default in environments.iter().filter(|of| of.environment == "default") {
+            refuse_other_prefix(&request.env_prefix, default)?;
+        }
+    }
     for of in &to_check {
         let name = of.name();
         let packages = &of.packages;
@@ -367,8 +372,11 @@ async fn check_environments(
             true => is_still_folder(prefix),
             false => clear(prefix),
         };
-        if makes_default {
-            cleared = cleared.and(clear(&request.env_prefix));
+        if of.is_tools() {
+            cleared = cleared.and(match makes_default {
+                true => clear(&request.env_prefix),
+                false => is_still_folder(&request.env_prefix),
+            });
         }
         if let (Err(_), Err(err)) = (&loaded, &cleared) {
             eprintln!("warning: {err}");
@@ -677,10 +685,6 @@ struct Package<'a> {
 fn packages_of(environment: &InstalledEnv) -> Vec<Package<'_>> {
     let conda = environment.conda.iter().map(|record| {
         let package = &record.package_record;
-        let requires = package.depends.iter().filter_map(|depend| {
-            let spec = MatchSpec::from_str(depend, ParseStrictness::Lenient).ok()?;
-            Some(spec.name.as_exact()?.as_normalized().to_string())
-        });
         let name = package.name.as_normalized().to_string();
         let pypi_names = pypi_names(record).into_iter().map(|name| name.to_string());
         Package {
@@ -688,7 +692,7 @@ fn packages_of(environment: &InstalledEnv) -> Vec<Package<'_>> {
             name,
             conda_url: Some(&record.url),
             sha256: package.sha256,
-            requires: requires.collect(),
+            requires: required_names(package).collect(),
         }
     });
     let pypi = environment.pypi.iter().map(|package| {
