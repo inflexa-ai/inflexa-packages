@@ -311,6 +311,10 @@ case_packages() {
   # `sodium` needs a system library that only its published recipe names correctly.
   install first project --build --cran dbscan --cran sodium --github "${praise}" --tool seqkit --tool picard --pypi polars --conda 'numpy >=2.5'
   [[ "$(jq -c '[.outcome, .generation]' "${tmp}/result.json")" == '["activated",1]' ]] || fail "first: $(cat "${tmp}/result.json")"
+  # The base of the acceptance run can have this version already.
+  [[ -n "${given_base}" ]] ||
+    jq -e 'any(.changed[]; .environment == "default" and .from.name == "numpy")' "${tmp}/result.json" >/dev/null ||
+    fail "first does not name the move of numpy: $(jq -c .changed "${tmp}/result.json")"
   use project/gen-1 default Rscript --vanilla -e '
     r <- dbscan::dbscan(as.matrix(iris[, 1:4]), eps = 0.5, minPts = 5)
     key <- sodium::keygen()
@@ -349,7 +353,9 @@ assert polars.Series([1, 2, 3]).to_numpy().sum() == 6'
   decided_by ""
   # conda-forge has it, but not always in the version of CRAN of today. Thus no check of its source.
   install second project --cran jsonvalidate
-  decided_by "\`numpy\` of the base"
+  # The project has another `numpy` than the base of this test.
+  decided_by ""
+  [[ -n "${given_base}" ]] || same_environment project/gen-2 default env
   use project/gen-2 default Rscript --vanilla -e '
     v <- jsonvalidate::json_validator("{\"type\":\"object\",\"required\":[\"a\"]}", engine = "ajv")
     stopifnot(v("{\"a\":1}"), !v("{\"b\":1}"), requireNamespace("dbscan"))'

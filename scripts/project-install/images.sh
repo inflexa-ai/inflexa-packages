@@ -5,5 +5,5 @@
 # the base. The two images have their own `check-exceptions.toml` for the packages of `pixi.lock`. Thus the
 # two pins move together after each change of these files, and when an install needs a newer `inflexa-pkg`.
 
-readonly PROJECT_PROVISIONER_IMAGE="ghcr.io/inflexa-ai/provisioner:865470b001ebdc671a823edf10cb34042f14fe2e@sha256:a69684652a1605f3b486cc9751d1702572da50fc00940152df3cc51d697bf40d"
-readonly PROJECT_RUNTIME_IMAGE="ghcr.io/inflexa-ai/runtime:865470b001ebdc671a823edf10cb34042f14fe2e@sha256:e104fab1111c35791db2c1b6a1c409f473d2166a5e64171a44a8ed11649949fc"
+readonly PROJECT_PROVISIONER_IMAGE="ghcr.io/inflexa-ai/provisioner:d44f56e38f857522df6fa4d977f82b2404ebd993@sha256:31112847f926d7df566dbf90586ec00938884af16d6a2aa831425f92aa97302f"
+readonly PROJECT_RUNTIME_IMAGE="ghcr.io/inflexa-ai/runtime:d44f56e38f857522df6fa4d977f82b2404ebd993@sha256:e3037ddde946012a3b38106d2043c09385265650514f90d4171f8584339e5340"
