@@ -5,7 +5,7 @@ inputs:
     description: The number of the line, from 1
     required: true
   token:
-    description: Only the step of an install that writes the recipes gets it, for the rate limit of the API
+    description: Only the question for an earlier result gets it, and no package
     required: true
 runs:
   using: composite
@@ -34,7 +34,7 @@ runs:
         IDENTITY="$(jq -c --arg step "$((SLOT + 3))" '. + {step: $step}' <<<"${IDENTITY}")"
         export IDENTITY
         sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
-        sudo --preserve-env=GITHUB_TOKEN,PROVISIONER_IMAGE,RUNTIME_IMAGE,IDENTITY,SURVEY_USE_BUDGET \
+        sudo --preserve-env=PROVISIONER_IMAGE,RUNTIME_IMAGE,IDENTITY,SURVEY_USE_BUDGET \
           env HOME="${ROOT}/home" WORK="${ROOT}/work" RUNNER_TEMP="${ROOT}/tmp" PUBLIC="${ROOT}/survey/public.json" \
           setpriv --reuid 1000 --regid 1000 --groups "$(getent group docker | cut -d: -f3)" \
           python3 -I "${ROOT}/survey/one.py" /mnt/base "${ROOT}/results" "${id}" "${flag}" "${request}" "${extra}" "${options}"
