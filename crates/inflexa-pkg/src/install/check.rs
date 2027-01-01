@@ -77,7 +77,8 @@ pub struct LoadWarning {
     /// One line, without a traceback.
     #[serde(serialize_with = "serialize_redacted")]
     pub cause: String,
-    /// The target is a side part of a package that must load. Else each package is a dependency.
+    /// A package that must load has the target, which is a side part, or a program of a tool that has
+    /// another program that starts. Else each package is a dependency.
     pub side_part: bool,
 }
 
@@ -427,6 +428,15 @@ struct Loaded {
     gets_data: Vec<GetsData>,
 }
 
+/// What a person can do when a program of `tools` does not start.
+fn next_step(owners: &Packages) -> String {
+    let names: Vec<&str> = owners.iter().map(String::as_str).collect();
+    let names = names.join("`, `");
+    format!(
+        "`{names}` does not start here. When the text below names an absent module or program, find the conda package that has it, and add it to the same install with one more `--tool <package>`. Else request another version of `{names}`, or another tool"
+    )
+}
+
 /// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the side
 /// parts and the dependencies. A crash of a dependency ends the R process of its batch, and its code can
 /// change the prefix. A ready prefix has no `pkg_cache`, because none of its links leads out of it. The
@@ -487,7 +497,7 @@ async fn load_in(
             .cloned()
             .collect();
         let mut accepted = Vec::new();
-        for failure in found.drain(..) {
+        for mut failure in found.drain(..) {
             let targets = table.targets_of_failure(&failure, &batches);
             let owners = table.owners_of(&failure, &targets);
             let is_of_dependencies = owners.iter().all(is_dependency);
@@ -517,6 +527,9 @@ async fn load_in(
                 );
                 accepted.push(failure);
             } else if owners.is_empty() || !(is_of_dependencies || is_side_part) {
+                if starts.get(&failure.target) == Some(&false) {
+                    failure.detail = format!("{}: {}", next_step(&owners), failure.detail);
+                }
                 loaded.failures.push(failure);
             } else {
                 let warning = LoadWarning {
