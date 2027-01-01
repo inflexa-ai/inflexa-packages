@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use uv_install_wheel::read_record;
 
 use crate::elf_audit::{Roots, display_rel, resolve_pkg_cache, resolve_prefix_dirs};
-use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
+use crate::error::{PkgError, Result, canonical_dir, read_file_bounded, sanitize_single_line};
 use crate::exceptions::{
     Check, Exception, LoadTarget, PrefixExceptions, accepted_note, failure_text, load_target,
 };
@@ -383,11 +383,12 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
 
     let canonical_prefixes = resolve_prefix_dirs(&request.prefixes)?;
     let pkg_cache = resolve_pkg_cache(request.pkg_cache.as_deref(), &canonical_prefixes)?;
-    let of_path: Vec<_> = request
-        .default_prefix
-        .iter()
-        .chain(&canonical_prefixes)
-        .collect();
+    // The working directory of a program is another one.
+    let default_prefix = request.default_prefix.as_deref();
+    let default_prefix = default_prefix
+        .map(|prefix| canonical_dir(prefix, "--env-prefix"))
+        .transpose()?;
+    let of_path: Vec<_> = default_prefix.iter().chain(&canonical_prefixes).collect();
     let path_env = production_path(&of_path)?;
 
     let semaphore = Arc::new(Semaphore::new(request.jobs));

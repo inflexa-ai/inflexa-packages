@@ -1,6 +1,7 @@
 mod elf_fixture;
 mod json;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -9262,6 +9263,38 @@ fn scenario_a_script_of_tools_gets_the_interpreter_that_its_package_brings() {
         for path in ["bin/linked", "bin/again"] {
             assert_eq!(made.tree[Path::new(path)].0 & 0o170_000, 0o120_000);
         }
+        let mut of_changed = Vec::new();
+        for (path, (_, record)) in &made.tree {
+            if !path.starts_with("conda-meta") || path.extension() != Some(OsStr::new("json")) {
+                continue;
+            }
+            let record = String::from_utf8_lossy(record);
+            let record = PrefixRecord::from_str(&record).expect("parse the record");
+            for entry in record.paths_data.paths {
+                let (mode, content) = &made.tree[&entry.relative_path];
+                if mode & 0o170_000 != 0o100_000 {
+                    continue;
+                }
+                let digest = entry.sha256_in_prefix.or(entry.sha256).expect("a digest");
+                let path = entry.relative_path.display().to_string();
+                assert_eq!(digest, compute_bytes_digest::<Sha256>(content), "{path}");
+                assert_eq!(entry.size_in_bytes, Some(content.len() as u64), "{path}");
+                if entry.sha256_in_prefix.is_some() {
+                    of_changed.push(path);
+                }
+            }
+        }
+        of_changed.sort();
+        let changed = [
+            "bin/helper",
+            "bin/names.py",
+            "bin/script",
+            "share/tool/linked",
+        ];
+        assert_eq!(
+            of_changed,
+            if wanted == script { &[][..] } else { &changed }
+        );
     };
     for (environment, wanted) in [("default", script), ("tools", in_tool.as_str())] {
         let made = base.run(environment, packages.clone(), Vec::new(), None);
@@ -9387,7 +9420,7 @@ fn scenario_the_files_of_a_prefix_name_their_first_release() {
         (FILES_SINCE, digest.as_str()),
         (
             "0.7.0",
-            "db81ced227c3ab2caab9f9b0b3931781a76b387a2ce57729ed8d6eda5d8149d4"
+            "2ab4c757b2bf034550a6f1ffe086af0d71616d1ee11b2acd4d09b3a9d15cbb26"
         ),
         "`materialize` writes other files. Set `FILES_SINCE` to the next version of `inflexa-pkg`, \
          thus a base of an older release gets no layer. Then change the two values here. The files:\n\
@@ -9448,7 +9481,7 @@ fn paths_of_record(record: &str) -> String {
     for path in data["paths"].as_array_mut().expect("the paths") {
         let of_prefix: &[&str] = match path["path_type"].as_str() {
             Some("unix_python_entry_point") => &["sha256", "size_in_bytes"],
-            _ if path.get("prefix_placeholder").is_some() => &["sha256_in_prefix", "size_in_bytes"],
+            _ if path.get("sha256_in_prefix").is_some() => &["sha256_in_prefix", "size_in_bytes"],
             _ => &[],
         };
         for key in of_prefix {

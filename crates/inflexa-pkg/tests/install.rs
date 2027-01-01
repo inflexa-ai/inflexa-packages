@@ -2786,14 +2786,19 @@ fn scenario_an_install_on_the_ready_base_moves_a_package() {
 #[test]
 fn scenario_a_named_environment_needs_the_prefix() {
     let world = World::new(&base(), &[pkg("extra", "1.0").program(STARTS)]);
-    world.install("one", &["--conda", "extra"]);
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    world.install("one", &["--conda", "extra", "--tool", "seqkit"]);
     let mut packages = base();
     packages.push(pkg("more", "1.0"));
-    world.set_base(&packages, &[pkg("base-tool", "1.0")]);
-    let requests = ["--env", "x", "--conda", "extra"];
+    world.set_base(&packages, &[pkg("base-tool", "1.1")]);
+    // The name is between `default` and `tools`.
+    let requests = ["--env", "legacy", "--conda", "extra"];
     let complete = passed(check_with_complete(&world, "two", &requests));
-    let checked = complete.doc["environments"].as_array().map(Vec::len);
-    assert_eq!(checked, Some(2), "{}", complete.doc);
+    let environments = complete.doc["environments"]
+        .as_array()
+        .expect("environments");
+    let checked: Vec<_> = environments.iter().map(|of| &of["environment"]).collect();
+    assert_eq!(checked, ["default", "tools", "legacy"]);
 
     world.make_ready();
     let layer = passed(world.layer("two"));
@@ -2801,9 +2806,10 @@ fn scenario_a_named_environment_needs_the_prefix() {
     let reason = |at: usize| environments[at]["complete_because"].as_str();
     let of_default = reason(0).expect("a reason for `default`");
     assert!(of_default.contains("a named environment"), "{of_default}");
-    assert!(reason(1).is_some(), "{}", layer.doc);
+    assert!(reason(1).is_none() && reason(2).is_some(), "{}", layer.doc);
     assert!(!world.path("env").exists());
 
+    fs::remove_dir_all(world.path("env-tools")).expect("delete the layer of `tools`");
     copy_into(&world.path("base/base-env"), &world.path("env"));
     let run = world.check_with("two", &["default"]);
     assert!(refused(&run, 2).contains("no empty prefix"), "{}", run.doc);
@@ -2929,6 +2935,33 @@ fn scenario_a_tool_uses_an_interpreter_of_default() {
     }
 }
 
+/// A program of the check has another working directory than the check.
+#[test]
+fn a_tool_finds_a_default_with_a_relative_path() {
+    let mut packages = base();
+    packages.push(pkg("of-default", "1.0").program(STARTS));
+    let world = World::new(&packages, &[]);
+    world.publish(
+        "tools",
+        &pkg("finder", "1.0").program("#!/bin/sh\nexec of-default\n"),
+    );
+    passed(check_of(&world, "one", &["--tool", "finder"]));
+    let mut args = world.dir_args("one");
+    for (flag, path) in [
+        ("--base-lock", world.path("base/base.lock")),
+        ("--pkg-cache", world.path("base/pkg-cache")),
+        ("--exceptions", world.path("rows.toml")),
+        ("--env-prefix", "env".into()),
+        ("--tools-prefix", world.path("env-tools")),
+    ] {
+        args.extend([flag.into(), path.into()]);
+    }
+    passed(run_json_in("install check", args, |command| {
+        world.set_up(command);
+        command.current_dir(world.path(""));
+    }));
+}
+
 #[test]
 fn scenario_only_the_main_program_of_a_tool_must_start() {
     let mut tool = pkg("finder", "1.0").program(STARTS);
@@ -2980,6 +3013,9 @@ fn scenario_one_program_of_a_tool_without_its_name_does_not_start() {
             .map(|of| format!("{of} (package `kit`)"))
             .collect();
         assert_eq!(failed_targets(&run), wanted, "{version}");
+        let detail = run.doc["failures"][0]["detail"].as_str().expect("detail");
+        let has_next_step = detail.contains("one more `--tool <package>`");
+        assert_eq!(has_next_step, scripts[0] == NO_MODULE, "{detail}");
     }
 }
 

@@ -2,14 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rattler_conda_types::PrefixRecord;
+use rattler_digest::{Sha256, compute_file_digest};
 
 use crate::elf_audit::Roots;
 use crate::error::{PkgError, Result};
 use crate::load_check::{CheckCategory, PrefixReader, conda_files};
-use crate::materialize::conda::atomic_replace_path;
+use crate::materialize::conda::{atomic_replace_path, write_record};
 use crate::solve::required_names;
 
 /// Linux reads 256 bytes of a program, and the end of the line must be in them.
@@ -82,12 +83,13 @@ pub(super) fn set_interpreters(prefix: &Path, ready: Option<&Path>) -> Result<()
         move |source| PkgError::Io { path, source }
     };
     let real_prefix = prefix.canonicalize().map_err(io_error(prefix))?;
-    let new = records_of(&real_prefix)?;
+    let mut new = records_of(&real_prefix)?;
     let mut all = new.clone();
     if let Some(ready) = ready {
         all.extend(records_of(ready)?);
     }
     let packages = Packages::of(&all);
+    let mut changed = HashSet::new();
     for record in &new {
         let package = record.name().as_normalized();
         for file in programs_of(record) {
@@ -97,8 +99,39 @@ pub(super) fn set_interpreters(prefix: &Path, ready: Option<&Path>) -> Result<()
             };
             if program.starts_with(&real_prefix) {
                 let brings = |program: &str| packages.brings(package, program);
-                set_interpreter(&program, prefix, brings).map_err(io_error(&program))?;
+                if set_interpreter(&program, prefix, brings).map_err(io_error(&program))? {
+                    changed.insert(program);
+                }
             }
+        }
+    }
+    record_changes(&mut new, &real_prefix, &changed)
+}
+
+/// Write the digest and the size of each changed script into the record of its package, as for a file
+/// with a prefix placeholder. Without them, the record says that the file is the one of `pkg-cache/`.
+fn record_changes(
+    records: &mut [PrefixRecord],
+    prefix: &Path,
+    changed: &HashSet<PathBuf>,
+) -> Result<()> {
+    for record in records {
+        let mut has_change = false;
+        for entry in &mut record.paths_data.paths {
+            let path = prefix.join(&entry.relative_path);
+            if !changed.contains(&path) {
+                continue;
+            }
+            let io_error = |source| PkgError::Io {
+                path: path.display().to_string(),
+                source,
+            };
+            entry.sha256_in_prefix = Some(compute_file_digest::<Sha256>(&path).map_err(io_error)?);
+            entry.size_in_bytes = Some(fs::metadata(&path).map_err(io_error)?.len());
+            has_change = true;
+        }
+        if has_change {
+            write_record(prefix, record)?;
         }
     }
     Ok(())
@@ -123,14 +156,15 @@ fn records_of(prefix: &Path) -> Result<Vec<PrefixRecord>> {
     }
 }
 
+/// Whether the script has a new first line.
 fn set_interpreter(
     program: &Path,
     prefix: &Path,
     brings: impl Fn(&str) -> bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let meta = fs::metadata(program)?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let mut from = fs::File::open(program)?;
     let mut head = Vec::new();
@@ -138,10 +172,10 @@ fn set_interpreter(
         .take(MAX_FIRST_LINE as u64 + 1)
         .read_to_end(&mut head)?;
     let Some(end) = head.iter().position(|byte| *byte == b'\n') else {
-        return Ok(());
+        return Ok(false);
     };
     let Ok(line) = std::str::from_utf8(&head[..end]) else {
-        return Ok(());
+        return Ok(false);
     };
     let line = if is_of_shell(line) && names_conda_prefix(&mut from)? {
         line_with_environment(line, prefix)
@@ -149,7 +183,7 @@ fn set_interpreter(
         line_with_interpreter(line, prefix, brings)
     };
     let Some(line) = line else {
-        return Ok(());
+        return Ok(false);
     };
     // A new file, because this one can be a hard link into the package cache.
     atomic_replace_path(program, |new| {
@@ -157,7 +191,8 @@ fn set_interpreter(
         (&from).seek(SeekFrom::Start(end as u64))?;
         std::io::copy(&mut line.as_bytes().chain(&from), &mut to)?;
         to.set_permissions(meta.permissions())
-    })
+    })?;
+    Ok(true)
 }
 
 fn is_of_shell(line: &str) -> bool {
@@ -166,7 +201,7 @@ fn is_of_shell(line: &str) -> bool {
         .split_ascii_whitespace()
         .filter_map(|word| Path::new(word).file_name()?.to_str())
         .skip_while(|name| ["env", "-S"].contains(name));
-    matches!(names.next(), Some("sh" | "bash"))
+    matches!(names.next(), Some("sh" | "bash" | "csh" | "tcsh"))
 }
 
 fn names_conda_prefix(script: &mut fs::File) -> std::io::Result<bool> {
@@ -236,6 +271,8 @@ fn line_with_interpreter(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -289,6 +326,8 @@ mod tests {
                 "#!/usr/bin/env -S bash -eu",
                 in_tool("/usr/bin/env -S bash -eu"),
             ),
+            ("#!/usr/bin/env tcsh", in_tool("/usr/bin/env tcsh")),
+            ("#!/bin/csh -f", in_tool("/bin/csh -f")),
             ("#!/bin/sh -c 'a'", None),
         ] {
             assert!(is_of_shell(line), "{line}");
@@ -312,6 +351,17 @@ mod tests {
         assert_eq!(longest.len(), MAX_FIRST_LINE);
         assert_eq!(of_length(MAX_FIRST_LINE - fixed + 1), None);
         assert_eq!(line_with_environment("#!/bin/sh", Path::new("/a b")), None);
+    }
+
+    #[test]
+    fn the_search_for_the_variable_ends_after_one_mebibyte() {
+        let limit = usize::try_from(MAX_SHELL_TEXT).expect("a length");
+        for (end, wanted) in [(limit, true), (limit + 1, false)] {
+            let mut script = tempfile::tempfile().expect("a file");
+            let text = " ".repeat(end - "CONDA_PREFIX".len()) + "CONDA_PREFIX";
+            script.write_all(text.as_bytes()).expect("write");
+            assert_eq!(names_conda_prefix(&mut script).expect("read"), wanted);
+        }
     }
 
     #[test]

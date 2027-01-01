@@ -357,8 +357,9 @@ if sbom_components - components:
 # The packages of each prefix are those of its environment in the lockfile,
 # and each file that a record of the prefix lists as a hardlink without a
 # prefix placeholder has its inode in pkg-cache/: the prefix is in hardlink
-# mode. The files of the wheels have no record; materialize picks one mode
-# for a prefix.
+# mode. Only a script of `tools` with the interpreter of its tool is a file of
+# its own, and its record has the digest in `sha256_in_prefix`. The files of
+# the wheels have no record; materialize picks one mode for a prefix.
 cache_inodes = set()
 for package in pkg_cache.iterdir():
     if package.is_dir() and package.name != "wheels":
@@ -372,6 +373,7 @@ for environment, directory in prefixes:
     wanted = {(kind, norm(name), version) for kind, name, version, _sha256, _url, _dir in packages[environment]}
     found = set()
     copies = []
+    changed = []
     absent = []
     conda_paths = set()
     for record_path in (prefix / "conda-meta").glob("*.json"):
@@ -386,6 +388,11 @@ for environment, directory in prefixes:
                 st = (prefix / entry["_path"]).lstat()
             except FileNotFoundError:
                 absent.append(f"{directory}/{entry['_path']}")
+                continue
+            in_prefix = entry.get("sha256_in_prefix")
+            if in_prefix and stat.S_ISREG(st.st_mode):
+                if hashlib.sha256((prefix / entry["_path"]).read_bytes()).hexdigest() != in_prefix:
+                    changed.append(f"{directory}/{entry['_path']}")
                 continue
             if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) not in cache_inodes:
                 copies.append(f"{directory}/{entry['_path']}")
@@ -405,6 +412,8 @@ for environment, directory in prefixes:
                              {f"{k} {n} {v}" for k, n, v in found - wanted}))
     if absent:
         problems.append(show("a file that a record lists is absent from the prefix", absent))
+    if changed:
+        problems.append(show("a file does not have the sha256_in_prefix of its record", changed))
     if copies:
         problems.append(show("a file that a record lists as a hardlink is not a hardlink into pkg-cache/", copies))
 

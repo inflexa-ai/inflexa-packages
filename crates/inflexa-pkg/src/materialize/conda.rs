@@ -1676,14 +1676,17 @@ fn write_prefix_record(
         link: Some(link),
         ..PrefixRecord::from_repodata_record(record.clone(), paths)
     };
-    let meta_path = conda_meta_dir.join(prefix_record.file_name());
-    prefix_record
-        .write_to_path(&meta_path, true)
+    write_record(target_prefix.path(), &prefix_record)
+}
+
+pub(super) fn write_record(prefix: &Path, record: &PrefixRecord) -> Result<()> {
+    let path = prefix.join("conda-meta").join(record.file_name());
+    record
+        .write_to_path(&path, true)
         .map_err(|source| PkgError::Io {
-            path: meta_path.display().to_string(),
+            path: path.display().to_string(),
             source,
-        })?;
-    Ok(())
+        })
 }
 
 fn package_modification_time(package_dir: &Path) -> FileTime {
