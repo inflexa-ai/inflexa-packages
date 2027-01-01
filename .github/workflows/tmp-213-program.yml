@@ -1,0 +1,35 @@
+name: Temporary programs of main
+# Deleted after the large project.
+on:
+  push:
+    branches: [tmp/213-program]
+    paths: [".github/workflows/tmp-213-program.yml"]
+permissions:
+  contents: read
+env:
+  PRODUCT: b6f91872bed150365a43ca9d9f72a36ae024d51a
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: b6f91872bed150365a43ca9d9f72a36ae024d51a
+      - run: cargo build --locked --release -p inflexa-pkg -p inflexa-r-recipes
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${PRODUCT}" && git diff --exit-code
+          mkdir out && cp target/release/inflexa-pkg target/release/inflexa-r-recipes check-exceptions.toml r-lock.json pixi.lock scripts/project-install.sh scripts/project-install/images.sh out/
+          git rev-parse HEAD > out/PRODUCT
+          cd out && sha256sum -- * | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-main-${{ matrix.arch }}
+          path: out
+          retention-days: 30
