@@ -235,12 +235,15 @@ In the environment `tools`, `materialize` SHALL write the interpreter of the too
 - **THEN** its scripts have the first line of the archive
 
 ### Requirement: A layer on the ready environment of the base
-With `--base <dir>`, `inflexa-pkg materialize` SHALL write a layer into `--prefix` when the complete environment is the ready environment of the base plus new files, and SHALL else write the complete environment. The ready environment SHALL be `<dir>/base-env` for `default` and `<dir>/base-tools` for `tools`, and `<dir>/base.lock` SHALL be its lockfile. A named environment SHALL have none. The layer SHALL hold exactly the paths of the complete environment that the ready one does not have, the folders above them, and `CACHEDIR.TAG` and `conda-meta/history`, which are the same in each prefix. The two together SHALL have the paths, the bytes, the modes, and the link targets of the complete environment, except for a package that comes from `pkg-cache/`: the layer SHALL have a copy or a hardlink in place of a link into `pkg-cache/`, so that the layer needs no other mount, and the record in `conda-meta/` of such a package SHALL name this way of the link. The record of a package of the base SHALL be the one of the ready environment, thus the metadata of its channel, such as its URL, can differ. No step reads this metadata from the prefix.
+With `--base <dir>`, `inflexa-pkg materialize` SHALL write a layer into `--prefix` when the complete environment is the ready environment of the base with new packages and with other archives of its conda packages, and SHALL else write the complete environment. The ready environment SHALL be `<dir>/base-env` for `default` and `<dir>/base-tools` for `tools`, and `<dir>/base.lock` SHALL be its lockfile. A named environment SHALL have none. The layer SHALL hold exactly the paths of the complete environment that the ready one does not have, the folders above them, and `CACHEDIR.TAG` and `conda-meta/history`, which are the same in each prefix. A conda package moves when the project has its name with another SHA-256. Its paths in the ready environment, its record, and each folder that has nothing else are gone: the layer SHALL have the new path in the place of a path that is gone, or else a whiteout of overlayfs (a character device 0/0) at the highest one of them that no new path is below. The two together SHALL have the paths, the bytes, the modes, and the link targets of the complete environment, except for a package that comes from `pkg-cache/`: the layer SHALL have a copy or a hardlink in place of a link into `pkg-cache/`, so that the layer needs no other mount, and the record in `conda-meta/` of such a package SHALL name this way of the link. The record of a package of the base SHALL be the one of the ready environment, thus the metadata of its channel, such as its URL, can differ. No step reads this metadata from the prefix.
 
 `materialize` SHALL decide before it writes the first file. It SHALL write a layer only when each of these is true:
 
 - The ready environment and `base.lock` exist, `materialize` can read them, and `base.lock` has the environment for the platform.
-- Each package of the base environment is in the lockfile of the project with the same SHA-256. A package without a SHA-256 SHALL not count as the same.
+- Each wheel of the base environment is in the lockfile of the project with the same SHA-256, and each conda package with its name. A package without a SHA-256 SHALL not count as the same.
+- `python` does not move, and no package that moves has a path of another package of the base, or a file above or below one.
+- When a package moves, `--prefix` takes a whiteout. It needs no capability on Linux, and a folder of macOS refuses it.
+- When `share/proj` or `lib/R/share` is gone, a new package has a path below it, because no record names the link of PROJ.
 - The project has no two conda packages and no two wheels of one name.
 - The records of `conda-meta/` in the ready environment are exactly the conda packages of `base.lock`, by SHA-256, each one time. The `.dist-info` folders that no conda package has are exactly its PyPI packages, by name and version.
 - `<dir>/manifest.json` names `--prefix` as the prefix of the ready environment (`environments.<name>.prefix`), the SHA-256 of `<dir>/base.lock` (`base_lock.sha256`), and a release of `inflexa-pkg` that writes the same files as this one (`inflexa_pkg_version`, a string such as `0.5.0`). It is the only proof of these three. The release writes the same files when it is this version, or when it is not older than the first release with the files of this one and not newer than this one.
@@ -249,7 +252,7 @@ With `--base <dir>`, `inflexa-pkg materialize` SHALL write a layer into `--prefi
 - `--custom-pkgs` has no archive for a package that is not a new package of the lockfile.
 - No new package is a wheel of `pkg-cache/`.
 - `lib/R/share` of the ready environment is a folder or is absent, because `materialize` writes the link of PROJ there.
-- No new path is a path of the ready environment, no folder above a new path is a file or a link there, and no two new packages have one path. No new path is in the `.dist-info` or the `.data` folder of a wheel of the base, because the complete environment refuses such a path. The folder of an entry in `paths.json` SHALL count as such a path, and a folder above a file SHALL not.
+- No new path is a path of the ready environment that is not gone, no folder above a new path is a file or a link there, and no two new packages have one path. No new path is in the `.dist-info` or the `.data` folder of a wheel of the base, because the complete environment refuses such a path. The folder of an entry in `paths.json` SHALL count as such a path, and a folder above a file SHALL not.
 
 The result SHALL say if the prefix is a layer. When `--base` is present and the prefix is complete, `materialize` SHALL write the reason to stderr as one line, without a control character of a path, and the JSON result SHALL have the same reason in `complete_because`. For a layer, and without `--base`, `complete_because` SHALL be null. The checks of the packages before the first write SHALL be the same for a new package of a layer as for a package of a complete environment.
 
@@ -257,9 +260,25 @@ The result SHALL say if the prefix is a layer. When `--base` is present and the 
 - **WHEN** the lockfile has each package of the base, a conda package, a `noarch: python` package with an entry point, and a wheel with a script
 - **THEN** the prefix has only their files, and the ready environment with the layer on top has the paths, the bytes, the modes, and the link targets of the complete environment
 
-#### Scenario: A package of the base moves or leaves
-- **WHEN** the lockfile has another version, or another build with the same version, of a package of the base, or does not have the package
+#### Scenario: A package of the base leaves
+- **WHEN** the lockfile does not have a conda package or a wheel of the base, or has another archive of the wheel
 - **THEN** the prefix has the complete environment, and stderr names the package
+
+#### Scenario: A package of the base moves
+- **WHEN** the lockfile has another version of a conda package of the base, or another archive with the same version and build
+- **THEN** the ready environment with the layer on top has the paths, the bytes, the modes, and the link targets of the complete environment: no file of the old archive, and no folder that only the old archive had
+
+#### Scenario: A package that moves has other kinds of paths
+- **WHEN** the new archive has a file in the place of a folder of the old one, or a folder in the place of a file or a link
+- **THEN** the ready environment with the layer on top is the complete environment
+
+#### Scenario: A move changes another package
+- **WHEN** `python` moves, or a package moves that has a path of another package of the base, or a link above one
+- **THEN** the prefix has the complete environment, and the reason names the package
+
+#### Scenario: The place takes no whiteout
+- **WHEN** a package of the base moves, and `--prefix` is in a folder of macOS
+- **THEN** the prefix has the complete environment, and the reason names the prefix
 
 #### Scenario: A package of the base has no digest
 - **WHEN** a package of `base.lock` has no SHA-256

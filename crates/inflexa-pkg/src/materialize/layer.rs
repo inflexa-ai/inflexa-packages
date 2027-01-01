@@ -1,11 +1,13 @@
 //! A layer: the files of the complete environment of a project that the ready environment of the
-//! base does not have. The kernel shows the two folders as one prefix (`ARCHITECTURE.md`).
+//! base does not have, and a whiteout for each path of a package that moves. The kernel shows the two
+//! folders as one prefix (`ARCHITECTURE.md`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+use rattler_conda_types::prefix_record::PathType;
 use rattler_conda_types::{PackageName, PackageRecord, PrefixRecord, RepoDataRecord, Subdir};
 use rattler_digest::{Sha256, Sha256Hash, compute_bytes_digest};
 use serde_json::Value;
@@ -14,7 +16,7 @@ use super::conda::conda_destinations;
 use super::pypi::WheelSource;
 use super::{FILES_SINCE, Planned};
 use crate::elf_audit::Roots;
-use crate::error::{PkgError, canonical_dir, read_file_bounded};
+use crate::error::{self, PkgError, canonical_dir, read_file_bounded};
 use crate::extract::sha256_hex;
 use crate::load_check::{CheckCategory, InstalledPackages, PrefixReader, conda_files};
 use crate::lockfile::{
@@ -99,6 +101,9 @@ pub(super) struct OnReady {
     /// The `.dist-info` and `.data` folders of the wheels of the ready environment, where the complete
     /// environment refuses a path of another package.
     folders_of_wheels: HashSet<PathBuf>,
+    /// The paths of the ready environment that the complete one does not have, because their package
+    /// has another archive in the project. A new package can have them.
+    gone: HashSet<PathBuf>,
 }
 
 impl OnReady {
@@ -137,18 +142,31 @@ impl OnReady {
         let is_kept = |sha256: Option<Sha256Hash>, of_project: &HashSet<Sha256Hash>| {
             sha256.is_some_and(|sha256| of_project.contains(&sha256))
         };
-        let changed = conda
+        let moved: HashSet<&PackageName> = conda
             .iter()
             .filter(|record| !is_kept(sha256_of(record), &of_project))
-            .map(|record| record.package_record.name.as_normalized().to_string());
-        let changed_wheels = pypi
+            .map(|record| &record.package_record.name)
+            .collect();
+        let names_of_project: HashSet<&PackageName> = project
+            .conda
+            .iter()
+            .map(|record| &record.package_record.name)
+            .collect();
+        let absent = moved
+            .difference(&names_of_project)
+            .map(|name| name.as_normalized().to_string());
+        let absent_wheels = pypi
             .iter()
             .filter(|package| !is_kept(pypi_sha256(package), &wheels_of_project))
             .map(|package| package.name().to_string());
-        if let Some(name) = changed.chain(changed_wheels).next() {
+        if let Some(name) = absent.chain(absent_wheels).min() {
             return Err(format!(
                 "the project does not have the package `{name}` of the base"
             ));
+        }
+        // It decides the paths and the first lines of the other Python packages.
+        if moved.iter().any(|name| name.as_normalized() == "python") {
+            return Err("the project has another `python` than the base".to_string());
         }
         let names = project
             .conda
@@ -178,6 +196,12 @@ impl OnReady {
             ));
         }
         let sharing = sharing_a_path(&installed.conda);
+        if let Some(name) = moved.iter().find(|name| sharing.contains(**name)) {
+            let name = name.as_normalized();
+            return Err(format!(
+                "`{name}` of the base moves, and it shares a path with another package"
+            ));
+        }
         let order = |records: &[RepoDataRecord]| -> Vec<_> {
             let records = records.iter().map(|record| &record.package_record);
             PackageRecord::sort_topologically(records.collect::<Vec<_>>())
@@ -215,11 +239,126 @@ impl OnReady {
         let folders_of_wheels = wheels
             .flat_map(|dist_info| [dist_info.to_path_buf(), dist_info.with_extension("data")])
             .collect();
-        Ok(Self {
+        let mut on_ready = Self {
             ready,
             new,
             folders_of_wheels,
-        })
+            gone: HashSet::new(),
+        };
+        on_ready.gone = on_ready.paths_of(&moved, &installed.conda)?;
+        Ok(on_ready)
+    }
+
+    /// The paths of the packages `moved`, and each folder that has nothing else.
+    fn paths_of(
+        &self,
+        moved: &HashSet<&PackageName>,
+        installed: &[PrefixRecord],
+    ) -> OrComplete<HashSet<PathBuf>> {
+        let (moved, kept): (Vec<_>, Vec<_>) = installed
+            .iter()
+            .partition(|record| moved.contains(record.name()));
+        let empty_folders = |records: &[&PrefixRecord]| -> HashSet<PathBuf> {
+            let paths = records.iter().flat_map(|record| &record.paths_data.paths);
+            paths
+                .filter(|path| path.path_type == PathType::Directory)
+                .map(|path| path.relative_path.clone())
+                .collect()
+        };
+        let records = moved.iter().map(|record| record.file_name());
+        let records = records.map(|name| Path::new("conda-meta").join(name));
+        let files = moved.iter().flat_map(|record| conda_files(record));
+        let mut gone: HashSet<PathBuf> = files.map(Path::to_path_buf).chain(records).collect();
+        if gone.is_empty() {
+            return Ok(gone);
+        }
+
+        let mut folders: BTreeSet<PathBuf> = gone
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+            .collect();
+        for folder in empty_folders(&moved) {
+            folders.extend(folder.ancestors().map(Path::to_path_buf));
+        }
+        folders.remove(Path::new(""));
+        let is_other = |path: &Path| {
+            let path = path.display();
+            format!("`{path}` of the base is not as its package has it")
+        };
+        for path in &gone {
+            if self.kind(path)? != Some(false) {
+                return Err(is_other(path));
+            }
+        }
+        for folder in &folders {
+            if self.kind(folder)? != Some(true) {
+                return Err(is_other(folder));
+            }
+        }
+        let kept_folders = empty_folders(&kept);
+        // A folder comes after the ones above it, thus the last one is the first to look at.
+        for folder in folders.into_iter().rev() {
+            if !kept_folders.contains(&folder) && self.has_only(&folder, &gone)? {
+                gone.insert(folder);
+            }
+        }
+        Ok(gone)
+    }
+
+    fn has_only(&self, folder: &Path, gone: &HashSet<PathBuf>) -> OrComplete<bool> {
+        let fail = |err: io::Error| format!("`{}`: {err}", self.ready.join(folder).display());
+        for entry in fs::read_dir(self.ready.join(folder)).map_err(fail)? {
+            if !gone.contains(&folder.join(entry.map_err(fail)?.file_name())) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `hide` can write into `prefix`. The prefix exists after this and stays empty.
+    pub(super) fn can_hide(&self, prefix: &Path) -> OrComplete<()> {
+        if self.gone.is_empty() {
+            return Ok(());
+        }
+        let probe = prefix.join(".whiteout");
+        let try_it = || {
+            fs::create_dir_all(prefix)?;
+            write_whiteout(&probe)?;
+            fs::remove_file(&probe)
+        };
+        let fail = |err| format!("`{}` takes no whiteout: {err}", prefix.display());
+        try_it().map_err(fail)
+    }
+
+    /// Hide each path that is gone and that no new package has.
+    pub(super) fn hide(&self, prefix: &Path) -> error::Result<()> {
+        let mut hidden = BTreeSet::new();
+        for path in &self.gone {
+            let mut above: Vec<&Path> = path.ancestors().collect();
+            // The last one is the prefix.
+            above.pop();
+            // A whiteout or a new file hides all that is below it, and a new folder does not.
+            let first = above.into_iter().rev().find(|path| {
+                let is_folder = prefix.join(path).symlink_metadata();
+                self.gone.contains(*path) && !is_folder.is_ok_and(|meta| meta.is_dir())
+            });
+            hidden.extend(first);
+        }
+        for path in hidden {
+            let path = prefix.join(path);
+            let write = || match path.symlink_metadata() {
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    fs::create_dir_all(path.parent().unwrap_or(prefix))?;
+                    write_whiteout(&path)
+                }
+                of => of.map(|_| ()),
+            };
+            write().map_err(|source| PkgError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether the new packages only add paths, each one of one package.
@@ -272,6 +411,14 @@ impl OnReady {
                 ));
             }
         }
+        // The ready environment can have the link of `link_proj_data_for_r`, and no record names it.
+        for folder in ["share/proj", "lib/R/share"] {
+            if self.gone.contains(Path::new(folder))
+                && !new.iter().any(|path| path.starts_with(folder))
+            {
+                return Err(format!("the project has no `{folder}`"));
+            }
+        }
         // `link_proj_data_for_r` writes below this folder, also when no new package does.
         match self.kind(Path::new("lib/R/share"))? {
             Some(false) => Err("`lib/R/share` of the base is not a real folder".to_string()),
@@ -307,8 +454,12 @@ impl OnReady {
         Ok(self.kind(path)?.is_none())
     }
 
-    /// `None` when the ready environment does not have the path, else whether it is a real folder.
+    /// `None` when the ready environment does not have the path or it is gone, else whether it is a real
+    /// folder.
     fn kind(&self, path: &Path) -> OrComplete<Option<bool>> {
+        if self.gone.contains(path) {
+            return Ok(None);
+        }
         let path = self.ready.join(path);
         match fs::symlink_metadata(&path) {
             Ok(meta) => Ok(Some(meta.is_dir())),
@@ -316,6 +467,25 @@ impl OnReady {
             Err(err) => Err(format!("`{}`: {err}", path.display())),
         }
     }
+}
+
+/// The mark of overlayfs for a path that the folders below do not show: a character device 0/0. Linux
+/// needs no right for it.
+#[cfg(target_os = "linux")]
+fn write_whiteout(path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+    Ok(mknodat(
+        CWD,
+        path,
+        FileType::CharacterDevice,
+        Mode::empty(),
+        0,
+    )?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_whiteout(_: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 fn reason(err: PkgError) -> String {

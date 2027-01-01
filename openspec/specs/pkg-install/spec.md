@@ -445,8 +445,8 @@ When a compiled package that the install builds has a system requirement with no
 - **THEN** `--env-prefix` has only the files of the new package, `--tools-prefix` is empty, and the result names `default` without a reason
 
 #### Scenario: An install moves a package of the base
-- **WHEN** a request moves a package of the base
-- **THEN** the two prefixes are empty, the exit code is `0`, and the result names `default` and the package
+- **WHEN** a request moves a conda package of the base
+- **THEN** `--env-prefix` has the layer with the whiteouts, and `check --ready` gives the answer of `check` with the complete environment
 
 #### Scenario: A named environment needs the prefix
 - **WHEN** an install changes `default` and a named environment
@@ -522,7 +522,7 @@ When a compiled package that the install builds has a system requirement with no
 After `lock`, `scripts/project-install.sh` SHALL run `layer` in the runtime image, with the project and the base read-only and without a network. For each folder that got a layer, the Docker daemon SHALL show the layer and the ready environment of the base as one read-only prefix, and `check --ready` SHALL run there. No container SHALL get a capability or another right for it. When this check passes, its result SHALL be the one of `check`. After each other result of the two steps, and when no folder got a layer, the script SHALL write one line to stderr (none when no environment has something to load), and `check` SHALL run with the complete environment, as without this requirement. Only that check SHALL decide then: the output of the earlier try SHALL not be in the result, and stderr SHALL show no failure of a package two times. When Docker refuses one of the two steps, stderr SHALL have the message of Docker. The script SHALL need no list of reasons. After an interrupt (`SIGINT`) in one of the two steps, the script SHALL exit `130` and start no other step.
 
 #### Scenario: An R package is added
-- **WHEN** a user installs a package that moves nothing, and `--base` has `base-env/`
+- **WHEN** a user installs a package that moves no package of the base, or that moves a conda package, and `--base` has `base-env/`
 - **THEN** the install activates the generation, and the result of `check` says that `default` was ready
 
 #### Scenario: Docker refuses the mount

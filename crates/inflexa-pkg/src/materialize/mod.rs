@@ -103,7 +103,8 @@ pub struct MaterializeSummary {
     pub mode: LinkMode,
     pub copied_executable_bytes: u64,
     pub prefix_bytes: u64,
-    /// The prefix has only what the ready environment of the base does not have.
+    /// The prefix has only what the ready environment of the base does not have, and a whiteout for each
+    /// path of a package that moved.
     pub layer: bool,
     /// Why `--base` gave the complete environment. Null for a layer, and without `--base`.
     pub complete_because: Option<String>,
@@ -199,7 +200,11 @@ async fn write_layer(
     if let Err(reason) = on_ready.has_room_for(&planned) {
         return complete(reason);
     }
+    if let Err(reason) = on_ready.can_hide(&target.prefix) {
+        return complete(reason);
+    }
     let summary = place(request, target, planned, Some(&on_ready.ready)).await?;
+    on_ready.hide(&target.prefix)?;
     Ok(Ok(summary))
 }
 
