@@ -4,7 +4,6 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use rattler_conda_types::{MatchSpec, ParseStrictness};
 use rattler_digest::Sha256Hash;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,7 @@ use url::Url;
 
 use super::channels::{is_own, read_environments, start_in_base};
 use super::data::{GetsData, SizeOfData, check_data, find_first_use};
-use super::table::{Packages, Table, normalized};
+use super::table::{Packages, Table, normalized, refuse_other_prefix};
 use super::{
     CUSTOM_PKGS_DIR, ENVS_DIR, InstallDir, PROJECT_FILE, PROJECT_LOCK, Plan, content_digest,
 };
@@ -20,7 +19,7 @@ use crate::error::{PkgError, Result, sanitize_single_line};
 use crate::exceptions::{Check, Exception, read_exceptions};
 use crate::load_check::{
     CheckFailure, DEFAULT_R_BATCH_SIZE, LoadCheckFailure, LoadCheckRequest, PrefixLoadReport,
-    RBatches, one_line_cause, program_of_target, row_target, run_load_check,
+    RBatches, Starts, one_line_cause, program_of_target, row_target, run_load_check,
 };
 use crate::lockfile::{pypi_sha256, read_lockfile};
 use crate::materialize::{
@@ -30,7 +29,7 @@ use crate::materialize::{
 use crate::output::{Report, serialize_redacted};
 use crate::project::{ProjectFile, ProjectManifest};
 use crate::repair::Repair;
-use crate::solve::{InstalledEnv, pypi_names};
+use crate::solve::{InstalledEnv, pypi_names, required_names};
 
 #[derive(Debug, Clone)]
 pub struct CheckRequest {
@@ -38,7 +37,8 @@ pub struct CheckRequest {
     pub base_lock: PathBuf,
     pub pkg_cache: PathBuf,
     pub exceptions: PathBuf,
-    /// The environments whose prefix is complete. The check changes nothing in it.
+    /// The environments whose prefix is complete. The check changes nothing in it. `default` can be one
+    /// for the check of `tools` only.
     pub ready: Vec<String>,
     /// Empty folders that receive the other environments. A named environment is at `env_prefix`, as in
     /// use, after `default`.
@@ -77,7 +77,8 @@ pub struct LoadWarning {
     /// One line, without a traceback.
     #[serde(serialize_with = "serialize_redacted")]
     pub cause: String,
-    /// The target is a side part of a package that must load. Else each package is a dependency.
+    /// A package that must load has the target, which is a side part, or a program of a tool that has
+    /// another program that starts. Else each package is a dependency.
     pub side_part: bool,
 }
 
@@ -210,36 +211,41 @@ impl ToCheck {
         self.name() == "tools"
     }
 
-    pub(super) fn is_named(&self) -> bool {
-        !self.is_tools() && self.name() != "default"
+    fn is_default(&self) -> bool {
+        self.name() == "default"
     }
 
-    pub(super) fn materialize(
-        &self,
-        dir: &InstallDir,
-        plan: &Plan,
-        pkg_cache: PathBuf,
-        prefix: &Path,
-    ) -> MaterializeRequest {
-        let generation = dir.generation();
-        let name = self.name();
-        MaterializeRequest {
-            lock_path: if self.is_named() {
-                generation.join(ENVS_DIR).join(format!("{name}.lock"))
-            } else {
-                generation.join(PROJECT_LOCK)
-            },
-            pkg_cache_dir: pkg_cache,
-            custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(name)),
-            environment: name.to_string(),
-            prefix: Some(prefix.to_path_buf()),
-            platform: Some(plan.platform),
-            base: None,
-        }
+    pub(super) fn is_named(&self) -> bool {
+        !self.is_tools() && !self.is_default()
     }
 }
 
-/// The environments of the new generation that have something to load.
+/// The request for the environment `name` of the new generation.
+pub(super) fn of_generation(
+    dir: &InstallDir,
+    plan: &Plan,
+    name: &str,
+    pkg_cache: PathBuf,
+    prefix: &Path,
+) -> MaterializeRequest {
+    let generation = dir.generation();
+    MaterializeRequest {
+        lock_path: if matches!(name, "default" | "tools") {
+            generation.join(PROJECT_LOCK)
+        } else {
+            generation.join(ENVS_DIR).join(format!("{name}.lock"))
+        },
+        pkg_cache_dir: pkg_cache,
+        custom_pkgs_dir: Some(generation.join(CUSTOM_PKGS_DIR).join(name)),
+        environment: name.to_string(),
+        prefix: Some(prefix.to_path_buf()),
+        platform: Some(plan.platform),
+        base: None,
+    }
+}
+
+/// The environments of the new generation that have something to load: `default`, `tools`, and then the
+/// named ones, because `tools` needs `default` in the prefix that each named one takes.
 pub(super) fn environments_to_check(
     dir: &InstallDir,
     plan: &Plan,
@@ -285,6 +291,7 @@ pub(super) fn environments_to_check(
             });
         }
     }
+    to_check.sort_by_key(ToCheck::is_named);
     Ok(to_check)
 }
 
@@ -296,7 +303,11 @@ async fn check_environments(
 ) -> Result<()> {
     let exceptions = read_exceptions(&request.exceptions)?;
     let to_check = environments_to_check(&request.dir, plan, &request.base_lock)?;
-    let has_nothing = |ready: &&String| !to_check.iter().any(|of| of.name() == ready.as_str());
+    let has_tools = to_check.iter().any(ToCheck::is_tools);
+    let has_nothing = |ready: &&String| {
+        let is_for_tools = has_tools && ready.as_str() == "default";
+        !is_for_tools && !to_check.iter().any(|of| of.name() == ready.as_str())
+    };
     if let Some(ready) = request.ready.iter().find(has_nothing) {
         return Err(PkgError::Usage(format!(
             "`--ready {ready}`: this install has nothing to check in this environment"
@@ -306,6 +317,12 @@ async fn check_environments(
         return Err(PkgError::Usage(
             "`--ready default` leaves no empty prefix for the named environments".to_string(),
         ));
+    }
+    if request.is_ready("default") && !to_check.iter().any(ToCheck::is_default) {
+        let environments = read_environments(&request.dir.generation(), plan.platform)?;
+        for default in environments.iter().filter(|of| of.environment == "default") {
+            refuse_other_prefix(&request.env_prefix, default)?;
+        }
     }
     for of in &to_check {
         let name = of.name();
@@ -324,19 +341,36 @@ async fn check_environments(
                     && row.prefix == Path::new(use_prefix)
             })
             .collect();
-        let (loaded, cleared) = if is_ready {
-            let loaded = load_in(prefix, None, of, plan, &rows).await;
-            (loaded, is_still_folder(prefix))
-        } else {
-            let pkg_cache = &request.pkg_cache;
-            let materialize = of.materialize(&request.dir, plan, pkg_cache.clone(), prefix);
-            let loaded = match materialize_prefix(materialize).await {
-                Ok(_) => load_in(prefix, Some(pkg_cache), of, plan, &rows).await,
-                Err(err) => Err(err),
-            };
-            // This run made the content of the prefix, and the next environment can need the place.
-            (loaded, clear(prefix))
+        // In a session, the programs of `tools` find the R and the Python of `default`.
+        let default_prefix = of.is_tools().then_some(request.env_prefix.as_path());
+        let makes_default = of.is_tools() && !request.is_ready("default");
+        let pkg_cache = (!is_ready).then_some(&request.pkg_cache);
+        let make = |name: &str, prefix: &Path| {
+            let pkg_cache = request.pkg_cache.clone();
+            materialize_prefix(of_generation(&request.dir, plan, name, pkg_cache, prefix))
         };
+        let loaded = async {
+            if makes_default && !to_check.iter().any(ToCheck::is_default) {
+                make("default", &request.env_prefix).await?;
+            }
+            if !is_ready {
+                make(name, prefix).await?;
+            }
+            load_in(prefix, pkg_cache, of, plan, &rows, default_prefix).await
+        }
+        .await;
+        // This run made the content of the prefix, and the next environment can need the place.
+        let is_for_tools = of.is_default() && has_tools && loaded.is_ok();
+        let mut cleared = match is_ready || is_for_tools {
+            true => is_still_folder(prefix),
+            false => clear(prefix),
+        };
+        if of.is_tools() {
+            cleared = cleared.and(match makes_default {
+                true => clear(&request.env_prefix),
+                false => is_still_folder(&request.env_prefix),
+            });
+        }
         if let (Err(_), Err(err)) = (&loaded, &cleared) {
             eprintln!("warning: {err}");
         }
@@ -386,15 +420,26 @@ struct Loaded {
     gets_data: Vec<GetsData>,
 }
 
+/// What a person can do when a program of `tools` does not start.
+fn next_step(owners: &Packages) -> String {
+    let names: Vec<&str> = owners.iter().map(String::as_str).collect();
+    let names = names.join("`, `");
+    format!(
+        "`{names}` does not start here. When the text below names an absent module or program, find the conda package that has it, and add it to the same install with one more `--tool <package>`. Else request another version of `{names}`, or another tool"
+    )
+}
+
 /// Load the targets of the packages of `of` in `prefix`: first the ones that must load, then the side
 /// parts and the dependencies. A crash of a dependency ends the R process of its batch, and its code can
-/// change the prefix. A ready prefix has no `pkg_cache`, because none of its links leads out of it.
+/// change the prefix. A ready prefix has no `pkg_cache`, because none of its links leads out of it. The
+/// programs of `tools` get a `default_prefix`.
 async fn load_in(
     prefix: &Path,
     pkg_cache: Option<&PathBuf>,
     of: &ToCheck,
     plan: &Plan,
     rows: &[&Exception],
+    default_prefix: Option<&Path>,
 ) -> Result<Loaded> {
     let environment = of.name();
     let packages = &of.packages;
@@ -429,6 +474,7 @@ async fn load_in(
             None,
         )?;
         load.targets = Some(table.targets_of(packages, &main, is_main));
+        load.default_prefix = default_prefix.map(Path::to_path_buf);
         let reports = match run_load_check(load).await {
             Ok(summary) => summary.prefixes,
             Err(PkgError::LoadCheck(failure)) => {
@@ -441,12 +487,25 @@ async fn load_in(
         for report in &reports {
             batches.extend(report.r_batches.clone());
         }
+        let starts: Starts = reports.iter().flat_map(|of| of.starts.clone()).collect();
+        let started = starts.iter().filter(|(_, starts)| **starts);
+        let with_a_start: Packages = started
+            .flat_map(|(target, _)| table.owners_of_program(target))
+            .cloned()
+            .collect();
         let mut accepted = Vec::new();
-        for failure in found.drain(..) {
+        for mut failure in found.drain(..) {
             let targets = table.targets_of_failure(&failure, &batches);
             let owners = table.owners_of(&failure, &targets);
             let is_of_dependencies = owners.iter().all(is_dependency);
-            let is_side_part = !targets.is_empty() && !targets.iter().any(|of| main.contains(of));
+            // `entrez-direct` has no program with its name, and some of its scripts need a program that no
+            // package has.
+            let has_another_start = starts.get(&failure.target) == Some(&false)
+                && owners
+                    .iter()
+                    .all(|of| is_dependency(of) || with_a_start.contains(of));
+            let is_side_part = has_another_start
+                || !targets.is_empty() && !targets.iter().any(|of| main.contains(of));
             // The rows are for the versions of the catalog, and a user cannot change them. Thus only
             // the package and the target count, and a row without a failure is no error.
             let has_row = rows.iter().any(|row| {
@@ -465,6 +524,9 @@ async fn load_in(
                 );
                 accepted.push(failure);
             } else if owners.is_empty() || !(is_of_dependencies || is_side_part) {
+                if starts.get(&failure.target) == Some(&false) {
+                    failure.detail = format!("{}: {}", next_step(&owners), failure.detail);
+                }
                 loaded.failures.push(failure);
             } else {
                 let warning = LoadWarning {
@@ -633,10 +695,6 @@ struct Package<'a> {
 fn packages_of(environment: &InstalledEnv) -> Vec<Package<'_>> {
     let conda = environment.conda.iter().map(|record| {
         let package = &record.package_record;
-        let requires = package.depends.iter().filter_map(|depend| {
-            let spec = MatchSpec::from_str(depend, ParseStrictness::Lenient).ok()?;
-            Some(spec.name.as_exact()?.as_normalized().to_string())
-        });
         let name = package.name.as_normalized().to_string();
         let pypi_names = pypi_names(record).into_iter().map(|name| name.to_string());
         Package {
@@ -644,7 +702,7 @@ fn packages_of(environment: &InstalledEnv) -> Vec<Package<'_>> {
             name,
             conda_url: Some(&record.url),
             sha256: package.sha256,
-            requires: requires.collect(),
+            requires: required_names(package).collect(),
         }
     });
     let pypi = environment.pypi.iter().map(|package| {
@@ -802,6 +860,7 @@ mod tests {
                     cli_binaries_checked: 0,
                     accepted: Vec::new(),
                     r_batches: RBatches::new(),
+                    starts: Starts::new(),
                 },
             }],
             warnings: Vec::new(),

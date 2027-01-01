@@ -86,6 +86,36 @@ fn of_module(modules: &BTreeMap<String, Packages>, module: &str) -> Packages {
     owners.flatten().cloned().collect()
 }
 
+/// Refuse a ready prefix that has other packages than `expected`, before code of a package runs.
+pub(super) fn refuse_other_prefix(prefix: &Path, expected: &InstalledEnv) -> Result<()> {
+    let prefix = canonical_dir(prefix, "--prefix")?;
+    let reader = PrefixReader {
+        roots: Roots {
+            prefix: &prefix,
+            pkg_cache: None,
+        },
+        category: CheckCategory::Cli,
+    };
+    let conda = reader.conda_records(&mut Vec::new());
+    let installed = InstalledPackages::read(&reader, conda, &mut Vec::new());
+    refuse_other_packages(&installed, &prefix, expected)
+}
+
+fn refuse_other_packages(
+    installed: &InstalledPackages,
+    prefix: &Path,
+    expected: &InstalledEnv,
+) -> Result<()> {
+    match installed.difference(&expected.conda, &expected.pypi) {
+        None => Ok(()),
+        Some(difference) => Err(PkgError::Usage(format!(
+            "`{}` is not the ready environment `{}` of the lockfile: {difference}",
+            prefix.display(),
+            expected.environment
+        ))),
+    }
+}
+
 impl Table {
     /// With `expected`, the prefix must have exactly the packages of this environment.
     pub(super) fn read(
@@ -115,14 +145,8 @@ impl Table {
         }
         // The search for the targets reports each failed read of `site-packages`.
         let installed = InstalledPackages::read(&reader, conda, &mut Vec::new());
-        if let Some(expected) = expected
-            && let Some(difference) = installed.difference(&expected.conda, &expected.pypi)
-        {
-            return Err(PkgError::Usage(format!(
-                "`{}` is not the ready environment `{}` of the lockfile: {difference}",
-                prefix.display(),
-                expected.environment
-            )));
+        if let Some(expected) = expected {
+            refuse_other_packages(&installed, &prefix, expected)?;
         }
         let (targets, mut unread) = discover_targets(roots, &installed.conda);
         let mut files: BTreeMap<PathBuf, Packages> = BTreeMap::new();
@@ -331,6 +355,12 @@ impl Table {
         targets
             .filter(|target| self.owners.contains_key(target))
             .collect()
+    }
+
+    pub(super) fn owners_of_program(&self, target: &str) -> impl Iterator<Item = &String> {
+        let program = program_of_target(target).to_string();
+        let owners = self.owners.get(&(CheckCategory::Cli, program));
+        owners.into_iter().flatten()
     }
 
     /// The packages that own `targets`, else the file that the failure names. Empty when no package

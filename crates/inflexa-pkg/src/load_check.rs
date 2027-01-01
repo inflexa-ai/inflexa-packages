@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use uv_install_wheel::read_record;
 
 use crate::elf_audit::{Roots, display_rel, resolve_pkg_cache, resolve_prefix_dirs};
-use crate::error::{PkgError, Result, read_file_bounded, sanitize_single_line};
+use crate::error::{PkgError, Result, canonical_dir, read_file_bounded, sanitize_single_line};
 use crate::exceptions::{
     Check, Exception, LoadTarget, PrefixExceptions, accepted_note, failure_text, load_target,
 };
@@ -110,6 +110,9 @@ pub struct LoadCheckRequest {
     /// What an install loads, after one start of each interpreter that it needs. `None` for each
     /// target of the prefixes.
     pub(crate) targets: Option<Targets>,
+    /// The prefix of `default`, for a check of `tools`: its programs get the `PATH` of a session, and a
+    /// program that does not find its interpreter or its modules is a failure.
+    pub(crate) default_prefix: Option<PathBuf>,
     pub r_batch_size: usize,
     pub jobs: usize,
     pub module_timeout: Duration,
@@ -154,6 +157,7 @@ impl LoadCheckRequest {
             pkg_cache,
             exceptions: Vec::new(),
             targets: None,
+            default_prefix: None,
             r_batch_size,
             jobs: resolved_jobs,
             module_timeout: DEFAULT_MODULE_TIMEOUT,
@@ -181,6 +185,8 @@ pub struct PrefixLoadReport {
     pub accepted: Vec<CheckFailure>,
     #[serde(skip)]
     pub(crate) r_batches: RBatches,
+    #[serde(skip)]
+    pub(crate) starts: Starts,
 }
 
 /// The R namespaces of each batch, by the target of a failure of the batch.
@@ -381,7 +387,13 @@ pub async fn run_load_check(request: LoadCheckRequest) -> Result<LoadCheckSummar
 
     let canonical_prefixes = resolve_prefix_dirs(&request.prefixes)?;
     let pkg_cache = resolve_pkg_cache(request.pkg_cache.as_deref(), &canonical_prefixes)?;
-    let path_env = production_path(&canonical_prefixes)?;
+    // The working directory of a program is another one.
+    let default_prefix = request.default_prefix.as_deref();
+    let default_prefix = default_prefix
+        .map(|prefix| canonical_dir(prefix, "--env-prefix"))
+        .transpose()?;
+    let of_path: Vec<_> = default_prefix.iter().chain(&canonical_prefixes).collect();
+    let path_env = production_path(&of_path)?;
 
     let semaphore = Arc::new(Semaphore::new(request.jobs));
     let mut reports = Vec::with_capacity(canonical_prefixes.len());
@@ -585,11 +597,12 @@ async fn check_single_prefix(
         r_phase => r_phase?,
     };
 
-    let cli_checked = check_cli_binaries(
+    let (cli_checked, starts) = check_cli_binaries(
         roots,
         &targets.programs,
         path_env,
         request.cli_timeout,
+        request.default_prefix.is_some(),
         semaphore,
         &mut failures,
     )
@@ -609,6 +622,7 @@ async fn check_single_prefix(
                 .enumerate()
                 .map(|(index, batch)| (r_batch_label(index, batch), batch.to_vec()))
                 .collect(),
+            starts,
         },
         failures,
     ))
@@ -1395,7 +1409,7 @@ pub(crate) async fn run_r(
     scratch: &WorkerScratch,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
-    let path_env = production_path(&[prefix.to_path_buf()]).map_err(|err| err.to_string())?;
+    let path_env = production_path(&[&prefix.to_path_buf()]).map_err(|err| err.to_string())?;
     let file = scratch.root.path().join("script.R");
     fs::write(&file, script).map_err(|err| format!("failed to write the script: {err}"))?;
     let cmd = r_command(prefix, &path_env, &file, scratch);
@@ -1663,8 +1677,14 @@ fn is_conda_lifecycle_hook(name: &str) -> bool {
             || name.ends_with("-post-unlink.sh"))
 }
 
+/// For each target of a program that did not crash, whether the program started.
+pub(crate) type Starts = BTreeMap<String, bool>;
+
 enum CliCheckOutcome {
-    Executed(Option<CheckFailure>),
+    Ended(String, Option<CheckFailure>),
+    Crashed(CheckFailure),
+    /// The system cannot start the file, or the file is a link with no target.
+    NotStarted(String, CheckFailure),
     PreflightFailed(CheckFailure),
     Skipped,
 }
@@ -1674,11 +1694,13 @@ async fn check_cli_binaries(
     binaries: &BTreeMap<PathBuf, String>,
     path_env: &OsStr,
     timeout: Duration,
+    must_start: bool,
     semaphore: Arc<Semaphore>,
     failures: &mut BTreeSet<CheckFailure>,
-) -> usize {
+) -> (usize, Starts) {
+    let mut starts = Starts::new();
     if binaries.is_empty() {
-        return 0;
+        return (0, starts);
     }
 
     let mut join_set = JoinSet::new();
@@ -1719,6 +1741,13 @@ async fn check_cli_binaries(
             };
             let meta = match installed {
                 Ok(meta) => meta,
+                Err(failure) if reader.has_dangling_symlink(&full_path) => {
+                    let failure = CheckFailure {
+                        target: target.clone(),
+                        ..failure
+                    };
+                    return CliCheckOutcome::NotStarted(target, failure);
+                }
                 Err(failure) => {
                     return CliCheckOutcome::PreflightFailed(CheckFailure { target, ..failure });
                 }
@@ -1765,28 +1794,40 @@ async fn check_cli_binaries(
 
             match run_command_bounded(cmd, None, timeout, false).await {
                 Ok(res) => {
-                    let failure = evaluate_cli_result(&res).err().map(|detail| CheckFailure {
+                    let failure = |detail| CheckFailure {
                         prefix: prefix_owned,
                         category: CheckCategory::Cli,
-                        target,
+                        target: target.clone(),
                         detail,
                         is_of_check: false,
-                    });
-                    CliCheckOutcome::Executed(failure)
+                    };
+                    match evaluate_cli_result(&res, false) {
+                        Err(detail) => CliCheckOutcome::Crashed(failure(detail)),
+                        Ok(()) => {
+                            let failure = evaluate_cli_result(&res, must_start).err().map(failure);
+                            CliCheckOutcome::Ended(target, failure)
+                        }
+                    }
                 }
                 Err(err) => {
-                    let is_started = matches!(err, CommandError::TimedOut(_));
-                    let failure = CheckFailure {
+                    let failure = |detail, is_of_check| CheckFailure {
                         prefix: prefix_owned,
                         category: CheckCategory::Cli,
-                        target,
-                        is_of_check: matches!(err, CommandError::OfCheck(_)),
-                        detail: err.into_detail(),
+                        target: target.clone(),
+                        is_of_check,
+                        detail,
                     };
-                    if is_started {
-                        CliCheckOutcome::Executed(Some(failure))
-                    } else {
-                        CliCheckOutcome::PreflightFailed(failure)
+                    match err {
+                        CommandError::NotStarted(detail) => {
+                            let failure = failure(detail, false);
+                            CliCheckOutcome::NotStarted(target, failure)
+                        }
+                        CommandError::TimedOut(detail) => {
+                            CliCheckOutcome::Crashed(failure(detail, false))
+                        }
+                        CommandError::OfCheck(detail) => {
+                            CliCheckOutcome::PreflightFailed(failure(detail, true))
+                        }
                     }
                 }
             }
@@ -1796,11 +1837,19 @@ async fn check_cli_binaries(
     let mut executed = 0usize;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(CliCheckOutcome::Executed(None)) => {
+            Ok(CliCheckOutcome::Crashed(failure)) => {
                 executed += 1;
+                failures.insert(failure);
             }
-            Ok(CliCheckOutcome::Executed(Some(failure))) => {
+            Ok(CliCheckOutcome::Ended(target, failure)) => {
                 executed += 1;
+                starts.insert(target, failure.is_none());
+                failures.extend(failure);
+            }
+            Ok(CliCheckOutcome::NotStarted(target, failure)) => {
+                if must_start {
+                    starts.insert(target, false);
+                }
                 failures.insert(failure);
             }
             Ok(CliCheckOutcome::PreflightFailed(failure)) => {
@@ -1813,18 +1862,64 @@ async fn check_cli_binaries(
             }
         }
     }
-    executed
+    (executed, starts)
 }
 
-fn evaluate_cli_result(res: &CommandResult) -> std::result::Result<(), String> {
+fn evaluate_cli_result(res: &CommandResult, must_start: bool) -> std::result::Result<(), String> {
     if exit_signal(&res.status).is_some()
         || res.status.code().is_none()
         || res.stderr.loader_error.is_some()
         || res.stdout.loader_error.is_some()
+        || must_start && !is_started(res)
     {
         return Err(format_process_failure(res));
     }
     Ok(())
+}
+
+/// Each other error is one of a program that reads its arguments.
+fn is_started(res: &CommandResult) -> bool {
+    match res.status.code() {
+        Some(0) => true,
+        // A shell and `env` do not find the program, or cannot start it.
+        Some(126 | 127) => false,
+        _ => [&res.stderr, &res.stdout].into_iter().all(|stream| {
+            let text = stream.render();
+            start_error(&text.lines().collect::<Vec<_>>()).is_none()
+        }),
+    }
+}
+
+/// The message of an interpreter that does not find the script, or a module that the script loads.
+fn start_error(lines: &[&str]) -> Option<String> {
+    const OF_PYTHON: [&str; 4] = [
+        "ModuleNotFoundError",
+        "ImportError",
+        "DistributionNotFound",
+        "PackageNotFoundError",
+    ];
+    const TEXTS: [&[&str]; 9] = [
+        &["python", ": can't open file '"],
+        &["python", ": No module named "],
+        &["Can't locate ", " in @INC"],
+        &["Can't open perl script "],
+        &["there is no package called "],
+        &["Fatal error: cannot open file '"],
+        &["Could not find or load main class "],
+        &["Unable to access jarfile "],
+        &["cannot load such file -- "],
+    ];
+    let is_absent = |error: &String| {
+        let class = error.split(':').next().unwrap_or_default();
+        OF_PYTHON.iter().any(|of| class.ends_with(of))
+    };
+    python_error(lines).filter(is_absent).or_else(|| {
+        let is_text = |line: &&&str| {
+            let mut texts = TEXTS.iter();
+            texts.any(|parts| parts.iter().all(|part| line.contains(part)))
+        };
+        lines.iter().find(is_text).map(ToString::to_string)
+    })
 }
 
 enum CommandError {
@@ -2144,6 +2239,8 @@ pub(crate) fn one_line_cause(detail: &str) -> String {
             cause = error.to_string();
         } else if let Some(error) = python_error(&lines) {
             cause = error;
+        } else if let Some(error) = start_error(&lines) {
+            cause = error;
         }
     }
     let cause = sanitize_single_line(cause.trim());
@@ -2187,7 +2284,7 @@ fn exit_signal(_status: &ExitStatus) -> Option<i32> {
 
 // The `PATH` of `runtime` in ARCHITECTURE.md, with the prefixes of the run: the first prefix in the
 // place of `/opt/env`, and each later prefix in the place of `/opt/tools`, last.
-fn production_path(prefixes: &[PathBuf]) -> Result<OsString> {
+fn production_path(prefixes: &[&PathBuf]) -> Result<OsString> {
     let system = [
         "/usr/local/sbin",
         "/usr/local/bin",
@@ -2197,7 +2294,7 @@ fn production_path(prefixes: &[PathBuf]) -> Result<OsString> {
         "/bin",
     ]
     .map(PathBuf::from);
-    let bin = |prefix: &PathBuf| prefix.join("bin");
+    let bin = |prefix: &&PathBuf| prefix.join("bin");
     let dirs = prefixes
         .first()
         .map(bin)
@@ -2286,6 +2383,88 @@ mod tests {
         ] {
             let detail = indent_child_output(&detail);
             assert_eq!(one_line_cause(&detail), cause, "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_does_not_find_its_parts_is_not_started() {
+        let absent = "Traceback (most recent call last):\n  File \"a\", line 1, in <module>\nModuleNotFoundError: No module named 'rich'";
+        let of_setuptools = "Traceback (most recent call last):\n  File \"a\", line 1, in <module>\npkg_resources.DistributionNotFound: The 'rich' distribution was not found";
+        for (code, text, cause) in [
+            (1, absent, "ModuleNotFoundError: No module named 'rich'"),
+            (
+                1,
+                of_setuptools,
+                "pkg_resources.DistributionNotFound: The 'rich' distribution was not found",
+            ),
+            (
+                2,
+                "/opt/env/bin/python3: can't open file '/opt/tools/bin/a.py': [Errno 2] No such file or directory",
+                "/opt/env/bin/python3: can't open file '/opt/tools/bin/a.py': [Errno 2] No such file or directory",
+            ),
+            (
+                1,
+                "a line\n/opt/env/bin/python3: No module named rich",
+                "/opt/env/bin/python3: No module named rich",
+            ),
+            (
+                2,
+                "Can't locate AGAT/Omniscient.pm in @INC (you may need to install the AGAT::Omniscient module)",
+                "Can't locate AGAT/Omniscient.pm in @INC (you may need to install the AGAT::Omniscient module)",
+            ),
+            (
+                1,
+                "Loading\nError in library(optparse) : there is no package called 'optparse'",
+                "Error in library(optparse) : there is no package called 'optparse'",
+            ),
+            (
+                2,
+                "Fatal error: cannot open file '/a.R': No such file or directory",
+                "Fatal error: cannot open file '/a.R': No such file or directory",
+            ),
+            (
+                1,
+                "Error: Could not find or load main class a.Main\nCaused by: java.lang.ClassNotFoundException: a.Main",
+                "Error: Could not find or load main class a.Main",
+            ),
+            (
+                1,
+                "Error: Unable to access jarfile /a.jar",
+                "Error: Unable to access jarfile /a.jar",
+            ),
+            (
+                1,
+                "a.rb:1:in `require': cannot load such file -- bio (LoadError)",
+                "a.rb:1:in `require': cannot load such file -- bio (LoadError)",
+            ),
+            (
+                127,
+                "env: 'python3': No such file or directory",
+                "exited with status 127: env: 'python3': No such file or directory",
+            ),
+            (126, "", "exited with status 126"),
+            (0, absent, ""),
+            (1, "usage: a [-h]", ""),
+            (255, "a: unrecognized option '--help'", ""),
+            (
+                1,
+                "Traceback (most recent call last):\n  File \"a\", line 1, in <module>\nFileNotFoundError: --help",
+                "",
+            ),
+        ] {
+            for stream in ["", " >&2"] {
+                let mut cmd = Command::new("/bin/sh");
+                let script = format!("printf '%s\\n' \"$1\"{stream}; exit {code}");
+                cmd.args(["-c", &script, "sh", text]);
+                let run = run_command_bounded(cmd, None, Duration::from_secs(60), false).await;
+                let Ok(run) = run else {
+                    panic!("the shell does not run");
+                };
+                let found = evaluate_cli_result(&run, true).err();
+                let found = found.as_deref().map(one_line_cause).unwrap_or_default();
+                assert_eq!(found, cause, "{code}: {text}");
+                assert!(evaluate_cli_result(&run, false).is_ok(), "{code}: {text}");
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 mod elf_fixture;
 mod json;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -9201,10 +9202,130 @@ fn scenario_a_layer_has_the_proj_link_that_the_ready_environment_does_not_have()
     }
 }
 
+#[test]
+fn scenario_a_script_of_tools_gets_the_interpreter_that_its_package_brings() {
+    let base = OnBase::new();
+    let python = base.conda[0].clone();
+    let script = "#!/usr/bin/env python3.12\nprint('a\0')\n";
+    let helper = "#!/bin/bash\npython3 $CONDA_PREFIX/bin/a.py\n";
+    let names = "#!/usr/bin/env python3.12\nos.environ['CONDA_PREFIX']\n";
+    let link = |path: &str, target: &str| FixtureFileSpec::SoftLink {
+        rel_path: path.to_string(),
+        target: target.to_string(),
+    };
+    let files = vec![
+        fixture_file("bin/script", script.as_bytes(), true),
+        fixture_file("bin/data.py", script.as_bytes(), false),
+        fixture_file("bin/helper", helper.as_bytes(), true),
+        fixture_file("bin/shell", b"#!/bin/bash\npython3 a.py\n", true),
+        fixture_file("bin/names.py", names.as_bytes(), true),
+        fixture_file("bin/program", b"\x7fELF", true),
+        fixture_file("share/tool/linked", script.as_bytes(), true),
+        fixture_file("share/tool/other", script.as_bytes(), true),
+        link("bin/linked", "../share/tool/linked"),
+        link("bin/again", "linked"),
+    ];
+    let mut tool = base.cached(&base.arch("tool", "1.0", files));
+    tool.package_record.depends = vec!["library >=1".to_string()];
+    let mut library = base.cached(&base.arch("library", "1.0", Vec::new()));
+    library.package_record.depends = vec!["python >=3.12,<3.13.0a0".to_string()];
+    let plots = vec![fixture_file("bin/plots", script.as_bytes(), true)];
+    let plots = base.cached(&base.arch("plots", "1.0", plots));
+    let packages = vec![python.clone(), library, tool, plots];
+    let cache = base.path("base/pkg-cache");
+    let before = tree(&cache);
+    let prefix = base.path("env");
+    let in_tool = format!("#!{}/bin/python3.12\nprint('a\0')\n", prefix.display());
+    let assert_made = |made: &Made, wanted: &str| {
+        assert!(made.out.status.success(), "{}", stderr_of(&made.out));
+        let (mut of_helper, mut of_names) = (helper.to_string(), names.to_string());
+        if wanted != script {
+            let prefix = prefix.display();
+            let environment = format!("CONDA_PREFIX={prefix} PATH={prefix}/bin:${{PATH}}");
+            of_helper = helper.replace("#!", &format!("#!/usr/bin/env -S {environment} "));
+            of_names = names.replace("/usr/bin/env ", &format!("{prefix}/bin/"));
+        }
+        for (path, text) in [
+            ("bin/script", wanted),
+            ("share/tool/linked", wanted),
+            ("bin/plots", script),
+            ("bin/data.py", script),
+            ("bin/helper", of_helper.as_str()),
+            ("bin/shell", "#!/bin/bash\npython3 a.py\n"),
+            ("bin/names.py", of_names.as_str()),
+            ("bin/program", "\x7fELF"),
+            ("share/tool/other", script),
+        ] {
+            let (mode, content) = &made.tree[Path::new(path)];
+            assert_eq!(String::from_utf8_lossy(content), text, "{path}");
+            assert_eq!(mode & 0o111 != 0, path != "bin/data.py", "{path}");
+        }
+        for path in ["bin/linked", "bin/again"] {
+            assert_eq!(made.tree[Path::new(path)].0 & 0o170_000, 0o120_000);
+        }
+        let mut of_changed = Vec::new();
+        for (path, (_, record)) in &made.tree {
+            if !path.starts_with("conda-meta") || path.extension() != Some(OsStr::new("json")) {
+                continue;
+            }
+            let record = String::from_utf8_lossy(record);
+            let record = PrefixRecord::from_str(&record).expect("parse the record");
+            for entry in record.paths_data.paths {
+                let (mode, content) = &made.tree[&entry.relative_path];
+                if mode & 0o170_000 != 0o100_000 {
+                    continue;
+                }
+                let digest = entry.sha256_in_prefix.or(entry.sha256).expect("a digest");
+                let path = entry.relative_path.display().to_string();
+                assert_eq!(digest, compute_bytes_digest::<Sha256>(content), "{path}");
+                assert_eq!(entry.size_in_bytes, Some(content.len() as u64), "{path}");
+                if entry.sha256_in_prefix.is_some() {
+                    of_changed.push(path);
+                }
+            }
+        }
+        of_changed.sort();
+        let changed = [
+            "bin/helper",
+            "bin/names.py",
+            "bin/script",
+            "share/tool/linked",
+        ];
+        assert_eq!(
+            of_changed,
+            if wanted == script { &[][..] } else { &changed }
+        );
+    };
+    for (environment, wanted) in [("default", script), ("tools", in_tool.as_str())] {
+        let made = base.run(environment, packages.clone(), Vec::new(), None);
+        assert_made(&made, wanted);
+        assert!(tree(&cache) == before, "`{environment}` changed the cache");
+    }
+
+    // The interpreter is in the ready environment below the layer.
+    let ready = base.run("tools", vec![python.clone()], Vec::new(), None);
+    assert!(ready.out.status.success(), "{}", stderr_of(&ready.out));
+    fs::rename(base.path("made"), base.path("base/base-tools")).expect("move base-tools");
+    let tools = [("tools", vec![python], Vec::new())];
+    write_lockfile(&base.path("base/base.lock"), host_subdir(), &tools);
+    base.write_manifest();
+    let layer = base.run("tools", packages, Vec::new(), Some(&base.path("base")));
+    assert_eq!(layer.json["layer"], true, "{}", stderr_of(&layer.out));
+    assert_made(&layer, &in_tool);
+}
+
 /// `FILES_SINCE` lets `inflexa-pkg` take a base of an older release. Thus it must move with the files.
 #[test]
 fn scenario_the_files_of_a_prefix_name_their_first_release() {
     let mut base = OnBase::new();
+    let script = fixture_file("bin/script", b"#!/usr/bin/env python3.12\n", true);
+    let helper = fixture_file("bin/helper", b"#!/bin/sh\necho $CONDA_PREFIX\n", true);
+    let mut script = base.cached(&base.arch("script", "1.0", vec![script, helper]));
+    script.package_record.depends = vec!["python".to_string()];
+    let conda = vec![base.conda[0].clone(), script];
+    let tools = base.run("tools", conda, Vec::new(), None);
+    assert!(tools.out.status.success(), "{}", stderr_of(&tools.out));
+    fs::remove_dir_all(base.path("made")).expect("delete the environment");
     let files = |name: &str| {
         let placeholder = "/placeholder".to_string();
         vec![
@@ -9293,13 +9414,13 @@ fn scenario_the_files_of_a_prefix_name_their_first_release() {
     fs::write(&of_us, "").expect("write");
     let mode = of_us.metadata().expect("stat").mode() & 0o777;
     assert_eq!(mode, 0o644, "the modes are of the umask 022, thus set it");
-    let listing = listing(&made.tree, &env);
+    let listing = listing(&tools.tree, &env) + &listing(&made.tree, &env);
     let digest = sha256_hex(&compute_bytes_digest::<Sha256>(&listing));
     assert_eq!(
         (FILES_SINCE, digest.as_str()),
         (
-            "0.5.0",
-            "4a0b0ebdc1f5c5749b8c583d1f64c96b46be7848c64f169b1e879046785479f8"
+            "0.7.0",
+            "2ab4c757b2bf034550a6f1ffe086af0d71616d1ee11b2acd4d09b3a9d15cbb26"
         ),
         "`materialize` writes other files. Set `FILES_SINCE` to the next version of `inflexa-pkg`, \
          thus a base of an older release gets no layer. Then change the two values here. The files:\n\
@@ -9360,7 +9481,7 @@ fn paths_of_record(record: &str) -> String {
     for path in data["paths"].as_array_mut().expect("the paths") {
         let of_prefix: &[&str] = match path["path_type"].as_str() {
             Some("unix_python_entry_point") => &["sha256", "size_in_bytes"],
-            _ if path.get("prefix_placeholder").is_some() => &["sha256_in_prefix", "size_in_bytes"],
+            _ if path.get("sha256_in_prefix").is_some() => &["sha256_in_prefix", "size_in_bytes"],
             _ => &[],
         };
         for key in of_prefix {

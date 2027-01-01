@@ -162,7 +162,7 @@ impl Pkg {
                 write_file(&path, content);
             }
             // Another program reads a file with this suffix, thus it has no execute bit.
-            if file.starts_with("bin/") && !file.ends_with(".sh") {
+            if link.is_none() && file.starts_with("bin/") && !file.ends_with(".sh") {
                 set_mode(&path, 0o755);
             }
             let mut entry = json!({
@@ -2793,14 +2793,19 @@ fn scenario_an_install_on_the_ready_base_moves_a_package() {
 #[test]
 fn scenario_a_named_environment_needs_the_prefix() {
     let world = World::new(&base(), &[pkg("extra", "1.0").program(STARTS)]);
-    world.install("one", &["--conda", "extra"]);
+    world.publish("tools", &pkg("seqkit", "2.8").program(STARTS));
+    world.install("one", &["--conda", "extra", "--tool", "seqkit"]);
     let mut packages = base();
     packages.push(pkg("more", "1.0"));
-    world.set_base(&packages, &[pkg("base-tool", "1.0")]);
-    let requests = ["--env", "x", "--conda", "extra"];
+    world.set_base(&packages, &[pkg("base-tool", "1.1")]);
+    // The name is between `default` and `tools`.
+    let requests = ["--env", "legacy", "--conda", "extra"];
     let complete = passed(check_with_complete(&world, "two", &requests));
-    let checked = complete.doc["environments"].as_array().map(Vec::len);
-    assert_eq!(checked, Some(2), "{}", complete.doc);
+    let environments = complete.doc["environments"]
+        .as_array()
+        .expect("environments");
+    let checked: Vec<_> = environments.iter().map(|of| &of["environment"]).collect();
+    assert_eq!(checked, ["default", "tools", "legacy"]);
 
     world.make_ready();
     let layer = passed(world.layer("two"));
@@ -2808,9 +2813,10 @@ fn scenario_a_named_environment_needs_the_prefix() {
     let reason = |at: usize| environments[at]["complete_because"].as_str();
     let of_default = reason(0).expect("a reason for `default`");
     assert!(of_default.contains("a named environment"), "{of_default}");
-    assert!(reason(1).is_some(), "{}", layer.doc);
+    assert!(reason(1).is_none() && reason(2).is_some(), "{}", layer.doc);
     assert!(!world.path("env").exists());
 
+    fs::remove_dir_all(world.path("env-tools")).expect("delete the layer of `tools`");
     copy_into(&world.path("base/base-env"), &world.path("env"));
     let run = world.check_with("two", &["default"]);
     assert!(refused(&run, 2).contains("no empty prefix"), "{}", run.doc);
@@ -2826,6 +2832,198 @@ fn an_install_can_have_a_layer_in_the_two_prefixes() {
     assert_eq!(failed_targets(&complete), ["bin/seqkit (package `seqkit`)"]);
     let layered = world.check_on_ready("one", &complete);
     assert_eq!(layered, ["default", "tools"]);
+}
+
+/// The program of `name`, and the line of an interpreter that `env` finds in `PATH`.
+#[cfg(target_os = "linux")]
+fn script_for(name: &str, interpreter: &str) -> Pkg {
+    pkg(name, "1.0").program(&format!("#!/usr/bin/env {interpreter}\n"))
+}
+
+/// A Python without the module of the tool.
+const NO_MODULE: &str = "#!/bin/sh\nprintf '%s\\n' 'Traceback (most recent call last):' '  File \"finder\", line 1, in <module>' \"ModuleNotFoundError: No module named 'rich'\" >&2\nexit 1\n";
+
+// macOS does not start a script whose interpreter is a script, as the ones of these tests are.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_script_of_a_tool_finds_its_own_interpreter() {
+    let mut packages = base();
+    packages.push(pkg("py", "1.0").program(NO_MODULE));
+    let world = World::new(&packages, &[]);
+    world.publish("tools", &pkg("py", "1.0").program(STARTS));
+    world.publish("tools", &script_for("finder", "py").depends(&["py"]));
+    passed(check_of(&world, "one", &["--tool", "finder"]));
+
+    // Without its own one, the tool gets the one of `default`, which does not have the module.
+    world.publish("tools", &script_for("lost", "py"));
+    let run = check_of(&world, "two", &["--tool", "lost"]);
+    assert_eq!(failed_targets(&run), ["bin/lost (package `lost`)"]);
+    let detail = run.doc["failures"][0]["detail"].as_str().expect("detail");
+    assert!(detail.contains("No module named 'rich'"), "{detail}");
+}
+
+/// The plot scripts of `bcftools` want the Python of the person, and another tool brings its own one.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_script_keeps_an_interpreter_that_its_package_does_not_name() {
+    let mut packages = base();
+    packages.push(pkg("py", "1.0").program(STARTS));
+    let world = World::new(&packages, &[]);
+    // The check starts this interpreter too, with `--help` and no script.
+    let other = NO_MODULE.replacen('\n', "\n[ \"$1\" != --help ] || exit 0\n", 1);
+    world.publish("tools", &pkg("py", "1.0").program(&other));
+    world.publish("tools", &pkg("other", "1.0").depends(&["py"]));
+    world.publish("tools", &script_for("plots", "py"));
+    passed(check_of(
+        &world,
+        "one",
+        &["--tool", "other", "--tool", "plots"],
+    ));
+}
+
+/// A session sets no `CONDA_PREFIX`, and the helpers of `orthofinder` use it and the Python of the tool.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_shell_script_names_the_folder_of_its_tool() {
+    let mut packages = base();
+    packages.push(pkg("py", "1.0").program(NO_MODULE));
+    let world = World::new(&packages, &[]);
+    world.publish("tools", &pkg("py", "1.0").program(STARTS));
+    let helper = "#!/bin/sh\n[ -f \"$CONDA_PREFIX/share/helper/version\" ] || exit 127\nexec py\n";
+    let helper = pkg("helper", "1.0").depends(&["py"]).program(helper);
+    world.publish("tools", &helper);
+    passed(check_of(&world, "one", &["--tool", "helper"]));
+}
+
+/// `krona` has links whose target a script of the person makes.
+#[test]
+fn scenario_the_system_cannot_start_a_program_of_a_tool() {
+    let world = World::new(&base(), &[]);
+    let kit = |version: &str, first: &str| {
+        let mut tool = pkg("kit", version);
+        let files = [
+            ("bin/one", first),
+            ("bin/two", "#!/absent/perl\n"),
+            ("bin/up", "link to ../share/absent"),
+        ];
+        let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+        tool.files.extend(files);
+        tool
+    };
+    world.publish("tools", &kit("1.0", STARTS));
+    let run = passed(check_of(&world, "one", &["--tool", "kit"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    let targets: Vec<_> = warnings.iter().map(|of| &of["target"]).collect();
+    let [two, up] = ["bin/two (package `kit`)", "bin/up (package `kit`)"];
+    assert_eq!(targets, [two, up]);
+
+    world.publish("tools", &kit("2.0", "#!/absent/python\n"));
+    let run = check_of(&world, "two", &["--tool", "kit ==2.0"]);
+    assert_eq!(failed_targets(&run), ["bin/one (package `kit`)", two, up]);
+}
+
+/// The check has `default` of the new generation, also when an earlier install changed it.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_tool_uses_an_interpreter_of_default() {
+    let world = World::new(&base(), &[pkg("rs", "1.0").program(STARTS)]);
+    world.publish("tools", &script_for("finder", "rs"));
+    let run = check_of(&world, "one", &["--tool", "finder"]);
+    assert_eq!(failed_targets(&run), ["bin/finder (package `finder`)"]);
+    for (id, requests) in [
+        ("two", &["--conda", "rs", "--tool", "finder"][..]),
+        ("three", &["--conda", "rs"]),
+        ("four", &["--tool", "finder"]),
+    ] {
+        passed(check_of(&world, id, requests));
+        if id != "two" {
+            passed(world.activate(id));
+        }
+    }
+}
+
+/// A program of the check has another working directory than the check.
+#[test]
+fn a_tool_finds_a_default_with_a_relative_path() {
+    let mut packages = base();
+    packages.push(pkg("of-default", "1.0").program(STARTS));
+    let world = World::new(&packages, &[]);
+    world.publish(
+        "tools",
+        &pkg("finder", "1.0").program("#!/bin/sh\nexec of-default\n"),
+    );
+    passed(check_of(&world, "one", &["--tool", "finder"]));
+    let mut args = world.dir_args("one");
+    for (flag, path) in [
+        ("--base-lock", world.path("base/base.lock")),
+        ("--pkg-cache", world.path("base/pkg-cache")),
+        ("--exceptions", world.path("rows.toml")),
+        ("--env-prefix", "env".into()),
+        ("--tools-prefix", world.path("env-tools")),
+    ] {
+        args.extend([flag.into(), path.into()]);
+    }
+    passed(run_json_in("install check", args, |command| {
+        world.set_up(command);
+        command.current_dir(world.path(""));
+    }));
+}
+
+#[test]
+fn scenario_only_the_main_program_of_a_tool_must_start() {
+    let mut tool = pkg("finder", "1.0").program(STARTS);
+    let broken = ("bin/finder-utils".to_string(), NO_MODULE.to_string());
+    tool.files.push(broken.clone());
+    let world = World::new(&base(), &[pkg("library", "1.0").program(NO_MODULE)]);
+    world.publish("tools", &tool);
+    let run = passed(check_of(&world, "one", &["--tool", "finder"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["target"], "bin/finder-utils (package `finder`)");
+    assert_eq!(
+        warnings[0]["cause"],
+        "ModuleNotFoundError: No module named 'rich'"
+    );
+    // A program of `default` can need a part that is a choice of the person.
+    passed(check_of(&world, "two", &["--conda", "library"]));
+}
+
+/// `entrez-direct` has no program with its name, and one of its scripts needs a program that no package
+/// has.
+#[test]
+fn scenario_one_program_of_a_tool_without_its_name_does_not_start() {
+    let world = World::new(&base(), &[]);
+    let kit = |version: &str, scripts: [&str; 2]| {
+        let mut tool = pkg("kit", version);
+        for (name, script) in ["bin/one", "bin/two"].into_iter().zip(scripts) {
+            tool.files.push((name.to_string(), script.to_string()));
+        }
+        tool
+    };
+    world.publish("tools", &kit("1.0", [STARTS, NO_MODULE]));
+    let run = passed(check_of(&world, "one", &["--tool", "kit"]));
+    let warnings = run.doc["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["target"], "bin/two (package `kit`)");
+    assert_eq!(warnings[0]["side_part"], true);
+
+    for (version, scripts, failed) in [
+        ("2.0", [NO_MODULE; 2], &["bin/one", "bin/two"][..]),
+        // A crash stays a failure.
+        ("3.0", [STARTS, CRASHES], &["bin/two"]),
+    ] {
+        world.publish("tools", &kit(version, scripts));
+        let request = format!("kit =={version}");
+        let run = check_of(&world, &version.replace('.', "-"), &["--tool", &request]);
+        let wanted: Vec<_> = failed
+            .iter()
+            .map(|of| format!("{of} (package `kit`)"))
+            .collect();
+        assert_eq!(failed_targets(&run), wanted, "{version}");
+        let detail = run.doc["failures"][0]["detail"].as_str().expect("detail");
+        let has_next_step = detail.contains("one more `--tool <package>`");
+        assert_eq!(has_next_step, scripts[0] == NO_MODULE, "{detail}");
+    }
 }
 
 /// Each case changes the prefix of a correct mount.
@@ -3039,6 +3237,48 @@ fn scenario_the_mount_shows_only_one_layer() {
         "{message}"
     );
     assert!(!world.path("ran").exists(), "the check ran the program");
+}
+
+/// The check of only `tools` starts its programs with the `default` at `--env-prefix`.
+#[test]
+fn scenario_the_ready_default_of_a_tool_is_another_environment() {
+    let ran = "#!/bin/sh\ntouch \"$(dirname \"$0\")/../../ran\"\n";
+    let world = World::new(&base(), &[]);
+    world.publish("tools", &pkg("tool", "1.0").program(ran));
+    world.make_ready();
+    passed(world.plan("one", &["--tool", "tool"]));
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    passed(world.layer("one"));
+    world.merge(&["tools".to_string()]);
+    let run = world.check_with("one", &["default", "tools"]);
+    let message = refused(&run, 2);
+    assert!(
+        message.contains("is not the ready environment `default`"),
+        "{message}"
+    );
+    assert!(!world.path("ran").exists(), "the check ran the program");
+
+    fs::remove_dir_all(world.path("env")).expect("delete the layer");
+    passed(world.check_with("one", &["tools"]));
+    assert!(world.path("ran").exists());
+    assert_eq!(names(&world.path("env")), Vec::<String>::new());
+}
+
+#[test]
+fn the_program_of_a_tool_replaces_the_ready_default() {
+    let moves = "#!/bin/sh\ncd \"$(dirname \"$0\")/../..\"\nmv env gone\nln -s gone env\n";
+    let world = World::new(&base(), &[]);
+    world.publish("tools", &pkg("tool", "1.0").program(moves));
+    world.make_ready();
+    passed(world.plan("one", &["--tool", "tool"]));
+    passed(world.build("one"));
+    passed(world.lock("one"));
+    passed(world.layer("one"));
+    world.merge(&["default".to_string(), "tools".to_string()]);
+    let run = world.check_with("one", &["default", "tools"]);
+    let message = refused(&run, 1);
+    assert!(message.contains("is not a folder any more"), "{message}");
 }
 
 #[test]
