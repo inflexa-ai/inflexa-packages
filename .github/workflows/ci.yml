@@ -19,7 +19,7 @@ jobs:
   rust:
     name: Format, lint, test, and validate catalog
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,16 +46,17 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --locked --workspace
+        run: scripts/test-workspace.sh
 
+      # `cargo run -p` selects other features than `--workspace`, thus it compiles the program again.
       - name: Validate r-sources.toml pins
-        run: cargo run --locked -p inflexa-catalog -- check-r-sources --path r-sources.toml
+        run: target/debug/inflexa-catalog check-r-sources --path r-sources.toml
 
       - name: Check tools environment contains no R packages
-        run: cargo run --locked -p inflexa-catalog -- check-lock --path pixi.lock
+        run: target/debug/inflexa-catalog check-lock --path pixi.lock
 
       - name: Check that each package has an open license or a review
-        run: cargo run --locked -p inflexa-catalog -- check-licenses
+        run: target/debug/inflexa-catalog check-licenses
 
   lockfile:
     name: Check multi-arch pixi.lock freshness

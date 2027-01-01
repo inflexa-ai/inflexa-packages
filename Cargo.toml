@@ -106,9 +106,33 @@ cast_possible_truncation = "deny"
 cast_sign_loss = "deny"
 cast_possible_wrap = "deny"
 
+# A panic still names its file and line. With the full information, the compile of our tests takes almost 3 times
+# longer, and the cache of CI is 2 times larger. For a debugger: CARGO_PROFILE_DEV_DEBUG=full for our crates, and
+# `--config 'profile.dev.package."*".debug="full"'` for a dependency.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The detection of a license text takes 10 times longer without it, and the tests read each text of SPDX.
 # One test unpacks 8 GiB of zeros: 7 s with it, and 15 s without.
+# `rustls-pki-types` decodes the certificates of the system at each start of `inflexa-pkg`: a quarter of the CPU of
+# `tests/install.rs`. The crates after it take 12 % of the CPU time of that program away, and the compile with no
+# cache takes 22 s more.
 [profile.dev.package]
 regex-automata.opt-level = 3
 spdx.opt-level = 3
 zlib-rs.opt-level = 3
+rustls-pki-types.opt-level = 3
+hashbrown.opt-level = 3
+libyaml-rs.opt-level = 3
+memchr.opt-level = 3
+rattler_conda_types.opt-level = 3
+rattler_solve.opt-level = 3
+resolvo.opt-level = 3
+serde_json.opt-level = 3
+sha2.opt-level = 3
+zstd.opt-level = 3
+zstd-safe.opt-level = 3
+zstd-sys.opt-level = 3
