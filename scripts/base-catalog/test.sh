@@ -3,7 +3,9 @@
 # the fixture of scripts/base-catalog/smoke (openspec spec
 # `squashfs-base-catalog`). Each scenario of the spec has one case, and each
 # check of check.sh has one case that shows the defect that the check reports.
-#   scripts/base-catalog/test.sh
+#   scripts/base-catalog/test.sh [all | pool | rest]
+# `pool` runs the defect cases that pack an image of their own, and `rest` all the others. Each one looks at its
+# own base tree at the end.
 # Needs root (check.sh mounts the image) and docker, on Linux with overlayfs
 # support on $TMPDIR (for example ext4 or tmpfs, not overlayfs), python3, and
 # 2.5 GB in its temporary directory. Without sudo, run it through
@@ -18,6 +20,11 @@
 set -euo pipefail
 export LC_ALL=C
 
+readonly part="${1:-all}"
+case "$#:${part}" in
+  0:all | 1:all | 1:pool | 1:rest) ;;
+  *) echo "usage: $0 [all | pool | rest]" >&2; exit 2 ;;
+esac
 if [[ "${EUID}" -ne 0 ]]; then
   echo "must run as root: check.sh mounts the image with a loop device" >&2
   exit 2
@@ -626,6 +633,7 @@ docker build --quiet --file "${root}/images/Dockerfile" --target runtime-base --
 docker build --quiet --file "${root}/images/Dockerfile" --target base-catalog --tag "${builder}" "${root}" >/dev/null
 
 docker tag "${builder}" inflexa-base-catalog:base-catalog
+if [[ "${part}" != pool ]]; then
 echo "== the window on the host"
 expect "host-run.sh gives the shell on the host the PATH of the host" 0 "/usr/sbin:/usr/bin:/sbin:/bin" \
   "${here}/host-run.sh" sh -c 'case "${PATH}" in *:/opt/env/bin:* | /opt/env/bin:*) exit 1 ;; esac; printf "%s\n" "${PATH}"'
@@ -673,6 +681,8 @@ expect "check.sh refuses a PATH that resolves python3 inside /opt/env" 1 "python
 remove_opt_env
 
 echo "== the usage of each script"
+expect "test.sh with an unknown part prints its usage" 2 "usage:" "${here}/test.sh" other
+expect "test.sh with two parts prints its usage" 2 "usage:" "${here}/test.sh" pool rest
 expect "build.sh without arguments prints its usage" 2 "usage:" "${here}/build.sh"
 expect "check.sh without arguments prints its usage" 2 "usage:" "${here}/check.sh"
 expect "publish.sh without arguments prints its usage" 2 "usage:" "${here}/publish.sh"
@@ -1832,8 +1842,11 @@ with tempfile.TemporaryDirectory() as tmp:
 print("all run-defect-cases.py unit tests passed")
 UNIT
 
+fi # the rest
+
 echo "== determinism"
 build "${work}/a" "${fixture}"
+if [[ "${part}" != pool ]]; then
 build "${work}/b" "${fixture}" "${version}" --warm-cache-from "$(image a)"
 expect "two builds of one lockfile with the same warm caches give the same bytes" 0 "" cmp "$(image a)" "$(image b)"
 build "${work}/other" "${fixture}" other --warm-cache-from "$(image a)"
@@ -1958,16 +1971,13 @@ expect "programs with the names of the tools of the stage in /opt/env/bin do not
   "${here}/build.sh" --builder "${shadow}" --manifest "${fixture}/pixi.toml" --lock "${fixture}/pixi.lock" \
   --arch "${arch}" --version "${version}" --out "${work}/shadow"
 
+fi # the rest
+
 echo "== the check"
-mkdir -p "${work}/helpers"
 unpack_base
 base_fp_before="$(base_tree_fingerprint)"
+if [[ "${part}" != pool ]]; then
 expect "the image passes each check" 0 "all base catalog checks passed" check "$(image a)"
-cat >"${work}/clean-repack.jsonl" <<'CLEAN'
-{"kind":"defect","label":"an image that was unpacked and packed again passes each check","mutation":"true","checks":[{"name":"an image that was unpacked and packed again passes each check","want_rc":0,"want_text":"all base catalog checks passed"}]}
-CLEAN
-run_defect_batch "${work}/clean-repack.jsonl" || failures=$((failures + 1))
-rm -f "${work}/clean-repack.jsonl"
 stage_pair "${work}/copy" "${version}" "${arch}"
 expect "a copy of the image under its name passes each check" 0 "all base catalog checks passed" \
   check "$(image copy)"
@@ -2214,46 +2224,6 @@ expect "a cache that no workload loads stops the build" 1 "matplotlib_config hol
   prepare_warm "${work}/warm-fonts"
 
 echo "== one defect per check"
-# mut-json.py <file> <statements on `value`>: the mutation of manifest.json or
-# of sbom.cdx.json. A changed sbom.cdx.json keeps its sha256 in manifest.json
-# right, so that the check reports the defect and not the digest.
-cat >"${work}/helpers/mut-json.py" <<'MUTATION'
-import hashlib, json, pathlib, sys
-path = pathlib.Path(sys.argv[1])
-value = json.loads(path.read_text())
-exec(sys.argv[2], {}, {"value": value})
-path.write_text(json.dumps(value, indent=1, sort_keys=True))
-if path.name == "sbom.cdx.json":
-    manifest_path = pathlib.Path("manifest.json")
-    manifest = json.loads(manifest_path.read_text())
-    manifest["sbom"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True))
-MUTATION
-# The shape of manifest.json is one literal at each level. walk.py prints the
-# dotted path of each key of the manifest of the good image, at any depth.
-cat >"${work}/helpers/walk.py" <<'WALK'
-import json, sys
-
-def walk(node, prefix):
-    for key, value in node.items():
-        print(f"{prefix}{key}")
-        if isinstance(value, dict):
-            walk(value, f"{prefix}{key}.")
-
-walk(json.load(sys.stdin), "")
-WALK
-manifest_keys() {
-  python3 -I "${work}/helpers/walk.py" <"${work}/base-tree/manifest.json"
-}
-# listed <exit status of the enumeration>: it exited 0 and wrote at least one
-# key.
-listed() {
-  [[ "$1" -eq 0 && -s "${work}/manifest-keys" ]]
-}
-keys_rc=0
-manifest_keys >"${work}/manifest-keys" || keys_rc=$?
-expect "the keys of the manifest of the good image are listed" 0 "" listed "${keys_rc}"
-
 # Synchronous setup and non-repack cases run before the parallel batch so active
 # concurrency never exceeds max_workers and output stays in script order.
 stage_pair "${work}/nul" "${version}" "${arch}"
@@ -2304,6 +2274,51 @@ expect "the prefix container in check_links does not mount pkg-cache" 0 "prefix 
     echo "prefix container mounts no pkg-cache"
   ' bash "${here}/check.sh"
 
+fi # the rest
+
+if [[ "${part}" != rest ]]; then
+echo "== one defect per check, in an image of its own"
+mkdir -p "${work}/helpers"
+# mut-json.py <file> <statements on `value`>: the mutation of manifest.json or
+# of sbom.cdx.json. A changed sbom.cdx.json keeps its sha256 in manifest.json
+# right, so that the check reports the defect and not the digest.
+cat >"${work}/helpers/mut-json.py" <<'MUTATION'
+import hashlib, json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+value = json.loads(path.read_text())
+exec(sys.argv[2], {}, {"value": value})
+path.write_text(json.dumps(value, indent=1, sort_keys=True))
+if path.name == "sbom.cdx.json":
+    manifest_path = pathlib.Path("manifest.json")
+    manifest = json.loads(manifest_path.read_text())
+    manifest["sbom"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True))
+MUTATION
+# The shape of manifest.json is one literal at each level. walk.py prints the
+# dotted path of each key of the manifest of the good image, at any depth.
+cat >"${work}/helpers/walk.py" <<'WALK'
+import json, sys
+
+def walk(node, prefix):
+    for key, value in node.items():
+        print(f"{prefix}{key}")
+        if isinstance(value, dict):
+            walk(value, f"{prefix}{key}.")
+
+walk(json.load(sys.stdin), "")
+WALK
+manifest_keys() {
+  python3 -I "${work}/helpers/walk.py" <"${work}/base-tree/manifest.json"
+}
+# listed <exit status of the enumeration>: it exited 0 and wrote at least one
+# key.
+listed() {
+  [[ "$1" -eq 0 && -s "${work}/manifest-keys" ]]
+}
+keys_rc=0
+manifest_keys >"${work}/manifest-keys" || keys_rc=$?
+expect "the keys of the manifest of the good image are listed" 0 "" listed "${keys_rc}"
+
 # A link of the image that names a file of the host: only a container that
 # mounts the image reads the image, and that container does not see the host.
 printf '/opt/env\n' >"${work}/host-file"
@@ -2347,19 +2362,20 @@ def stops_at_case(name, mutation, want_text):
     })
 
 
-def manifest_key_mutation(path, how):
-    parts = path.split(".")
-    reach = "value"
-    for part in parts[:-1]:
-        reach += f'["{part}"]'
-    key = parts[-1]
-    if how == "missing":
-        program = f'del {reach}["{key}"]'
-    else:
-        program = f'{reach}["{key}-renamed"] = {reach}.pop("{key}")'
-    return f"/usr/bin/python3 /w/mut-json.py manifest.json {shlex.quote(program)}"
+def key_changes(paths, how):
+    program = []
+    for path in paths:
+        *parents, key = path.split(".")
+        reach = "value" + "".join(f'["{part}"]' for part in parents)
+        program.append(
+            f'del {reach}["{key}"]' if how == "missing" else f'{reach}["{key}-renamed"] = {reach}.pop("{key}")'
+        )
+    return f"/usr/bin/python3 /w/mut-json.py manifest.json {shlex.quote('; '.join(program))}"
 
 
+# Without a defect, the same way to an image passes.
+defect("an image that was unpacked and packed again passes each check",
+       "true", 0, "all base catalog checks passed")
 defect("a prefix without a library fails load-check",
        "rm -f base-env/lib/libX11.so.6*", 1, "load-check exited 1")
 defect("a pkg-cache directory that the lockfile names fails the check of the directories",
@@ -2368,46 +2384,52 @@ defect("a pkg-cache directory with a name that the lockfile does not name fails 
        "mv pkg-cache/yaml-* pkg-cache/not-a-package-0-0", 1, "does not name")
 defect("a file beside the package directories fails the check",
        "touch pkg-cache/stray", 1, "a file beside the package directories")
-defect("a manifest.json with another version fails the manifest check",
-       f'sed -i \'s/"version": "{version}"/"version": "other"/\' manifest.json',
-       1, f"manifest.json version is 'other', expected '{version}'")
-defect("a manifest.json with another inflexa-pkg fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["inflexa_pkg_version"] = "0.0.1"\'',
-       1, "manifest.json inflexa_pkg_version is '0.0.1', expected '")
-defect("a manifest.json with a key that the build does not write fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["built_at"] = "2026-01-01T00:00:00Z"\'',
-       1, "manifest.json built_at is a key that the build does not write")
-defect("a manifest.json with a nested key that the build does not write fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["pkg_cache"]["built_at"] = "2026-01-01T00:00:00Z"\'',
-       1, "manifest.json pkg_cache.built_at is a key that the build does not write")
-defect("a manifest.json without a nested key that the build writes fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'del value["pkg_cache"]["wheels"]\'',
-       1, "manifest.json has no pkg_cache.wheels")
-defect("a manifest.json without a key that the build writes fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'del value["warm_cache"]\'',
-       1, "has no warm_cache")
+# The check names each of these defects apart, thus they are in one image.
+multi("manifest.json with defects that do not meet", "/usr/bin/python3 /w/mut-json.py manifest.json " + shlex.quote("""
+value["version"] = "other"
+value["inflexa_pkg_version"] = "0.0.1"
+value["built_at"] = "2026-01-01T00:00:00Z"
+value["pkg_cache"]["built_at"] = "2026-01-01T00:00:00Z"
+del value["pkg_cache"]["wheels"]
+del value["warm_cache"]
+value["schema"] = True
+value["environments"]["default"] = "text"
+value["pkg_cache"]["conda_packages"] += 1
+"""), [
+    ("a manifest.json with another version fails the manifest check",
+     1, f"manifest.json version is 'other', expected '{version}'"),
+    ("a manifest.json with another inflexa-pkg fails the check",
+     1, "manifest.json inflexa_pkg_version is '0.0.1', expected '"),
+    ("a manifest.json with a key that the build does not write fails the check",
+     1, "manifest.json built_at is a key that the build does not write"),
+    ("a manifest.json with a nested key that the build does not write fails the check",
+     1, "manifest.json pkg_cache.built_at is a key that the build does not write"),
+    ("a manifest.json without a nested key that the build writes fails the check",
+     1, "manifest.json has no pkg_cache.wheels"),
+    ("a manifest.json without a key that the build writes fails the check", 1, "manifest.json has no warm_cache"),
+    ("a manifest.json whose schema is a Boolean fails the check", 1, "manifest.json schema is True, expected 1"),
+    ("a manifest.json whose environment is not an object fails the check",
+     1, "manifest.json environments.default is not an object"),
+    ("a manifest.json with a count that the image does not hold fails the check",
+     1, "manifest.json pkg_cache.conda_packages is "),
+])
 
-for path in manifest_keys:
-    defect(f"manifest.json without {path} fails the check",
-           manifest_key_mutation(path, "missing"), 1, f"manifest.json has no {path}")
-    defect(f"manifest.json with {path} renamed fails the check",
-           manifest_key_mutation(path, "renamed"), 1, f"{path}-renamed is a key that the build does not write")
+# The check names each key apart, thus the keys of one level are the defects of one image. A key and the
+# keys below it are in two images, because the check does not look below an absent key.
+for level in sorted({path.count(".") for path in manifest_keys}):
+    paths = [path for path in manifest_keys if path.count(".") == level]
+    multi(f"manifest.json without the keys of level {level}", key_changes(paths, "missing"),
+          [(f"manifest.json without {path} fails the check", 1, f"manifest.json has no {path};") for path in paths])
+    multi(f"manifest.json with the keys of level {level} renamed", key_changes(paths, "renamed"),
+          [(f"manifest.json with {path} renamed fails the check", 1,
+            f"manifest.json {path}-renamed is a key that the build does not write;") for path in paths])
 
-defect("a manifest.json whose schema is a Boolean fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["schema"] = True\'',
-       1, "manifest.json schema is True, expected 1")
 defect("a manifest.json whose record is an object fails the check",
        '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["record"] = {"built_at": "2026-01-01T00:00:00Z"}\'',
        1, "manifest.json warm_cache.record is not a scalar")
 defect("a manifest.json whose record is another path fails the check",
        '/usr/bin/python3 /w/mut-json.py manifest.json \'value["warm_cache"]["record"] = "other text"\'',
        1, "manifest.json warm_cache.record is 'other text'")
-defect("a manifest.json whose environment is not an object fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["environments"]["default"] = "text"\'',
-       1, "manifest.json environments.default is not an object")
-defect("a manifest.json with a count that the image does not hold fails the check",
-       '/usr/bin/python3 /w/mut-json.py manifest.json \'value["pkg_cache"]["conda_packages"] += 1\'',
-       1, "the image holds")
 defect("an sbom.cdx.json without the packages of the lockfile fails the check",
        '/usr/bin/python3 /w/mut-json.py sbom.cdx.json \'value["components"] = []\'',
        1, "has no component for")
@@ -2596,16 +2618,20 @@ CASES
 run_defect_batch "${work}/defect-cases.jsonl" || failures=$((failures + 1))
 rm -f "${work}/defect-cases.jsonl"
 
-expect "the shared base tree is unchanged after all defect cases" 0 "${base_fp_before}" base_tree_fingerprint
 expect "no mount under the work directory remains after defect cases" 0 "no mounts" assert_no_mounts_under "${work}"
 expect "no case directory remains after defect cases" 0 "empty" \
   bash -ec '[[ -z "$(ls -A "$1")" ]] && echo empty' bash "${work}/cases"
+fi # the pool
+
+expect "the shared base tree is unchanged after all defect cases" 0 "${base_fp_before}" base_tree_fingerprint
+
 mnt_rc=0
 mnt_out="$(assert_no_mounts_under "${work}" 2>/dev/null)" || mnt_rc=$?
 if [[ "${mnt_rc}" -eq 0 && "${mnt_out}" == "no mounts" ]]; then
   rm -rf "${work}/base-tree"
 fi
 
+if [[ "${part}" != pool ]]; then
 echo "== the snapshot assertion of the builder stage"
 mkdir -p "${work}/dockerfile"
 sed "s#http://snapshot.debian.org/archive/debian/\${APT_SNAPSHOT}#http://deb.debian.org/debian#" \
@@ -2822,8 +2848,10 @@ expect "no log of a publication names the bucket, the account, the role, or the 
   "no name in" no_name_in_log
 expect "no publication leaves its work directory with the token" 0 "no work directory is left" no_work_left
 
+fi # the rest
+
 if [[ "${failures}" -ne 0 ]]; then
   echo "${failures} base catalog test(s) failed" >&2
   exit 1
 fi
-echo "all base catalog tests passed (${arch})"
+echo "all base catalog tests passed (${arch}, ${part})"

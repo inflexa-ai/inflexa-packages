@@ -255,3 +255,52 @@ fn the_build_of_the_base_stops_when_a_version_is_not_the_one_of_the_r_lock() {
     let (code, _) = run(&serde_json::json!({}));
     assert_eq!(code, Some(5));
 }
+
+#[test]
+fn each_architecture_runs_the_two_parts_of_the_tests_of_the_base_catalog() {
+    let text = fs::read_to_string(root().join(".github/workflows/base-catalog.yml")).expect("read");
+    let workflow: yaml_serde::Value = yaml_serde::from_str(&text).expect("YAML");
+    let job = &workflow["jobs"]["test"];
+    let include = job["strategy"]["matrix"]["include"].as_sequence();
+    let entries = include.expect("the matrix").iter();
+    let mut parts: Vec<_> = entries
+        .map(|entry| ["arch", "runner", "part"].map(|key| entry[key].as_str().expect("a text")))
+        .collect();
+    parts.sort_unstable();
+    let expected = [
+        ["amd64", "ubuntu-24.04", "pool"],
+        ["amd64", "ubuntu-24.04", "rest"],
+        ["arm64", "ubuntu-24.04-arm", "pool"],
+        ["arm64", "ubuntu-24.04-arm", "rest"],
+    ];
+    assert_eq!(parts, expected);
+    assert_eq!(job["runs-on"].as_str(), Some("${{ matrix.runner }}"));
+    let condition = "github.event_name == 'pull_request' || github.event_name == 'push'";
+    assert_eq!(job["if"].as_str(), Some(condition));
+    assert!(job["continue-on-error"].is_null());
+    let steps = job["steps"].as_sequence().expect("steps");
+    for command in [
+        "scripts/base-catalog/build.sh ",
+        "scripts/base-catalog/check.sh ",
+    ] {
+        let mut runs = steps.iter().filter(|step| {
+            let run = step["run"].as_str();
+            run.is_some_and(|run| run.contains(command))
+        });
+        let (step, other) = (runs.next().expect(command), runs.next());
+        assert!(other.is_none(), "{command}");
+        assert_eq!(
+            step["if"].as_str(),
+            Some("matrix.part == 'rest'"),
+            "{command}"
+        );
+        assert!(step["continue-on-error"].is_null(), "{command}");
+    }
+    let command =
+        "scripts/base-catalog/host-run.sh scripts/base-catalog/test.sh ${{ matrix.part }}";
+    let step = steps
+        .iter()
+        .find(|step| step["run"].as_str() == Some(command));
+    let step = step.expect("the step of the tests");
+    assert!(step["if"].is_null() && step["continue-on-error"].is_null());
+}

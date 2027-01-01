@@ -46,7 +46,7 @@ env:
 
 jobs:
   test:
-    name: Test the base catalog on the fixture (${{ matrix.arch }})
+    name: Test the base catalog on the fixture (${{ matrix.arch }}, ${{ matrix.part }})
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     strategy:
       fail-fast: false
@@ -54,12 +54,20 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            part: pool
+          - arch: amd64
+            runner: ubuntu-24.04
+            part: rest
           - arch: arm64
             runner: ubuntu-24.04-arm
+            part: pool
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            part: rest
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     concurrency:
-      group: base-catalog-test-${{ github.ref }}-${{ matrix.arch }}
+      group: base-catalog-test-${{ github.ref }}-${{ matrix.arch }}-${{ matrix.part }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,6 +83,7 @@ jobs:
             --tag inflexa-base-catalog:base-catalog "${GITHUB_WORKSPACE}"
 
       - name: Build the fixture image
+        if: matrix.part == 'rest'
         run: |
           set -euo pipefail
           mkdir -p out/fixture
@@ -83,6 +92,7 @@ jobs:
             --arch "${{ matrix.arch }}" --version fixture --out out/fixture
 
       - name: Check the fixture image
+        if: matrix.part == 'rest'
         run: |
           set -euo pipefail
           {
@@ -95,7 +105,7 @@ jobs:
           } | tee -a "${GITHUB_STEP_SUMMARY}"
 
       - name: Test the build, the check, and the publication
-        run: scripts/base-catalog/host-run.sh scripts/base-catalog/test.sh
+        run: scripts/base-catalog/host-run.sh scripts/base-catalog/test.sh ${{ matrix.part }}
 
   build:
     name: Build the base catalog (${{ matrix.arch }})
