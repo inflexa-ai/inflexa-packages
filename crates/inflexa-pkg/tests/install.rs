@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1056,7 +1056,16 @@ fn copy_into(from: &Path, to: &Path) {
     for entry in walkdir::WalkDir::new(from) {
         let entry = entry.expect("walk");
         let to = to.join(entry.path().strip_prefix(from).expect("below"));
-        if entry.file_type().is_dir() {
+        if entry.file_type().is_char_device() {
+            // A whiteout.
+            let is_folder = to.symlink_metadata().expect("a hidden path").is_dir();
+            let delete = if is_folder {
+                fs::remove_dir_all
+            } else {
+                fs::remove_file
+            };
+            delete(&to).expect("hide");
+        } else if entry.file_type().is_dir() {
             fs::create_dir_all(&to).expect("create folder");
         } else if entry.file_type().is_symlink() {
             symlink(fs::read_link(entry.path()).expect("read link"), &to).expect("link");
@@ -2215,6 +2224,14 @@ fn check_without_layer(world: &World, id: &str, requests: &[&str]) -> JsonRun {
     check
 }
 
+/// `check_of` for a conda package of the base that moves. Only Linux has the whiteout for its layer.
+fn check_of_move(world: &World, id: &str, requests: &[&str]) -> JsonRun {
+    let check = check_with_complete(world, id, requests);
+    let layered = world.check_on_ready(id, &check);
+    assert_eq!(layered.is_empty(), cfg!(not(target_os = "linux")));
+    check
+}
+
 /// `check` without the one on the ready base, for a case that has no such one: it breaks the machine or
 /// the base, it changes the prefix, or the check stops before it loads a package.
 fn check_with_complete(world: &World, id: &str, requests: &[&str]) -> JsonRun {
@@ -2585,7 +2602,7 @@ fn scenario_an_interpreter_does_not_start() {
             &[interpreter, mid, pkg("low", "1.0")],
             &[pkg("low", "2.0"), flow, dependency],
         );
-        let run = check_without_layer(&world, "one", &["--conda", "flow"]);
+        let run = check_of_move(&world, "one", &["--conda", "flow"]);
         assert_eq!(failed_targets(&run), [target]);
     }
 }
@@ -2782,14 +2799,16 @@ fn scenario_an_install_on_the_ready_base_adds_a_package() {
 #[test]
 fn scenario_an_install_on_the_ready_base_moves_a_package() {
     let world = locked_on_ready(&base(), &[pkg("lib", "2.0")], &["--conda", "lib >=2"]);
-    let layer = passed(world.layer("one"));
-    let environment = &layer.doc["environments"][0];
-    assert_eq!(environment["environment"], "default");
-    let reason = environment["complete_because"].as_str().expect("a reason");
-    assert!(reason.contains("`lib` of the base"), "{reason}");
-    for prefix in ["env", "env-tools"] {
-        assert!(!world.path(prefix).exists(), "{prefix}");
+    let complete = world.check("one");
+    let layered = world.check_on_ready("one", &complete);
+    if cfg!(target_os = "linux") {
+        assert_eq!(layered, ["default"]);
+    } else {
+        // Only Linux has the whiteout.
+        assert!(layered.is_empty(), "{layered:?}");
+        assert!(paths_of(&world.path("env")).is_empty());
     }
+    assert!(!world.path("env-tools").exists());
 }
 
 /// A new base changes `default` in an install for another environment.
@@ -3389,7 +3408,7 @@ fn a_moved_package_of_the_base_must_load() {
             pkg("new", "1.0").depends(&["lib >=2"]),
         ],
     );
-    let run = check_without_layer(&world, "one", &["--conda", "new"]);
+    let run = check_of_move(&world, "one", &["--conda", "new"]);
     assert_eq!(failed_targets(&run), ["bin/lib (package `lib`)"]);
 }
 

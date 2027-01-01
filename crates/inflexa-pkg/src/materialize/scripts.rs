@@ -86,7 +86,10 @@ pub(super) fn set_interpreters(prefix: &Path, ready: Option<&Path>) -> Result<()
     let mut new = records_of(&real_prefix)?;
     let mut all = new.clone();
     if let Some(ready) = ready {
-        all.extend(records_of(ready)?);
+        // The layer hides a package of the ready environment that the project has in another archive.
+        let of_layer: HashSet<_> = new.iter().map(PrefixRecord::name).collect();
+        let of_ready = records_of(ready)?.into_iter();
+        all.extend(of_ready.filter(|record| !of_layer.contains(record.name())));
     }
     let packages = Packages::of(&all);
     let mut changed = HashSet::new();

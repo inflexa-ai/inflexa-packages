@@ -73,6 +73,9 @@ version-ranges.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 jsonschema.workspace = true
 rmp-serde.workspace = true

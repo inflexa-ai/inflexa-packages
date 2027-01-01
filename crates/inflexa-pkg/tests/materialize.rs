@@ -8585,33 +8585,67 @@ impl OnBase {
                 Some(&serde_json::Value::Null)
             );
         }
-        let mut merged = tree(&self.path("base/base-env"));
+        let ready = tree(&self.path("base/base-env"));
         for (path, entry) in &layer.tree {
-            let hidden = merged.insert(path.clone(), entry.clone());
             // `rattler` writes these two into each prefix.
             let is_of_each = ["CACHEDIR.TAG", "conda-meta/history"].map(Path::new);
-            let is_folder = entry.0 & 0o170_000 == 0o040_000;
-            let can_be_in_both = is_folder || is_of_each.contains(&path.as_path());
+            let can_be_in_both = is_folder(entry) || is_of_each.contains(&path.as_path());
+            let hidden = ready.get(path);
             assert!(
-                hidden.is_none() || can_be_in_both && hidden.as_ref() == Some(entry),
+                hidden.is_none() || can_be_in_both && hidden == Some(entry),
                 "{} is hidden",
                 path.display()
             );
         }
-        let differences: Vec<_> = merged
-            .iter()
-            .filter(|(path, entry)| complete.tree.get(*path) != Some(entry))
-            .map(|(path, _)| path)
-            .chain(
-                complete
-                    .tree
-                    .keys()
-                    .filter(|path| !merged.contains_key(*path)),
-            )
-            .collect();
-        assert!(differences.is_empty(), "{differences:?}");
+        assert_same(&complete.tree, &mount(ready, &layer.tree));
         layer
     }
+
+    /// As `assert_layer` for a package of the base that moves, with the whiteouts of the layer.
+    #[cfg(target_os = "linux")]
+    fn assert_whiteouts(&self, conda: Vec<RepoDataRecord>, whiteouts: &[&str]) {
+        let (complete, layer) = self.both(conda, self.pypi.clone());
+        for run in [&complete, &layer] {
+            assert!(run.out.status.success(), "{}", stderr_of(&run.out));
+        }
+        assert_eq!(layer.json["layer"], true, "{}", stderr_of(&layer.out));
+        let found: Vec<_> = layer
+            .tree
+            .iter()
+            .filter(|(_, entry)| is_whiteout(entry))
+            .map(|(path, _)| path.to_str().expect("UTF-8"))
+            .collect();
+        assert_eq!(found, whiteouts);
+        let ready = tree(&self.path("base/base-env"));
+        assert_same(&complete.tree, &mount(ready, &layer.tree));
+    }
+}
+
+fn is_folder(entry: &(u32, Vec<u8>)) -> bool {
+    entry.0 & 0o170_000 == 0o040_000
+}
+
+fn is_whiteout(entry: &(u32, Vec<u8>)) -> bool {
+    entry.0 & 0o170_000 == 0o020_000
+}
+
+/// What overlayfs shows: a path of the layer wins, and only a folder shows the paths of `ready` below it.
+fn mount(mut ready: Tree, layer: &Tree) -> Tree {
+    for (path, entry) in layer {
+        let is_below_folder = is_folder(entry) && ready.get(path).is_none_or(is_folder);
+        ready.retain(|of, _| is_below_folder || !of.starts_with(path));
+        if !is_whiteout(entry) {
+            ready.insert(path.clone(), entry.clone());
+        }
+    }
+    ready
+}
+
+fn assert_same(complete: &Tree, merged: &Tree) {
+    let differs = |path: &&PathBuf| complete.get(*path) != merged.get(*path);
+    let paths: std::collections::BTreeSet<_> = complete.keys().chain(merged.keys()).collect();
+    let differences: Vec<_> = paths.into_iter().filter(differs).collect();
+    assert!(differences.is_empty(), "{differences:?}");
 }
 
 /// A file with the path of the prefix.
@@ -8682,24 +8716,177 @@ fn scenario_an_install_that_only_adds_packages_gets_a_layer() {
 }
 
 #[test]
-fn scenario_a_package_of_the_base_that_moves_or_leaves_gives_the_complete_environment() {
+fn scenario_a_package_of_the_base_that_leaves_gives_the_complete_environment() {
     let base = OnBase::new();
     let [python, lib] = [&base.conda[0], &base.conda[1]].map(Clone::clone);
-    let wheels = || base.pypi.clone();
-    let one = |version: &str| base.arch("lib", version, vec![regular_file("lib/liba.txt", b"new")]);
+    base.assert_complete(vec![python.clone()], base.pypi.clone(), "`lib` of the base");
+    base.assert_complete(vec![python, lib], Vec::new(), "`base-wheel` of the base");
+}
 
-    let moved = base.new_conda(&one("1.1"));
-    base.assert_complete(vec![python.clone(), moved], wheels(), "`lib` of the base");
-    base.assert_complete(vec![python.clone()], wheels(), "`lib` of the base");
-    base.assert_complete(
-        vec![python.clone(), lib],
-        Vec::new(),
-        "`base-wheel` of the base",
-    );
+/// A base with the package `old` and two more, one of them with a folder of `old`.
+fn base_with_old() -> OnBase {
+    let mut base = OnBase::new();
+    let folder = |rel_path: &str| FixtureFileSpec::Directory {
+        rel_path: rel_path.to_string(),
+        no_link: false,
+    };
+    let site = "lib/python3.12/site-packages";
+    let old = vec![
+        regular_file("share/old/one.txt", b"one"),
+        regular_file("share/old/deep/two.txt", b"two"),
+        regular_file("share/both/old.txt", b"old"),
+        regular_file("share/kept/old.txt", b"old"),
+        regular_file(&format!("{site}/old/__init__.py"), b"old"),
+        regular_file(&format!("{site}/old_module.py"), b"old"),
+        folder("share/empty-of-old"),
+        folder("share/empty-of-both"),
+        FixtureFileSpec::SoftLink {
+            rel_path: "old-link".to_string(),
+            target: "share".to_string(),
+        },
+    ];
+    let other = vec![
+        regular_file("share/both/other.txt", b"other"),
+        folder("share/kept"),
+        folder("share/empty-of-both"),
+    ];
+    base.conda.push(base.cached(&base.arch("old", "1.0", old)));
+    base.conda
+        .push(base.cached(&base.arch("other", "1.0", other)));
+    fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+    base.make_ready();
+    base
+}
 
-    fs::remove_dir_all(base.path("custom-pkgs")).expect("delete the first archive");
-    let same_build = base.new_conda(&one("1.0"));
-    base.assert_complete(vec![python, same_build], wheels(), "`lib` of the base");
+/// The base with another archive of `old`.
+fn with_moved_old(
+    base: &OnBase,
+    version: &str,
+    files: Vec<FixtureFileSpec>,
+) -> Vec<RepoDataRecord> {
+    let moved = base.new_conda(&base.arch("old", version, files));
+    let kept = base.conda.iter();
+    let kept = kept.filter(|record| record.package_record.name.as_normalized() != "old");
+    kept.cloned().chain([moved]).collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_package_of_the_base_moves() {
+    const SITE: &str = "lib/python3.12/site-packages";
+    let of_old = [
+        "conda-meta/old-1.0-0.json",
+        &format!("{SITE}/old"),
+        &format!("{SITE}/old_module.py"),
+        "old-link",
+        "share/both/old.txt",
+        "share/empty-of-old",
+        "share/kept/old.txt",
+        "share/old",
+    ];
+    let without = |paths: &[&str]| -> Vec<&str> {
+        let kept = of_old.iter().filter(|path| !paths.contains(path));
+        kept.copied().collect()
+    };
+    type Case<'a> = (&'a str, Vec<FixtureFileSpec>, Vec<&'a str>);
+    let cases: [Case<'_>; 5] = [
+        ("1.1", Vec::new(), without(&[])),
+        // The same version and build, thus the record has the same path.
+        (
+            "1.0",
+            vec![regular_file("share/old/one.txt", b"new")],
+            [
+                &without(&["conda-meta/old-1.0-0.json", "share/old"])[..],
+                &["share/old/deep"],
+            ]
+            .concat(),
+        ),
+        // A file in the place of a folder.
+        (
+            "1.1",
+            vec![regular_file("share/old", b"new")],
+            without(&["share/old"]),
+        ),
+        // A folder in the place of a file and of a link.
+        (
+            "1.1",
+            vec![
+                regular_file("old-link/new.txt", b"new"),
+                regular_file("share/old/one.txt/new.txt", b"new"),
+            ],
+            [
+                &without(&["old-link", "share/old"])[..],
+                &["share/old/deep"],
+            ]
+            .concat(),
+        ),
+        // The same empty folder.
+        (
+            "1.1",
+            vec![FixtureFileSpec::Directory {
+                rel_path: "share/empty-of-old".to_string(),
+                no_link: false,
+            }],
+            without(&["share/empty-of-old"]),
+        ),
+    ];
+    for (version, files, whiteouts) in cases {
+        let base = base_with_old();
+        let conda = with_moved_old(&base, version, files);
+        base.assert_whiteouts(conda, &whiteouts);
+    }
+}
+
+/// Only Linux has the whiteout.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn scenario_a_place_without_whiteouts_gives_the_complete_environment() {
+    let base = base_with_old();
+    let conda = with_moved_old(&base, "1.1", Vec::new());
+    base.assert_complete(conda, base.pypi.clone(), "takes no whiteout");
+}
+
+#[test]
+fn scenario_a_move_that_changes_another_package_gives_the_complete_environment() {
+    let base = OnBase::new();
+    let mut python = python_spec(host_subdir());
+    python.build = "1".to_string();
+    let conda = vec![base.new_conda(&python), base.conda[1].clone()];
+    base.assert_complete(conda, base.pypi.clone(), "another `python`");
+
+    // `old` has the same file, or a link above it.
+    for path in ["share/old/one.txt", "old-link/below.txt"] {
+        let mut base = base_with_old();
+        let more = base.arch("more", "1.0", vec![regular_file(path, b"more")]);
+        base.conda.push(base.cached(&more));
+        fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+        base.make_ready();
+        let conda = with_moved_old(&base, "1.1", Vec::new());
+        base.assert_complete(conda, base.pypi.clone(), "shares a path");
+    }
+
+    // A new package cannot take a path of a package that stays.
+    let base = base_with_old();
+    let files = vec![regular_file("share/both/other.txt", b"new")];
+    let conda = with_moved_old(&base, "1.1", files);
+    base.assert_complete(conda, base.pypi.clone(), "`share/both/other.txt`");
+}
+
+/// No record of a package names the link of PROJ.
+#[test]
+fn scenario_the_data_of_proj_leaves_with_a_move() {
+    let mut base = OnBase::new();
+    for (name, path) in [
+        ("old", "share/proj/proj.db"),
+        ("r-base", "lib/R/share/a.txt"),
+    ] {
+        let package = base.arch(name, "1.0", vec![regular_file(path, b"1")]);
+        base.conda.push(base.cached(&package));
+    }
+    fs::remove_dir_all(base.path("base/base-env")).expect("delete the old base-env");
+    base.make_ready();
+    let conda = with_moved_old(&base, "1.1", Vec::new());
+    base.assert_complete(conda, base.pypi.clone(), "no `share/proj`");
 }
 
 #[test]
@@ -9312,6 +9499,36 @@ fn scenario_a_script_of_tools_gets_the_interpreter_that_its_package_brings() {
     let layer = base.run("tools", packages, Vec::new(), Some(&base.path("base")));
     assert_eq!(layer.json["layer"], true, "{}", stderr_of(&layer.out));
     assert_made(&layer, &in_tool);
+}
+
+/// The old archive of `tool` is in the ready environment, and it requires no Python.
+#[cfg(target_os = "linux")]
+#[test]
+fn scenario_a_tool_that_moves_gets_the_interpreter_of_its_new_archive() {
+    let base = OnBase::new();
+    let python = base.conda[0].clone();
+    let script = b"#!/usr/bin/env python3.12\n";
+    let tool = |version: &str| {
+        let files = vec![fixture_file("bin/script", script, true)];
+        base.cached(&base.arch("tool", version, files))
+    };
+    let conda = vec![python.clone(), tool("1.0")];
+    let ready = base.run("tools", conda.clone(), Vec::new(), None);
+    assert!(ready.out.status.success(), "{}", stderr_of(&ready.out));
+    assert_eq!(ready.tree[Path::new("bin/script")].1, script);
+    fs::rename(base.path("made"), base.path("base/base-tools")).expect("move base-tools");
+    let tools = [("tools", conda, Vec::new())];
+    write_lockfile(&base.path("base/base.lock"), host_subdir(), &tools);
+    base.write_manifest();
+
+    let mut moved = tool("1.1");
+    moved.package_record.depends = vec!["python".to_string()];
+    let conda = vec![python, moved];
+    let complete = base.run("tools", conda.clone(), Vec::new(), None);
+    let layer = base.run("tools", conda, Vec::new(), Some(&base.path("base")));
+    assert_eq!(layer.json["layer"], true, "{}", stderr_of(&layer.out));
+    assert_ne!(layer.tree[Path::new("bin/script")].1, script);
+    assert_same(&complete.tree, &mount(ready.tree, &layer.tree));
 }
 
 /// `FILES_SINCE` lets `inflexa-pkg` take a base of an older release. Thus it must move with the files.
