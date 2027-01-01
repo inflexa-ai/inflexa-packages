@@ -615,7 +615,7 @@ An install with removals and new requests SHALL give the same generation, and th
 - **THEN** the new generation has `libz` 1.0
 
 ### Requirement: The result names what left and what changed
-The result of `install activate` SHALL have `removed`, with each removed request, its section and its environment, its package in the new generation or null, whether this is the package of the base or one that the project built, and the requests that need it, in the form `<section>:<name>`. A conda package and a PyPI package with one name SHALL be two packages, unless the conda package gives the PyPI package. A package that the active generation has too SHALL not be the new state of another package. A request or a requirement that names an extra SHALL need the package and what the extra adds. One that does not name the extra SHALL need only the package, also when another package of the environment names it. The lock does not tell what an extra of a conda package adds, thus such an extra SHALL need only the package. A requirement for another platform or Python SHALL not count. Each PyPI package SHALL need the Python of its environment. For each install, the result SHALL have `left`, with each other package that the active generation has and the new generation does not have in the same environment, from conda or from PyPI. It SHALL have `changed`, with each package that has another version, archive, or source than in the active generation, and its two states, each one with the file name and the sha256 of its archive. `activate` SHALL also write the three as text.
+The result of `install activate` SHALL have `removed`, with each removed request, its section and its environment, its package in the new generation or null, whether this is the package of the base or one that the project built, and the requests that need it, in the form `<section>:<name>`. A conda package and a PyPI package with one name SHALL be two packages, unless the conda package gives the PyPI package. A package that the active generation has too SHALL not be the new state of another package. A request or a requirement that names an extra SHALL need the package and what the extra adds. One that does not name the extra SHALL need only the package, also when another package of the environment names it. The lock does not tell what an extra of a conda package adds, thus such an extra SHALL need only the package. A requirement for another platform or Python SHALL not count. Each PyPI package SHALL need the Python of its environment. For each install, the result SHALL have `left`, with each other package that the active generation has and the new generation does not have in the same environment, from conda or from PyPI. It SHALL have `changed`, with each package that has another version, archive, or source than in the active generation, and its two states, each one with the file name and the sha256 of its archive. An environment that the active generation does not have, thus each environment of the first install, SHALL have the environment of the base in the place of the one of the active generation. For such a new environment, a package that `left_out` names SHALL not be in `left`. `lock` SHALL calculate the three from the base of its solve, and `activate` SHALL read no base. `activate` SHALL also write the three as text.
 
 #### Scenario: The result names what left
 - **WHEN** an install removes `app`, which alone needed `lib`
@@ -636,6 +636,22 @@ The result of `install activate` SHALL have `removed`, with each removed request
 #### Scenario: A package goes back to the base
 - **WHEN** an install removes a request that alone needed another version or another build of a package of the base
 - **THEN** `changed` has the package with its two versions and archives, and the text names it
+
+#### Scenario: The first install moves a package of the base
+- **WHEN** the base has `lib` 1.0, and the first install of a project requests `app`, which needs `lib >=2`
+- **THEN** `changed` has `lib` from 1.0 to 2.0, and the text names it
+
+#### Scenario: A new environment in a later install
+- **WHEN** a later install adds a named environment, and a package of the base moves there
+- **THEN** `changed` has the package with the environment and its two versions
+
+#### Scenario: The first install drops a package of the base
+- **WHEN** the first install moves `lib` of the base, and `old` of the base needs the old version
+- **THEN** `left` has `old` with its version
+
+#### Scenario: A named environment leaves out a package
+- **WHEN** an install has a package in `left_out`, and the environment is new
+- **THEN** `left` does not have the package. If the active generation has the environment with the package, `left` has it
 
 ### Requirement: A build uses the cores and the memory of its container
 `install build` SHALL run each build with one number of jobs. Without a value in `CPU_COUNT`, this number SHALL be the smaller one of two: the cores that the container can use, with its affinity and its CPU limit, and the 3 GiB parts of the memory that the container can use, after 1 GiB for the other tools. This memory SHALL be the smallest one of the free memory of the machine and of each limit of its cgroup and of the parents of it. The number SHALL be at least one, and SHALL be one when the memory is not known. A number in `CPU_COUNT` SHALL win, an empty value SHALL be no value, and each other value SHALL exit `2` before the first build. The build script of each recipe SHALL get the number in `CPU_COUNT`, and `make` SHALL get it with no change of the recipe. When a build with more than one job fails, `build` SHALL run it one more time with one job and SHALL say so on stderr, and the result of the second build SHALL decide. It SHALL not do so when a library of our table is a possible repair, when the build wrote nothing for the limit, or when it was the third build of the package in the rounds where it failed. `scripts/project-install.sh` SHALL give `CPU_COUNT` of the caller to `build`.
