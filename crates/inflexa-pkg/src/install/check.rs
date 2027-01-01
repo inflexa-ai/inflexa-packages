@@ -407,7 +407,12 @@ async fn load_in(
     let environment = of.name();
     let packages = &of.packages;
     let expected = pkg_cache.is_none().then_some(&of.environment);
-    let mut table = Table::read(prefix, pkg_cache.map(PathBuf::as_path), expected)?;
+    let mut table = Table::read(
+        environment,
+        prefix,
+        pkg_cache.map(PathBuf::as_path),
+        expected,
+    )?;
     let absent: Vec<_> = packages.difference(&table.packages).cloned().collect();
     if !absent.is_empty() {
         return Err(PkgError::Install(format!(
