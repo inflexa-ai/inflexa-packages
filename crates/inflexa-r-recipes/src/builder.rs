@@ -209,7 +209,7 @@ fn subdir_of(origin: &Origin) -> Option<&str> {
 /// The commands of the build: the environment first, then the install of the
 /// package directory. Each value is quoted: a space in a value ends an
 /// `export` assignment.
-fn build_script(origin: &Origin, env: &[(&str, &str)], rust: bool) -> Vec<String> {
+fn build_script(origin: &Origin, env: &[(&str, &str)], rust: bool, has_src: bool) -> Vec<String> {
     let mut script = Vec::new();
     if rust {
         // The compiler package sets it, and Cargo then writes to `target/<triple>/release`. The
@@ -223,6 +223,13 @@ fn build_script(origin: &Origin, env: &[(&str, &str)], rust: bool) -> Vec<String
         env.iter()
             .map(|(name, value)| format!("export {name}=\"{value}\"")),
     );
+    let is_git = matches!(origin, Origin::GitHub { .. } | Origin::Git { .. });
+    if is_git && has_src {
+        // `make` takes a compiled file of the repository, which is of another machine. `R CMD build`
+        // deletes these files, thus an archive of CRAN has none.
+        let src = subdir_of(origin).map_or("src".to_string(), |subdir| format!("{subdir}/src"));
+        script.push(format!("rm -f {src}/*.o {src}/*.so"));
+    }
     script.push(match subdir_of(origin) {
         Some(subdir) => format!("cd {subdir} && {BUILD_SCRIPT}"),
         None => BUILD_SCRIPT.to_string(),
@@ -641,7 +648,12 @@ pub fn build_recipe(facts: &PackageFacts<'_>, ctx: &BuildContext) -> Result<Reci
                         .map(|(name, value)| (name.to_string(), value.to_string()))
                         .collect(),
                 },
-                None => Script::Commands(build_script(&package.origin, &env, mapped.needs_rust())),
+                None => Script::Commands(build_script(
+                    &package.origin,
+                    &env,
+                    mapped.needs_rust(),
+                    facts.has_src,
+                )),
             },
             dynamic_linking,
             files: copied(facts).and_then(package_files),
@@ -953,6 +965,7 @@ mod tests {
                 Script::Commands(vec![
                     "unset CARGO_BUILD_TARGET".to_string(),
                     "export LIBRARY_PATH=\"$PREFIX/lib\"".to_string(),
+                    "rm -f r/src/*.o r/src/*.so".to_string(),
                     "cd r && R CMD INSTALL .".to_string(),
                 ])
             );
@@ -970,12 +983,13 @@ mod tests {
                 commit: "19052052a6f30833b27e2148294459b0ba2f923e".to_string(),
             },
         );
-        let facts = PackageFacts {
+        let mapped = Mapped::default();
+        let facts = |has_src| PackageFacts {
             package: &package,
             sha256: None,
-            has_src: false,
+            has_src,
             needs_compilation: None,
-            mapped: &Mapped::default(),
+            mapped: &mapped,
             published: None,
             patches: Vec::new(),
             license: "GPL-2 | GPL-3",
@@ -983,7 +997,7 @@ mod tests {
             description: "d",
             url: None,
         };
-        let recipe = build_recipe(&facts, &context()).expect("the recipe builds");
+        let recipe = build_recipe(&facts(false), &context()).expect("the recipe builds");
         assert_eq!(
             recipe.source,
             [Source::Git(GitSource {
@@ -995,6 +1009,14 @@ mod tests {
         assert_eq!(
             recipe.build.script,
             Script::Commands(vec!["cd BayesPrism && R CMD INSTALL .".to_string()])
+        );
+        let compiled = build_recipe(&facts(true), &context()).expect("the recipe builds");
+        assert_eq!(
+            compiled.build.script,
+            Script::Commands(vec![
+                "rm -f BayesPrism/src/*.o BayesPrism/src/*.so".to_string(),
+                "cd BayesPrism && R CMD INSTALL .".to_string(),
+            ])
         );
         let v8 = build_recipe(
             &PackageFacts {
