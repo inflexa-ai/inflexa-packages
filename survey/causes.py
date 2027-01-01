@@ -512,6 +512,8 @@ def of_install(run, tested, version_of=lambda name: None):
             found = cause("python-2", None, "the check starts Python with `-I`, and Python 2 does not have this option")
         elif "`bin/*` entry is not a regular file" in detail:
             found = cause("folder-in-bin", None, f"{first['target']}: the check refuses a folder in `bin/`")
+        elif first["category"] == "cli" and (found := re.search(r"undefined symbol: (\w+)", detail)):
+            found = cause("other-abi", found[1], f"{first['target']}: {found[0]}")
         elif first["category"] == "python":
             facts = py_facts_of_text(detail) or dict(type="Error", message="\n".join(detail.strip().splitlines()[-3:]), frames=[])
             found = py_cause(facts, package.split(".")[0], version_of)

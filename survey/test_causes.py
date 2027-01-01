@@ -105,6 +105,7 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
             return causes.of_install(dict(rc=1, step="check", result=dict(outcome="failed", failures=[dict(category=category, target=target, detail=detail)])), "x")["key"]
         self.assertEqual(check("python", "<interpreter>", "in the environment `tools`: exited with status 2: Unknown option: -I\n      | usage: /opt/tools/bin/python [option] ..."), "python-2")
         self.assertEqual(check("cli", "bin/modules (package `ensembl-vep`)", "in the environment `tools`: installed `bin/*` entry is not a regular file"), "folder-in-bin")
+        self.assertEqual(check("cli", "bin/freebayes (package `freebayes`)", "in the environment `tools`: exited with status 127: /opt/tools/bin/freebayes: symbol lookup error: /opt/tools/bin/freebayes: undefined symbol: _ZN6vcflib"), "other-abi: _ZN6vcflib")
 
     def test_an_old_version_with_no_wheel_does_not_hide_the_conflict_of_the_newer_ones(self):
         old = "Because bioservices<=1.11.2 has no usable wheels, we can conclude that bioservices<1.12.0 cannot be used. (1)\n\n"
