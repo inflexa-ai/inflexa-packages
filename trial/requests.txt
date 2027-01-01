@@ -1,4 +1,4 @@
-tool=medaka
-tool=medaka,cffi
-tool=mview
-tool=psipred
+tool=quast
+tool=metaphlan
+tool=orthofinder
+tool=mlst
