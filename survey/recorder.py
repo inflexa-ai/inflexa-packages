@@ -61,12 +61,13 @@ def main():
 
 if __name__ == "__main__":
     sys.path[0] = os.getcwd()
-    is_example = sys.argv[1] != "--import" and "/doc-" in sys.argv[1]
+    # `main` gives the script its own `sys.argv`.
+    is_import, is_example = sys.argv[1] == "--import", "/doc-" in sys.argv[1]
     try:
         main()
     except SystemExit as stop:
         # A module that is a script ends the import. It loads, and it is no use.
-        sys.exit(NOT_RUNNABLE if sys.argv[1] == "--import" else stop.code)
+        sys.exit(NOT_RUNNABLE if is_import else stop.code)
     except BaseException as error:
         traceback.print_exc()
         facts = facts_of(error)
@@ -78,7 +79,7 @@ if __name__ == "__main__":
         if is_example and (facts["type"] in ("NameError", "FileNotFoundError") or in_script and (facts["type"] in ("SyntaxError", "IndentationError") or facts["type"] == "AttributeError" and str(error).startswith("module "))):
             os._exit(NOT_RUNNABLE)
         # A library of C beside the modules is no module.
-        if sys.argv[1] == "--import" and "does not define module export function" in str(error):
+        if is_import and "does not define module export function" in str(error):
             os._exit(NOT_RUNNABLE)
         sys.stderr.flush()
         os._exit(1)

@@ -107,6 +107,15 @@ class ClaimsOfTheAdvisors(unittest.TestCase):
         self.assertEqual(causes.of_conflict(dict(reason=old + new))["key"], "conflict: wrapt")
         self.assertEqual(causes.of_conflict(dict(reason=old))["key"], "no-wheel")
 
+    def test_the_recorder_gives_the_end_of_a_script_and_no_error_of_its_own(self):
+        recorder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recorder.py")
+        for code, rc, text in (("import sys; sys.exit(0)", 0, ""), ("import sys; sys.exit(3)", 3, ""), ("raise ValueError('odd')", 1, "ValueError: odd")):
+            with tempfile.TemporaryDirectory() as folder:
+                with open(f"{folder}/script.py", "w") as handle:
+                    handle.write(code)
+                done = subprocess.run([sys.executable, recorder, f"{folder}/script.py"], capture_output=True, text=True, env=os.environ | dict(SURVEY_FACTS=f"{folder}/facts"))
+            self.assertEqual((done.returncode, (done.stderr.strip().splitlines() or [""])[-1]), (rc, text), code)
+
     def test_the_builds_that_the_run_of_300_showed(self):
         def build(kind, log):
             failure = dict(package="r-x", cause=dict(kind=kind, name=None))
