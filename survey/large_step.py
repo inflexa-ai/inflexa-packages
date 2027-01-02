@@ -17,7 +17,7 @@ sys.path.insert(0, HERE)
 import large  # noqa: E402
 
 # Few compilers, and less than the 10 GB of SURVEY_CGROUP. The check of a project with 218 R packages needs more than 6 GB (F22).
-os.environ.update(WORK=f"{ROOT}/work/{os.environ['SURVEY_LABEL'].split('-', 1)[-1]}", RUNNER_TEMP=f"{ROOT}/tmp", TMPDIR=f"{ROOT}/tmp", HOME=f"{ROOT}/home", SURVEY_WORKERS="2", SURVEY_MEMORY="9g",
+os.environ.update(WORK=f"{ROOT}/work/{os.environ['SURVEY_LABEL'].split('-', 1)[-1]}", RUNNER_TEMP=f"{ROOT}/tmp", TMPDIR=f"{ROOT}/tmp", HOME=f"{ROOT}/home", SURVEY_WORKERS="2", SURVEY_MEMORY="9g", SURVEY_CHECK_CPUS="0-3",
                   SURVEY_DOCKER="/usr/local/bin/docker", SURVEY_INSTALL_LIMIT="1200", CPU_COUNT=os.environ.get("CPU_COUNT", "4"), PROVISIONER_IMAGE=f"{large.VOLUME}-provisioner:1", RUNTIME_IMAGE=f"{large.VOLUME}-runtime:1", PUBLIC=f"{HERE}/public.json",
                   SURVEY_DEADLINE=str(time.time() + 1100))
 import causes  # noqa: E402

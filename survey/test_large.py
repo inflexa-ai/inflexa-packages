@@ -454,7 +454,12 @@ class Containers(unittest.TestCase):
             os.chmod(f"{folder}/docker", 0o755)
             out = sp.run(["bash", f"{HERE}/bin/docker", "run", "--rm", "image", "install", "plan"], check=True, capture_output=True, text=True,
                          env=os.environ | dict(SURVEY_DOCKER=f"{folder}/docker", SURVEY_LABEL="survey=large", SURVEY_MEMORY="6g", SURVEY_CGROUP="/ours")).stdout
+            few = {what: sp.run(["bash", f"{HERE}/bin/docker", "run", "--rm", "image", "inflexa-pkg", "install", what, "--json"], check=True, capture_output=True, text=True,
+                                env=os.environ | dict(SURVEY_DOCKER=f"{folder}/docker", SURVEY_LABEL="survey=large", SURVEY_MEMORY="6g", SURVEY_CHECK_CPUS="0-3")).stdout for what in ("check", "build")}
         self.assertTrue(out.startswith("run --label survey=large --cgroup-parent /ours --memory 6g "), out)
+        self.assertNotIn("--cpuset-cpus", out)
+        self.assertIn(" --cpuset-cpus 0-3 --rm image ", few["check"])
+        self.assertNotIn("--cpuset-cpus", few["build"])
         for name in ("one.py", "use.py", "large.py", "large_step.py"):
             with open(f"{HERE}/{name}") as handle:
                 text = handle.read()
